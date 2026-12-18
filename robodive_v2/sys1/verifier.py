@@ -148,7 +148,12 @@ class AsyncSys1Verifier:
                 reason="silent_finish_disabled",
             )
 
-        if self.frames.is_stale(generation=req.generation, frame_id=req.frame_id, turn_id=req.turn_id):
+        req_cell_id = (
+            (req.after_frame.cell_id if req.after_frame is not None and req.after_frame.cell_id else "")
+            or (req.before_frame.cell_id if req.before_frame is not None and req.before_frame.cell_id else "")
+            or None
+        )
+        if self.frames.is_stale(generation=req.generation, frame_id=req.frame_id, turn_id=req.turn_id, cell_id=req_cell_id):
             with self._lock:
                 self._telemetry["stale_discarded_count"] += 1
             return JevVerdict(
@@ -208,7 +213,7 @@ class AsyncSys1Verifier:
         )
 
         # Post-call staleness check: discard late responses from interrupted turns/generations!
-        if self.frames.is_stale(generation=req.generation, frame_id=req.frame_id, turn_id=req.turn_id):
+        if self.frames.is_stale(generation=req.generation, frame_id=req.frame_id, turn_id=req.turn_id, cell_id=req_cell_id):
             with self._lock:
                 self._telemetry["stale_discarded_count"] += 1
             return JevVerdict(
@@ -329,7 +334,8 @@ class AsyncSys1Verifier:
                 reason="heartbeat_or_empty_targets",
             )
 
-        if self.frames.is_stale(generation=req.generation, frame_id=req.frame.frame_id, turn_id=req.turn_id):
+        batch_cell_id = req.frame.cell_id or None
+        if self.frames.is_stale(generation=req.generation, frame_id=req.frame.frame_id, turn_id=req.turn_id, cell_id=batch_cell_id):
             with self._lock:
                 self._telemetry["stale_discarded_count"] += 1
             return JevVerdict(
@@ -384,7 +390,7 @@ class AsyncSys1Verifier:
             fallback_images=[("full_frame", comp.full_jpeg), ("target_detail", comp.target_detail_jpeg)],
         )
 
-        if self.frames.is_stale(generation=req.generation, frame_id=req.frame.frame_id, turn_id=req.turn_id):
+        if self.frames.is_stale(generation=req.generation, frame_id=req.frame.frame_id, turn_id=req.turn_id, cell_id=batch_cell_id):
             with self._lock:
                 self._telemetry["stale_discarded_count"] += 1
             return JevVerdict(

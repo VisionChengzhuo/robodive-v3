@@ -34,6 +34,13 @@ from .geometry_t3j import (
     triangulate_observations,
 )
 from .pre_descend import PreDescendRefiner, PreDescendResult
+from .swan_prewarmer import (
+    CachedSam3Client,
+    SwanPrewarmHandle,
+    SwanScenePrewarmer,
+    compute_rgb_image_id,
+    extract_instruction_noun_phrases,
+)
 from .thing_cache import (
     CachedThingGeom,
     EpisodeThingCache,
@@ -45,6 +52,7 @@ from .thing_cache import (
 __all__ = [
     "ActiveLookFromPlanner",
     "ActiveLookPose",
+    "CachedSam3Client",
     "CachedThingGeom",
     "CalibratedRGBView",
     "EpisodeThingCache",
@@ -58,15 +66,19 @@ __all__ = [
     "RobustCircleFit",
     "SimDepthLeakError",
     "SpeculativePerceptionPrefetcher",
+    "SwanPrewarmHandle",
+    "SwanScenePrewarmer",
     "TriangulationResult",
     "ZeroSimDepthEnvWrapper",
     "aggregate_sparse_displacement_median",
     "assert_hexashell_pure_rgb",
     "assert_zero_sim_depth_obs",
     "compute_fundamental_matrix",
+    "compute_rgb_image_id",
     "cv_camera_to_hexashell_pose",
     "estimate_mask_grasp_axes_2d",
     "estimate_surface_outward_normal_svd",
+    "extract_instruction_noun_phrases",
     "extract_projective_mask_center_uv",
     "fit_robust_circle_lmeds_tukey",
     "hexashell_camera_to_cv",

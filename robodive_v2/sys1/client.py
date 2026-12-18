@@ -32,6 +32,8 @@ except ImportError:  # pragma: no cover
     httpx = None
 
 from .config import (
+    DEFAULT_GATEWAY_BASE_URL,
+    DEFAULT_GATEWAY_VISION_MODEL,
     DEFAULT_JEV_MODEL,
     DEFAULT_LUNA_MODEL,
     DEFAULT_TERRA_MODEL,
@@ -395,6 +397,61 @@ def build_klink_fallback_payload(
     }
 
 
+def build_gateway_vision_payload(
+    *,
+    model: str,
+    prompt_text: str,
+    images: Sequence[Tuple[str, bytes]],
+    url: str = DEFAULT_GATEWAY_BASE_URL,
+    api_style: str = "auto",
+) -> Dict[str, Any]:
+    """Build OpenAI-compatible gateway vision verification payload (`claude-haiku-5-5` / `qwen3.8-omni-flash`).
+
+    Strictly read-only JSON verdict output; coordinates in `target_detail` always reference
+    the canonical original full frame (`coord_frame='original_image'`).
+    """
+    style = str(api_style or "auto").strip().lower()
+    if style == "auto":
+        style = "responses" if "/responses" in str(url or "").lower() else "chat_completions"
+
+    instruction = (
+        "Strictly read-only visual verification (ZERO actions, poses, or hard vetoes). "
+        "Coordinates always reference the original full camera frame. "
+        "Output ONLY JSON: "
+        '{"verdict":"PASS"|"FAIL"|"AMBIGUOUS","confidence":0.0-1.0,"p_occluded":0.0-1.0,"reason":"<=15 words"}. '
+        + str(prompt_text or "")
+    )
+
+    if style == "responses":
+        content: List[Dict[str, Any]] = [{"type": "input_text", "text": instruction}]
+        for lbl, jpg in images or ():
+            if not jpg:
+                continue
+            b64 = base64.b64encode(jpg).decode("ascii")
+            content.append({"type": "input_text", "text": f"[{lbl}]"})
+            content.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"})
+        return {
+            "model": model,
+            "input": [{"role": "user", "content": content}],
+            "max_output_tokens": 160,
+            "temperature": 0.0,
+        }
+
+    msg_content: List[Dict[str, Any]] = [{"type": "text", "text": instruction}]
+    for lbl, jpg in images or ():
+        if not jpg:
+            continue
+        b64 = base64.b64encode(jpg).decode("ascii")
+        msg_content.append({"type": "text", "text": f"[{lbl}]"})
+        msg_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": msg_content}],
+        "max_tokens": 160,
+        "temperature": 0.0,
+    }
+
+
 class Sys1TransportClient:
     """Thread-safe JEV primary + KLink Luna/Terra fallback transport with strict budgets."""
 
@@ -432,7 +489,11 @@ class Sys1TransportClient:
             if not kf:
                 kf = str(Path.home() / ".config" / "klink" / "profiles" / "prod" / "credentials.json")
             return _read_secret_in_memory(kf)
-        return (os.getenv("ASTRA_SYS1_API_KEY") or "").strip()
+        for env_name in ("ROBODIVE_SYS1_API_KEY", "LLM_GATEWAY_API_KEY", "OPENAI_API_KEY", "ASTRA_SYS1_API_KEY"):
+            val = (os.getenv(env_name) or "").strip()
+            if val:
+                return val
+        return ""
 
     def _post_http(
         self,
@@ -501,9 +562,17 @@ class Sys1TransportClient:
             if res.ok or res.status == "timeout":
                 self._record_telemetry(res)
                 return res
-            # Fallback to internal KLink Luna/Terra only if remaining budget allows!
+            # Fallback to Gateway or internal KLink Luna/Terra only if remaining budget allows!
             fb = self.config.normalized_fallback()
             rem = float(budget_s) - (time.monotonic() - t0)
+            if fb == "gateway" and rem >= 0.45:
+                fb_res = self._call_gateway_once(
+                    prompt_text=fallback_prompt or json.dumps(payload.get("state", {}), separators=(",", ":"))[:400],
+                    images=fallback_images,
+                    timeout_s=rem,
+                )
+                self._record_telemetry(fb_res, is_fallback=True)
+                return fb_res
             if fb in ("luna", "terra") and rem >= 0.45:
                 fb_res = self._call_klink_once(
                     backend=fb,
@@ -513,6 +582,15 @@ class Sys1TransportClient:
                 )
                 self._record_telemetry(fb_res, is_fallback=True)
                 return fb_res
+            self._record_telemetry(res)
+            return res
+
+        if backend in ("gateway", "custom_api"):
+            res = self._call_gateway_once(
+                prompt_text=fallback_prompt or json.dumps(payload.get("state", {}), separators=(",", ":"))[:400],
+                images=fallback_images,
+                timeout_s=budget_s,
+            )
             self._record_telemetry(res)
             return res
 
@@ -648,6 +726,85 @@ class Sys1TransportClient:
             status="ok",
             http_status=st,
             backend=backend,
+            model=model,
+            latency_s=dt,
+            parsed_answers=parsed,
+            raw_text=raw_txt[:160],
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            cached_tokens=cached,
+        )
+
+    def _call_gateway_once(
+        self,
+        *,
+        prompt_text: str,
+        images: Sequence[Tuple[str, bytes]],
+        timeout_s: float,
+    ) -> RawTransportResult:
+        t0 = time.monotonic()
+        url = str(self.config.gateway_base_url or DEFAULT_GATEWAY_BASE_URL).strip()
+        model = str(self.config.gateway_model or DEFAULT_GATEWAY_VISION_MODEL).strip()
+        ok_u, err_u = validate_endpoint_url(url, allow_loopback_bridge=self.config.allow_loopback_bridge)
+        if not ok_u:
+            return RawTransportResult(
+                ok=False, status="unavailable", http_status=0, backend="gateway", model=model, latency_s=0.0, reason=err_u
+            )
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        secret = self._resolve_key_for(url)
+        if secret:
+            headers["Authorization"] = f"Bearer {secret}"
+        payload = build_gateway_vision_payload(
+            model=model,
+            prompt_text=prompt_text,
+            images=images,
+            url=url,
+            api_style=self.config.gateway_api_style,
+        )
+        st, _hdrs, body = self._post_http(url, headers, payload, timeout_s=max(0.1, float(timeout_s)))
+        dt = time.monotonic() - t0
+        if st == 504 or dt > float(timeout_s) + 0.05:
+            return RawTransportResult(
+                ok=False, status="timeout", http_status=st, backend="gateway", model=model, latency_s=dt, reason="gateway_timeout"
+            )
+        if not (200 <= st < 300):
+            return RawTransportResult(
+                ok=False,
+                status="unavailable",
+                http_status=st,
+                backend="gateway",
+                model=model,
+                latency_s=dt,
+                reason=f"gateway_http_{st}:{sanitize_error_text(body, secret)}",
+            )
+        try:
+            data = json.loads(body)
+        except Exception:
+            return RawTransportResult(
+                ok=False, status="invalid", http_status=st, backend="gateway", model=model, latency_s=dt, reason="gateway_invalid_json"
+            )
+        raw_txt, pt, ct, cached = _extract_klink_text(data)
+        parsed = parse_strict_klink_verdict(raw_txt)
+        if parsed is None:
+            return RawTransportResult(
+                ok=False,
+                status="invalid",
+                http_status=st,
+                backend="gateway",
+                model=model,
+                latency_s=dt,
+                raw_text=raw_txt[:160],
+                reason="gateway_schema_rejected",
+            )
+        if "state_changed" not in parsed:
+            v_choice = str((parsed.get("verdict") or {}).get("choice") or "").upper()
+            v_conf = float((parsed.get("verdict") or {}).get("confidence") or 0.5)
+            parsed["state_changed"] = {"type": "noul", "noul": v_conf if v_choice == "PASS" else 0.5}
+        return RawTransportResult(
+            ok=True,
+            status="ok",
+            http_status=st,
+            backend="gateway",
             model=model,
             latency_s=dt,
             parsed_answers=parsed,

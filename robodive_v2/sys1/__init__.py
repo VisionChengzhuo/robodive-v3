@@ -16,6 +16,7 @@ from .client import (
     RawTransportResult,
     Sys1TransportClient,
     TransportFn,
+    build_gateway_vision_payload,
     build_jev_batch_corroboration_payload,
     build_jev_subgoal_payload,
     parse_strict_klink_verdict,
@@ -23,12 +24,16 @@ from .client import (
     validate_endpoint_url,
 )
 from .config import (
+    APPROVED_GATEWAY_VISION_MODELS,
+    DEFAULT_GATEWAY_BASE_URL,
+    DEFAULT_GATEWAY_VISION_MODEL,
     DEFAULT_JEV_BRIDGE_URL,
     DEFAULT_JEV_MODEL,
     DEFAULT_KLINK_URL,
     DEFAULT_LUNA_MODEL,
     DEFAULT_TERRA_MODEL,
     Sys1Config,
+    is_async_sys1_enabled,
 )
 from .crops import (
     MIN_JEV_IMAGE_SIDE_PX,
@@ -38,7 +43,7 @@ from .crops import (
     render_contact_zoom_rgb,
 )
 from .frame_tracker import SameTimestampFrameTracker
-from .live_hook import LiveSimSys1Hook
+from .live_hook import LiveSimSys1Hook, Sys1AdvisoryReceipt, build_gateway_async_sys1_verifier
 from .motion_monitor import (
     FrameValidityGate,
     FrameValidityReport,
@@ -85,7 +90,14 @@ __all__ = [
     "FrameValidityGate",
     "FrameValidityReport",
     "JevVerdict",
+    "APPROVED_GATEWAY_VISION_MODELS",
+    "DEFAULT_GATEWAY_BASE_URL",
+    "DEFAULT_GATEWAY_VISION_MODEL",
     "LiveSimSys1Hook",
+    "Sys1AdvisoryReceipt",
+    "build_gateway_async_sys1_verifier",
+    "build_gateway_vision_payload",
+    "is_async_sys1_enabled",
     "LocalCallableCheckpointTracker",
     "MIN_JEV_IMAGE_SIDE_PX",
     "MaskTrackObservation",
