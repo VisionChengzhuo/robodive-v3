@@ -493,6 +493,7 @@ def test_w12_same_med_monotonic_long_horizon_and_cum_anomaly_latch() -> None:
 
 
 def test_w12_same_med_ignores_benign_measure_warnings_and_degrades_midstream_readtimeout() -> None:
+    import time
     from robodive_v2.duplex.contracts import DuplexConfig
     from robodive_v2.duplex.effort_router import AdaptiveEffortRouter, EffortRoutingContext
     from robodive_v2.duplex.streaming_gateway import StreamingGatewayAdapter
@@ -545,9 +546,12 @@ def test_w12_same_med_ignores_benign_measure_warnings_and_degrades_midstream_rea
 
     class _FakeResp:
         status_code = 200
-        def iter_lines(self):
-            yield 'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"python"}}'
-            yield 'data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"code\":\"x=1"}'
+        headers = {"content-type": "text/event-stream"}
+        def iter_bytes(self):
+            import json as _json
+            ev1 = _json.dumps({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "call_id": "call_1", "name": "python"}})
+            ev2 = _json.dumps({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": '{"code":"x=1'})
+            yield ("data: " + ev1 + "\n\ndata: " + ev2 + "\n\n").encode("utf-8")
             raise _ReadTimeout("timed out")
         def close(self):
             pass
@@ -567,6 +571,7 @@ def test_w12_same_med_ignores_benign_measure_warnings_and_degrades_midstream_rea
         url = "http://127.0.0.1:4141/v1/responses"
         reasoning_effort = "xhigh"
         request_timeout_s = 60.0
+        stream = True
         _http = _FakeHttp()
         def body(self, messages, tools, tool_choice="auto"):
             return {"model": self.model, "input": [], "tools": [], "stream": True}
