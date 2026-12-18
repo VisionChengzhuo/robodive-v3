@@ -589,6 +589,7 @@ class Sys0LiveMotionHook:
             "auto_insert_recoveries": 0,
             "pre_descend_applied": 0,
             "bimanual_ast_pairs_fused": 0,
+            "ik_probe_skips_upstream_alts": 0,
         }
         self._bound_host: Any = None
         self._bound_bridge: Any = None
@@ -1587,6 +1588,17 @@ class Sys0LiveMotionHook:
                 self.stats["loaded_lift_soft_ramps"] += 1
         return out_kw
 
+    @staticmethod
+    def _has_upstream_alternatives(exc_text: Any) -> bool:
+        """Return True when upstream `Driver._refused()` already computed `Move.alternatives`.
+
+        On RoboDojo, `Driver._refused()` runs `_alternatives()` (~15-25 LM IK solves) and prints
+        `reachable instead: ...`. Re-running `raw_dispatch('goto', ..., dry_run=True)` triggers
+        O(N^2) recursive `_alternatives()` storms costing 4-30s per refusal (`#83/#84`).
+        """
+        low = str(exc_text or "").lower()
+        return ("reachable instead:" in low) or ("nothing close:" in low)
+
     def _probe_nearby_reachable_hint(
         self,
         raw_dispatch: Callable[[str, tuple, dict], Any],
@@ -1597,6 +1609,8 @@ class Sys0LiveMotionHook:
         base_kwargs: Mapping[str, Any],
         p_cur: Optional[np.ndarray] = None,
         cur_angles_deg: Optional[Tuple[float, float, float]] = None,
+        exc_text: Optional[str] = None,
+        max_probe_budget_s: float = 0.25,
     ) -> Optional[str]:
         """Probe fast zero-step `dry_run=True` nearby alternatives on `NotExecuted` (<5ms).
 
@@ -1606,6 +1620,10 @@ class Sys0LiveMotionHook:
         probes `[-1.5cm, -3.0cm]`, pitch sweep `[65, 45, 30, 0]`, and `z+4cm`/`z-3cm`/`z-6cm`/`retract+4cm`.
         """
         if not self.cfg.enable_ik_unreachable_hint:
+            return None
+        # `#83/#84`: never trigger O(N^2) dry_run -> _alternatives() storm when upstream already reported alternatives!
+        if exc_text is not None and self._has_upstream_alternatives(exc_text):
+            self.stats["ik_probe_skips_upstream_alts"] += 1
             return None
         gx, gy, gz = float(p_goal[0]), float(p_goal[1]), float(p_goal[2])
         cur_pitch = base_kwargs.get("pitch")
@@ -1655,7 +1673,11 @@ class Sys0LiveMotionHook:
             ]
         )
         found: List[str] = []
+        t_probe_start = time.monotonic()
+        n_probed = 0
         for label, probe_xyz, probe_pitch, probe_yaw, probe_roll, is_flip in probes:
+            if n_probed > 0 and (time.monotonic() - t_probe_start) >= float(max_probe_budget_s):
+                break
             if (
                 not is_flip
                 and cur_pitch is not None
@@ -1679,6 +1701,7 @@ class Sys0LiveMotionHook:
             if probe_roll is not None:
                 kw["roll"] = probe_roll
             try:
+                n_probed += 1
                 with dispatch_lock:
                     probe_args = (arm, probe_xyz) if self.cfg.benchmark == "robodojo" else (probe_xyz,)
                     res = raw_dispatch("goto", probe_args, kw)
@@ -2185,9 +2208,11 @@ class Sys0LiveMotionHook:
                     # tool approach axis when tilted (`|pitch|<89°`); skips if pitch unknown or holding.
                     ch_cur = self.engine.dual_arm.channels.get(arm)
                     is_holding_now = bool(ch_cur.is_holding) if ch_cur is not None else False
+                    has_up_alts = self._has_upstream_alternatives(exc_low)
                     if (
                         self.cfg.enable_empty_yaw_flip_retry
                         and (not is_holding_now)
+                        and (not (self.cfg.benchmark == "robodojo" and has_up_alts))
                         and ("stretched almost straight now" not in exc_low)
                     ):
                         eff_p = kw.get("pitch") if kw.get("pitch") is not None else (cur_angles_deg[0] if cur_angles_deg is not None else None)
@@ -2272,6 +2297,7 @@ class Sys0LiveMotionHook:
                             base_kwargs=kw,
                             p_cur=p_cur_est,
                             cur_angles_deg=cur_angles_deg,
+                            exc_text=exc_low,
                         )
                     extra_lines: List[str] = []
                     if hint:
@@ -3369,6 +3395,7 @@ class Sys0LiveMotionHook:
                                     base_kwargs=sp,
                                     p_cur=np.asarray(cur_a, dtype=np.float64) if cur_a is not None else None,
                                     cur_angles_deg=cur_ang_a,
+                                    exc_text=str(getattr(exc, "text", "")),
                                 )
                                 if h:
                                     hints.append(f"({arm_name}) {h}")

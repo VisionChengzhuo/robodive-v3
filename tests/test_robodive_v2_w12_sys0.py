@@ -638,6 +638,41 @@ def test_s6_live_driver_auto_insert_and_v4_adaptive_hook() -> None:
     assert any("sys0_auto_insert" in str(n) for n in mv_ins.notes)
 
 
+def test_s0_no_quadratic_dry_run_storm_when_upstream_alternatives_present() -> None:
+    """#83/#84: 0 dry_run probes when upstream `Driver._refused()` already reported `reachable instead:`."""
+    from hexashell.kernel.host import CallFailed
+
+    engine = build_robodojo_sys0_engine({"left": np.zeros(6, dtype=float), "right": np.zeros(6, dtype=float)})
+    hook = Sys0LiveMotionHook(engine, config=LiveMotionHookConfig(benchmark="robodojo"))
+    dry_run_calls = [0]
+
+    def _raw(name: str, args: tuple, kwargs: dict) -> Any:
+        if name == "state":
+            return SimpleNamespace(
+                step=12,
+                step_limit=400,
+                left=SimpleNamespace(at=(0.20, 0.15, 0.25), angles=(90.0, 0.0, 0.0), holding=False),
+                right=SimpleNamespace(at=(0.20, -0.15, 0.25), angles=(90.0, 0.0, 0.0), holding=False),
+            )
+        if name == "goto":
+            if kwargs.get("dry_run"):
+                dry_run_calls[0] += 1
+                return SimpleNamespace(reached=False)
+            raise CallFailed(
+                "NotExecuted",
+                "Move right: NOT executed\n  out of the right arm's reach\n"
+                "  reachable instead: pitch 45 at the same point; yaw 90 at the same point and pitch",
+            )
+        return None
+
+    wrapped = hook.wrap_dispatch(_raw, threading.Lock())
+    with pytest.raises(CallFailed) as ctx:
+        wrapped("goto", ("right", (0.50, -0.40, 0.90)), {"pitch": 90, "yaw": 0})
+    assert ctx.value.kind == "NotExecuted"
+    assert dry_run_calls[0] == 0
+    assert hook.stats["ik_probe_skips_upstream_alts"] == 1
+
+
 def test_s6_pre_descend_fast_cpu_refinement_and_safety() -> None:
     """Verify `<20ms` CPU wrist visual refinement, 1-shot guard, and carrying/contact safety."""
     adapter = Sys0PreDescendAdapter(Sys0PreDescendConfig(enabled=True))
