@@ -1093,22 +1093,21 @@ def test_w12_live_smoke_regressions_cascade_build_vision_parity_and_k2_fast_gate
         stream=True,
     )
     events: List[Dict[str, Any]] = []
+    class _FakeSettings:
+        api_base = "https://llm-gateway.example/v1"
+        api_key_file = ""
+        model = "gpt-6.2-astra"
+        max_tokens = 32000
+        ca_file = ""
+
+        def api_key(self) -> str:
+            return "sk-bound-method-key"
+
     fake_ep = type(
         "Ep",
         (),
         {
-            "s": type(
-                "S",
-                (),
-                {
-                    "api_base": "https://llm-gateway.example/v1",
-                    "api_key": "",
-                    "api_key_file": "",
-                    "model": "gpt-6.2-astra",
-                    "max_tokens": 32000,
-                    "ca_file": "",
-                },
-            )(),
+            "s": _FakeSettings(),
             "gateway": primary_gw,
             "rec": type("Rec", (), {"event": lambda self, ev: events.append(ev)})(),
         },
@@ -1136,8 +1135,35 @@ def test_w12_live_smoke_regressions_cascade_build_vision_parity_and_k2_fast_gate
         assert cgw.fast_model == "qwen3.8-omni-flash"
         assert cgw.fast.gateway.model == "qwen3.8-omni-flash"
         assert cgw.fast.gateway.url == "https://llm-gateway.example/v1/chat/completions"
+        auth_val = str(cgw.fast.gateway._http.headers.get("authorization") or "")
+        assert auth_val == "Bearer test-key-123" and "<bound method" not in auth_val
         assert any(e.get("kind") == "cascade_gateway_ready" for e in events)
         assert not any(e.get("kind") == "cascade_gateway_init_error" for e in events)
+        # Also test bound-method Settings.api_key() fallback when gateway has no Authorization header
+        primary_gw_no_auth = HexaGateway(
+            base_url="https://llm-gateway.example/v1",
+            api_key="",
+            model="gpt-6.2-astra",
+            reasoning_effort="xhigh",
+            stream=True,
+        )
+        try:
+            fake_ep.gateway = primary_gw_no_auth
+            cgw2 = runner._build_cascade_gateway(
+                fake_ep,
+                primary_adapter=StreamingGatewayAdapter(primary_gw_no_auth, config=cfg),
+                fast_model="qwen3.8-omni-flash",
+                base_effort="xhigh",
+                fast_effort="low",
+                ep_cache_id="ep5678",
+            )
+            assert cgw2 is not None
+            try:
+                assert cgw2.fast.gateway._http.headers.get("authorization") == "Bearer sk-bound-method-key"
+            finally:
+                cgw2.fast.gateway.close()
+        finally:
+            primary_gw_no_auth.close()
     finally:
         primary_gw.close()
         if cgw is not None:

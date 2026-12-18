@@ -2806,16 +2806,28 @@ class DuplexEpisodeRunner:
                         u = u[: -len(suf)]
                 fast_base = u.rstrip("/")
 
-            fast_key = str(
-                self.cfg.cascade_fast_api_key
-                or getattr(ep.gateway, "_api_key", "")
-                or getattr(s, "api_key", "")
-                or ""
-            ).strip()
+            fast_key = ""
+            if self.cfg.cascade_fast_api_key:
+                fast_key = str(self.cfg.cascade_fast_api_key).strip()
+            if not fast_key:
+                gw_k = getattr(ep.gateway, "_api_key", None)
+                if callable(gw_k):
+                    gw_k = gw_k()
+                if isinstance(gw_k, str) and gw_k.strip():
+                    fast_key = gw_k.strip()
             if not fast_key and getattr(ep.gateway, "_http", None) is not None:
                 auth_h = str(ep.gateway._http.headers.get("authorization", "") or "")
                 if auth_h.lower().startswith("bearer "):
                     fast_key = auth_h[7:].strip()
+            if not fast_key:
+                s_key = getattr(s, "api_key", None)
+                if callable(s_key):
+                    try:
+                        s_key = s_key()
+                    except Exception:
+                        s_key = ""
+                if isinstance(s_key, str) and s_key.strip():
+                    fast_key = s_key.strip()
             if not fast_key:
                 kf = str(getattr(s, "api_key_file", "") or "").strip()
                 if kf:
