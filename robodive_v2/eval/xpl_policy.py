@@ -141,6 +141,10 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         eff_raw = _env_or_cfg(raw, "reasoning_effort", None)
         if eff_raw:
             ov["reasoning_effort"] = str(eff_raw).strip().lower()
+        erm_raw = _env_or_cfg(raw, "effort_routing_mode", None)
+        if erm_raw:
+            erm_clean = str(erm_raw).strip().lower()
+            ov["effort_routing_mode"] = "fixed" if erm_clean == "off" else erm_clean
         mt_raw = _as_opt_int(_env_or_cfg(raw, "max_turns_cap", _env_or_cfg(raw, "max_turns", None)))
         if mt_raw is not None:
             ov["max_turns_cap"] = mt_raw
@@ -178,6 +182,8 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
             ov["brace_anomaly2_turns"] = int(_env_or_cfg(raw, "brace_anomaly2_turns", 2))
         if _env_or_cfg(raw, "brace_decay_clean_turns", None) is not None:
             ov["brace_decay_clean_turns"] = int(_env_or_cfg(raw, "brace_decay_clean_turns", 1))
+        if _env_or_cfg(raw, "brace_turn0_base", None) is not None:
+            ov["brace_turn0_base"] = _as_bool(_env_or_cfg(raw, "brace_turn0_base", True), True)
         if _env_or_cfg(raw, "enable_async_sys1", None) is not None:
             ov["enable_async_sys1"] = _as_bool(_env_or_cfg(raw, "enable_async_sys1", False), False)
         if _env_or_cfg(raw, "dev_proxy_only", None) is not None:
@@ -213,7 +219,7 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
     eff_mode_raw = str(_env_or_cfg(raw, "effort_routing_mode", _env_or_cfg(raw, "adaptive_effort", "fixed"))).strip().lower()
     if eff_mode_raw == "off":
         eff_mode_raw = "fixed"
-    if eff_mode_raw not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate", "adaptive_v3_cascade"):
+    if eff_mode_raw not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate", "adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med"):
         raise ValueError(f"Invalid ROBODIVE_EFFORT_ROUTING_MODE={eff_mode_raw!r}")
     late_turn_frac = float(_env_or_cfg(raw, "late_turn_frac", 0.50))
     enable_compound = _as_bool(_env_or_cfg(raw, "enable_compound_cell_prompt", True), True) and (

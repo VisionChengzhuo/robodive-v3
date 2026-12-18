@@ -363,3 +363,73 @@ def test_w12_lean_and_off_prompt_profiles_and_non_sticky_brace_preset(monkeypatc
     c_off = build_robodojo_integrated_config({})
     assert c_off.prompt_profile == "off"
     assert c_off.enable_compound_cell_prompt is False
+
+
+def test_w12_same_model_low_and_med_presets_and_router(monkeypatch: pytest.MonkeyPatch) -> None:
+    from robodive_v2.duplex.effort_router import AdaptiveEffortRouter, EffortRoutingContext
+    from robodive_v2.eval.xpl_policy import build_robodojo_integrated_config
+
+    for preset, exp_mode, exp_eff in (
+        ("w12_same_low", "adaptive_same_low", "low"),
+        ("w12_same_med", "adaptive_same_med", "medium"),
+    ):
+        monkeypatch.setenv("ROBODIVE_W12_PRESET", preset)
+        monkeypatch.delenv("ROBODIVE_PROMPT_PROFILE", raising=False)
+        monkeypatch.delenv("ROBODIVE_BRACE_TURN0_BASE", raising=False)
+        ic = build_robodojo_integrated_config({})
+        assert ic.mode == "robodive_v2"
+        assert ic.effort_routing_mode == exp_mode
+        assert ic.cascade_fast_model is None
+        assert ic.responses_dev_input is True
+        assert ic.prompt_profile == "w12_lean"
+        assert ic.enable_late_bound_k2 is True
+        assert ic.brace_lock_on_strike3 is False
+
+        router = AdaptiveEffortRouter(
+            mode=exp_mode,
+            base_effort="xhigh",
+            ceiling_model="gpt-6.2-astra",
+            brace_lock_on_strike3=ic.brace_lock_on_strike3,
+            brace_anomaly1_turns=ic.brace_anomaly1_turns,
+            brace_anomaly2_turns=ic.brace_anomaly2_turns,
+            brace_decay_clean_turns=ic.brace_decay_clean_turns,
+            brace_turn0_base=ic.brace_turn0_base,
+        )
+        # Hot-bucket default (#151/#152): Turn 0 starts straight in low/medium (0 switches on clean episode!)
+        assert ic.brace_turn0_base is False
+        d0 = router.select_effort(EffortRoutingContext(turn_index=0, measured_thing_count=0))
+        assert d0.effort == exp_eff and d0.target_model == "gpt-6.2-astra" and d0.tier == "tier_f"
+        # Unmeasured, zoom, partly_hidden, holding, single mild_short MUST NOT thrash the hot KV bucket!
+        d1 = router.select_effort(
+            EffortRoutingContext(
+                turn_index=1,
+                measured_thing_count=1,
+                prev_had_contact_zoom=True,
+                holding_now=True,
+                prev_motion_not_clean=True,
+                prev_stdout="Thing#1 center (0.1, 0.2, 0.8) ⚠ partly hidden",
+                is_bimanual=False,
+            )
+        )
+        assert d1.effort == exp_eff and d1.target_model == "gpt-6.2-astra" and d1.tier == "tier_f"
+        # Genuine hard anomaly escalates 1 turn to xhigh, then clean turn returns to hot low/medium bucket
+        d2 = router.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=3, prev_had_error=True, is_bimanual=True))
+        assert d2.effort == "xhigh" and d2.target_model == "gpt-6.2-astra"
+        d3 = router.select_effort(EffortRoutingContext(turn_index=3, measured_thing_count=3, is_bimanual=True))
+        assert d3.effort == exp_eff and d3.target_model == "gpt-6.2-astra"
+        # K=2 standby uses same-model fast effort
+        ok_k2, k2_eff, _ = router.should_spawn_k2(5.5, holding_now=False, stream_done=True, is_bimanual=True)
+        assert ok_k2 is True and k2_eff == exp_eff
+
+    # ROBODIVE_BRACE_TURN0_BASE=1 optionally enables xhigh Turn 0 planning
+    monkeypatch.setenv("ROBODIVE_W12_PRESET", "w12_same_low")
+    monkeypatch.setenv("ROBODIVE_BRACE_TURN0_BASE", "1")
+    ic_t0 = build_robodojo_integrated_config({})
+    assert ic_t0.brace_turn0_base is True
+    r_t0 = AdaptiveEffortRouter(
+        mode="adaptive_same_low",
+        base_effort="xhigh",
+        ceiling_model="gpt-6.2-astra",
+        brace_turn0_base=True,
+    )
+    assert r_t0.select_effort(EffortRoutingContext(turn_index=0, measured_thing_count=0)).effort == "xhigh"

@@ -167,6 +167,7 @@ class IntegratedConfig:
     brace_anomaly1_turns: int = 2
     brace_anomaly2_turns: int = 4
     brace_decay_clean_turns: int = 2
+    brace_turn0_base: bool = True
     vision_window_symmetric_parity: bool = True
     enable_async_compaction: bool = False
     async_compaction_trigger_frac: float = 0.70
@@ -318,8 +319,55 @@ class IntegratedConfig:
             if str(base.get("prompt_profile") or "").strip().lower() == "off":
                 base["enable_compound_cell_prompt"] = False
             return cls(**base)
+        if key in ("w12_same_low", "w12_same_med"):
+            eff_mode_same: EffortRoutingMode = (
+                "adaptive_same_low" if key == "w12_same_low" else "adaptive_same_med"
+            )
+            base = dict(
+                benchmark=benchmark,
+                mode="robodive_v2",
+                w12_preset=key,
+                max_turns_cap=50 if benchmark == "robodojo" else 20,
+                images_max_cap=90,
+                images_low_cap=60,
+                effort_routing_mode=eff_mode_same,
+                cascade_fast_model=None,
+                brace_lock_on_strike3=False,
+                brace_anomaly1_turns=1,
+                brace_anomaly2_turns=2,
+                brace_decay_clean_turns=1,
+                # #151/#152: Astra KV cache is strictly bucketed by reasoning.effort -> start hot on Turn 0!
+                brace_turn0_base=False,
+                prompt_profile="w12_lean" if benchmark == "robodojo" else "w5b_sweet",
+                enable_compound_cell_prompt=True,
+                enable_prompt_cache_key=True,
+                responses_dev_input=True,
+                enable_hysteresis_vision_window=True,
+                vision_window_symmetric_parity=True,
+                enable_async_compaction=True,
+                stream_fast_cancel_httpx=True,
+                enable_k2_double_buffer=True,
+                enable_late_bound_k2=True,
+                late_bound_k2_min_remaining_s=4.0,
+                enable_swan_prewarmer=True,
+                enable_sam3_single_flight=True,
+                enable_concurrent_measure_batch=True,
+                enable_pre_descend_refine=False,
+                enable_async_sys1=False,
+                enable_chunked_bridge=(benchmark == "robodojo"),
+                chunk_k_empty=6,
+                chunk_k_carry=2,
+                robodojo_motion_profile=("v4_adaptive" if benchmark == "robodojo" else None),
+                robodojo_two_hands=(True if benchmark == "robodojo" else None),
+                enable_auto_insert=True,
+                enable_bimanual_fuse=(benchmark == "robodojo"),
+            )
+            base.update(ov)
+            if str(base.get("prompt_profile") or "").strip().lower() == "off":
+                base["enable_compound_cell_prompt"] = False
+            return cls(**base)
         raise ValueError(
-            f"Unknown Wave-12 preset {preset!r}; expected 'sync_baseline', 'w12_fixed_arch', or 'w12_full_cascade'"
+            f"Unknown Wave-12 preset {preset!r}; expected 'sync_baseline', 'w12_fixed_arch', 'w12_full_cascade', 'w12_same_low', or 'w12_same_med'"
         )
 
     def effective_k2_double_buffer(self) -> bool:
@@ -377,6 +425,7 @@ class IntegratedConfig:
             brace_anomaly1_turns=int(self.brace_anomaly1_turns),
             brace_anomaly2_turns=int(self.brace_anomaly2_turns),
             brace_decay_clean_turns=int(self.brace_decay_clean_turns),
+            brace_turn0_base=bool(self.brace_turn0_base),
             vision_window_symmetric_parity=bool(self.vision_window_symmetric_parity),
             enable_async_compaction=is_v2 and bool(self.enable_async_compaction),
             async_compaction_trigger_frac=float(self.async_compaction_trigger_frac),
@@ -1638,8 +1687,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--w12-preset",
         dest="w12_preset",
         default=None,
-        choices=("sync_baseline", "w12_fixed_arch", "w12_full_cascade"),
-        help="Wave-12 audited evaluation preset (sync_baseline | w12_fixed_arch | w12_full_cascade)",
+        choices=("sync_baseline", "w12_fixed_arch", "w12_full_cascade", "w12_same_low", "w12_same_med"),
+        help="Wave-12 audited evaluation preset (sync_baseline | w12_fixed_arch | w12_full_cascade | w12_same_low | w12_same_med)",
     )
     ap.add_argument(
         "--motion-mode",
@@ -1653,7 +1702,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--adaptive-effort",
         dest="effort_routing_mode",
         default="fixed",
-        choices=("off", "fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate", "adaptive_v3_cascade"),
+        choices=("off", "fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate", "adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med"),
         help="Downward-only adaptive reasoning effort / cascade router (strictly fixed in sync_baseline)",
     )
     ap.add_argument("--cascade-fast-model", default=None, help="Tier-F fast cascade companion (claude-haiku-5-5 | qwen3.8-omni-flash | gpt-6.1-terra)")

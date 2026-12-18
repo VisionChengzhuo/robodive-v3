@@ -1819,6 +1819,7 @@ class DuplexEpisodeRunner:
             brace_anomaly1_turns=int(getattr(self.cfg, "brace_anomaly1_turns", 2)),
             brace_anomaly2_turns=int(getattr(self.cfg, "brace_anomaly2_turns", 4)),
             brace_decay_clean_turns=int(getattr(self.cfg, "brace_decay_clean_turns", 2)),
+            brace_turn0_base=bool(getattr(self.cfg, "brace_turn0_base", True)),
         )
 
         if self.cfg.mode == "sync_baseline":
@@ -2280,7 +2281,11 @@ class DuplexEpisodeRunner:
 
             honest_progress = 0.25 if interceptor.motion_in_flight else (0.15 if interceptor.saw_motion_in_cell else 0.10)
             tracked_3d = _get_tracked_3d_snapshot()
-            if self.cfg.enable_late_bound_k2 and self._cascade_gateway is not None:
+            _same_model_fast_k2 = self.effort_router is not None and self.effort_router.mode in (
+                "adaptive_same_low",
+                "adaptive_same_med",
+            )
+            if self.cfg.enable_late_bound_k2 and (self._cascade_gateway is not None or _same_model_fast_k2):
                 init_things = {
                     lbl: LateBoundThing(
                         label=lbl,
@@ -2305,7 +2310,11 @@ class DuplexEpisodeRunner:
                     remaining_est_s=est_rem_s,
                     progress_frac=honest_progress,
                     is_fast_companion=True,
-                    fast_model_name=self._cascade_gateway.fast_model,
+                    fast_model_name=(
+                        self._cascade_gateway.fast_model
+                        if self._cascade_gateway is not None
+                        else (self._active_model_name or "gpt-6.2-astra")
+                    ),
                     tracked_3d_snapshot=tracked_3d,
                     has_pending_barrier=interceptor.saw_post_motion_barrier_in_cell,
                 )

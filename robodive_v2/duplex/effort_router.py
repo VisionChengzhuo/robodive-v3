@@ -390,6 +390,7 @@ class AdaptiveEffortRouter:
         brace_anomaly1_turns: int = 2,
         brace_anomaly2_turns: int = 4,
         brace_decay_clean_turns: int = 2,
+        brace_turn0_base: bool = True,
     ) -> None:
         clean_mode = str(mode or "fixed").strip().lower()
         if clean_mode not in (
@@ -401,13 +402,19 @@ class AdaptiveEffortRouter:
             "adaptive_v2_safe",
             "adaptive_med_escalate",
             "adaptive_v3_cascade",
+            "adaptive_same_low",
+            "adaptive_same_med",
         ):
             raise ValueError(f"Unknown effort_routing_mode={mode!r}")
         self.mode: EffortRoutingMode = clean_mode  # type: ignore[assignment]
         self.base_effort: EffortLevel = normalize_effort(base_effort)
         self.periodic_full_check_interval: int = max(2, int(periodic_full_check_interval))
         # Per-episode latency window in v3 cascade eliminates cross-episode state drift (#6 audit note)
-        self._owns_lat_win: bool = latency_window is None and self.mode == "adaptive_v3_cascade"
+        self._owns_lat_win: bool = latency_window is None and self.mode in (
+            "adaptive_v3_cascade",
+            "adaptive_same_low",
+            "adaptive_same_med",
+        )
         self.lat_win: OnlineLatencyWindow = (
             OnlineLatencyWindow(maxlen=24) if self._owns_lat_win else (latency_window or _PROCESS_LATENCY_WINDOW)
         )
@@ -420,6 +427,7 @@ class AdaptiveEffortRouter:
         self.brace_anomaly1_turns: int = max(1, int(brace_anomaly1_turns))
         self.brace_anomaly2_turns: int = max(1, int(brace_anomaly2_turns))
         self.brace_decay_clean_turns: int = max(1, int(brace_decay_clean_turns))
+        self.brace_turn0_base: bool = bool(brace_turn0_base)
         self.cascade_fast_model: Optional[str] = None
         if self.mode == "adaptive_v3_cascade":
             chosen_fast = str(cascade_fast_model or DEFAULT_CASCADE_FAST_MODEL).strip()
@@ -434,18 +442,23 @@ class AdaptiveEffortRouter:
                 fast_model=str(cascade_fast_model).strip(),
                 dev_proxy_only=self.dev_proxy_only,
             )
-        eff_fast_raw = str(cascade_fast_effort or "low").strip().lower()
-        # #94/#104/#105 live probe: qwen*-flash / gpt-5.6-luna / gpt-5.4-nano use reasoning_effort="none" (reas=0)
-        if self.cascade_fast_model and is_zero_thinking_fast_model(self.cascade_fast_model) and eff_fast_raw == "low":
-            eff_fast_raw = "none"
+        if self.mode == "adaptive_same_low":
+            eff_fast_raw = "low"
+        elif self.mode == "adaptive_same_med":
+            eff_fast_raw = "medium"
+        else:
+            eff_fast_raw = str(cascade_fast_effort or "low").strip().lower()
+            # #94/#104/#105 live probe: qwen*-flash / gpt-5.6-luna / gpt-5.4-nano use reasoning_effort="none" (reas=0)
+            if self.cascade_fast_model and is_zero_thinking_fast_model(self.cascade_fast_model) and eff_fast_raw == "low":
+                eff_fast_raw = "none"
         self.fast_effort: EffortLevel = clamp_effort_downward(eff_fast_raw, ceiling=self.base_effort)
 
         self.cruise_effort: EffortLevel = (
             clamp_effort_downward("medium", ceiling=self.base_effort)
-            if self.mode in ("adaptive_safe", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate")
+            if self.mode in ("adaptive_safe", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate", "adaptive_same_med")
             else (
                 self.fast_effort
-                if self.mode == "adaptive_v3_cascade"
+                if self.mode in ("adaptive_v3_cascade", "adaptive_same_low")
                 else clamp_effort_downward("low", ceiling=self.base_effort)
             )
         )
@@ -535,13 +548,17 @@ class AdaptiveEffortRouter:
                 self._k2_gate_skips += 1
                 return False, self.base_effort, "k2_skip_consecutive_rejects"
 
-        if self.mode == "adaptive_v3_cascade":
+        if self.mode in ("adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med"):
             if self._phase == RouterPhase.LOCKED_BASE:
                 with self._lock:
                     self._k2_gate_skips += 1
                 return False, self.base_effort, "k2_skip_locked_base"
             k2_eff: EffortLevel = self.fast_effort
-            default_p50 = 1.8
+            default_p50 = (
+                1.8
+                if self.mode == "adaptive_v3_cascade"
+                else (2.8 if self.mode == "adaptive_same_low" else 3.8)
+            )
             est_cloud_p50 = self.lat_win.p50(k2_eff, default=default_p50)
         else:
             k2_eff = (
@@ -602,7 +619,7 @@ class AdaptiveEffortRouter:
             return EffortDecision(effort=self.base_effort, reason="fixed_mode", escalated=False)
 
         if ctx.is_k2_standby:
-            if self.mode == "adaptive_v3_cascade":
+            if self.mode in ("adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med"):
                 if self._phase == RouterPhase.LOCKED_BASE:
                     return EffortDecision(
                         effort=self.base_effort,
@@ -613,10 +630,18 @@ class AdaptiveEffortRouter:
                     )
                 return EffortDecision(
                     effort=self.fast_effort,
-                    reason="k2_fast_companion_cascade",
+                    reason=(
+                        "k2_fast_companion_cascade"
+                        if self.mode == "adaptive_v3_cascade"
+                        else f"k2_same_model_{self.fast_effort}"
+                    ),
                     escalated=False,
                     tier="tier_f",
-                    target_model=self.cascade_fast_model,
+                    target_model=(
+                        self.cascade_fast_model
+                        if self.mode == "adaptive_v3_cascade"
+                        else self.ceiling_model
+                    ),
                 )
             if self._phase == RouterPhase.LOCKED_BASE:
                 return EffortDecision(effort=self.base_effort, reason="k2_locked_base", escalated=False)
@@ -628,7 +653,7 @@ class AdaptiveEffortRouter:
             eff = clamp_effort_downward("low", ceiling=self.base_effort)
             return EffortDecision(effort=eff, reason="k2_speculative_low", escalated=False)
 
-        if self.mode == "adaptive_v3_cascade":
+        if self.mode in ("adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med"):
             return self._select_v3_cascade(ctx)
         if self.mode == "adaptive_v2_safe":
             return self._select_v2_safe(ctx)
@@ -893,8 +918,23 @@ class AdaptiveEffortRouter:
                 remaining_turns_frac=ctx.remaining_turns_frac,
             )
 
-            # Turn 0: initial scene exploration always on Tier-H fixed effort (no strike consumed)
+            is_same_model = self.mode in ("adaptive_same_low", "adaptive_same_med")
+            target_fast_model = (
+                self.ceiling_model if is_same_model else self.cascade_fast_model
+            )
+
+            # Turn 0: initial scene exploration on Tier-H fixed effort by default; optional
+            # `brace_turn0_base=False` starts straight in the same-model low/medium bucket.
             if ctx.turn_index <= 0:
+                if (not self.brace_turn0_base) and self.mode in ("adaptive_same_low", "adaptive_same_med"):
+                    return EffortDecision(
+                        effort=self.fast_effort,
+                        reason=f"turn1_same_model_{self.fast_effort}",
+                        escalated=False,
+                        tier="tier_f",
+                        target_model=self.ceiling_model,
+                        hazard_snapshot=haz,
+                    )
                 return EffortDecision(
                     effort=self.base_effort,
                     reason="turn1_initial_explore",
@@ -948,22 +988,24 @@ class AdaptiveEffortRouter:
             if mild_short_only:
                 self._mild_short_streak += 1
                 if self._mild_short_streak < 2:
-                    # Single mild short-of-target: 1-turn gentle Tier-H check without burning a strike
-                    self._clean_streak = 0
-                    return EffortDecision(
-                        effort=self.base_effort,
-                        reason="brace_single_mild_short_check",
-                        escalated=True,
-                        tier="tier_h",
-                        target_model=self.ceiling_model,
-                        hazard_snapshot=haz,
-                    )
-                # 2 consecutive mild shorts count as a full BRACE anomaly strike
-                direct_anomaly = True
-                self._mild_short_streak = 0
+                    # In same-model hot-bucket modes (#151/#152), stay in hot low/medium bucket on a
+                    # single mild short (avoid flushing 99.6% KV cache twice!); escalate only on 2 in a row.
+                    if not is_same_model:
+                        self._clean_streak = 0
+                        return EffortDecision(
+                            effort=self.base_effort,
+                            reason="brace_single_mild_short_check",
+                            escalated=True,
+                            tier="tier_h",
+                            target_model=self.ceiling_model,
+                            hazard_snapshot=haz,
+                        )
+                else:
+                    # 2 consecutive mild shorts count as a full BRACE anomaly strike
+                    direct_anomaly = True
+                    self._mild_short_streak = 0
             else:
                 self._mild_short_streak = 0
-
             if direct_anomaly:
                 self._clean_streak = 0
                 self._brace_strike += 1
@@ -1033,41 +1075,43 @@ class AdaptiveEffortRouter:
                     hazard_snapshot=haz,
                 )
 
-            # Voluntary precision zoom/contact or benign localized partial-occlusion note:
-            # route THIS turn to Tier-H for sharp inspection without burning a BRACE strike!
-            if ctx.prev_had_contact_zoom or benign_partly_hidden:
-                return EffortDecision(
-                    effort=self.base_effort,
-                    reason=(
-                        "brace_precision_zoom_1turn"
-                        if ctx.prev_had_contact_zoom
-                        else "brace_partly_hidden_1turn"
-                    ),
-                    escalated=True,
-                    tier="tier_h",
-                    target_model=self.ceiling_model,
-                    hazard_snapshot=haz,
-                )
+            # In cross-model cascade, voluntary zoom / benign partly_hidden / unmeasured / single-arm
+            # carry stay on Tier-H. In same-model hot-bucket modes (#151/#152), Astra itself IS the
+            # model so we keep the 99.6% hot low/medium KV-cache bucket intact with ZERO bucket thrash!
+            if not is_same_model:
+                if ctx.prev_had_contact_zoom or benign_partly_hidden:
+                    return EffortDecision(
+                        effort=self.base_effort,
+                        reason=(
+                            "brace_precision_zoom_1turn"
+                            if ctx.prev_had_contact_zoom
+                            else "brace_partly_hidden_1turn"
+                        ),
+                        escalated=True,
+                        tier="tier_h",
+                        target_model=self.ceiling_model,
+                        hazard_snapshot=haz,
+                    )
 
-            # Non-strike Tier-H guards: unmeasured initial scene or single-arm precision carry
-            if ctx.measured_thing_count < 2:
-                return EffortDecision(
-                    effort=self.base_effort,
-                    reason="explore_unmeasured_scene",
-                    escalated=True,
-                    tier="tier_h",
-                    target_model=self.ceiling_model,
-                    hazard_snapshot=haz,
-                )
-            if ctx.holding_now and (not ctx.is_bimanual):
-                return EffortDecision(
-                    effort=self.base_effort,
-                    reason="holding_precision_base",
-                    escalated=True,
-                    tier="tier_h",
-                    target_model=self.ceiling_model,
-                    hazard_snapshot=haz,
-                )
+                # Non-strike Tier-H guards: unmeasured initial scene or single-arm precision carry
+                if ctx.measured_thing_count < 2:
+                    return EffortDecision(
+                        effort=self.base_effort,
+                        reason="explore_unmeasured_scene",
+                        escalated=True,
+                        tier="tier_h",
+                        target_model=self.ceiling_model,
+                        hazard_snapshot=haz,
+                    )
+                if ctx.holding_now and (not ctx.is_bimanual):
+                    return EffortDecision(
+                        effort=self.base_effort,
+                        reason="holding_precision_base",
+                        escalated=True,
+                        tier="tier_h",
+                        target_model=self.ceiling_model,
+                        hazard_snapshot=haz,
+                    )
             # SLO hazard guard only escalates if combined with non-zero churn/stall (no clean ping-pong!)
             if ctx.low_budget_urgency and (
                 self._brace_hazard.hazard_churn >= 0.35 or self._brace_hazard.hazard_stall >= 0.35
@@ -1091,10 +1135,18 @@ class AdaptiveEffortRouter:
                 decayed = True
             return EffortDecision(
                 effort=self.fast_effort,
-                reason=("brace_tier_f_cruise_decayed" if decayed else "brace_tier_f_cruise"),
+                reason=(
+                    ("brace_tier_f_cruise_decayed" if decayed else "brace_tier_f_cruise")
+                    if self.mode == "adaptive_v3_cascade"
+                    else (
+                        f"brace_same_{self.fast_effort}_decayed"
+                        if decayed
+                        else f"brace_same_{self.fast_effort}_cruise"
+                    )
+                ),
                 escalated=False,
                 tier="tier_f",
-                target_model=self.cascade_fast_model,
+                target_model=target_fast_model,
                 hazard_snapshot=haz,
             )
 

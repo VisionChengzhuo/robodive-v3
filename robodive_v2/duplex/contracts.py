@@ -42,6 +42,8 @@ EffortRoutingMode = Literal[
     "adaptive_v2_safe",
     "adaptive_med_escalate",
     "adaptive_v3_cascade",
+    "adaptive_same_low",
+    "adaptive_same_med",
 ]
 PromptProfile = Literal[
     "off",
@@ -306,6 +308,7 @@ class DuplexConfig:
     brace_anomaly1_turns: int = 2
     brace_anomaly2_turns: int = 4
     brace_decay_clean_turns: int = 2
+    brace_turn0_base: bool = True
 
     # Wave-12 KV-cache-safe HysteresisVisionWindow & AsyncBackgroundCompactor
     vision_window_symmetric_parity: bool = True
@@ -472,6 +475,7 @@ class DuplexConfig:
             "brace_anomaly1_turns",
             "brace_anomaly2_turns",
             "brace_decay_clean_turns",
+            "brace_turn0_base",
             "vision_window_symmetric_parity",
             "enable_async_compaction",
             "async_compaction_trigger_frac",
