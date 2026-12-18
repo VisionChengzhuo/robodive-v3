@@ -188,6 +188,8 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
             ov["brace_long_horizon_lock_turn"] = int(_env_or_cfg(raw, "brace_long_horizon_lock_turn", 18))
         if _env_or_cfg(raw, "brace_cum_anomaly_lock", None) is not None:
             ov["brace_cum_anomaly_lock"] = int(_env_or_cfg(raw, "brace_cum_anomaly_lock", 4))
+        if _env_or_cfg(raw, "enable_auto_insert", None) is not None:
+            ov["enable_auto_insert"] = _as_bool(_env_or_cfg(raw, "enable_auto_insert", False), False)
         if _env_or_cfg(raw, "enable_async_sys1", None) is not None:
             ov["enable_async_sys1"] = _as_bool(_env_or_cfg(raw, "enable_async_sys1", False), False)
         if _env_or_cfg(raw, "dev_proxy_only", None) is not None:
@@ -218,7 +220,7 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         raise ValueError(f"Invalid ROBODIVE_MOTION_PROFILE={motion_prof!r}")
 
     prompt_profile = str(_env_or_cfg(raw, "prompt_profile", "w5b_sweet")).strip().lower()
-    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise", "w8d_rd_concise", "w12_lean", "w9_concise_safe", "w9b_concise_fast", "w9c_two_phase", "w9g_gold_inline"):
+    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise", "w8d_rd_concise", "w12_lean", "w12_chain_lean", "w9_concise_safe", "w9b_concise_fast", "w9c_two_phase", "w9g_gold_inline"):
         raise ValueError(f"Invalid ROBODIVE_PROMPT_PROFILE={prompt_profile!r}")
     eff_mode_raw = str(_env_or_cfg(raw, "effort_routing_mode", _env_or_cfg(raw, "adaptive_effort", "fixed"))).strip().lower()
     if eff_mode_raw == "off":

@@ -64,6 +64,7 @@ PromptProfile = Literal[
     "w8d_concise",
     "w8d_rd_concise",
     "w12_lean",
+    "w12_chain_lean",
     "w9_concise_safe",
     "w9b_concise_fast",
     "w9c_two_phase",

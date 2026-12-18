@@ -276,6 +276,15 @@ ROBODIVE_V2_PROMPT_W12_LEAN = """
 - Skip pure `robot.look()` or `robot.state()` confirmation turns after clean moves (verify only tight contact or anomalies).
 """
 
+ROBODIVE_V2_PROMPT_W12_CHAIN_LEAN = """
+
+# Concise Chained Execution
+
+- Chain clear sub-steps in one concise cell (`measure -> approach -> descend -> close -> if holding: lift`) and inline `if goto(..., dry_run=True).ok: goto(...)` (skip probe/look-only turns when clear).
+- Use `robot.both(left=dict(...), right=dict(...))` when two arms can act collision-free in parallel.
+- Check `Thing` with `t.found`; keep code compact and stop to `robot.look()` on tight contact, `BLOCKED`, or slip.
+"""
+
 ROBODIVE_V2_TWO_HANDS_API_NOTE = """
 
 ## Coordinated Dual-Arm API (`two_hands=True`)
@@ -315,6 +324,10 @@ def build_robodive_v2_harness_addendum(
         parts.append(ROBODIVE_V2_PROMPT_W9B_CONCISE_FAST)
     elif prof == "w9_concise_safe":
         parts.append(ROBODIVE_V2_PROMPT_W9_CONCISE_SAFE)
+    elif prof == "w12_chain_lean":
+        # Wave 12.4 (#233/#241): 3-line ~440-char chaining prompt preserving -40% turn compression
+        # without 2,939-char w8d_rd_concise thinking bloat (returns early without TWO_HANDS_API_NOTE).
+        return ROBODIVE_V2_PROMPT_W12_CHAIN_LEAN
     elif prof == "w12_lean":
         # Ultra-lean anti-bloat prompt (#141/#142): already embeds the 1-line `robot.both(...)` API
         # so we intentionally return early without appending the 10-line TWO_HANDS_API_NOTE!

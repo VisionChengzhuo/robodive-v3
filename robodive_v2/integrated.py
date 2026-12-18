@@ -250,8 +250,8 @@ class IntegratedConfig:
                 images_max_cap=90,
                 images_low_cap=60,
                 effort_routing_mode="fixed",
-                # Wave 12.3 (#220/#221): restore battle-proven w8d_rd_concise (88.2% L2 / 86.4% L3, -34~38% turns)
-                prompt_profile="w8d_rd_concise" if benchmark == "robodojo" else "w5b_sweet",
+                # Wave 12.4 (#233/#241): 3-line ~440-char w12_chain_lean kills xhigh/high token bloat while keeping -40% turns
+                prompt_profile="w12_chain_lean" if benchmark == "robodojo" else "w5b_sweet",
                 enable_compound_cell_prompt=True,
                 enable_prompt_cache_key=True,
                 responses_dev_input=True,
@@ -271,7 +271,7 @@ class IntegratedConfig:
                 chunk_k_carry=2,
                 robodojo_motion_profile=("v4_adaptive" if benchmark == "robodojo" else None),
                 robodojo_two_hands=(True if benchmark == "robodojo" else None),
-                enable_auto_insert=True,
+                enable_auto_insert=False,  # Default OFF per #238/#240/#241 (opt-in via ROBODIVE_ENABLE_AUTO_INSERT=1)
                 enable_bimanual_fuse=(benchmark == "robodojo"),
             )
             base.update(ov)
@@ -315,7 +315,7 @@ class IntegratedConfig:
                 chunk_k_carry=2,
                 robodojo_motion_profile=("v4_adaptive" if benchmark == "robodojo" else None),
                 robodojo_two_hands=(True if benchmark == "robodojo" else None),
-                enable_auto_insert=True,
+                enable_auto_insert=False,  # Default OFF per #238/#240/#241 (opt-in via ROBODIVE_ENABLE_AUTO_INSERT=1)
                 enable_bimanual_fuse=(benchmark == "robodojo"),
             )
             base.update(ov)
@@ -328,10 +328,10 @@ class IntegratedConfig:
                 if key == "w12_same_low"
                 else ("adaptive_same_med" if key == "w12_same_med" else "adaptive_same_high")
             )
-            # Wave 12.3 (#220/#221): `w12_same_high` pairs verbatim `w8d_rd_concise` (-35% turns, 88% SR)
+            # Wave 12.4 (#233/#241): `w12_same_high` pairs 3-line `w12_chain_lean` (~440 chars)
             # with hot `high` bucket (324 reas tok, 1.56x) + 1-way monotonic Turn>=20 xhigh latch!
             default_same_prompt = (
-                ("w8d_rd_concise" if key == "w12_same_high" else "w12_lean")
+                ("w12_chain_lean" if key == "w12_same_high" else "w12_lean")
                 if benchmark == "robodojo"
                 else "w5b_sweet"
             )
@@ -375,7 +375,7 @@ class IntegratedConfig:
                 chunk_k_carry=2,
                 robodojo_motion_profile=("v4_adaptive" if benchmark == "robodojo" else None),
                 robodojo_two_hands=(True if benchmark == "robodojo" else None),
-                enable_auto_insert=True,
+                enable_auto_insert=False,  # Default OFF per #238/#240/#241 (opt-in via ROBODIVE_ENABLE_AUTO_INSERT=1)
                 enable_bimanual_fuse=(benchmark == "robodojo"),
             )
             base.update(ov)
@@ -1698,7 +1698,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--prompt-profile",
         default="w5b_sweet",
-        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_light_inline", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise", "w8d_rd_concise", "w12_lean", "w9_concise_safe", "w9b_concise_fast", "w9c_two_phase", "w9g_gold_inline"),
+        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_light_inline", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise", "w8d_rd_concise", "w12_lean", "w12_chain_lean", "w9_concise_safe", "w9b_concise_fast", "w9c_two_phase", "w9g_gold_inline"),
         help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
     )
     ap.add_argument(

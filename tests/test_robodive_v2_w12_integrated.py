@@ -76,7 +76,7 @@ def test_w12_presets_sync_baseline_fixed_arch_and_full_cascade(monkeypatch: pyte
     assert ic_fix.enable_async_sys1 is False  # Default OFF per #19/#24!
     assert tg_fix.chunk_policy.enabled and tg_fix.chunk_policy.k_empty == 6 and tg_fix.chunk_policy.k_carry == 2
     assert tg_fix.motion_profile == "v4_adaptive"
-    assert tg_fix.enable_auto_insert and (not tg_fix.enable_pre_descend) and tg_fix.enable_bimanual_fuse and tg_fix.two_hands
+    assert (not tg_fix.enable_auto_insert) and (not tg_fix.enable_pre_descend) and tg_fix.enable_bimanual_fuse and tg_fix.two_hands
 
     host_fix = RoboDivePolicyHost({"poll_s": 5.0, "result_dir": "/tmp"})
     assert isinstance(host_fix.bridge, ChunkedBridge)
@@ -127,7 +127,7 @@ def test_w12_full_runtime_construction_and_all_subsystems_wired() -> None:
         assert rt_fix.duplex_cfg.enable_async_compaction is True
         assert rt_fix.duplex_cfg.enable_prompt_cache_key is True
         assert rt_fix.live_sys0_hook.cfg.motion_profile == "v4_adaptive"
-        assert rt_fix.live_sys0_hook.cfg.enable_auto_insert is True
+        assert rt_fix.live_sys0_hook.cfg.enable_auto_insert is False
         assert rt_fix.live_sys0_hook.cfg.enable_pre_descend is False
         assert rt_fix.live_sys0_hook.cfg.enable_bimanual_fuse is True
     finally:
@@ -145,7 +145,7 @@ def test_w12_full_runtime_construction_and_all_subsystems_wired() -> None:
         assert meta["switches"]["w12_preset"] == "w12_full_cascade"
         assert meta["switches"]["swan_prewarmer"] is True
         assert meta["switches"]["chunked_bridge"] is True
-        assert meta["switches"]["auto_insert"] is True
+        assert meta["switches"]["auto_insert"] is False
         assert meta["switches"]["bimanual_fuse"] is True
         assert meta["switches"]["late_bound_k2"] is True
         assert meta["switches"]["async_sys1"] is False
@@ -599,7 +599,7 @@ def test_w12_same_high_and_fixed_arch_w8d_rd_concise_zero_bucket_pingpong(monkey
     monkeypatch.delenv("ROBODIVE_BRACE_TURN0_BASE", raising=False)
     ic_fix = build_robodojo_integrated_config({})
     assert ic_fix.effort_routing_mode == "fixed"
-    assert ic_fix.prompt_profile == "w8d_rd_concise"
+    assert ic_fix.prompt_profile == "w12_chain_lean"
     assert ic_fix.responses_dev_input is True
 
     # 2. w12_same_high preset config invariants
@@ -607,7 +607,7 @@ def test_w12_same_high_and_fixed_arch_w8d_rd_concise_zero_bucket_pingpong(monkey
     ic_hi = build_robodojo_integrated_config({})
     assert ic_hi.mode == "robodive_v2"
     assert ic_hi.effort_routing_mode == "adaptive_same_high"
-    assert ic_hi.prompt_profile == "w8d_rd_concise"
+    assert ic_hi.prompt_profile == "w12_chain_lean"
     assert ic_hi.cascade_fast_model is None
     assert ic_hi.responses_dev_input is True
     assert ic_hi.enable_k2_double_buffer is False and ic_hi.enable_late_bound_k2 is False
@@ -645,3 +645,27 @@ def test_w12_same_high_and_fixed_arch_w8d_rd_concise_zero_bucket_pingpong(monkey
     assert r_vf.select_effort(EffortRoutingContext(turn_index=10, measured_thing_count=3, verify_finish_escalation=True)).effort == "xhigh"
     r_st = AdaptiveEffortRouter(mode="adaptive_same_high", base_effort="xhigh", ceiling_model="gpt-6.2-astra", brace_turn0_base=False, brace_long_horizon_lock_turn=20)
     assert r_st.select_effort(EffortRoutingContext(turn_index=10, measured_thing_count=3, prev_stuck=True)).effort == "xhigh"
+
+
+def test_w12_chain_lean_prompt_and_auto_insert_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    from robodive_v2.duplex.engine import build_robodive_v2_harness_addendum
+    from robodive_v2.eval.xpl_policy import build_robodojo_integrated_config
+
+    ch = build_robodive_v2_harness_addendum(
+        prompt_profile="w12_chain_lean",
+        enable_compound_cell_prompt=True,
+        two_hands=True,
+    )
+    assert 300 <= len(ch) <= 500
+    assert "robot.both(" in ch
+    assert "dry_run=True" in ch
+    assert "Coordinated Dual-Arm API" not in ch
+    bullets = [ln for ln in ch.splitlines() if ln.strip().startswith("- ")]
+    assert len(bullets) == 3
+
+    # AutoInsert defaults OFF in w12_same_high & w12_fixed_arch, opt-in via env var
+    monkeypatch.setenv("ROBODIVE_W12_PRESET", "w12_same_high")
+    monkeypatch.delenv("ROBODIVE_ENABLE_AUTO_INSERT", raising=False)
+    assert build_robodojo_integrated_config({}).enable_auto_insert is False
+    monkeypatch.setenv("ROBODIVE_ENABLE_AUTO_INSERT", "1")
+    assert build_robodojo_integrated_config({}).enable_auto_insert is True
