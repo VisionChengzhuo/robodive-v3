@@ -189,9 +189,12 @@ def test_s0_compute_chunk_schedule_enforces_all_safety_rules() -> None:
     assert max(sched_carry) <= 2
     assert sched_carry[-2:] == [1, 1]
 
-    # Contact, gentle, settle, disabled -> strictly all K=1
+    # Contact, settle, disabled -> strictly all K=1; non-contact gentle=True -> K<=2 mid-cruise + K=1 tail/descent (#130)!
     assert compute_chunk_schedule(10, contact=True, policy=pol) == [1] * 10
-    assert compute_chunk_schedule(10, gentle=True, policy=pol) == [1] * 10
+    assert compute_chunk_schedule(10, contact=True, gentle=True, policy=pol) == [1] * 10
+    sched_gentle = compute_chunk_schedule(10, gentle=True, contact=False, policy=pol)
+    assert sum(sched_gentle) == 10 and max(sched_gentle) <= 2 and sched_gentle[-2:] == [1, 1]
+    assert sched_gentle == [2, 2, 2, 2, 1, 1]
     assert compute_chunk_schedule(10, is_settle=True, policy=pol) == [1] * 10
     assert compute_chunk_schedule(10, policy=ChunkPolicyConfig(enabled=False)) == [1] * 10
 
