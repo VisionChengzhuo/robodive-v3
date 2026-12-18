@@ -119,14 +119,14 @@ class ChunkPolicyConfig:
     """Immutable, compliance-clamped S0 action chunking policy (`#9`)."""
 
     enabled: bool = False
-    k_empty: int = 5
+    k_empty: int = 6
     k_carry: int = 2
     k_gripper: int = 4
     tail_k1_steps: int = 2
     descent_k1_margin_m: float = float(DESCENT_M)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "k_empty", _clamp_int(self.k_empty, 1, HARD_MAX_K_EMPTY, 5))
+        object.__setattr__(self, "k_empty", _clamp_int(self.k_empty, 1, HARD_MAX_K_EMPTY, 6))
         object.__setattr__(self, "k_carry", _clamp_int(self.k_carry, 1, HARD_MAX_K_CARRY, 2))
         object.__setattr__(self, "k_gripper", _clamp_int(self.k_gripper, 1, HARD_MAX_K_GRIPPER, 4))
         object.__setattr__(self, "tail_k1_steps", max(MIN_TAIL_K1_STEPS, int(self.tail_k1_steps)))
@@ -143,7 +143,7 @@ class ChunkPolicyConfig:
         if str(mode or "").strip().lower() == "sync_baseline":
             return cls(enabled=False, k_empty=1, k_carry=1, k_gripper=1, tail_k1_steps=2)
         enabled = _as_bool(_env_or_cfg(cfg, "enable_action_chunking", False), False)
-        k_empty = _clamp_int(_env_or_cfg(cfg, "chunk_k_empty", 5), 1, HARD_MAX_K_EMPTY, 5)
+        k_empty = _clamp_int(_env_or_cfg(cfg, "chunk_k_empty", 6), 1, HARD_MAX_K_EMPTY, 6)
         k_carry = _clamp_int(_env_or_cfg(cfg, "chunk_k_carry", 2), 1, HARD_MAX_K_CARRY, 2)
         k_gripper = _clamp_int(_env_or_cfg(cfg, "chunk_k_gripper", 4), 1, HARD_MAX_K_GRIPPER, 4)
         tail_k1 = max(MIN_TAIL_K1_STEPS, int(_env_or_cfg(cfg, "chunk_tail_k1_steps", 2) or 2))
@@ -220,14 +220,21 @@ def compute_descent_mask(
     *,
     descent_margin_m: float = float(DESCENT_M),
 ) -> list[bool]:
-    """Mark waypoints inside the final `descent_margin_m` of a downward trajectory as `K=1`."""
+    """Mark waypoints inside the final `descent_margin_m` of a genuine downward descent as `K=1`.
+
+    Matches upstream `driver.py:806` (`DESCENT_M = 0.02m`): a move counts as descending ONLY when
+    `start_z - final_z >= descent_margin_m` (prevents 6-19mm Z jitter on horizontal cruise moves
+    from marking 100% of waypoints as `K=1`).
+    """
     n = len(actions)
     if n == 0:
         return []
-    is_descending = float(final_z) < float(start_z) - 0.005
+    margin = max(0.02, float(descent_margin_m))
+    # Genuine vertical descent requires dropping at least `margin` (DESCENT_M = 2cm)
+    is_descending = (float(start_z) - float(final_z)) >= margin
     if not is_descending:
         return [False] * n
-    thresh_z = float(final_z) + float(descent_margin_m)
+    thresh_z = float(final_z) + margin
     mask: list[bool] = []
     for q in actions:
         z_q = float(chain.grasp_pose(q)[2, 3])
@@ -678,7 +685,10 @@ class ChunkedDriver:
         goal = parse_opening(opening)
         before = d.now.arms[arm].gripper
         was_squeezing = d.squeezing(arm)
-        if abs(goal - before) < 0.50 or d.carrying(arm) or (goal <= 0.05 and d.tips[arm] is not None and not was_squeezing):
+        delta = abs(goal - before)
+        is_open_release = goal >= 0.85 and goal > before + 0.25
+        is_close_empty = goal <= 0.05 and (not d.carrying(arm)) and delta >= 0.30
+        if (not (is_open_release or is_close_empty)) or (goal <= 0.05 and d.tips[arm] is not None and not was_squeezing):
             return d.gripper(arm, opening, things=things)
 
         short = None
@@ -689,19 +699,25 @@ class ChunkedDriver:
         d.grip_goal[arm] = goal
         start = d.actions
         history = [before]
-        # Batch initial travel stroke (up to k_gripper, leaving >=2 confirmation steps at K=1)
-        init_k = min(self.policy.k_gripper, max(1, GRIP_ACTIONS - 2), 3)
+        chunk_sizes: list[int] = []
+        # RoboDojo ARX X5 moves gripper <= 1/5 range/step (`driver.py:5`): batch initial travel
+        # up to `k_gripper` (<= 4), ALWAYS leaving final arrival/grasp confirmation step(s) at K=1!
+        est_travel_steps = max(1, int(math.floor(delta / 0.21)))
+        init_k = min(self.policy.k_gripper, max(1, GRIP_ACTIONS - 2), est_travel_steps)
         if init_k > 1:
             self.transmit_chunk([None] * init_k)
+            chunk_sizes.append(init_k)
             history.append(d.now.arms[arm].gripper)
         while d.actions - start < GRIP_ACTIONS:
             d.send()
+            chunk_sizes.append(1)
             history.append(d.now.arms[arm].gripper)
             if d.actions - start >= 2 and _drv_mod._grip_still(history, goal):
                 break
         if d.rig.gripper.leads and goal > before + 0.05:
-            d.send()
-            d.send()
+            # 2 unconditional open-arrival follow-up steps (`driver.py:1322`) -> single K=2 chunk!
+            self.transmit_chunk([None, None])
+            chunk_sizes.append(2)
         reading = d.now.arms[arm].gripper
         squeezing = goal <= 0.05
         holding = d.holding(arm) if squeezing else False
@@ -755,6 +771,7 @@ class ChunkedDriver:
                 "goal": goal,
                 "reading": reading,
                 "steps": grip.steps,
+                "chunks": chunk_sizes,
                 "holding": grip.holding,
                 **({"halt": grip.halt} if grip.halt else {}),
             }
@@ -1011,8 +1028,16 @@ class ChunkedDriver:
             final_q = actions[-1] if actions else sol.q
 
         if stop != "preempt":
-            # `_settle` strictly K=1 via upstream Driver._settle
-            d._settle({arm: final_q}, grip_arms=[arm] if goal_grip is not None else [], still=True)
+            # `_settle` strictly K=1 via upstream Driver._settle; skip redundant `grip_arms` wait
+            # only when `goal_grip` was already reached within 0.01 before & after the motion.
+            need_grip_settle = (
+                goal_grip is not None
+                and (
+                    abs(float(d.now.arms[arm].gripper) - float(goal_grip)) >= 0.01
+                    or abs(float(d.grip_low[arm]) - float(goal_grip)) >= 0.01
+                )
+            )
+            d._settle({arm: final_q}, grip_arms=[arm] if need_grip_settle else [], still=True)
         else:
             notes.append(f"[sys0_chunk_preempt] preempted mid-cruise after {sent} of {len(actions)} actions")
 

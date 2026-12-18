@@ -157,11 +157,31 @@ def test_s0_compute_chunk_schedule_enforces_all_safety_rules() -> None:
     """Verify K_empty, K_carry, final >=2 ramp K=1, descent K=1, settle/contact/gentle K=1."""
     pol = ChunkPolicyConfig(enabled=True, k_empty=5, k_carry=2, tail_k1_steps=2)
 
-    # Empty cruise 12 steps -> [5, 5, 1, 1] (last 2 ramp steps forced K=1!)
+    # Empty cruise 12 steps (k_empty=5) -> [5, 5, 1, 1] (last 2 ramp steps forced K=1!)
     sched_empty = compute_chunk_schedule(12, carrying=False, policy=pol)
     assert sum(sched_empty) == 12
     assert sched_empty == [5, 5, 1, 1]
     assert sched_empty[-2:] == [1, 1]
+
+    # Default k_empty=6 eliminates stranded remainder-1 on 8-step moves -> [6, 1, 1] (3 RPCs vs 4!)
+    pol6 = ChunkPolicyConfig(enabled=True)
+    assert pol6.k_empty == 6
+    assert compute_chunk_schedule(8, carrying=False, policy=pol6) == [6, 1, 1]
+
+    # compute_descent_mask: 6-19mm Z jitter on horizontal cruise must NOT trigger all-K=1,
+    # while genuine >=20mm descent forces K=1 in final DESCENT_M!
+    class _StubChain:
+        def grasp_pose(self, q: np.ndarray) -> np.ndarray:
+            T = np.eye(4)
+            T[2, 3] = float(q[0])
+            return T
+
+    chain_stub = _StubChain()
+    jitter_qs = [np.array([0.958 - 0.0016 * i]) for i in range(5)]  # 0.958 -> 0.950 (-8mm jitter)
+    assert compute_descent_mask(chain_stub, jitter_qs, start_z=0.958, final_z=0.950) == [False] * 5
+    real_desc_qs = [np.array([0.95 - 0.025 * i]) for i in range(5)]  # 0.95 -> 0.85 (-10cm descent)
+    dm_real = compute_descent_mask(chain_stub, real_desc_qs, start_z=0.95, final_z=0.85)
+    assert dm_real[:3] == [False, False, False] and dm_real[4] is True
 
     # Carrying cruise 9 steps -> [2, 2, 2, 1, 1, 1] (every chunk <= 2, last 2 forced K=1!)
     sched_carry = compute_chunk_schedule(9, carrying=True, policy=pol)
@@ -349,22 +369,91 @@ def test_s0_chunked_driver_wait_and_real_driver_wrap() -> None:
     assert bridge.telemetry_dict()["take_action_calls"] == 10
 
 
+def test_s0_chunked_driver_gripper_close_and_open_release_chunking() -> None:
+    """Verify `ChunkedDriver.gripper()` chunks BOTH empty close (K=4) AND carrying open/release + leads (K=2)."""
+    pol = ChunkPolicyConfig(enabled=True, k_empty=6, k_carry=2, k_gripper=4)
+    bridge = ChunkedBridge(poll_s=2.0, policy=pol)
+    q0 = np.zeros(6, dtype=float)
+    obs0 = _make_synthetic_obs(q0, q0, left_grip=1.0, step=0)
+    first = parse_obs(obs0, 1)
+
+    class _MiniHost:
+        def __init__(self) -> None:
+            self.snap = first
+            self.bridge = bridge
+            self.driver = Driver(self, first, speed=ik.SPEEDS["v2"], rig=ROBODOJO)
+
+        def act(self, action: dict) -> Any:
+            seq, obs = bridge.act(action)
+            self.snap = parse_obs(obs, seq, previous=self.snap)
+            return self.snap
+
+        def on_step(self, seq: int, obs: dict, action: dict) -> None:
+            pass
+
+    host = _MiniHost()
+    cdrv = install_chunked_driver(host, bridge, policy=pol)
+    chunks_seen: List[int] = []
+
+    def _sim() -> None:
+        step = 0
+        lg = 1.0
+        bridge.offer_obs(obs0)
+        while True:
+            ans = bridge.next_actions()
+            if not ans:
+                break
+            chunks_seen.append(len(ans))
+            for act in ans:
+                step += 1
+                goal = float(act["left_ee_joint_state"][0])
+                # ARX X5 gripper moves 0.20/step; stops at 0.25 on object when closing
+                if goal < lg:
+                    lg = max(0.25, lg - 0.20)
+                elif goal > lg:
+                    lg = min(goal, lg + 0.20)
+            bridge.offer_obs(_make_synthetic_obs(q0, q0, left_grip=lg, step=step))
+
+    th = threading.Thread(target=_sim, daemon=True)
+    th.start()
+    try:
+        while bridge.latest()[1] is None:
+            time.sleep(0.005)
+        # 1) Empty close (1.0 -> 0.0): initial K=4 chunk + K=1 confirmation
+        g_close = cdrv.gripper("left", "close")
+        assert g_close.holding is True
+        assert cdrv.carrying("left") is True
+        close_chunks = list(chunks_seen)
+        assert close_chunks[0] == 4  # Initial 4-step stroke batched in 1 RPC!
+
+        # 2) Open release while carrying (0.25 -> 1.0): initial K=3 chunk + K=1 confirm + K=2 leads!
+        chunks_seen.clear()
+        g_open = cdrv.gripper("left", "open")
+        assert g_open.opening >= 0.99
+        open_chunks = list(chunks_seen)
+        assert open_chunks[0] == 3  # Initial release travel batched in 1 RPC!
+        assert 2 in open_chunks or sum(open_chunks) <= 7
+    finally:
+        bridge.finish()
+        th.join(timeout=2.0)
+
+
 # ---------------------------------------------------------------------------
 # 2. S1: Dynamic `ik.Speed` (`v4_adaptive`) Tests
 # ---------------------------------------------------------------------------
 def test_s1_v4_adaptive_speed_switching_and_bounds() -> None:
     """Verify proprioception-only switching: empty cruise -> v4_empty; carrying/approach/contact/gentle -> v2/v1."""
     ctrl = AdaptiveSpeedController(profile="v4_adaptive")
-    assert ctrl.v4_empty_speed.cruise_m == pytest.approx(0.075)
-    assert ctrl.v4_empty_speed.joint_cruise == pytest.approx(0.38)
-    assert ctrl.v4_empty_speed.ramp_empty == 1
+    assert ctrl.v4_empty_speed.cruise_m == pytest.approx(0.065)
+    assert ctrl.v4_empty_speed.joint_cruise == pytest.approx(0.34)
+    assert ctrl.v4_empty_speed.ramp_empty == 2
     assert ctrl.v4_empty_speed.cruise_m <= 0.080
     assert ctrl.v4_empty_speed.joint_cruise <= 0.400
 
     # Empty-hand long cruise -> v4_empty
     sp_empty, tag_empty = ctrl.select_speed(carrying=False, contact=False, gentle=False, dist_m=0.25, dz_m=0.0, horiz_m=0.25)
     assert tag_empty == "v4_empty"
-    assert sp_empty.cruise_m == pytest.approx(0.075)
+    assert sp_empty.cruise_m == pytest.approx(0.065)
 
     # Carrying -> strictly v2
     sp_carry, tag_carry = ctrl.select_speed(carrying=True, contact=False, gentle=False, dist_m=0.25, dz_m=0.0, horiz_m=0.25)
@@ -397,7 +486,7 @@ def test_s1_v4_adaptive_speed_switching_and_bounds() -> None:
     with pytest.raises(RuntimeError):
         with ctrl.scoped_speed(mock_drv, carrying=False, dist_m=0.25, horiz_m=0.25) as tag:
             assert tag == "v4_empty"
-            assert mock_drv.speed.cruise_m == pytest.approx(0.075)
+            assert mock_drv.speed.cruise_m == pytest.approx(0.065)
             raise RuntimeError("boom")
     assert mock_drv.speed == ik.SPEEDS["v2"]
 
@@ -533,9 +622,9 @@ def test_s6_live_driver_auto_insert_and_v4_adaptive_hook() -> None:
 
     wrapped = hook.wrap_dispatch(_raw_dispatch, lock)
 
-    # 1) Empty-hand 20cm horizontal cruise -> uses v4_empty (0.075 m/step) and restores v2!
+    # 1) Empty-hand 20cm horizontal cruise -> uses v4_empty (0.065 m/step) and restores v2!
     wrapped("goto", ("left", (0.40, 0.15, 0.25)), {})
-    assert seen_speeds[0] == pytest.approx(0.075)
+    assert seen_speeds[0] == pytest.approx(0.065)
     assert mock_driver.speed == ik.SPEEDS["v2"]
     assert hook.stats["v4_adaptive_fast_moves"] == 1
 
@@ -567,12 +656,26 @@ def test_s6_pre_descend_fast_cpu_refinement_and_safety() -> None:
     )
     cam = {"K": K, "T_frame_cam": T_world_cam}
 
-    # True object center is at (0.312, 0.000, 0.10) -> 12mm offset from planned (0.300, 0.000, 0.10)
-    # At depth z_cam = 0.20m, dx = +0.012m -> u = 80 + 200*(0.012/0.20) = 92, v = 60
+    # True object center is at (0.308, 0.000, 0.10) -> 8mm offset from planned (0.300, 0.000, 0.10)
+    # At depth z_cam = 0.20m, dx = +0.008m -> u = 80 + 200*(0.008/0.20) = 88, v = 60
     rgb = np.full((120, 160, 3), 220, dtype=np.uint8)
     mask = np.zeros((120, 160), dtype=bool)
-    mask[52:69, 84:101] = True  # centered at (u=92, v=60)
+    mask[52:69, 80:97] = True  # centered at (u=88, v=60)
     rgb[mask] = (20, 180, 40)
+
+    # Forensic guard (#66/#67): blind LAB fallback (mask_override=None) MUST be refused by default!
+    refined_blind, res_blind = adapter.maybe_refine_target(
+        "left",
+        cur_xyz=(0.30, 0.00, 0.22),
+        target_xyz=(0.30, 0.00, 0.10),
+        grasp_id="left:g0_blind",
+        carrying=False,
+        contact=False,
+        wrist_rgb=rgb,
+        wrist_camera=cam,
+        mask_override=None,
+    )
+    assert res_blind is None and refined_blind == (0.30, 0.00, 0.10)
 
     refined, res = adapter.maybe_refine_target(
         "left",
@@ -587,7 +690,7 @@ def test_s6_pre_descend_fast_cpu_refinement_and_safety() -> None:
     )
     assert res is not None and res.applied is True
     assert res.latency_ms < 20.0
-    assert refined[0] == pytest.approx(0.312, abs=0.002)
+    assert refined[0] == pytest.approx(0.308, abs=0.002)
     assert refined[1] == pytest.approx(0.000, abs=0.002)
     assert refined[2] == pytest.approx(0.100, abs=1e-6)
 

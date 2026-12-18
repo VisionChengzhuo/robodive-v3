@@ -55,10 +55,10 @@ V4_EMPTY_MAX_JOINT_CRUISE = 0.400
 
 def build_v4_empty_speed(
     *,
-    cruise_m: float = 0.075,
-    cruise_rad: float = math.radians(18.0),
-    joint_cruise: float = 0.38,
-    ramp_empty: int = 1,
+    cruise_m: float = 0.065,
+    cruise_rad: float = math.radians(16.0),
+    joint_cruise: float = 0.34,
+    ramp_empty: int = 2,
 ) -> Any:
     """Build physically bounded `ik.Speed` for empty-hand free-space cruise (`v4_adaptive`)."""
     from hexashell.motion import ik
@@ -96,9 +96,9 @@ class AdaptiveSpeedController:
         self,
         profile: str = "v2",
         *,
-        cruise_m: float = 0.075,
-        joint_cruise: float = 0.38,
-        ramp_empty: int = 1,
+        cruise_m: float = 0.065,
+        joint_cruise: float = 0.34,
+        ramp_empty: int = 2,
         final_approach_m: float = 0.06,
     ) -> None:
         self.profile = str(profile or "v2").strip().lower()
