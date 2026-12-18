@@ -2207,27 +2207,46 @@ class DuplexEpisodeRunner:
                         cancel_ev.set()
 
                 k2_eff: Optional[str] = None
+                k2_tier: str = "tier_h"
                 if self.effort_router is not None:
                     k2_dec = self.effort_router.select_effort(
                         EffortRoutingContext(turn_index=ep.turns, is_k2_standby=True)
                     )
                     k2_eff = k2_dec.effort
+                    k2_tier = k2_dec.tier
 
-                rep = adapter.ask_streaming(
-                    msgs,
-                    ep.tools,
-                    deadline=ep.deadline,
-                    stop=lambda: ep.session.over or cancel_ev.is_set(),
-                    on_tool_arg_delta=_on_k2_delta,
-                    cancel_event=cancel_ev,
-                    reasoning_effort_override=k2_eff,
-                )
+                if self._cascade_gateway is not None and k2_tier == "tier_f":
+                    rep = self._cascade_gateway.ask_streaming(
+                        msgs,
+                        ep.tools,
+                        deadline=min(ep.deadline, mono_now(self._clock) + self.cfg.cascade_fast_timeout_s),
+                        stop=lambda: ep.session.over or cancel_ev.is_set(),
+                        on_tool_arg_delta=_on_k2_delta,
+                        cancel_event=cancel_ev,
+                        tier="tier_f",
+                        reasoning_effort_override=k2_eff,
+                    )
+                else:
+                    rep = adapter.ask_streaming(
+                        msgs,
+                        ep.tools,
+                        deadline=ep.deadline,
+                        stop=lambda: ep.session.over or cancel_ev.is_set(),
+                        on_tool_arg_delta=_on_k2_delta,
+                        cancel_event=cancel_ev,
+                        reasoning_effort_override=k2_eff,
+                    )
+                used_k2_model = str(getattr(rep, "model", None) or self._active_model_name or "unknown")
+                used_k2_eff = str(rep.reasoning_effort or k2_eff or (self.effort_router.base_effort if self.effort_router else "xhigh"))
+                self.tracker.record_model_turn(used_k2_model, effort=used_k2_eff, usage=rep.usage)
                 if self.effort_router is not None:
-                    self.effort_router.record_call(
-                        rep.reasoning_effort or k2_eff or self.effort_router.base_effort,
+                    self.effort_router.record_model_call(
+                        used_k2_model,
+                        effort=used_k2_eff,
+                        latency_s=rep.seconds,
+                        usage=rep.usage,
                         is_k2_standby=True,
                         escalated=False,
-                        latency_s=rep.seconds,
                     )
                 code_str = ""
                 for c in rep.calls:
@@ -2242,15 +2261,46 @@ class DuplexEpisodeRunner:
                 return code_str, rep, parsed_ops
 
             honest_progress = 0.25 if interceptor.motion_in_flight else (0.15 if interceptor.saw_motion_in_cell else 0.10)
-            self.double_buffer.spawn_standby(
-                planner_fn=_standby_planner,
-                messages_snapshot=snap_msgs,
-                predicted_start_fk=term_fk,
-                tracked_3d_snapshot=_get_tracked_3d_snapshot(),
-                remaining_est_s=est_rem_s,
-                progress_frac=honest_progress,
-                has_pending_barrier=interceptor.saw_post_motion_barrier_in_cell,
-            )
+            tracked_3d = _get_tracked_3d_snapshot()
+            if self.cfg.enable_late_bound_k2 and self._cascade_gateway is not None:
+                init_things = {
+                    lbl: LateBoundThing(
+                        label=lbl,
+                        center=xyz,
+                        frame_id=frame_hub.current_seq(),
+                        provenance="pure_rgb_triangulation",
+                    )
+                    for lbl, xyz in tracked_3d.items()
+                }
+                lb_ctx = LateBoundContext(
+                    initial_things=init_things,
+                    initial_fk=term_fk,
+                    frame_id=frame_hub.current_seq(),
+                    generation=self.safety.generation,
+                    clock=self._clock,
+                )
+                self.double_buffer.spawn_late_bound_standby(
+                    planner_fn=_standby_planner,
+                    messages_snapshot=snap_msgs,
+                    predicted_start_fk=term_fk,
+                    late_bound_ctx=lb_ctx,
+                    remaining_est_s=est_rem_s,
+                    progress_frac=honest_progress,
+                    is_fast_companion=True,
+                    fast_model_name=self._cascade_gateway.fast_model,
+                    tracked_3d_snapshot=tracked_3d,
+                    has_pending_barrier=interceptor.saw_post_motion_barrier_in_cell,
+                )
+            else:
+                self.double_buffer.spawn_standby(
+                    planner_fn=_standby_planner,
+                    messages_snapshot=snap_msgs,
+                    predicted_start_fk=term_fk,
+                    tracked_3d_snapshot=tracked_3d,
+                    remaining_est_s=est_rem_s,
+                    progress_frac=honest_progress,
+                    has_pending_barrier=interceptor.saw_post_motion_barrier_in_cell,
+                )
 
         def _is_non_idempotent_contact_impulse(
             kw: Mapping[str, Any],
@@ -2516,12 +2566,15 @@ class DuplexEpisodeRunner:
                 conv_max = int(getattr(ep.conv, "images_max", 90) or 90)
                 conv_low = int(getattr(ep.conv, "images_low", 60) or 60)
                 conv_bmax = int(getattr(ep.conv, "bytes_max", 10_000_000) or 10_000_000)
+                is_sym = bool(self.cfg.vision_window_symmetric_parity and conv_max == 90 and conv_low == 60)
                 self._vision_window = HysteresisVisionWindow(
                     images_max=conv_max,
                     images_low=conv_low,
                     bytes_max=conv_bmax,
                     head_messages=int(getattr(ep.conv, "head", 2) or 2),
-                    symmetric_parity=False,
+                    symmetric_parity=is_sym,
+                    baseline_images_max=90,
+                    baseline_images_low=60,
                 )
             else:
                 self._vision_window = None
@@ -2740,21 +2793,47 @@ class DuplexEpisodeRunner:
             from hexashell.runtime.llm import Gateway as HexaGateway
 
             s = ep.s
-            fast_base = self.cfg.cascade_fast_api_base or getattr(s, "api_base", "")
-            fast_key = self.cfg.cascade_fast_api_key or getattr(ep.gateway, "_api_key", None)
+            fast_base = str(
+                self.cfg.cascade_fast_api_base
+                or getattr(s, "api_base", "")
+                or getattr(ep.gateway, "base_url", "")
+                or ""
+            ).strip()
+            if not fast_base and getattr(ep.gateway, "url", None):
+                u = str(ep.gateway.url)
+                for suf in ("/chat/completions", "/responses"):
+                    if u.endswith(suf):
+                        u = u[: -len(suf)]
+                fast_base = u.rstrip("/")
+
+            fast_key = str(
+                self.cfg.cascade_fast_api_key
+                or getattr(ep.gateway, "_api_key", "")
+                or getattr(s, "api_key", "")
+                or ""
+            ).strip()
             if not fast_key and getattr(ep.gateway, "_http", None) is not None:
                 auth_h = str(ep.gateway._http.headers.get("authorization", "") or "")
                 if auth_h.lower().startswith("bearer "):
                     fast_key = auth_h[7:].strip()
-            fast_key = fast_key or ""
+            if not fast_key:
+                kf = str(getattr(s, "api_key_file", "") or "").strip()
+                if kf:
+                    kp = Path(kf).expanduser()
+                    if kp.is_file():
+                        fast_key = kp.read_text(encoding="utf-8").strip()
+            if not fast_key:
+                fast_key = str(os.environ.get("LLM_GATEWAY_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+
+            ca_f = str(getattr(s, "ca_file", "") or "").strip() or None
             fast_gw = HexaGateway(
-                api_base=fast_base,
+                base_url=fast_base,
                 api_key=fast_key,
                 model=fast_model,
                 max_tokens=min(int(getattr(s, "max_tokens", 8192) or 8192), 8192),
                 stream=True,
                 reasoning_effort=fast_effort,
-                ca_file=str(getattr(s, "ca_file", "") or ""),
+                ca_file=ca_f,
                 log=ep.rec.event,
             )
             fast_adapter = StreamingGatewayAdapter(
@@ -2764,7 +2843,7 @@ class DuplexEpisodeRunner:
                 prompt_cache_key=(f"robodive-{ep_cache_id}:tierF" if self.cfg.enable_prompt_cache_key else None),
                 bypass_ceiling_pin=True,
             )
-            return CascadingStreamingGateway(
+            cgw = CascadingStreamingGateway(
                 primary=primary_adapter,
                 fast=fast_adapter,
                 ceiling_model=self._active_model_name or str(getattr(s, "model", "gpt-6.2-astra")),
@@ -2780,7 +2859,30 @@ class DuplexEpisodeRunner:
                     else None
                 ),
             )
-        except Exception:
+            try:
+                ep.rec.event(
+                    {
+                        "kind": "cascade_gateway_ready",
+                        "ceiling_model": cgw.ceiling_model,
+                        "fast_model": cgw.fast_model,
+                        "base_url": fast_base,
+                        "fast_timeout_s": cgw.fast_timeout_s,
+                    }
+                )
+            except Exception:
+                pass
+            return cgw
+        except Exception as exc:
+            try:
+                ep.rec.event(
+                    {
+                        "kind": "cascade_gateway_init_error",
+                        "fast_model": fast_model,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+            except Exception:
+                pass
             return None
 
     def _harvest_session_chunk_telemetry(self, session: Any) -> None:
@@ -3157,17 +3259,28 @@ class DuplexEpisodeRunner:
                         }
                     )
             if self._vision_window is not None:
-                self._vision_window.assert_no_inplace_detail_mutation(ep.conv.messages)
-            dropped = ep.conv.trim()
-            if dropped:
-                ep.rec.event(
-                    {
-                        "kind": "pictures_dropped",
-                        "numbers": dropped,
-                        "total": ep.conv.dropped,
-                        "thinking_cleared": ep.conv.thinking_cleared,
-                    }
-                )
+                vw_res = self._vision_window.apply_to_conversation(ep.conv)
+                if vw_res.trimmed:
+                    ep.rec.event(
+                        {
+                            "kind": "pictures_dropped",
+                            "dropped_count": vw_res.dropped_count,
+                            "epoch_id": vw_res.epoch_id,
+                            "total": ep.conv.dropped,
+                            "thinking_cleared": ep.conv.thinking_cleared,
+                        }
+                    )
+            else:
+                dropped = ep.conv.trim()
+                if dropped:
+                    ep.rec.event(
+                        {
+                            "kind": "pictures_dropped",
+                            "numbers": dropped,
+                            "total": ep.conv.dropped,
+                            "thinking_cleared": ep.conv.thinking_cleared,
+                        }
+                    )
             if ep._compaction_due():
                 t_cmp0 = mono_now(self._clock)
                 ok_cmp = ep._compact("context_limit")
@@ -3675,7 +3788,9 @@ class DuplexEpisodeRunner:
                         "seconds": round(reply.seconds, 2),
                         "attempts": reply.attempts,
                         "first_s": round(reply.ttft_s, 2) if reply.ttft_s is not None else None,
-                        "model": active_model,
+                        "model": used_model_now,
+                        "cascade_tier": getattr(reply, "tier", None),
+                        "cascade_fallback": bool(getattr(reply, "fallback_triggered", False)),
                         "reasoning_effort": (
                             reply.reasoning_effort
                             or (eff_dec.effort if eff_dec is not None else None)

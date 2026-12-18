@@ -1074,3 +1074,118 @@ def test_anthropic_cache_control_breakpoints_and_usage_telemetry() -> None:
     assert bd.prompt_tokens == 8561
     assert bd.prompt_cache_hit_ratio == pytest.approx(8543 / 8561, abs=1e-3)
     assert bd.token_usage_by_model["claude-haiku-5-5"]["cache_creation"] == 18
+
+
+
+# ---------------------------------------------------------------------------
+# 12. Live-Smoke Regression (#66/#67): Real HexaGateway Cascade Build, Vision Parity, K=2 Fast Gate
+# ---------------------------------------------------------------------------
+def test_w12_live_smoke_regressions_cascade_build_vision_parity_and_k2_fast_gate() -> None:
+    from hexashell.runtime.llm import Gateway as HexaGateway
+    from robodive_v2.duplex.engine import DuplexEpisodeRunner
+
+    # 1) _build_cascade_gateway MUST instantiate real HexaGateway(base_url=...) with zero TypeError!
+    primary_gw = HexaGateway(
+        base_url="https://llm-gateway.example/v1",
+        api_key="test-key-123",
+        model="gpt-6.2-astra",
+        reasoning_effort="xhigh",
+        stream=True,
+    )
+    events: List[Dict[str, Any]] = []
+    fake_ep = type(
+        "Ep",
+        (),
+        {
+            "s": type(
+                "S",
+                (),
+                {
+                    "api_base": "https://llm-gateway.example/v1",
+                    "api_key": "",
+                    "api_key_file": "",
+                    "model": "gpt-6.2-astra",
+                    "max_tokens": 32000,
+                    "ca_file": "",
+                },
+            )(),
+            "gateway": primary_gw,
+            "rec": type("Rec", (), {"event": lambda self, ev: events.append(ev)})(),
+        },
+    )()
+    cfg = DuplexConfig(
+        mode="robodive_v2",
+        effort_routing_mode="adaptive_v3_cascade",
+        cascade_fast_model="qwen3.8-omni-flash",
+        enable_prompt_cache_key=True,
+        vision_window_symmetric_parity=True,
+    )
+    runner = DuplexEpisodeRunner(cfg)
+    runner._active_model_name = "gpt-6.2-astra"
+    primary_adapter = StreamingGatewayAdapter(primary_gw, config=cfg)
+    cgw = runner._build_cascade_gateway(
+        fake_ep,
+        primary_adapter=primary_adapter,
+        fast_model="qwen3.8-omni-flash",
+        base_effort="xhigh",
+        fast_effort="low",
+        ep_cache_id="ep1234",
+    )
+    try:
+        assert cgw is not None, f"Cascade gateway init failed: {events}"
+        assert cgw.fast_model == "qwen3.8-omni-flash"
+        assert cgw.fast.gateway.model == "qwen3.8-omni-flash"
+        assert cgw.fast.gateway.url == "https://llm-gateway.example/v1/chat/completions"
+        assert any(e.get("kind") == "cascade_gateway_ready" for e in events)
+        assert not any(e.get("kind") == "cascade_gateway_init_error" for e in events)
+    finally:
+        primary_gw.close()
+        if cgw is not None:
+            cgw.fast.gateway.close()
+
+    # 2) should_spawn_k2 under adaptive_v3_cascade uses fast-companion P50 (~1.8s), NOT slow 7.0s!
+    router = AdaptiveEffortRouter(
+        mode="adaptive_v3_cascade",
+        base_effort="xhigh",
+        ceiling_model="gpt-6.2-astra",
+        cascade_fast_model="qwen3.8-omni-flash",
+    )
+    ok_45, eff_45, why_45 = router.should_spawn_k2(4.5, holding_now=False, stream_done=True, is_bimanual=True)
+    assert ok_45 is True and eff_45 == "low"
+    ok_15, _, why_15 = router.should_spawn_k2(1.5, holding_now=False, stream_done=True, is_bimanual=True)
+    assert ok_15 is False and "no_overlap" in why_15
+
+    # Once LOCKED_BASE, K=2 is cleanly skipped (never pay slow xhigh speculative tail!)
+    router.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=3, prev_stuck=True, is_bimanual=True))
+    ok_lb, _, why_lb = router.should_spawn_k2(8.0, holding_now=False, stream_done=True, is_bimanual=True)
+    assert ok_lb is False and why_lb == "k2_skip_locked_base"
+
+    # 3) HysteresisVisionWindow symmetric_parity=True tracks prefix_stable_turns on 90/60 window
+    win = HysteresisVisionWindow(
+        images_max=90,
+        images_low=60,
+        bytes_max=10_000_000,
+        head_messages=2,
+        symmetric_parity=True,
+        baseline_images_max=90,
+        baseline_images_low=60,
+    )
+    conv_stub = type(
+        "Conv",
+        (),
+        {
+            "head": 2,
+            "images_max": 90,
+            "images_low": 60,
+            "bytes_max": 10_000_000,
+            "messages": [{"role": "system", "content": "sys"}, _make_img_msg(0, pinned=True)],
+            "trim": lambda self: [],
+            "live_counts": lambda self: (1, 1000),
+        },
+    )()
+    win.apply_to_conversation(conv_stub)
+    conv_stub.messages.append({"role": "assistant", "content": "ok"})
+    conv_stub.messages.append(_make_img_msg(1))
+    win.apply_to_conversation(conv_stub)
+    tel = win.telemetry_dict()
+    assert tel["symmetric_parity"] is True and tel["prefix_stable_turns"] == 1
