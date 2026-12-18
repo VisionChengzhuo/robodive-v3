@@ -702,7 +702,7 @@ def test_s6_live_driver_auto_insert_and_v4_adaptive_hook() -> None:
     assert mock_driver.speed == ik.SPEEDS["v2"]
     assert hook.stats["v4_adaptive_fast_moves"] == 1
 
-    # 2) Carrying + contact=True vertical descent hitting rim jam -> uses v1 speed AND recovers via Auto-Insert!
+    # 2) Carrying + contact=True vertical descent hitting rim jam (7.5mm in [4, 25]mm) -> recovers via Auto-Insert!
     holding_flag[0] = True
     mock_driver.carrying = lambda arm: arm == "left"
     mv_ins = wrapped("goto", ("left", (0.20, 0.15, 0.21)), {"contact": True})
@@ -710,6 +710,26 @@ def test_s6_live_driver_auto_insert_and_v4_adaptive_hook() -> None:
     assert hook.stats["auto_insert_attempts"] == 1
     assert hook.stats["auto_insert_recoveries"] == 1
     assert any("sys0_auto_insert" in str(n) for n in mv_ins.notes)
+
+    # 3) Gross 85mm collision (>25mm upper bound) MUST NOT trigger Auto-Insert (#124/#127)!
+    def _gross_collision_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+        if name == "state":
+            return SimpleNamespace(
+                step=20,
+                step_limit=400,
+                left=SimpleNamespace(at=(0.20, 0.15, 0.25), angles=(90.0, 0.0, 0.0), holding=True, width_m=0.03),
+                right=SimpleNamespace(at=(0.20, -0.15, 0.25), angles=(90.0, 0.0, 0.0), holding=False, width_m=0.0),
+            )
+        if name == "goto":
+            return SimpleNamespace(
+                arm="left", reached=False, moved=True, blocked=True, dropped=False,
+                lag_mm=85.0, err_mm=85.0, steps=6, at=(0.20, 0.15, 0.24), target=(0.20, 0.15, 0.21), notes=[]
+            )
+        return None
+
+    wrapped_gross = hook.wrap_dispatch(_gross_collision_dispatch, lock)
+    wrapped_gross("goto", ("left", (0.20, 0.15, 0.21)), {"contact": True})
+    assert hook.stats["auto_insert_attempts"] == 1  # Unchanged!
 
 
 def test_s0_no_quadratic_dry_run_storm_when_upstream_alternatives_present() -> None:

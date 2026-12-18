@@ -300,7 +300,8 @@ class LiveMotionHookConfig:
     motion_profile: str = "v2"  # "v1" | "v2" | "v3" | "v4_adaptive"
     enable_auto_insert: bool = False  # ROBODIVE_ENABLE_AUTO_INSERT=1
     auto_insert_min_lag_mm: float = 4.0
-    auto_insert_max_steps: int = 16
+    auto_insert_max_lag_mm: float = 25.0  # Reject gross 50-90mm arm collisions (`#124/#127`)
+    auto_insert_max_steps: int = 10
     auto_insert_search_radius_m: float = 0.010
     auto_insert_enable_check_lift: bool = True
     enable_pre_descend: bool = False  # ROBODIVE_ENABLE_PRE_DESCEND=1
@@ -2347,10 +2348,12 @@ class Sys0LiveMotionHook:
                 and (bool(eff_kwargs.get("contact", False)) or bool(eff_kwargs.get("gentle", False)))
                 and p_cur_est is not None
                 and p_goal_est is not None
-                and float(p_goal_est[2] - p_cur_est[2]) < -0.005
+                and -0.065 <= float(p_goal_est[2] - p_cur_est[2]) < -0.005
                 and horiz_m <= 0.045
                 and bool(getattr(mv, "blocked", False))
-                and float(getattr(mv, "lag_mm", 0.0) or 0.0) >= float(self.cfg.auto_insert_min_lag_mm)
+                and float(self.cfg.auto_insert_min_lag_mm)
+                <= float(getattr(mv, "lag_mm", 0.0) or 0.0)
+                <= float(self.cfg.auto_insert_max_lag_mm)
             ):
                 mv = self._run_auto_insert_recovery(
                     raw_dispatch,

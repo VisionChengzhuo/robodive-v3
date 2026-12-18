@@ -650,6 +650,7 @@ class ChunkedDriver:
             d.aim[a] = None
             d.blocked[a] = False
             d.tips[a] = d.short[a] = d.alias[a] = None
+        home_chunks: list[int] = []
         if moving:
             paths = {
                 a: ik.actions_for(ik.Path([d.now.arms[a].joints.copy(), d.start_q[a].copy()], "swing"), d.speed)
@@ -663,6 +664,7 @@ class ChunkedDriver:
                 carrying=any_carry,
                 preserve_tail_k1=True,
             )
+            home_chunks.extend(res.chunk_sizes)
             if not res.preempted:
                 # `_settle` strictly K=1 via upstream Driver._settle
                 d._settle({a: d.start_q[a] for a in moving})
@@ -674,7 +676,15 @@ class ChunkedDriver:
             notes=drops + notes,
             dropped=bool(drops),
         )
-        d.log({"kind": "home", "arms": arms, "steps": result.steps, **({"dropped": True} if drops else {})})
+        d.log(
+            {
+                "kind": "home",
+                "arms": arms,
+                "steps": result.steps,
+                "chunks": home_chunks,
+                **({"dropped": True} if drops else {}),
+            }
+        )
         return result
 
     def gripper(self, arm: str, opening: Any, things: Sequence[Solid] = ()) -> Grip:
