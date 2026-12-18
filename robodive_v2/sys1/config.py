@@ -18,8 +18,21 @@ DEFAULT_KLINK_URL = "http://klink.internal/v1/responses"
 DEFAULT_LUNA_MODEL = "gpt-6-luna-official"
 DEFAULT_TERRA_MODEL = "gpt-6.1-terra-official"
 
-VALID_SYS1_BACKENDS = frozenset({"disabled", "jev", "luna", "terra", "custom_api"})
+DEFAULT_GATEWAY_BASE_URL = "https://llm-gateway.galbot.com/v1/chat/completions"
+DEFAULT_GATEWAY_VISION_MODEL = "claude-haiku-5-5"
+APPROVED_GATEWAY_VISION_MODELS = frozenset(
+    {"claude-haiku-5-5", "qwen3.8-omni-flash", "gpt-6.1-terra"}
+)
+
+VALID_SYS1_BACKENDS = frozenset({"disabled", "jev", "gateway", "luna", "terra", "custom_api"})
 _FORBIDDEN_LEGACY_MARKERS = ("qwen", "klink_fast_vlm")
+
+
+def is_async_sys1_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True iff `ROBODIVE_ENABLE_ASYNC_SYS1` is explicitly enabled (default OFF = 0)."""
+    src = os.environ if env is None else env
+    raw = str(src.get("ROBODIVE_ENABLE_ASYNC_SYS1", "0") or "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 @dataclass(frozen=True)
@@ -32,8 +45,13 @@ class Sys1Config:
     jev_model: str = DEFAULT_JEV_MODEL
     jev_parallel_votes: int = 2
 
-    # Internal KLink fallback (Luna / Terra) when JEV is unreachable
-    fallback_backend: str = "luna"  # "disabled" | "luna" | "terra"
+    # Gateway fast vision model (claude-haiku-5-5 / qwen3.8-omni-flash)
+    gateway_base_url: str = DEFAULT_GATEWAY_BASE_URL
+    gateway_model: str = DEFAULT_GATEWAY_VISION_MODEL
+    gateway_api_style: str = "auto"  # "auto" | "chat_completions" | "responses"
+
+    # Internal KLink / Gateway fallback when JEV is unreachable
+    fallback_backend: str = "luna"  # "disabled" | "gateway" | "luna" | "terra"
     fallback_base_url: str = DEFAULT_KLINK_URL
     fallback_model: str = DEFAULT_LUNA_MODEL
 
@@ -87,8 +105,8 @@ class Sys1Config:
         b = str(self.fallback_backend or "disabled").strip().lower()
         if b in ("", "off", "none", "false"):
             return "disabled"
-        if b not in ("luna", "terra"):
-            raise ValueError(f"Fallback backend must be 'disabled', 'luna', or 'terra'; got {b!r}.")
+        if b not in ("gateway", "luna", "terra"):
+            raise ValueError(f"Fallback backend must be 'disabled', 'gateway', 'luna', or 'terra'; got {b!r}.")
         return b
 
     @classmethod

@@ -49,22 +49,40 @@ class EpisodeThingCache:
         self._by_key: Dict[str, CachedThingGeom] = {}
         self._by_id: Dict[int, str] = {}
         self._episode_generation: int = 0
+        self._min_valid_frame_id: int = 0
+        self._containment_stats: Dict[str, int] = {
+            "hits": 0,
+            "misses": 0,
+            "motion_invalidations": 0,
+            "stale_puts_rejected": 0,
+        }
 
     def reset(self) -> None:
         """Wipe all cached geometry at episode start/end (enforces zero cross-episode memory)."""
         with self._lock:
             self._by_key.clear()
             self._by_id.clear()
+            self._min_valid_frame_id = 0
             self._episode_generation += 1
+            for k in self._containment_stats:
+                self._containment_stats[k] = 0
 
     @staticmethod
     def _norm_key(label: str) -> str:
         return " ".join(str(label or "").strip().lower().split())
 
-    def put(self, geom: CachedThingGeom) -> CachedThingGeom:
+    @staticmethod
+    def _norm_containment_key(label: str) -> str:
+        toks = [t for t in str(label or "").strip().lower().split() if t not in ("a", "an", "the")]
+        return " ".join(toks)
+
+    def put(self, geom: CachedThingGeom) -> Optional[CachedThingGeom]:
         """Insert or inverse-variance update a Thing's single-episode geometry record."""
         key = self._norm_key(geom.thing_key or geom.label)
         with self._lock:
+            if int(geom.frame_id) < self._min_valid_frame_id:
+                self._containment_stats["stale_puts_rejected"] += 1
+                return None
             prev = self._by_key.get(key)
             if prev is not None:
                 dist = math.dist(prev.center_xyz, geom.center_xyz)
@@ -149,6 +167,67 @@ class EpisodeThingCache:
             self._by_key.clear()
             self._by_id.clear()
             return n
+
+    def on_motion(self, new_frame_id: int, *, purge_geometry: bool = False) -> int:
+        """Auto-invalidate frame-pinned containment entries older than `new_frame_id` on robot motion."""
+        nfid = int(new_frame_id)
+        invalidated = 0
+        with self._lock:
+            self._min_valid_frame_id = max(self._min_valid_frame_id, nfid)
+            for k in list(self._by_key.keys()):
+                rec = self._by_key[k]
+                if int(rec.frame_id) < self._min_valid_frame_id:
+                    invalidated += 1
+                    if purge_geometry:
+                        self._by_key.pop(k, None)
+                        if rec.thing_id > 0 and self._by_id.get(rec.thing_id) == k:
+                            self._by_id.pop(rec.thing_id, None)
+            self._containment_stats["motion_invalidations"] += invalidated
+        return invalidated
+
+    def invalidate_on_motion(self, new_frame_id: int) -> int:
+        """Alias for `on_motion(new_frame_id)`."""
+        return self.on_motion(new_frame_id)
+
+    def try_resolve_containment(self, query: str, frame_id: int) -> Optional[CachedThingGeom]:
+        """Losslessly resolve `query` from the frame-pinned containment pool for exact `frame_id`.
+
+        Guarantees:
+        - Returns a hit ONLY when `frame_id >= _min_valid_frame_id` AND the cached entry was
+          measured on the exact same static `frame_id` (auto-invalidated on any robot motion).
+        - Exact normalized key match first; fallback matches ONLY unambiguous article-stripped
+          identical noun phrases (never fuzzy-matches across distinct colors/attributes).
+        """
+        q_exact = self._norm_key(query)
+        q_strip = self._norm_containment_key(query)
+        fid = int(frame_id)
+        with self._lock:
+            if not q_exact or fid < self._min_valid_frame_id:
+                self._containment_stats["misses"] += 1
+                return None
+            exact = self._by_key.get(q_exact)
+            if exact is not None and int(exact.frame_id) == fid:
+                self._containment_stats["hits"] += 1
+                return exact
+            if q_strip:
+                matches = [
+                    rec
+                    for rec in self._by_key.values()
+                    if int(rec.frame_id) == fid
+                    and (
+                        self._norm_containment_key(rec.thing_key) == q_strip
+                        or self._norm_containment_key(rec.label) == q_strip
+                    )
+                ]
+                if len(matches) == 1:
+                    self._containment_stats["hits"] += 1
+                    return matches[0]
+            self._containment_stats["misses"] += 1
+            return None
+
+    def containment_stats(self) -> Dict[str, int]:
+        with self._lock:
+            return dict(self._containment_stats)
 
     def snapshot_all(self) -> List[CachedThingGeom]:
         with self._lock:
@@ -304,6 +383,61 @@ class SpeculativePerceptionPrefetcher:
             return res
         except Exception:
             with self._lock:
+                self._stats["misses"] += 1
+            return None
+
+    def get_or_submit_single_flight(
+        self,
+        req: PrefetchRequest,
+        *,
+        timeout_s: float = 10.0,
+    ) -> Optional[Any]:
+        """Single-flight join: coalesce onto an in-flight prefetch or submit once with 0 ms duplicate wait."""
+        q_norm = " ".join(str(req.query or "").strip().lower().split())
+        if not q_norm or q_norm in _CAMERA_NAME_TOKENS:
+            with self._lock:
+                self._stats["rejected_cam_query"] += 1
+            return None
+        k = self._key(req.op_kind, req.cam, req.query)
+        with self._lock:
+            if req.frame_id < self._min_valid_frame_id:
+                self._stats["rejected_stale_frame"] += 1
+                return None
+            entry = self._entries.get(k)
+            if (
+                entry is not None
+                and not entry.invalidated
+                and entry.frame_id >= max(int(req.frame_id), self._min_valid_frame_id)
+                and (time.monotonic() - entry.mono_ts) <= self._max_age_s
+            ):
+                joined = True
+            else:
+                fut = self._pool.submit(self._worker_fn, req)
+                entry = PrefetchEntry(
+                    req_id=req.req_id,
+                    query=req.query,
+                    op_kind=req.op_kind,
+                    cam=req.cam,
+                    frame_id=req.frame_id,
+                    mono_ts=req.mono_ts,
+                    future=fut,
+                )
+                self._entries[k] = entry
+                self._stats["submitted"] += 1
+                joined = False
+        try:
+            res = entry.future.result(timeout=max(0.0, float(timeout_s)))
+            with self._lock:
+                if entry.invalidated or entry.frame_id < self._min_valid_frame_id:
+                    self._stats["misses"] += 1
+                    return None
+                if joined:
+                    self._stats["hits"] += 1
+            return res
+        except Exception:
+            with self._lock:
+                if self._entries.get(k) is entry:
+                    self._entries.pop(k, None)
                 self._stats["misses"] += 1
             return None
 

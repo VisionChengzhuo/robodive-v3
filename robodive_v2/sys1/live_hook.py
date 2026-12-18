@@ -15,19 +15,27 @@ Zero simulator depth, zero simulator GT, zero modifications to upstream `hexashe
 
 from __future__ import annotations
 
-from dataclasses import replace as dc_replace
+from dataclasses import dataclass, replace as dc_replace
 import hashlib
 import math
+import os
 import threading
 import time
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 import cv2
 import numpy as np
 
 from .checkpoint_tracker import CheckpointTrackerBackend, MaskTrackObservation
-from .crops import encode_rgb_jpeg_safe, render_contact_zoom_rgb
+from .client import TransportFn
+from .config import (
+    DEFAULT_GATEWAY_BASE_URL,
+    DEFAULT_GATEWAY_VISION_MODEL,
+    Sys1Config,
+    is_async_sys1_enabled,
+)
+from .crops import build_target_detail_composite, encode_rgb_jpeg_safe, render_contact_zoom_rgb
 from .motion_monitor import FrameValidityReport, PureRGBMotionMonitor, _ray_plane_world
 from .stall_guard import FailureDedupeResult, FailureDeduplicator, compute_rgb_delta_l1
 from .types import (
@@ -40,6 +48,89 @@ from .types import (
     SubgoalVerifyRequest,
     TargetPlanItem,
 )
+from .verifier import AsyncSys1Verifier
+
+
+@dataclass(frozen=True)
+class Sys1AdvisoryReceipt:
+    """Read-only non-blocking advisory receipt emitted by `AsyncSys1Verifier` (ZERO hard veto!).
+
+    Invariants:
+    - `hard_veto` is permanently `False`: System-1 NEVER blocks, aborts, or overrides ongoing motion.
+    - On high-confidence pass, `silent_finish=True` allows skipping an extra System-2 check turn.
+    - On timeout, abstention, invalid output, or visual anomaly/divergence, only attaches an
+      advisory receipt or sets `wake_system2=True` for the next System-2 turn boundary.
+    """
+
+    req_id: str
+    status: str
+    directive: str
+    silent_finish: bool
+    wake_system2: bool
+    generation: int
+    turn_id: int
+    cell_id: str
+    frame_id: int
+    mono_ts: float
+    confidence: float
+    latency_s: float
+    backend_used: str
+    advisory_note: str
+    coord_frame: str = "original_image"
+    hard_veto: bool = False
+    verdict: Optional[JevVerdict] = None
+
+    def __post_init__(self) -> None:
+        if self.hard_veto:
+            raise ValueError("Asymmetric System-1 invariant violated: hard_veto MUST ALWAYS be False.")
+
+
+def build_gateway_async_sys1_verifier(
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    force_enable: bool = False,
+    gateway_model: Optional[str] = None,
+    gateway_base_url: Optional[str] = None,
+    backend: Optional[str] = None,
+    transport_fn: Optional[TransportFn] = None,
+    text_budget_s: float = 1.4,
+    image_budget_s: float = 2.5,
+) -> Optional[AsyncSys1Verifier]:
+    """Construct a gateway-backed `AsyncSys1Verifier` honoring `ROBODIVE_ENABLE_ASYNC_SYS1=0` default-OFF.
+
+    Defaults to gateway fast vision model (`claude-haiku-5-5` or `qwen3.8-omni-flash`) when no
+    JEV key is configured, while keeping pluggable `backend='jev'` support if explicitly configured.
+    """
+    src = os.environ if env is None else env
+    if not force_enable and not is_async_sys1_enabled(src):
+        return None
+
+    chosen_backend = str(backend or src.get("ROBODIVE_SYS1_BACKEND") or "").strip().lower()
+    if not chosen_backend:
+        if (src.get("TYPESAFE_API_KEY") or src.get("TYPESAFE_API_KEY_FILE") or "").strip():
+            chosen_backend = "jev"
+        else:
+            chosen_backend = "gateway"
+
+    gw_model = str(
+        gateway_model or src.get("ROBODIVE_SYS1_GATEWAY_MODEL") or DEFAULT_GATEWAY_VISION_MODEL
+    ).strip()
+    gw_url = str(
+        gateway_base_url or src.get("ROBODIVE_SYS1_GATEWAY_BASE_URL") or DEFAULT_GATEWAY_BASE_URL
+    ).strip()
+
+    cfg = Sys1Config(
+        backend=chosen_backend,
+        gateway_base_url=gw_url,
+        gateway_model=gw_model,
+        fallback_backend="gateway" if chosen_backend == "jev" else "disabled",
+        enable_silent_finish=True,
+        enable_pre_action_corroboration=True,
+        enable_constrained_recheck=True,
+        text_budget_s=float(text_budget_s),
+        image_budget_s=float(image_budget_s),
+    )
+    return AsyncSys1Verifier(cfg, transport_fn=transport_fn)
 
 
 def _extract_host_pure_rgb(
@@ -384,7 +475,12 @@ class LiveSimSys1Hook:
     ) -> None:
         self.motion_monitor = motion_monitor
         self.perception_facade = perception_facade
-        self.sys1_verifier = sys1_verifier
+        self._async_sys1_enabled: bool = is_async_sys1_enabled()
+        self.sys1_verifier = (
+            sys1_verifier
+            if sys1_verifier is not None
+            else build_gateway_async_sys1_verifier()
+        )
         self.on_preempt = on_preempt
         self.sam3_confirm_fn = sam3_confirm_fn
         self.checkpoint_tracker = checkpoint_tracker
@@ -414,6 +510,8 @@ class LiveSimSys1Hook:
         self._aim_generation: int = 0
         self._subgoal_future: Any = None
         self._subgoal_meta: Optional[Dict[str, Any]] = None
+        self._active_cell_id: str = ""
+        self._sys1_advisory_receipts: List[Sys1AdvisoryReceipt] = []
         self._ckpt_track_meta: Optional[Dict[str, Any]] = None
         self._episode_uid: str = uuid.uuid4().hex[:10]
         self._active_ckpt_track_ids: set[str] = set()
@@ -445,6 +543,9 @@ class LiveSimSys1Hook:
             "jev_k2_fallbacks": 0,
             "async_subgoal_launched": 0,
             "async_subgoal_approved": 0,
+            "async_sys1_advisory_emitted": 0,
+            "async_sys1_stale_dropped": 0,
+            "async_sys1_wake_s2": 0,
             "ckpt_tracker_inits": 0,
             "ckpt_tracker_steps": 0,
             "ckpt_tracker_occluded": 0,
@@ -522,6 +623,8 @@ class LiveSimSys1Hook:
                     pass
                 self._subgoal_future = None
             self._subgoal_meta = None
+            self._active_cell_id = ""
+            self._sys1_advisory_receipts.clear()
             self._ckpt_track_meta = None
             old_track_ids = list(self._active_ckpt_track_ids)
             self._active_ckpt_track_ids.clear()
@@ -554,10 +657,18 @@ class LiveSimSys1Hook:
         self.failure_deduplicator.reset()
         self.motion_monitor.reset()
 
-    def on_generation_change(self, generation: int, *, turn_id: Optional[int] = None) -> None:
-        """Propagate monotonic generation/turn epoch to `AsyncSys1Verifier` and drop stale futures."""
+    def on_generation_change(
+        self,
+        generation: int,
+        *,
+        turn_id: Optional[int] = None,
+        cell_id: str = "",
+    ) -> None:
+        """Propagate monotonic generation/turn/cell epoch to `AsyncSys1Verifier` and drop stale futures."""
         with self._lock:
             self._aim_generation = int(generation)
+            if cell_id:
+                self._active_cell_id = str(cell_id)
             if self._aim_future is not None:
                 try:
                     self._aim_future.cancel()
@@ -573,7 +684,37 @@ class LiveSimSys1Hook:
             self._subgoal_meta = None
         if self.sys1_verifier is not None and hasattr(self.sys1_verifier, "advance_generation"):
             try:
-                self.sys1_verifier.advance_generation(int(generation), turn_id=turn_id)
+                self.sys1_verifier.advance_generation(
+                    int(generation),
+                    turn_id=0 if turn_id is None else int(turn_id),
+                    cell_id=str(cell_id or ""),
+                )
+            except TypeError:
+                try:
+                    self.sys1_verifier.advance_generation(int(generation), turn_id=turn_id)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+    def on_cell_change(
+        self,
+        cell_id: str,
+        *,
+        generation: Optional[int] = None,
+        turn_id: Optional[int] = None,
+    ) -> None:
+        """Bind active execution cell so any late System-1 verdicts from older cells are dropped."""
+        with self._lock:
+            self._active_cell_id = str(cell_id or "")
+            eff_gen = self._aim_generation if generation is None else int(generation)
+        if self.sys1_verifier is not None and hasattr(self.sys1_verifier, "advance_generation"):
+            try:
+                self.sys1_verifier.advance_generation(
+                    int(eff_gen),
+                    turn_id=0 if turn_id is None else int(turn_id),
+                    cell_id=str(cell_id or ""),
+                )
             except Exception:
                 pass
 
@@ -1752,6 +1893,7 @@ class LiveSimSys1Hook:
                 mono_ts=time.monotonic(),
                 sim_step=int(sim_step),
                 turn_id=int(turn_id),
+                cell_id=str(self._active_cell_id or f"turn_{int(turn_id)}"),
                 generation=int(generation),
                 rgb_by_cam=rgb_by_cam,
                 fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
@@ -2381,6 +2523,9 @@ class LiveSimSys1Hook:
         sim_step: int = 0,
         turn_id: int = 0,
         generation: int = 0,
+        cell_id: str = "",
+        target_pixel_uv: Optional[Tuple[float, float]] = None,
+        target_label: str = "target",
         candidates: Sequence[ActionCandidate] = (),
         budget_s: Optional[float] = None,
     ) -> bool:
@@ -2426,11 +2571,13 @@ class LiveSimSys1Hook:
             if w_cam is not None and w_rgb is not None and w_cam not in rgb_by_cam:
                 rgb_by_cam[w_cam] = w_rgb.copy()
 
+            eff_cell_id = str(cell_id or self._active_cell_id or f"turn_{int(turn_id)}")
             after_env = FrameEnvelope(
                 frame_id=fid,
                 mono_ts=time.monotonic(),
                 sim_step=int(sim_step),
                 turn_id=int(turn_id),
+                cell_id=eff_cell_id,
                 generation=int(generation),
                 rgb_by_cam=rgb_by_cam,
                 fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
@@ -2451,9 +2598,27 @@ class LiveSimSys1Hook:
                     "The robot arm moved smoothly to its intermediate waypoint "
                     "with no collision, jam, or unexpected scene disturbance"
                 )
-            metrics: Dict[str, Any] = {"verify_mode": eff_mode, "holding_now": eff_holding}
+            metrics: Dict[str, Any] = {
+                "verify_mode": eff_mode,
+                "holding_now": eff_holding,
+                "coord_frame": "original_image",
+            }
             if subgoal_desc:
                 metrics["episode_context"] = str(subgoal_desc)[:160]
+            target_detail_bytes: Optional[bytes] = None
+            if target_pixel_uv is not None and rgb is not None:
+                comp = build_target_detail_composite(
+                    rgb,
+                    [(str(target_label or "target"), (float(target_pixel_uv[0]), float(target_pixel_uv[1])))],
+                )
+                if comp is not None:
+                    target_detail_bytes = comp.target_detail_jpeg
+                    metrics["target_pixel_uv"] = [round(float(target_pixel_uv[0]), 1), round(float(target_pixel_uv[1]), 1)]
+                    metrics["orig_size_wh"] = list(comp.orig_size_wh)
+            cfg = getattr(v, "config", None)
+            has_vision = bool(rgb_by_cam or target_detail_bytes)
+            default_cap = float(getattr(cfg, "image_budget_s", 2.5)) if has_vision else float(getattr(cfg, "text_budget_s", 1.4))
+            eff_budget = min(default_cap, float(budget_s)) if budget_s is not None else default_cap
             req = SubgoalVerifyRequest(
                 req_id=f"async_sg_{generation}_{fid}",
                 turn_id=int(turn_id),
@@ -2467,13 +2632,18 @@ class LiveSimSys1Hook:
                 after_frame=after_env,
                 metrics=metrics,
                 candidates=tuple(candidates),
-                budget_s=budget_s,
+                target_detail_crop=target_detail_bytes,
+                budget_s=eff_budget,
             )
             fut = v.verify_subgoal_async(req)
             with self._lock:
                 self._subgoal_future = fut
                 self._subgoal_meta = {
                     "generation": int(generation),
+                    "turn_id": int(turn_id),
+                    "cell_id": eff_cell_id,
+                    "frame_id": fid,
+                    "mono_ts": after_env.mono_ts,
                     "verify_mode": eff_mode,
                     "req_id": req.req_id,
                 }
@@ -2527,6 +2697,144 @@ class LiveSimSys1Hook:
             with self._lock:
                 self._telemetry["async_subgoal_approved"] += 1
         return approved, verdict
+
+    def launch_async_target_corroboration(
+        self,
+        host: Any,
+        *,
+        targets: Sequence[TargetPlanItem],
+        generation: int = 0,
+        turn_id: int = 0,
+        cell_id: str = "",
+        task_instruction: str = "",
+        candidates: Sequence[ActionCandidate] = (),
+        budget_s: Optional[float] = None,
+    ) -> bool:
+        """Non-blocking Doppio `target_detail` batch corroboration (full frame + crop, original coords, ZERO hard veto)."""
+        v = self.sys1_verifier
+        if v is None or not targets:
+            return False
+        cfg = getattr(v, "config", None)
+        if cfg is None or cfg.normalized_backend() == "disabled" or not cfg.enable_pre_action_corroboration:
+            return False
+        try:
+            cam, rgb, _cam_model, _rmask, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
+            if rgb is None or cam is None:
+                return False
+            sim_step = _extract_host_sim_step(host)
+            with self._lock:
+                self._frame_seq += 1
+                fid = self._frame_seq
+                eff_cell_id = str(cell_id or self._active_cell_id or f"turn_{int(turn_id)}")
+            env = FrameEnvelope(
+                frame_id=fid,
+                mono_ts=time.monotonic(),
+                sim_step=sim_step,
+                turn_id=int(turn_id),
+                cell_id=eff_cell_id,
+                generation=int(generation),
+                rgb_by_cam={cam: rgb},
+                fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
+            )
+            eff_budget = min(float(cfg.image_budget_s), float(budget_s)) if budget_s is not None else float(cfg.image_budget_s)
+            req = BatchCorroborateRequest(
+                req_id=f"async_corr_{generation}_{fid}",
+                turn_id=int(turn_id),
+                generation=int(generation),
+                frame=env,
+                targets=tuple(targets),
+                task_instruction=str(task_instruction or ""),
+                candidates=tuple(candidates),
+                budget_s=eff_budget,
+            )
+            fut = v.corroborate_plan_batch_async(req)
+            with self._lock:
+                self._subgoal_future = fut
+                self._subgoal_meta = {
+                    "generation": int(generation),
+                    "turn_id": int(turn_id),
+                    "cell_id": eff_cell_id,
+                    "frame_id": fid,
+                    "mono_ts": env.mono_ts,
+                    "verify_mode": "target_corroboration",
+                    "req_id": req.req_id,
+                }
+                self._telemetry["async_subgoal_launched"] += 1
+            return True
+        except Exception:
+            with self._lock:
+                self._telemetry["hook_errors"] += 1
+            return False
+
+    def poll_async_sys1_receipt(self, *, timeout_s: float = 0.0) -> Optional[Sys1AdvisoryReceipt]:
+        """Non-blocking poll returning a strict-bound, ZERO-hard-veto `Sys1AdvisoryReceipt` (drops stale results)."""
+        with self._lock:
+            fut = self._subgoal_future
+            meta = dict(self._subgoal_meta) if self._subgoal_meta is not None else None
+            cur_gen = self._aim_generation
+            cur_cell = self._active_cell_id
+        if fut is None or meta is None:
+            return None
+        if timeout_s <= 0.0 and not fut.done():
+            return None
+        try:
+            verdict: JevVerdict = fut.result(timeout=max(0.0, float(timeout_s)))
+        except Exception:
+            return None
+        with self._lock:
+            if self._subgoal_future is fut:
+                self._subgoal_future = None
+                self._subgoal_meta = None
+
+        meta_gen = int(meta.get("generation", 0))
+        meta_cell = str(meta.get("cell_id", ""))
+        stale = bool(
+            verdict.stale_discarded
+            or int(verdict.generation) != meta_gen
+            or (cur_gen > 0 and meta_gen != cur_gen)
+            or (cur_cell and meta_cell and meta_cell != cur_cell)
+        )
+        if stale:
+            with self._lock:
+                self._telemetry["async_sys1_stale_dropped"] += 1
+            return None
+
+        silent_ok = bool(verdict.silent_finish and verdict.status == "pass")
+        wake_s2 = bool(verdict.status == "diverge" or verdict.directive == "constrained_recheck")
+        receipt = Sys1AdvisoryReceipt(
+            req_id=str(verdict.req_id),
+            status=str(verdict.status),
+            directive=str(verdict.directive),
+            silent_finish=silent_ok,
+            wake_system2=wake_s2,
+            generation=meta_gen,
+            turn_id=int(meta.get("turn_id", 0)),
+            cell_id=meta_cell,
+            frame_id=int(meta.get("frame_id", verdict.frame_id)),
+            mono_ts=float(meta.get("mono_ts", time.monotonic())),
+            confidence=float(verdict.confidence),
+            latency_s=float(verdict.latency_s),
+            backend_used=str(verdict.backend_used or ""),
+            advisory_note=str(verdict.reason or verdict.status),
+            coord_frame="original_image",
+            hard_veto=False,
+            verdict=verdict,
+        )
+        with self._lock:
+            self._sys1_advisory_receipts.append(receipt)
+            self._telemetry["async_sys1_advisory_emitted"] += 1
+            if silent_ok:
+                self._telemetry["async_subgoal_approved"] += 1
+            if wake_s2:
+                self._telemetry["async_sys1_wake_s2"] += 1
+        return receipt
+
+    def consume_sys1_advisory_receipts(self) -> List[Sys1AdvisoryReceipt]:
+        """Drain queued non-blocking System-1 advisory receipts for System-2's next turn."""
+        with self._lock:
+            out = list(self._sys1_advisory_receipts)
+            self._sys1_advisory_receipts.clear()
+            return out
 
     def telemetry_snapshot(self) -> Dict[str, int]:
         with self._lock:

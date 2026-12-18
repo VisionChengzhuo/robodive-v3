@@ -29,6 +29,9 @@ class PerceptionConfig:
     enable_speculative_prefetch: bool = False
     enable_active_look_from: bool = False
     enable_pre_descend_refinement: bool = False
+    enable_swan_prewarmer: bool = False
+    enable_sam3_single_flight: bool = False
+    enable_concurrent_measure_batch: bool = False
 
     # Neural depth is strictly a weak fallback (analytic multi-view geometry is primary)
     neural_depth_fallback_enabled: bool = False
@@ -47,6 +50,9 @@ class PerceptionConfig:
     cache_invalidation_move_m: float = 0.06
     prefetch_max_age_s: float = 2.0
     prefetch_max_workers: int = 3
+    swan_max_workers: int = 4
+    swan_max_queries_turn1: int = 6
+    swan_max_queries_interturn: int = 4
 
     # Active unobstructed look_from parameters
     look_min_clearance: float = 0.70
@@ -73,6 +79,12 @@ class PerceptionConfig:
         for f_name in cls.__dataclass_fields__:
             val = raw.get(f_name, getattr(base, f_name))
             env = os.getenv(f"ROBODIVE_PERC_{f_name.upper()}")
+            if env is None and f_name in (
+                "enable_swan_prewarmer",
+                "enable_sam3_single_flight",
+                "enable_concurrent_measure_batch",
+            ):
+                env = os.getenv(f"ROBODIVE_{f_name.upper()}")
             if env is not None:
                 val = env
             cur = getattr(base, f_name)

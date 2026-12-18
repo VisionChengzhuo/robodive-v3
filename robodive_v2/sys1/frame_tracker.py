@@ -89,16 +89,30 @@ class SameTimestampFrameTracker:
                 self._post_action_by_cell[cid] = envelope
             return True
 
-    def is_stale(self, *, generation: int, frame_id: int, turn_id: Optional[int] = None) -> bool:
-        """Return True if a late result belongs to an interrupted generation or superseded turn/frame."""
+    def is_stale(
+        self,
+        *,
+        generation: int,
+        frame_id: int,
+        turn_id: Optional[int] = None,
+        cell_id: Optional[str] = None,
+    ) -> bool:
+        """Return True if a late result belongs to an interrupted generation or superseded turn/cell/frame."""
         with self._lock:
             if int(generation) < self._active_generation:
                 return True
             if turn_id is not None and int(turn_id) < self._active_turn_id:
                 return True
+            if cell_id and self._active_cell_id and str(cell_id) != self._active_cell_id:
+                return True
             if self._latest_real is not None and int(frame_id) < self._latest_real.frame_id:
                 return True
             return False
+
+    @property
+    def active_cell_id(self) -> str:
+        with self._lock:
+            return self._active_cell_id
 
     def get_before_after_pair(self, cell_id: str = "") -> Tuple[Optional[FrameEnvelope], Optional[FrameEnvelope]]:
         """Return real `(before_frame, after_frame)` guaranteed untainted by heartbeat frames."""
