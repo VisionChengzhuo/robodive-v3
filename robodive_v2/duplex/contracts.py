@@ -41,6 +41,7 @@ EffortRoutingMode = Literal[
     "adaptive_med_w12",
     "adaptive_v2_safe",
     "adaptive_med_escalate",
+    "adaptive_v3_cascade",
 ]
 PromptProfile = Literal[
     "off",
@@ -118,6 +119,128 @@ def _assert_no_leak_keys(mapping: Mapping[str, Any], *, context: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Downward-Only Model Ceiling Guard (Wave-12 rev 503 / #14 / #15 / #20)
+# ---------------------------------------------------------------------------
+DEFAULT_CASCADE_FAST_MODEL = "claude-haiku-5-5"
+
+APPROVED_CASCADE_FAST_MODELS = frozenset(
+    {
+        "claude-haiku-5-5",
+        "qwen3.8-omni-flash",
+        "gpt-6.1-terra",
+    }
+)
+
+# Disqualified in Phase-0 live gateway probe (#14/#15/#20): slower than Astra low or broken vision.
+DISQUALIFIED_CASCADE_MODELS = frozenset(
+    {
+        "gpt-6-luna",
+        "gpt-6.2-sol",
+        "deepseek-v4-flash",
+        "gemini-3.8-flash",
+    }
+)
+
+# Strictly ordered capability rank (higher = stronger). Companion MUST be strictly < ceiling.
+MODEL_CAPABILITY_RANK: Dict[str, int] = {
+    "gpt-6.5-astra": 130,
+    "gpt-6.4-astra": 120,
+    "gpt-6.3-astra": 110,
+    "gpt-6.3-astra-tag": 110,
+    "claude-opus-5": 108,
+    "claude-opus-4-5": 105,
+    "gpt-6.2-astra": 100,
+    "gpt-6.2-astra-tag": 100,
+    "gpt-6.1-astra": 96,
+    "gpt-6-astra": 95,
+    "gpt-6-astra-tag": 95,
+    "claude-sonnet-5": 85,
+    "claude-sonnet-4-5": 80,
+    "gpt-6.2-sol": 65,
+    "gpt-6-luna": 60,
+    "gpt-6.1-terra": 55,
+    "claude-haiku-5-5": 45,
+    "qwen3.8-omni-flash": 40,
+    "qwen3.8-27b": 40,
+}
+
+
+def infer_model_capability_rank(model_name: str) -> Optional[int]:
+    """Return deterministic capability rank for downward-only cascade enforcement."""
+    clean = str(model_name or "").strip().lower()
+    if not clean:
+        return None
+    if clean in MODEL_CAPABILITY_RANK:
+        return MODEL_CAPABILITY_RANK[clean]
+    if "gpt-6.5" in clean:
+        return 130
+    if "gpt-6.4" in clean:
+        return 120
+    if "gpt-6.3" in clean and "astra" in clean:
+        return 110
+    if "gpt-6.2" in clean and "astra" in clean:
+        return 100
+    if "gpt-6.1" in clean and "astra" in clean:
+        return 96
+    if "gpt-6" in clean and "astra" in clean:
+        return 95
+    if "opus" in clean:
+        return 105
+    if "sonnet" in clean:
+        return 80
+    if "gpt-6.2-sol" in clean:
+        return 65
+    if "gpt-6-luna" in clean:
+        return 60
+    if "gpt-6.1-terra" in clean or "terra" in clean:
+        return 55
+    if "haiku" in clean:
+        return 45
+    if "omni-flash" in clean or "qwen3.8" in clean:
+        return 40
+    return None
+
+
+def validate_downward_cascade_model(
+    *,
+    ceiling_model: str,
+    fast_model: str,
+    dev_proxy_only: bool = False,
+    allow_disqualified: bool = False,
+) -> str:
+    """Fail-closed guard ensuring companion cascade model is strictly weaker than top-tier ceiling."""
+    ceil_clean = str(ceiling_model or "").strip().lower()
+    fast_clean = str(fast_model or "").strip().lower()
+    if not fast_clean:
+        raise ComplianceError("Downward cascade fast_model must be non-empty")
+    if (not dev_proxy_only) and (not allow_disqualified) and (fast_clean in DISQUALIFIED_CASCADE_MODELS):
+        raise ComplianceError(
+            f"Cascade model {fast_model!r} is disqualified per Phase-0 probe (#14/#15/#20); "
+            f"use one of {sorted(APPROVED_CASCADE_FAST_MODELS)}"
+        )
+    ceil_rank = infer_model_capability_rank(ceil_clean)
+    fast_rank = infer_model_capability_rank(fast_clean)
+    if fast_rank is None:
+        if dev_proxy_only:
+            return fast_model.strip()
+        raise ComplianceError(
+            f"Unrecognized cascade model {fast_model!r} rejected by fail-closed downward-only guard; "
+            f"approved fast models: {sorted(APPROVED_CASCADE_FAST_MODELS)}"
+        )
+    if ceil_rank is not None and fast_rank >= ceil_rank:
+        raise ComplianceError(
+            f"Downward-only ceiling violation: fast_model={fast_model!r} (rank={fast_rank}) "
+            f">= ceiling_model={ceiling_model!r} (rank={ceil_rank})"
+        )
+    if (not dev_proxy_only) and (fast_clean not in APPROVED_CASCADE_FAST_MODELS) and (not allow_disqualified):
+        raise ComplianceError(
+            f"Cascade model {fast_model!r} is not in approved fast allowlist "
+            f"{sorted(APPROVED_CASCADE_FAST_MODELS)}"
+        )
+    return fast_model.strip()
+
+
+# ---------------------------------------------------------------------------
 # Mode Switch & Ablation Config
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
@@ -149,8 +272,27 @@ class DuplexConfig:
     prompt_profile: PromptProfile = "w5b_sweet"
     effort_routing_mode: EffortRoutingMode = "fixed"
     effort_late_turn_frac: float = 0.50
-    enable_prompt_cache_key: bool = False
+    enable_prompt_cache_key: bool = True
     preserve_reasoning_output: bool = False
+
+    # Wave-12 Two-Tier Downward Cascade & BRACE 4-Hazard Router toggles
+    cascade_fast_model: Optional[str] = None
+    cascade_fast_api_protocol: ApiProtocol = "chat_completions"
+    cascade_fast_timeout_s: float = 10.0
+    cascade_fast_effort: str = "low"
+    cascade_fast_api_base: Optional[str] = None
+    cascade_fast_api_key: Optional[str] = None
+
+    # Wave-12 KV-cache-safe HysteresisVisionWindow & AsyncBackgroundCompactor
+    vision_window_symmetric_parity: bool = True
+    enable_async_compaction: bool = True
+    async_compaction_trigger_frac: float = 0.70
+
+    # Wave-12 StreamRUA Fast httpx Cancellation & Late-Bound Symbolic K=2
+    stream_fast_cancel_httpx: bool = True
+    enable_late_bound_k2: bool = False
+    late_bound_k2_min_remaining_s: float = 4.0
+    late_bound_k2_bind_progress_frac: float = 0.70
 
     # Strict model/effort compliance pin (never downgrade reasoning effort for latency)
     pinned_model: Optional[str] = None
@@ -246,6 +388,7 @@ class DuplexConfig:
         raw: Dict[str, Any] = dict(cfg or {})
         defaults = cls()
         kwargs: Dict[str, Any] = {}
+        opt_int_fields = {"max_turns_cap", "images_max_cap", "images_low_cap"}
         for name, default_val in asdict(defaults).items():
             val = raw.get(name, default_val)
             env_key = "ROBODIVE_" + name.upper()
@@ -257,8 +400,11 @@ class DuplexConfig:
                     val = int(env_val)
                 elif isinstance(default_val, float):
                     val = float(env_val)
+                elif name in opt_int_fields:
+                    val = int(env_val) if env_val.strip() else None
                 else:
-                    val = env_val.strip()
+                    stripped = env_val.strip()
+                    val = stripped if stripped != "" else None
             kwargs[name] = val
         if kwargs["mode"] not in ("sync_baseline", "robodive_v2"):
             raise ValueError(f"Unknown execution mode: {kwargs['mode']!r}")
@@ -268,6 +414,8 @@ class DuplexConfig:
             raise ValueError(f"Unknown stream_cancel_mode: {kwargs['stream_cancel_mode']!r}")
         if kwargs["api_protocol"] not in ("chat_completions", "responses"):
             raise ValueError(f"Unknown api_protocol: {kwargs['api_protocol']!r}")
+        if kwargs["cascade_fast_api_protocol"] not in ("chat_completions", "responses"):
+            raise ValueError(f"Unknown cascade_fast_api_protocol: {kwargs['cascade_fast_api_protocol']!r}")
         if kwargs["effort_routing_mode"] not in (
             "fixed",
             "adaptive_safe",
@@ -276,9 +424,54 @@ class DuplexConfig:
             "adaptive_med_w12",
             "adaptive_v2_safe",
             "adaptive_med_escalate",
+            "adaptive_v3_cascade",
         ):
             raise ValueError(f"Unknown effort_routing_mode: {kwargs['effort_routing_mode']!r}")
         return cls(**kwargs)
+
+    def with_w12_env_overrides(self) -> "DuplexConfig":
+        """Overlay explicitly set Wave-12 `ROBODIVE_*` env vars in `robodive_v2` mode."""
+        if self.mode != "robodive_v2":
+            return self
+        cur = asdict(self)
+        w12_fields = (
+            "effort_routing_mode",
+            "enable_prompt_cache_key",
+            "cascade_fast_model",
+            "cascade_fast_api_protocol",
+            "cascade_fast_timeout_s",
+            "cascade_fast_effort",
+            "cascade_fast_api_base",
+            "cascade_fast_api_key",
+            "vision_window_symmetric_parity",
+            "enable_async_compaction",
+            "async_compaction_trigger_frac",
+            "stream_fast_cancel_httpx",
+            "enable_late_bound_k2",
+            "late_bound_k2_min_remaining_s",
+            "late_bound_k2_bind_progress_frac",
+        )
+        defaults = asdict(DuplexConfig())
+        changed = False
+        for name in w12_fields:
+            env_key = "ROBODIVE_" + name.upper()
+            if env_key not in os.environ:
+                continue
+            env_val = os.environ[env_key]
+            dval = defaults[name]
+            if isinstance(dval, bool):
+                parsed: Any = env_val.strip().lower() in ("1", "true", "yes", "on")
+            elif isinstance(dval, int):
+                parsed = int(env_val)
+            elif isinstance(dval, float):
+                parsed = float(env_val)
+            else:
+                s = env_val.strip()
+                parsed = s if s else None
+            if cur.get(name) != parsed:
+                cur[name] = parsed
+                changed = True
+        return DuplexConfig(**cur) if changed else self
 
 
 # ---------------------------------------------------------------------------
@@ -600,6 +793,26 @@ class EpisodeLatencyBreakdown:
     preempt_deferred_commit_lock: int = 0
     preempt_reaction_ms_p50: float = 0.0
     clock_redline_violations: int = 0
+
+    # Wave-12 rev 503 #6 D4 fine-grained telemetry & model/token attribution
+    cloud_ttft_s: float = 0.0
+    cloud_decode_s: float = 0.0
+    ipc_poll_s: float = 0.0
+    compaction_s: float = 0.0
+    async_compaction_bg_s: float = 0.0
+    chunk_k_mean: float = 1.0
+    get_obs_calls: int = 0
+    take_action_calls: int = 0
+    model_call_counts: Dict[str, int] = field(default_factory=dict)
+    model_ratios: Dict[str, float] = field(default_factory=dict)
+    effort_ratios: Dict[str, float] = field(default_factory=dict)
+    token_usage_by_model: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    cached_tokens: int = 0
+    prompt_tokens: int = 0
+    prompt_cache_hit_ratio: float = 0.0
+    k2_late_bound_launches: int = 0
+    k2_late_bound_commits: int = 0
+    k2_late_bound_bind_ms_p50: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

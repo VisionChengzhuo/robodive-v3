@@ -14,13 +14,19 @@ Wraps upstream `hexashell.runtime.llm.Gateway` WITHOUT modifying upstream files:
 
 from __future__ import annotations
 
+import ast
+import copy
 from dataclasses import dataclass, field
 import json
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-from .contracts import DuplexConfig, mono_now
+from .contracts import (
+    DuplexConfig,
+    mono_now,
+    validate_downward_cascade_model,
+)
 from .effort_router import clamp_effort_downward
 
 ToolDeltaCallback = Callable[[int, str, str, float], None]
@@ -47,6 +53,87 @@ class StreamingReply:
     reasoning_effort: Optional[str] = None
     completed: bool = True
     incomplete_reason: Optional[str] = None
+    model: Optional[str] = None
+    tier: Optional[str] = None
+    fallback_triggered: bool = False
+    fallback_reason: Optional[str] = None
+
+
+_PROVIDER_PRIVATE_MSG_KEYS = frozenset(
+    {
+        "_responses_output",
+        "_blocks",
+        "reasoning",
+        "reasoning_content",
+        "thinking",
+        "redacted_thinking",
+        "encrypted_content",
+        "signature",
+        "_picture",
+    }
+)
+
+
+def sanitize_messages_for_model_switch(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    target_protocol: str = "chat_completions",
+) -> List[Dict[str, Any]]:
+    """Return a clean deep copy of `messages` stripped of provider-specific reasoning artifacts.
+
+    Never mutates the caller's `messages` in place (protecting Tier-H prefix KV cache!).
+    Strips `_responses_output`, `_blocks`, `reasoning_content`, `encrypted_content`, `thinking`,
+    `redacted_thinking`, and private `_`-prefixed bookkeeping keys across model switches.
+    """
+    _ = target_protocol
+    cleaned: List[Dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, Mapping):
+            continue
+        out: Dict[str, Any] = {}
+        for k, v in msg.items():
+            if k in _PROVIDER_PRIVATE_MSG_KEYS or str(k).startswith("_"):
+                continue
+            if k == "content" and isinstance(v, list):
+                parts: List[Dict[str, Any]] = []
+                for part in v:
+                    if not isinstance(part, Mapping):
+                        continue
+                    ptype = str(part.get("type") or "")
+                    if ptype in ("thinking", "redacted_thinking", "reasoning"):
+                        continue
+                    clean_part = {
+                        pk: copy.deepcopy(pv)
+                        for pk, pv in part.items()
+                        if pk not in _PROVIDER_PRIVATE_MSG_KEYS and not str(pk).startswith("_")
+                    }
+                    if clean_part:
+                        parts.append(clean_part)
+                out["content"] = parts
+            elif k == "tool_calls" and isinstance(v, list):
+                tcs: List[Dict[str, Any]] = []
+                for tc in v:
+                    if not isinstance(tc, Mapping):
+                        continue
+                    fn = tc.get("function") or {}
+                    tcs.append(
+                        {
+                            "id": str(tc.get("id") or ""),
+                            "type": str(tc.get("type") or "function"),
+                            "function": {
+                                "name": str(fn.get("name") or ""),
+                                "arguments": str(fn.get("arguments") or "{}"),
+                            },
+                        }
+                    )
+                if tcs:
+                    out["tool_calls"] = tcs
+            else:
+                out[k] = copy.deepcopy(v)
+        if out.get("role") == "assistant" and "content" not in out:
+            out["content"] = ""
+        cleaned.append(out)
+    return cleaned
 
 
 def _read_usage(usage: Optional[Dict[str, Any]]) -> Dict[str, int]:
@@ -376,15 +463,29 @@ class StreamingGatewayAdapter:
         config: Optional[DuplexConfig] = None,
         stream_factory: Optional[StreamChunkFactory] = None,
         clock: Optional[Callable[[], float]] = None,
+        prompt_cache_key: Optional[str] = None,
+        bypass_ceiling_pin: bool = False,
     ) -> None:
         self.gateway = gateway
         self.cfg = config or DuplexConfig()
         self._stream_factory = stream_factory
         self._clock = clock
+        self._prompt_cache_key = str(prompt_cache_key).strip() if prompt_cache_key else None
+        self._bypass_ceiling_pin = bool(bypass_ceiling_pin)
         self._drain_threads: List[threading.Thread] = []
+        self._active_lock = threading.Lock()
+        self._active_cancel_events: set[threading.Event] = set()
+
+    def abort_active_streams(self) -> int:
+        """Immediately trigger fast cancellation on all in-flight HTTP/SSE streams."""
+        with self._active_lock:
+            evs = list(self._active_cancel_events)
+        for ev in evs:
+            ev.set()
+        return len(evs)
 
     def _check_compliance(self) -> None:
-        if self.gateway is None:
+        if self._bypass_ceiling_pin or self.gateway is None:
             return
         if not hasattr(self.gateway, "model"):
             # Offline ScriptGateway has no remote model/effort; settings already validated by runner
@@ -477,6 +578,8 @@ class StreamingGatewayAdapter:
         body = self.gateway.body(messages, tools, tool_choice)
         body["stream"] = True
         self._apply_effort_to_body(body, eff_effort)
+        if self._prompt_cache_key and "prompt_cache_key" not in body:
+            body["prompt_cache_key"] = self._prompt_cache_key
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
         base_gw_eff = str(getattr(self.gateway, "reasoning_effort", "") or "").strip().lower()
         is_downshifted = bool(eff_effort and base_gw_eff and eff_effort != base_gw_eff)
@@ -547,6 +650,36 @@ class StreamingGatewayAdapter:
 
         bg_draining = False
         ctx_exited = False
+        eff_cancel_ev = cancel_event if cancel_event is not None else threading.Event()
+        with self._active_lock:
+            self._active_cancel_events.add(eff_cancel_ev)
+        stream_done_ev = threading.Event()
+        cancel_t0_box: List[Optional[float]] = [None]
+        fast_close_triggered = threading.Event()
+        use_fast_cancel = bool(
+            getattr(self.cfg, "stream_fast_cancel_httpx", True)
+            or self.cfg.stream_cancel_mode == "hard_close"
+        )
+        watcher_thread: Optional[threading.Thread] = None
+        if use_fast_cancel:
+            def _fast_cancel_watcher() -> None:
+                while not stream_done_ev.is_set():
+                    if eff_cancel_ev.wait(timeout=0.005):
+                        if stream_done_ev.is_set():
+                            return
+                        cancel_t0_box[0] = mono_now(self._clock)
+                        fast_close_triggered.set()
+                        try:
+                            if hasattr(response, "close"):
+                                response.close()
+                        except Exception:
+                            pass
+                        return
+
+            watcher_thread = threading.Thread(
+                target=_fast_cancel_watcher, name="robodive-httpx-cancel", daemon=True
+            )
+            watcher_thread.start()
         try:
             if response.status_code != 200 or "event-stream" not in response.headers.get("content-type", ""):
                 err_txt = ""
@@ -599,13 +732,21 @@ class StreamingGatewayAdapter:
             reached_done = False
             deadline_hit = False
             for data in sse_iter:
-                if (cancel_event is not None and cancel_event.is_set()) or stop():
-                    t_c0 = mono_now(self._clock)
-                    if self.cfg.stream_cancel_mode == "logical_drain":
+                if eff_cancel_ev.is_set() or stop():
+                    t_c0 = cancel_t0_box[0] if cancel_t0_box[0] is not None else mono_now(self._clock)
+                    if self.cfg.stream_cancel_mode == "logical_drain" and (not use_fast_cancel):
                         bg_draining = True
                         self._spawn_background_drain(ctx, sse_iter)
                     else:
-                        ctx.__exit__(None, None, None)
+                        try:
+                            if hasattr(response, "close"):
+                                response.close()
+                        except Exception:
+                            pass
+                        try:
+                            ctx.__exit__(None, None, None)
+                        except Exception:
+                            pass
                         ctx_exited = True
                     cancel_ms = max(0.0, (mono_now(self._clock) - t_c0) * 1000.0)
                     return assembler.build_reply(
@@ -625,6 +766,14 @@ class StreamingGatewayAdapter:
                     deadline_hit = True
                     break
         except Exception as exc:
+            if eff_cancel_ev.is_set() or fast_close_triggered.is_set() or stop():
+                t_c0 = cancel_t0_box[0] if cancel_t0_box[0] is not None else mono_now(self._clock)
+                cancel_ms = max(0.0, (mono_now(self._clock) - t_c0) * 1000.0)
+                return assembler.build_reply(
+                    cancelled=True,
+                    cancel_latency_ms=cancel_ms,
+                    reasoning_effort=eff_effort,
+                )
             from hexashell.runtime.llm import GatewayError
 
             if isinstance(exc, GatewayError):
@@ -637,10 +786,11 @@ class StreamingGatewayAdapter:
                     except Exception:
                         pass
                 return _fallback_to_gateway_ask()
-            from hexashell.runtime.llm import GatewayError
-
             raise GatewayError(f"stream interrupted: {type(exc).__name__}: {exc}", "failing") from exc
         finally:
+            stream_done_ev.set()
+            with self._active_lock:
+                self._active_cancel_events.discard(eff_cancel_ev)
             if not bg_draining and not ctx_exited:
                 try:
                     ctx.__exit__(None, None, None)
@@ -755,3 +905,208 @@ class StreamingGatewayAdapter:
         t.start()
         self._drain_threads = [th for th in self._drain_threads if th.is_alive()]
         self._drain_threads.append(t)
+
+
+
+# ---------------------------------------------------------------------------
+# Wave-12 Two-Tier Downward Cascade Gateway + Zero-Loss Fallback to Tier-H
+# ---------------------------------------------------------------------------
+def validate_fast_tier_reply(reply: StreamingReply) -> Tuple[bool, str]:
+    """Validate a Tier-F fast companion reply BEFORE any physical motion runs.
+
+    Fail-closed on: cancellation, incomplete/timeout, empty calls, invalid JSON tool arguments,
+    empty python code, or AST SyntaxError.
+    """
+    if reply.cancelled:
+        return False, "cancelled"
+    if not reply.completed:
+        return False, str(reply.incomplete_reason or "incomplete_or_timeout")
+    if not reply.calls:
+        return False, "empty_calls"
+    for call in reply.calls:
+        fn = call.get("function") if isinstance(call, Mapping) else None
+        if not isinstance(fn, Mapping):
+            return False, "malformed_tool_call"
+        name = str(fn.get("name") or "").strip()
+        raw_args = str(fn.get("arguments") or "")
+        try:
+            parsed = json.loads(raw_args)
+        except Exception:
+            return False, "invalid_json_arguments"
+        if not isinstance(parsed, dict):
+            return False, "non_object_arguments"
+        if name == "python":
+            code = parsed.get("code")
+            if not isinstance(code, str) or not code.strip():
+                return False, "empty_code"
+            try:
+                ast.parse(code)
+            except SyntaxError:
+                return False, "syntax_error"
+    return True, "ok"
+
+
+class CascadingStreamingGateway:
+    """Two-tier downward cascade orchestrator with strict ceiling guard & zero-loss fallback.
+
+    - Tier-H (`primary`): top-tier Astra at fixed `base_effort` (zero effort ping-pong).
+    - Tier-F (`fast`): strictly weaker/faster companion model (`claude-haiku-5-5` /
+      `qwen3.8-omni-flash` / `gpt-6.1-terra`), bounded by `fast_timeout_s` (default 10.0s),
+      with sanitized messages and pre-execution AST/JSON validation.
+    - On ANY Tier-F timeout, gateway error, empty code, or AST SyntaxError, zero physical
+      motion runs and the turn automatically falls back to Tier-H Astra `base_effort`!
+    """
+
+    def __init__(
+        self,
+        *,
+        primary: StreamingGatewayAdapter,
+        fast: StreamingGatewayAdapter,
+        ceiling_model: str,
+        fast_model: str,
+        base_effort: str = "xhigh",
+        fast_effort: str = "low",
+        fast_timeout_s: float = 10.0,
+        dev_proxy_only: bool = False,
+        clock: Optional[Callable[[], float]] = None,
+        on_fallback: Optional[Callable[[str, Optional[StreamingReply]], None]] = None,
+    ) -> None:
+        self.ceiling_model = str(ceiling_model or "").strip()
+        self.fast_model = validate_downward_cascade_model(
+            ceiling_model=self.ceiling_model or "gpt-6.2-astra",
+            fast_model=fast_model,
+            dev_proxy_only=dev_proxy_only,
+        )
+        self.primary = primary
+        self.fast = fast
+        self.base_effort = str(base_effort or "xhigh").strip().lower()
+        self.fast_effort = str(fast_effort or "low").strip().lower()
+        self.fast_timeout_s = max(0.2, float(fast_timeout_s))
+        self._clock = clock
+        self._on_fallback = on_fallback
+        self._lock = threading.Lock()
+        self._fallback_counts: Dict[str, int] = {}
+        self._fast_wasted_s: float = 0.0
+        self._fast_wasted_tokens: Dict[str, int] = {"prompt": 0, "completion": 0, "cached": 0, "reasoning": 0}
+
+    def abort_active_streams(self) -> int:
+        return self.primary.abort_active_streams() + self.fast.abort_active_streams()
+
+    def fallback_telemetry(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "ceiling_model": self.ceiling_model,
+                "fast_model": self.fast_model,
+                "fallback_counts": dict(self._fallback_counts),
+                "fast_wasted_s": round(self._fast_wasted_s, 4),
+                "fast_wasted_tokens": dict(self._fast_wasted_tokens),
+            }
+
+    def _record_fallback(self, reason: str, fast_reply: Optional[StreamingReply], elapsed_s: float) -> None:
+        with self._lock:
+            self._fallback_counts[reason] = self._fallback_counts.get(reason, 0) + 1
+            self._fast_wasted_s += max(0.0, float(elapsed_s))
+            if fast_reply is not None and isinstance(fast_reply.usage, Mapping):
+                for k in ("prompt", "completion", "cached", "reasoning"):
+                    self._fast_wasted_tokens[k] += int(fast_reply.usage.get(k, 0) or 0)
+        if callable(self._on_fallback):
+            try:
+                self._on_fallback(reason, fast_reply)
+            except Exception:
+                pass
+
+    def ask_streaming(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        *,
+        deadline: float,
+        stop: Callable[[], bool] = lambda: False,
+        tool_choice: str = "auto",
+        on_tool_arg_delta: Optional[ToolDeltaCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+        tier: str = "tier_h",
+        reasoning_effort_override: Optional[str] = None,
+    ) -> StreamingReply:
+        if tier != "tier_f":
+            # Tier-H ALWAYS runs at fixed `base_effort` (zero effort ping-pong -> hot KV cache!)
+            rep = self.primary.ask_streaming(
+                messages,
+                tools,
+                deadline=deadline,
+                stop=stop,
+                tool_choice=tool_choice,
+                on_tool_arg_delta=on_tool_arg_delta,
+                cancel_event=cancel_event,
+                reasoning_effort_override=self.base_effort,
+            )
+            rep.model = self.ceiling_model
+            rep.tier = "tier_h"
+            rep.fallback_triggered = False
+            return rep
+
+        # Tier-F: sanitize messages across model boundary & buffer tool deltas until validated
+        sanitized_msgs = sanitize_messages_for_model_switch(messages)
+        now = mono_now(self._clock)
+        fast_deadline = min(float(deadline), now + self.fast_timeout_s)
+        t_fast0 = now
+        fast_reply: Optional[StreamingReply] = None
+        fallback_reason: Optional[str] = None
+        buffered_deltas: List[Tuple[int, str, str, float]] = []
+
+        def _buffer_delta(idx: int, name: str, delta: str, ts: float) -> None:
+            buffered_deltas.append((idx, name, delta, ts))
+
+        try:
+            fast_reply = self.fast.ask_streaming(
+                sanitized_msgs,
+                tools,
+                deadline=fast_deadline,
+                stop=stop,
+                tool_choice=tool_choice,
+                on_tool_arg_delta=_buffer_delta,
+                cancel_event=cancel_event,
+                reasoning_effort_override=reasoning_effort_override or self.fast_effort,
+            )
+        except Exception as exc:
+            fallback_reason = f"fast_gateway_error:{type(exc).__name__}"
+
+        fast_elapsed = max(0.0, mono_now(self._clock) - t_fast0)
+        if fast_reply is not None and fast_reply.cancelled and (cancel_event is not None and cancel_event.is_set()):
+            # Caller explicitly cancelled the turn — do NOT fall back!
+            fast_reply.model = self.fast_model
+            fast_reply.tier = "tier_f"
+            return fast_reply
+
+        if fallback_reason is None and fast_reply is not None:
+            ok, why = validate_fast_tier_reply(fast_reply)
+            if ok:
+                # Replay buffered deltas cleanly now that AST & JSON are verified!
+                if on_tool_arg_delta is not None:
+                    for idx, name, delta, ts in buffered_deltas:
+                        on_tool_arg_delta(idx, name, delta, ts)
+                fast_reply.model = self.fast_model
+                fast_reply.tier = "tier_f"
+                fast_reply.fallback_triggered = False
+                return fast_reply
+            fallback_reason = f"fast_{why}"
+        elif fallback_reason is None:
+            fallback_reason = "fast_no_reply"
+
+        # Zero-loss automatic fallback to Tier-H Astra at fixed base_effort BEFORE any motion ran!
+        self._record_fallback(fallback_reason, fast_reply, fast_elapsed)
+        rep_h = self.primary.ask_streaming(
+            messages,
+            tools,
+            deadline=deadline,
+            stop=stop,
+            tool_choice=tool_choice,
+            on_tool_arg_delta=on_tool_arg_delta,
+            cancel_event=cancel_event,
+            reasoning_effort_override=self.base_effort,
+        )
+        rep_h.model = self.ceiling_model
+        rep_h.tier = "tier_h"
+        rep_h.fallback_triggered = True
+        rep_h.fallback_reason = fallback_reason
+        return rep_h

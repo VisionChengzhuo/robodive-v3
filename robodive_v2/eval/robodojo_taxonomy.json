@@ -1,0 +1,54 @@
+{
+  "benchmark": "RoboDojo",
+  "official_agent_track_tasks": 34,
+  "dimensions": {
+    "Generalization": [
+      "stack_bowls",
+      "push_T",
+      "pack_objects_into_box",
+      "fold_clothes",
+      "hang_mugs",
+      "sweep_blocks",
+      "pour_liquid_into_cup",
+      "make_toast",
+      "arrange_largest_number",
+      "sort_nesting_dolls_by_size",
+      "store_laptop_and_headphones",
+      "stack_blocks"
+    ],
+    "Precision": [
+      "fasten_screws",
+      "plug_in_charger",
+      "insert_tubes",
+      "pour_balls_into_vase",
+      "play_Xylophone",
+      "deposit_coin",
+      "insert_key",
+      "build_tower"
+    ],
+    "Long-Horizon": [
+      "put_bottles_into_dustbin",
+      "fill_pen_holder",
+      "classify_objects",
+      "play_tic_tac_toe",
+      "fill_egg_holder",
+      "organize_table",
+      "make_kong",
+      "play_stacking_toy"
+    ],
+    "Memory": [
+      "cover_blocks",
+      "match_and_pick_from_conveyor",
+      "swap_blocks",
+      "swap_T",
+      "press_by_number",
+      "imitate_sorting_sequence"
+    ]
+  },
+  "tight_contact_subset": [
+    "insert_tubes",
+    "insert_key",
+    "plug_in_charger",
+    "fasten_screws"
+  ]
+}

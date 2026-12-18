@@ -25,7 +25,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import statistics
 import threading
-from typing import Callable, Dict, Iterator, List, Literal, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Literal, Mapping, Optional, Tuple
 
 from .contracts import (
     ComplianceError,
@@ -108,6 +108,24 @@ class LatencyBreakdownTracker:
         self._preempt_deferred_commit_lock: int = 0
         self._preempt_reactions_ms: List[float] = []
         self._clock_redline_violations: int = 0
+
+        # Wave-12 rev 503 #6 D4 granular latency, IPC, compaction, chunking & model/token attribution
+        self._cloud_ttft_s: float = 0.0
+        self._cloud_decode_s: float = 0.0
+        self._ipc_poll_s: float = 0.0
+        self._compaction_s: float = 0.0
+        self._async_compaction_bg_s: float = 0.0
+        self._chunk_k_mean: float = 1.0
+        self._get_obs_calls: int = 0
+        self._take_action_calls: int = 0
+        self._model_call_counts: Dict[str, int] = {}
+        self._effort_call_counts: Dict[str, int] = {}
+        self._token_usage_by_model: Dict[str, Dict[str, int]] = {}
+        self._cached_tokens: int = 0
+        self._prompt_tokens: int = 0
+        self._k2_late_bound_launches: int = 0
+        self._k2_late_bound_commits: int = 0
+        self._k2_late_bound_bind_ms: List[float] = []
 
     def _current_primary_locked(self) -> PrimaryBucket:
         for b in _BUCKET_PRIORITY:
@@ -274,6 +292,82 @@ class LatencyBreakdownTracker:
                 self._preempt_count += 1
                 self._preempt_reactions_ms.append(max(0.0, float(reaction_ms)))
 
+    def record_cloud_turn_timing(self, *, ttft_s: Optional[float], total_s: Optional[float]) -> None:
+        """Record per-turn TTFT and post-TTFT decode time for D4 attribution."""
+        tot = max(0.0, float(total_s)) if total_s is not None else 0.0
+        ttft = max(0.0, min(tot, float(ttft_s))) if ttft_s is not None else tot
+        decode = max(0.0, tot - ttft)
+        with self._lock:
+            self._cloud_ttft_s += ttft
+            self._cloud_decode_s += decode
+
+    def record_ipc_poll(self, seconds: float) -> None:
+        if float(seconds) > 0.0:
+            with self._lock:
+                self._ipc_poll_s += float(seconds)
+
+    def record_compaction(self, seconds: float, *, is_async_bg: bool = False) -> None:
+        val = max(0.0, float(seconds))
+        with self._lock:
+            if is_async_bg:
+                self._async_compaction_bg_s += val
+            else:
+                self._compaction_s += val
+
+    def record_action_chunk_stats(
+        self,
+        *,
+        chunk_k_mean: Optional[float] = None,
+        get_obs_calls: Optional[int] = None,
+        take_action_calls: Optional[int] = None,
+    ) -> None:
+        with self._lock:
+            if chunk_k_mean is not None and float(chunk_k_mean) > 0.0:
+                self._chunk_k_mean = float(chunk_k_mean)
+            if get_obs_calls is not None:
+                self._get_obs_calls = max(self._get_obs_calls, int(get_obs_calls))
+            if take_action_calls is not None:
+                self._take_action_calls = max(self._take_action_calls, int(take_action_calls))
+
+    def record_model_turn(
+        self,
+        model_name: str,
+        *,
+        effort: Optional[str] = None,
+        usage: Optional[Mapping[str, int]] = None,
+    ) -> None:
+        """Record per-model & per-effort call counts and token usage (cached/prompt/completion/reasoning)."""
+        mkey = str(model_name or "unknown").strip() or "unknown"
+        with self._lock:
+            self._model_call_counts[mkey] = self._model_call_counts.get(mkey, 0) + 1
+            if effort:
+                ekey = str(effort).strip().lower()
+                if ekey:
+                    self._effort_call_counts[ekey] = self._effort_call_counts.get(ekey, 0) + 1
+            if usage:
+                bucket = self._token_usage_by_model.setdefault(
+                    mkey, {"prompt": 0, "completion": 0, "cached": 0, "reasoning": 0}
+                )
+                p_tok = int(usage.get("prompt", 0) or 0)
+                c_tok = int(usage.get("completion", 0) or 0)
+                ca_tok = int(usage.get("cached", 0) or 0)
+                r_tok = int(usage.get("reasoning", 0) or 0)
+                bucket["prompt"] += p_tok
+                bucket["completion"] += c_tok
+                bucket["cached"] += ca_tok
+                bucket["reasoning"] += r_tok
+                self._prompt_tokens += p_tok
+                self._cached_tokens += ca_tok
+
+    def record_k2_late_bound_launch(self) -> None:
+        with self._lock:
+            self._k2_late_bound_launches += 1
+
+    def record_k2_late_bound_commit(self, *, bind_ms: float) -> None:
+        with self._lock:
+            self._k2_late_bound_commits += 1
+            self._k2_late_bound_bind_ms.append(max(0.0, float(bind_ms)))
+
     def finalize(self) -> EpisodeLatencyBreakdown:
         """Close the episode stopwatch and return conservation-verified breakdown."""
         with self._lock:
@@ -332,4 +426,44 @@ class LatencyBreakdownTracker:
                 preempt_deferred_commit_lock=self._preempt_deferred_commit_lock,
                 preempt_reaction_ms_p50=round(p50_preempt, 3),
                 clock_redline_violations=self._clock_redline_violations,
+                cloud_ttft_s=round(self._cloud_ttft_s, 6),
+                cloud_decode_s=round(self._cloud_decode_s, 6),
+                ipc_poll_s=round(self._ipc_poll_s, 6),
+                compaction_s=round(self._compaction_s, 6),
+                async_compaction_bg_s=round(self._async_compaction_bg_s, 6),
+                chunk_k_mean=round(self._chunk_k_mean, 4),
+                get_obs_calls=int(self._get_obs_calls),
+                take_action_calls=int(self._take_action_calls),
+                model_call_counts=dict(self._model_call_counts),
+                model_ratios=(
+                    {
+                        k: round(float(v) / float(sum(self._model_call_counts.values())), 4)
+                        for k, v in self._model_call_counts.items()
+                    }
+                    if sum(self._model_call_counts.values()) > 0
+                    else {}
+                ),
+                effort_ratios=(
+                    {
+                        k: round(float(v) / float(sum(self._effort_call_counts.values())), 4)
+                        for k, v in self._effort_call_counts.items()
+                    }
+                    if sum(self._effort_call_counts.values()) > 0
+                    else {}
+                ),
+                token_usage_by_model={k: dict(v) for k, v in self._token_usage_by_model.items()},
+                cached_tokens=int(self._cached_tokens),
+                prompt_tokens=int(self._prompt_tokens),
+                prompt_cache_hit_ratio=(
+                    round(float(self._cached_tokens) / float(self._prompt_tokens), 4)
+                    if self._prompt_tokens > 0
+                    else 0.0
+                ),
+                k2_late_bound_launches=int(self._k2_late_bound_launches),
+                k2_late_bound_commits=int(self._k2_late_bound_commits),
+                k2_late_bound_bind_ms_p50=(
+                    round(float(statistics.median(self._k2_late_bound_bind_ms)), 3)
+                    if self._k2_late_bound_bind_ms
+                    else 0.0
+                ),
             )

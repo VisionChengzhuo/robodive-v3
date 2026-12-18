@@ -63,6 +63,11 @@ class StandbyCandidate:
     predicted_start_fk: Mapping[str, Any]
     tracked_3d_snapshot: Mapping[str, Tuple[float, float, float]] = field(default_factory=dict)
     rewrites_used: int = 0
+    late_bound: bool = False
+    model_name: Optional[str] = None
+    tier: Optional[str] = None
+    zero_tail_wait: bool = False
+    bound_context: Optional["LateBoundContext"] = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +88,287 @@ class JevDecision:
     action: str  # "silent_finish" | "continue" | "constrained_recheck" | "loop_blocked" | "ignored_stale"
     reason: str
     candidates: Tuple[str, ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# Wave-12 Late-Bound Symbolic K=2 (`_live_thing`, `_live_fk`, Commit-Time Guards)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class LateBoundThing:
+    """Read-only pure-RGB/FK object pose exposed via `_live_thing(label)` at motion tail."""
+
+    label: str
+    center: Tuple[float, float, float]
+    size: Tuple[float, float, float] = (0.04, 0.04, 0.04)
+    frame_id: int = 0
+    confidence: float = 1.0
+    found: bool = True
+    warning: bool = False
+    provenance: str = "pure_rgb_triangulation"
+
+    def __post_init__(self) -> None:
+        validate_provenance(self.provenance)
+
+    @property
+    def xyz(self) -> Tuple[float, float, float]:
+        return self.center
+
+    @property
+    def at(self) -> Tuple[float, float, float]:
+        return self.center
+
+
+@dataclass(frozen=True)
+class LateBoundCommitVerdict:
+    """Result of `<30ms` tail coordinate re-binding & fail-closed commit-time guards."""
+
+    ok: bool
+    reason: str
+    bind_latency_ms: float = 0.0
+    rebound_deltas_m: Mapping[str, Tuple[float, float, float]] = field(default_factory=dict)
+    max_drift_m: float = 0.0
+    uncertain: bool = False
+    frame_id: int = 0
+    generation: int = 0
+
+
+class LateBoundContext:
+    """Read-only late-bound symbolic coordinate context for long-motion K=2 drafts.
+
+    Exposes `_live_thing(label)` and `_live_fk(arm=None)` without touching robot hardware
+    or mutating main REPL state prior to commit. Re-binds fresh pure-RGB/FK coordinates at
+    ~70% motion tail (`<30ms`), silently re-binding small drifts (`<= 4.5cm`) and failing
+    closed on large drifts (`> 5cm`), stale frames, or uncertainty before irreversible release.
+    """
+
+    def __init__(
+        self,
+        *,
+        initial_things: Optional[Mapping[str, LateBoundThing]] = None,
+        initial_fk: Optional[Mapping[str, Any]] = None,
+        frame_id: int = 0,
+        generation: int = 0,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._initial_things: Dict[str, LateBoundThing] = {
+            str(k).strip().lower(): v for k, v in (initial_things or {}).items()
+        }
+        self._live_things: Dict[str, LateBoundThing] = dict(self._initial_things)
+        self._live_fk_state: Dict[str, Any] = copy.deepcopy(dict(initial_fk or {}))
+        self.frame_id: int = int(frame_id)
+        self.generation: int = int(generation)
+        self.bound_count: int = 0
+        self.last_bind_latency_ms: float = 0.0
+        self.uncertain: bool = False
+        self.uncertainty_reasons: List[str] = []
+        self.accessed_labels: List[str] = []
+        self.rebound_deltas_m: Dict[str, Tuple[float, float, float]] = {}
+
+    def _live_thing(self, label: str) -> Optional[LateBoundThing]:
+        """Read-only lookup of the freshest pure-RGB bound coordinates for `label`."""
+        key = str(label or "").strip().lower()
+        with self._lock:
+            if key and key not in self.accessed_labels:
+                self.accessed_labels.append(key)
+            item = self._live_things.get(key)
+            if item is None or (not item.found) or item.warning or item.confidence < 0.50:
+                self.uncertain = True
+                self.uncertainty_reasons.append(f"uncertain_thing:{key or 'empty'}")
+                return None
+            return item
+
+    def _live_fk(self, arm: Optional[str] = None) -> Dict[str, Any]:
+        """Read-only lookup of the freshest FK/proprioception state (optional arm slice)."""
+        with self._lock:
+            snap = copy.deepcopy(self._live_fk_state)
+        if arm is None:
+            return snap
+        ak = str(arm).strip().lower()
+        arms = snap.get("arms")
+        if isinstance(arms, Mapping) and ak in arms and isinstance(arms[ak], Mapping):
+            return dict(arms[ak])
+        return snap
+
+    def namespace(self) -> Dict[str, Any]:
+        """Return read-only helper bindings (`_live_thing`, `_live_fk`) for late-bound cells."""
+        return {
+            "_live_thing": self._live_thing,
+            "_live_fk": self._live_fk,
+        }
+
+    def bind_fresh_coordinates(
+        self,
+        *,
+        fresh_things: Mapping[str, LateBoundThing],
+        fresh_fk: Mapping[str, Any],
+        frame_id: int,
+        generation: int,
+        min_frame_id: int = 0,
+        expected_generation: Optional[int] = None,
+        silent_rebind_max_m: float = 0.045,
+        max_drift_m: float = 0.050,
+    ) -> LateBoundCommitVerdict:
+        """Bind fresh coordinates at ~70% motion tail (`<30ms`) with StreamRUA silent re-binding."""
+        t0 = mono_now(self._clock)
+        with self._lock:
+            if expected_generation is not None and int(generation) != int(expected_generation):
+                self.uncertain = True
+                self.uncertainty_reasons.append("stale_generation")
+                bind_ms = max(0.0, (mono_now(self._clock) - t0) * 1000.0)
+                return LateBoundCommitVerdict(
+                    ok=False,
+                    reason="stale_generation",
+                    bind_latency_ms=bind_ms,
+                    uncertain=True,
+                    frame_id=int(frame_id),
+                    generation=int(generation),
+                )
+            if int(frame_id) < int(min_frame_id):
+                self.uncertain = True
+                self.uncertainty_reasons.append("stale_frame_id")
+                bind_ms = max(0.0, (mono_now(self._clock) - t0) * 1000.0)
+                return LateBoundCommitVerdict(
+                    ok=False,
+                    reason="stale_frame_id",
+                    bind_latency_ms=bind_ms,
+                    uncertain=True,
+                    frame_id=int(frame_id),
+                    generation=int(generation),
+                )
+
+            norm_fresh = {str(k).strip().lower(): v for k, v in fresh_things.items()}
+            rebound: Dict[str, Tuple[float, float, float]] = {}
+            max_seen_drift = 0.0
+            uncertain_now = False
+            fail_reason: Optional[str] = None
+
+            check_keys = set(self._initial_things.keys()) | set(self.accessed_labels)
+            for key in check_keys:
+                old_t = self._initial_things.get(key)
+                new_t = norm_fresh.get(key)
+                if new_t is None or (not new_t.found) or new_t.warning or new_t.confidence < 0.50:
+                    uncertain_now = True
+                    self.uncertainty_reasons.append(f"missing_or_uncertain:{key}")
+                    if fail_reason is None:
+                        fail_reason = f"missing_or_uncertain_target:{key}"
+                    continue
+                if old_t is not None:
+                    dx = new_t.center[0] - old_t.center[0]
+                    dy = new_t.center[1] - old_t.center[1]
+                    dz = new_t.center[2] - old_t.center[2]
+                    dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                    max_seen_drift = max(max_seen_drift, dist)
+                    if dist > max_drift_m:
+                        uncertain_now = True
+                        self.uncertainty_reasons.append(f"large_drift:{key}:{dist:.4f}m")
+                        fail_reason = f"target_drift_exceeds_limit:{key}:{dist:.4f}m"
+                    elif dist <= silent_rebind_max_m:
+                        rebound[key] = (round(dx, 5), round(dy, 5), round(dz, 5))
+                    else:
+                        uncertain_now = True
+                        self.uncertainty_reasons.append(f"drift_in_uncertain_band:{key}:{dist:.4f}m")
+                        if fail_reason is None:
+                            fail_reason = f"target_drift_uncertain:{key}:{dist:.4f}m"
+
+            self._live_things = norm_fresh
+            self._live_fk_state = copy.deepcopy(dict(fresh_fk))
+            self.frame_id = int(frame_id)
+            self.generation = int(generation)
+            self.bound_count += 1
+            self.rebound_deltas_m = rebound
+            if uncertain_now:
+                self.uncertain = True
+            bind_ms = max(0.0, (mono_now(self._clock) - t0) * 1000.0)
+            self.last_bind_latency_ms = bind_ms
+
+            if fail_reason is not None:
+                return LateBoundCommitVerdict(
+                    ok=False,
+                    reason=fail_reason,
+                    bind_latency_ms=bind_ms,
+                    rebound_deltas_m=rebound,
+                    max_drift_m=max_seen_drift,
+                    uncertain=True,
+                    frame_id=self.frame_id,
+                    generation=self.generation,
+                )
+            return LateBoundCommitVerdict(
+                ok=True,
+                reason=("silent_rebound" if rebound else "bound_fresh"),
+                bind_latency_ms=bind_ms,
+                rebound_deltas_m=rebound,
+                max_drift_m=max_seen_drift,
+                uncertain=self.uncertain,
+                frame_id=self.frame_id,
+                generation=self.generation,
+            )
+
+    def validate_commit(
+        self,
+        *,
+        code: str,
+        min_frame_id: int = 0,
+        expected_generation: Optional[int] = None,
+    ) -> LateBoundCommitVerdict:
+        """Fail-closed commit-time guard blocking irreversible release on any uncertainty."""
+        has_release = bool((code or "").strip()) and code_has_irreversible_release(code)
+        with self._lock:
+            if expected_generation is not None and self.generation != int(expected_generation):
+                return LateBoundCommitVerdict(
+                    ok=False,
+                    reason="commit_stale_generation",
+                    bind_latency_ms=self.last_bind_latency_ms,
+                    uncertain=True,
+                    frame_id=self.frame_id,
+                    generation=self.generation,
+                )
+            if self.frame_id < int(min_frame_id):
+                return LateBoundCommitVerdict(
+                    ok=False,
+                    reason="commit_stale_frame",
+                    bind_latency_ms=self.last_bind_latency_ms,
+                    uncertain=True,
+                    frame_id=self.frame_id,
+                    generation=self.generation,
+                )
+            if has_release:
+                if self.uncertain or self.bound_count <= 0:
+                    return LateBoundCommitVerdict(
+                        ok=False,
+                        reason="irreversible_release_blocked_on_uncertainty",
+                        bind_latency_ms=self.last_bind_latency_ms,
+                        uncertain=True,
+                        frame_id=self.frame_id,
+                        generation=self.generation,
+                    )
+                return LateBoundCommitVerdict(
+                    ok=False,
+                    reason="k2_irreversible_release_blocked",
+                    bind_latency_ms=self.last_bind_latency_ms,
+                    uncertain=self.uncertain,
+                    frame_id=self.frame_id,
+                    generation=self.generation,
+                )
+            if self.uncertain:
+                return LateBoundCommitVerdict(
+                    ok=False,
+                    reason="commit_blocked_uncertain_binding",
+                    bind_latency_ms=self.last_bind_latency_ms,
+                    uncertain=True,
+                    frame_id=self.frame_id,
+                    generation=self.generation,
+                )
+            return LateBoundCommitVerdict(
+                ok=True,
+                reason="late_bound_commit_ok",
+                bind_latency_ms=self.last_bind_latency_ms,
+                rebound_deltas_m=dict(self.rebound_deltas_m),
+                uncertain=False,
+                frame_id=self.frame_id,
+                generation=self.generation,
+            )
 
 
 def _extract_pos_rot(fk: Mapping[str, Any]) -> Tuple[Optional[Tuple[float, float, float]], Optional[Tuple[float, float, float]]]:
@@ -235,6 +521,8 @@ class DoubleBufferCoordinator:
         self._inflight_generation: int = -1
         self._active_job_id: int = 0
         self._active_predicted_fk: Optional[Mapping[str, Any]] = None
+        self._inflight_zero_tail_wait: bool = False
+        self._inflight_late_bound_ctx: Optional[LateBoundContext] = None
         self._retiring_futures: set[Future[Any]] = set()
         self._standby: Optional[StandbyCandidate] = None
         self._consumed_standby_keys: set[Tuple[int, float]] = set()
@@ -402,6 +690,95 @@ class DoubleBufferCoordinator:
             self._inflight_future = fut
         return True, "launched"
 
+    def spawn_late_bound_standby(
+        self,
+        *,
+        planner_fn: StandbyPlannerFn,
+        messages_snapshot: Sequence[Mapping[str, Any]],
+        predicted_start_fk: Mapping[str, Any],
+        late_bound_ctx: LateBoundContext,
+        remaining_est_s: float,
+        progress_frac: float,
+        is_fast_companion: bool,
+        fast_model_name: Optional[str] = None,
+        rgb_scene_geom: Optional[Mapping[str, Any]] = None,
+        tracked_3d_snapshot: Optional[Mapping[str, Tuple[float, float, float]]] = None,
+        has_pending_barrier: bool = False,
+    ) -> Tuple[bool, str]:
+        """Launch Wave-12 Late-Bound Symbolic K=2 strictly on long motions (`>=4.0s`) + fast companion (0ms tail wait!)."""
+        if not bool(getattr(self.cfg, "enable_late_bound_k2", False)):
+            return False, "late_bound_k2_disabled"
+        if not is_fast_companion:
+            return False, "late_bound_k2_requires_fast_companion"
+        min_rem = float(getattr(self.cfg, "late_bound_k2_min_remaining_s", 4.0))
+        if float(remaining_est_s) < min_rem:
+            return False, f"late_bound_k2_motion_too_short({remaining_est_s:.2f}s<{min_rem:.2f}s)"
+
+        ok, why = self.spawn_standby(
+            planner_fn=planner_fn,
+            messages_snapshot=messages_snapshot,
+            predicted_start_fk=predicted_start_fk,
+            rgb_scene_geom=rgb_scene_geom,
+            tracked_3d_snapshot=tracked_3d_snapshot,
+            remaining_est_s=remaining_est_s,
+            progress_frac=progress_frac,
+            has_pending_barrier=has_pending_barrier,
+        )
+        if ok:
+            with self._lock:
+                self._inflight_zero_tail_wait = True
+                self._inflight_late_bound_ctx = late_bound_ctx
+                if self._standby is not None:
+                    self._standby = StandbyCandidate(
+                        generation=self._standby.generation,
+                        code=self._standby.code,
+                        reply=self._standby.reply,
+                        dry_run=self._standby.dry_run,
+                        plan_started_mono=self._standby.plan_started_mono,
+                        plan_ready_mono=self._standby.plan_ready_mono,
+                        predicted_start_fk=self._standby.predicted_start_fk,
+                        tracked_3d_snapshot=self._standby.tracked_3d_snapshot,
+                        rewrites_used=self._standby.rewrites_used,
+                        late_bound=True,
+                        model_name=fast_model_name,
+                        tier="tier_f",
+                        zero_tail_wait=True,
+                        bound_context=late_bound_ctx,
+                    )
+            self.tracker.record_k2_late_bound_launch()
+        return ok, why
+
+    def bind_late_bound_at_tail(
+        self,
+        *,
+        progress_frac: float,
+        fresh_things: Mapping[str, LateBoundThing],
+        fresh_fk: Mapping[str, Any],
+        frame_id: int,
+        min_frame_id: int = 0,
+    ) -> Optional[LateBoundCommitVerdict]:
+        """Re-bind fresh `_live_thing()` / `_live_fk()` coordinates once motion reaches ~70% tail."""
+        thresh = float(getattr(self.cfg, "late_bound_k2_bind_progress_frac", 0.70))
+        if float(progress_frac) < thresh:
+            return None
+        with self._lock:
+            ctx = (
+                self._standby.bound_context
+                if (self._standby is not None and self._standby.bound_context is not None)
+                else self._inflight_late_bound_ctx
+            )
+            exp_gen = self.safety.generation
+        if ctx is None:
+            return None
+        return ctx.bind_fresh_coordinates(
+            fresh_things=fresh_things,
+            fresh_fk=fresh_fk,
+            frame_id=frame_id,
+            generation=exp_gen,
+            min_frame_id=min_frame_id,
+            expected_generation=exp_gen,
+        )
+
     def invalidate_all(self, reason: str) -> None:
         """Cancel and discard any in-flight or ready K=2 standby immediately (alias for `invalidate_standby`)."""
         self.invalidate_standby(reason)
@@ -436,6 +813,8 @@ class DoubleBufferCoordinator:
             self._inflight_cancel = None
             self._inflight_started_mono = 0.0
             self._active_predicted_fk = None
+            self._inflight_zero_tail_wait = False
+            self._inflight_late_bound_ctx = None
             if had_work:
                 self.tracker.record_k2_discard()
 
@@ -450,6 +829,8 @@ class DoubleBufferCoordinator:
         has_settle_barrier: bool = False,
         arrival_consistency_ok: bool = False,
         timeout_s: float = 12.0,
+        zero_tail_wait: bool = False,
+        min_frame_id: int = 0,
     ) -> SwapDecision:
         """Validate standby `Cell[t+1]` at `Cell[t]` completion, billing any unhidden wait tail."""
         # Fast-fail invalidation before waiting on any in-flight future!
@@ -471,11 +852,15 @@ class DoubleBufferCoordinator:
             fut = self._inflight_future
             cancel_ev = self._inflight_cancel
             started_mono = self._inflight_started_mono
+            eff_zero_tail = bool(zero_tail_wait or self._inflight_zero_tail_wait)
+            lb_ctx = self._inflight_late_bound_ctx
             self._standby = None
             self._inflight_future = None
             self._inflight_cancel = None
             self._inflight_started_mono = 0.0
             self._active_predicted_fk = None
+            self._inflight_zero_tail_wait = False
+            self._inflight_late_bound_ctx = None
 
         tail_wait_s = 0.0
         if cand is None and fut is not None:
@@ -484,6 +869,23 @@ class DoubleBufferCoordinator:
                     cand = fut.result()
                 except Exception:
                     cand = None
+            elif eff_zero_tail:
+                # Wave-12 Zero-Tail-Wait rule: NEVER stall waiting for a late K=2 draft!
+                if cancel_ev is not None:
+                    cancel_ev.set()
+                with self._lock:
+                    self._retiring_futures.add(fut)
+                    fut.add_done_callback(lambda f: self._retiring_futures.discard(f))
+                if started_mono > 0.0:
+                    self.tracker.record_background_cloud_span(
+                        started_mono, mono_now(self._clock), committed=False
+                    )
+                self.tracker.record_k2_discard()
+                return SwapDecision(
+                    accepted=False,
+                    reason="k2_zero_tail_wait_not_ready",
+                    tail_wait_s=0.0,
+                )
             else:
                 # Motion has ended and action queue is empty -> 100% honest cloud_wait billing!
                 t_w0 = mono_now(self._clock)
@@ -590,6 +992,26 @@ class DoubleBufferCoordinator:
                 self.tracker.record_k2_discard()
                 self.safety.bump_generation()
                 return SwapDecision(accepted=False, reason=ev_reason, tail_wait_s=tail_wait_s)
+
+        active_lb_ctx = cand.bound_context or lb_ctx
+        if (cand.late_bound or active_lb_ctx is not None) and active_lb_ctx is not None:
+            lb_verdict = active_lb_ctx.validate_commit(
+                code=cand.code,
+                min_frame_id=min_frame_id,
+                expected_generation=self.safety.generation,
+            )
+            if not lb_verdict.ok:
+                self.tracker.record_background_cloud_span(
+                    cand.plan_started_mono, cand.plan_ready_mono, committed=False
+                )
+                self.tracker.record_k2_discard()
+                self.safety.bump_generation()
+                return SwapDecision(
+                    accepted=False,
+                    reason=lb_verdict.reason,
+                    tail_wait_s=tail_wait_s,
+                )
+            self.tracker.record_k2_late_bound_commit(bind_ms=lb_verdict.bind_latency_ms)
 
         # Accepted! Credit exact physical motion overlap transparently.
         overlap_s = self.tracker.record_background_cloud_span(

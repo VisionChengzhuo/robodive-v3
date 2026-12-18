@@ -33,7 +33,7 @@ ladder: false
 two_hands: false
 
 # -- limits of one episode ----------------------------------------------------------------------
-max_turns: 100
+max_turns: 50
 budget_s: 5400
 nudges: 3
 images_max: 90

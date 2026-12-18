@@ -1,7 +1,16 @@
 """RoboDive v2 System-2 Full-Duplex Streaming Core (`robodive_v2.duplex`)."""
 
+from .async_compaction import (
+    AsyncBackgroundCompactor,
+    CompactionDraft,
+    CompactionSwapResult,
+)
 from .contracts import (
     ALLOWED_GEOM_PROVENANCES,
+    APPROVED_CASCADE_FAST_MODELS,
+    DEFAULT_CASCADE_FAST_MODEL,
+    DISQUALIFIED_CASCADE_MODELS,
+    MODEL_CAPABILITY_RANK,
     ApiProtocol,
     ArmStatus,
     BatchCorroborateRequest,
@@ -27,13 +36,25 @@ from .contracts import (
     Sys0MotionProtocol,
     Sys1PerceptionProtocol,
     Sys1VerifierProtocol,
+    infer_model_capability_rank,
+    validate_downward_cascade_model,
     validate_provenance,
 )
 from .double_buffer import (
     DoubleBufferCoordinator,
     JevDecision,
+    LateBoundCommitVerdict,
+    LateBoundContext,
+    LateBoundThing,
     StandbyCandidate,
     SwapDecision,
+)
+from .effort_router import (
+    AdaptiveEffortRouter,
+    BraceHazardState,
+    EffortDecision,
+    EffortRoutingContext,
+    RouterPhase,
 )
 from .engine import (
     DuplexDispatchInterceptor,
@@ -42,6 +63,7 @@ from .engine import (
     StatementExecOutcome,
     StreamedCellExecutor,
     build_k2_standby_messages_snapshot,
+    detect_gpu_sku,
     validate_openai_message_sequence,
 )
 from .latency_tracker import LatencyBreakdownTracker, SimulationClockRedlineError
@@ -73,31 +95,59 @@ from .stream_ast import (
     StreamedStatement,
     analyze_statement_ast,
 )
-from .streaming_gateway import StreamingGatewayAdapter, StreamingReply
+from .streaming_gateway import (
+    CascadingStreamingGateway,
+    StreamingGatewayAdapter,
+    StreamingReply,
+    sanitize_messages_for_model_switch,
+    validate_fast_tier_reply,
+)
+from .vision_window import (
+    HysteresisVisionWindow,
+    VisionWindowStepResult,
+    compute_prefix_hash,
+    detect_inplace_detail_mutation,
+)
 
 __all__ = [
     "ALLOWED_GEOM_PROVENANCES",
+    "APPROVED_CASCADE_FAST_MODELS",
+    "AdaptiveEffortRouter",
     "ApiProtocol",
     "ArmStatus",
+    "AsyncBackgroundCompactor",
     "BatchCorroborateRequest",
+    "BraceHazardState",
+    "CascadingStreamingGateway",
+    "CompactionDraft",
+    "CompactionSwapResult",
     "ComplianceError",
+    "DEFAULT_CASCADE_FAST_MODEL",
+    "DISQUALIFIED_CASCADE_MODELS",
     "DisturbanceEvent",
     "DoubleBufferCoordinator",
     "DryRunReport",
     "DuplexConfig",
     "DuplexDispatchInterceptor",
     "DuplexEpisodeRunner",
+    "EffortDecision",
+    "EffortRoutingContext",
     "EpisodeLatencyBreakdown",
     "ExecutedStatementLedger",
     "ExecutedStatementRecord",
     "ExecutionMode",
     "FrameEnvelope",
     "FrameObsSnapshot",
+    "HysteresisVisionWindow",
     "IncrementalASTStreamSplitter",
     "IncrementalJsonCodeExtractor",
     "JevDecision",
     "JevVerdict",
+    "LateBoundCommitVerdict",
+    "LateBoundContext",
+    "LateBoundThing",
     "LatencyBreakdownTracker",
+    "MODEL_CAPABILITY_RANK",
     "MotionExecutionHandle",
     "PreemptGateDecision",
     "PreemptReceipt",
@@ -110,6 +160,7 @@ __all__ = [
     "RecordedStreamTurn",
     "ReplayMockStreamer",
     "ResponsesApiGateway",
+    "RouterPhase",
     "SafetyBoundaryController",
     "SafetyTier",
     "SimClockMode",
@@ -129,13 +180,21 @@ __all__ = [
     "Sys0MotionProtocol",
     "Sys1PerceptionProtocol",
     "Sys1VerifierProtocol",
+    "VisionWindowStepResult",
     "analyze_statement_ast",
     "build_k2_standby_messages_snapshot",
     "chat_messages_to_responses_input",
     "chat_tools_to_responses",
     "classify_call_safety",
+    "compute_prefix_hash",
+    "detect_gpu_sku",
+    "detect_inplace_detail_mutation",
+    "infer_model_capability_rank",
     "parse_whole_responses_json",
     "read_responses_usage",
+    "sanitize_messages_for_model_switch",
+    "validate_downward_cascade_model",
+    "validate_fast_tier_reply",
     "validate_openai_message_sequence",
     "validate_provenance",
 ]
