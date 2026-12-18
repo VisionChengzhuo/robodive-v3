@@ -127,6 +127,9 @@ class ChunkPolicyConfig:
     k_gripper: int = 4
     tail_k1_steps: int = 2
     descent_k1_margin_m: float = float(DESCENT_M)
+    # `#186/#188` conditional pass: strictly for pure empty-hand, non-descending, non-contact,
+    # non-gentle, non-closing cruise (`tail_k1=1` + `[q_final, q_final]` K=2 PD arrival hold).
+    enable_empty_cruise_fast_settle: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "k_empty", _clamp_int(self.k_empty, 1, HARD_MAX_K_EMPTY, 6))
@@ -145,13 +148,22 @@ class ChunkPolicyConfig:
     ) -> "ChunkPolicyConfig":
         # Compliance `#9`: sync_baseline ALWAYS runs verbatim K=1.
         if str(mode or "").strip().lower() == "sync_baseline":
-            return cls(enabled=False, k_empty=1, k_carry=1, k_gentle=1, k_gripper=1, tail_k1_steps=2)
+            return cls(
+                enabled=False,
+                k_empty=1,
+                k_carry=1,
+                k_gentle=1,
+                k_gripper=1,
+                tail_k1_steps=2,
+                enable_empty_cruise_fast_settle=False,
+            )
         enabled = _as_bool(_env_or_cfg(cfg, "enable_action_chunking", False), False)
         k_empty = _clamp_int(_env_or_cfg(cfg, "chunk_k_empty", 6), 1, HARD_MAX_K_EMPTY, 6)
         k_carry = _clamp_int(_env_or_cfg(cfg, "chunk_k_carry", 2), 1, HARD_MAX_K_CARRY, 2)
         k_gentle = _clamp_int(_env_or_cfg(cfg, "chunk_k_gentle", 2), 1, HARD_MAX_K_GENTLE, 2)
         k_gripper = _clamp_int(_env_or_cfg(cfg, "chunk_k_gripper", 4), 1, HARD_MAX_K_GRIPPER, 4)
         tail_k1 = max(MIN_TAIL_K1_STEPS, int(_env_or_cfg(cfg, "chunk_tail_k1_steps", 2) or 2))
+        empty_fast_settle = _as_bool(_env_or_cfg(cfg, "chunk_empty_fast_settle", True), True)
         return cls(
             enabled=enabled,
             k_empty=k_empty,
@@ -159,6 +171,7 @@ class ChunkPolicyConfig:
             k_gentle=k_gentle,
             k_gripper=k_gripper,
             tail_k1_steps=tail_k1,
+            enable_empty_cruise_fast_settle=empty_fast_settle,
         )
 
 
@@ -172,6 +185,7 @@ def compute_chunk_schedule(
     descent_mask: Sequence[bool] | None = None,
     policy: ChunkPolicyConfig | None = None,
     preserve_tail_k1: bool = True,
+    empty_cruise_tail1: bool = False,
 ) -> list[int]:
     """Partition `num_steps` planned actions into compliant chunk sizes summing to `num_steps`.
 
@@ -197,11 +211,26 @@ def compute_chunk_schedule(
     if max_k <= 1:
         return [1] * n
 
-    tail_k1 = max(MIN_TAIL_K1_STEPS, pol.tail_k1_steps) if preserve_tail_k1 else 0
-    tail_start = max(0, n - tail_k1)
     dmask = list(descent_mask) if descent_mask is not None else None
     if dmask is not None and len(dmask) != n:
         raise ValueError(f"descent_mask length {len(dmask)} != num_steps {n}")
+    has_descent = bool(dmask is not None and any(dmask))
+    allow_tail1 = bool(
+        empty_cruise_tail1
+        and pol.enable_empty_cruise_fast_settle
+        and (not carrying)
+        and (not contact)
+        and (not gentle)
+        and (not is_settle)
+        and (not has_descent)
+    )
+    if not preserve_tail_k1:
+        tail_k1 = 0
+    elif allow_tail1:
+        tail_k1 = 1
+    else:
+        tail_k1 = max(MIN_TAIL_K1_STEPS, pol.tail_k1_steps)
+    tail_start = max(0, n - tail_k1)
 
     chunks: list[int] = []
     i = 0
@@ -547,6 +576,7 @@ class ChunkedDriver:
         is_settle: bool = False,
         descent_mask: Sequence[bool] | None = None,
         preserve_tail_k1: bool = True,
+        empty_cruise_fast_settle: bool = False,
         on_chunk_done: Callable[[int, dict[str, np.ndarray] | None, Snapshot], str] | None = None,
         preempt_event: threading.Event | None = None,
     ) -> ChunkExecResult:
@@ -555,16 +585,46 @@ class ChunkedDriver:
         if total == 0:
             return ChunkExecResult(sent=0, total=0)
         eff_ev = preempt_event if preempt_event is not None else self.preempt_event
-        schedule = compute_chunk_schedule(
-            total,
-            carrying=carrying,
-            contact=contact,
-            gentle=gentle,
-            is_settle=is_settle,
-            descent_mask=descent_mask,
-            policy=self.policy,
-            preserve_tail_k1=preserve_tail_k1,
+        has_descent = bool(descent_mask is not None and any(descent_mask))
+        use_fast_arrival = bool(
+            empty_cruise_fast_settle
+            and self.policy.enabled
+            and self.policy.enable_empty_cruise_fast_settle
+            and (not carrying)
+            and (not contact)
+            and (not gentle)
+            and (not is_settle)
+            and (not has_descent)
+            and preserve_tail_k1
+            and total >= 3
         )
+        if use_fast_arrival:
+            # `#186/#188`: pure empty-hand non-descending cruise -> cruise `[:-1]` at K<=k_empty,
+            # then `[q_final, q_final]` as a single K=2 (100ms) PD arrival hold pair!
+            cruise_sched = compute_chunk_schedule(
+                total - 1,
+                carrying=False,
+                contact=False,
+                gentle=False,
+                is_settle=False,
+                descent_mask=None,
+                policy=self.policy,
+                preserve_tail_k1=False,
+            )
+            steps_seq: list[dict[str, np.ndarray] | None] = [*step_joints, step_joints[-1]]
+            schedule = [*cruise_sched, 2]
+        else:
+            steps_seq = list(step_joints)
+            schedule = compute_chunk_schedule(
+                total,
+                carrying=carrying,
+                contact=contact,
+                gentle=gentle,
+                is_settle=is_settle,
+                descent_mask=descent_mask,
+                policy=self.policy,
+                preserve_tail_k1=preserve_tail_k1,
+            )
         sent = 0
         executed_chunks: list[int] = []
         stop = ""
@@ -576,7 +636,7 @@ class ChunkedDriver:
                 preempted = True
                 self.total_preempts += 1
                 break
-            chunk = step_joints[idx : idx + k]
+            chunk = steps_seq[idx : idx + k]
             try:
                 snap = self.transmit_chunk(chunk, preempt_event=eff_ev)
             except ChunkPreemptedError:
@@ -584,7 +644,7 @@ class ChunkedDriver:
                 preempted = True
                 break
             idx += k
-            sent += k
+            sent = min(total, sent + k)
             executed_chunks.append(k)
             if on_chunk_done is not None:
                 stop_reason = on_chunk_done(sent, chunk[-1], snap)
@@ -625,6 +685,7 @@ class ChunkedDriver:
         start = d.actions
         notes: list[str] = []
         moving = [a for a in arms if d.home_offset(a)[0] > 0.005 or d.home_offset(a)[1] > 2.0]
+        home_chunks: list[int] = []
         for a in moving:
             pose = d.grasp_pose(a)
             if pose[2, 3] < d.start_pose[a][2, 3] - 0.02:
@@ -638,11 +699,13 @@ class ChunkedDriver:
                     if plan is None:
                         continue
                     lift_actions = ik.actions_for(plan, d.speed)
-                    self.execute_chunked_steps(
+                    res_lift = self.execute_chunked_steps(
                         [{a: q} for q in lift_actions],
                         carrying=d.carrying(a),
                         preserve_tail_k1=True,
+                        empty_cruise_fast_settle=(not d.carrying(a)),
                     )
+                    home_chunks.extend(res_lift.chunk_sizes)
                     break
                 else:
                     _, dip = ik.swing_curve(d.chains[a], d.now.arms[a].joints, d.start_q[a])
@@ -660,7 +723,6 @@ class ChunkedDriver:
             d.aim[a] = None
             d.blocked[a] = False
             d.tips[a] = d.short[a] = d.alias[a] = None
-        home_chunks: list[int] = []
         if moving:
             paths = {
                 a: ik.actions_for(ik.Path([d.now.arms[a].joints.copy(), d.start_q[a].copy()], "swing"), d.speed)
@@ -673,6 +735,7 @@ class ChunkedDriver:
                 swing_steps,
                 carrying=any_carry,
                 preserve_tail_k1=True,
+                empty_cruise_fast_settle=(not any_carry),
             )
             home_chunks.extend(res.chunk_sizes)
             if not res.preempted:
@@ -707,8 +770,8 @@ class ChunkedDriver:
         was_squeezing = d.squeezing(arm)
         delta = abs(goal - before)
         is_open_release = goal >= 0.85 and goal > before + 0.25
-        is_close_empty = goal <= 0.05 and (not d.carrying(arm)) and delta >= 0.30
-        if (not (is_open_release or is_close_empty)) or (goal <= 0.05 and d.tips[arm] is not None and not was_squeezing):
+        is_empty_preset = (not d.carrying(arm)) and delta >= 0.30
+        if (not (is_open_release or is_empty_preset)) or (goal <= 0.05 and d.tips[arm] is not None and not was_squeezing):
             return d.gripper(arm, opening, things=things)
 
         short = None
@@ -1031,6 +1094,13 @@ class ChunkedDriver:
                 return "keeper"
             return ""
 
+        pure_empty_cruise = bool(
+            (not carry)
+            and (keeper is None)
+            and (not gentle)
+            and (not closing)
+            and (not any(descent_mask))
+        )
         exec_res = self.execute_chunked_steps(
             [{arm: q} for q in actions],
             carrying=(carry or keeper is not None),
@@ -1039,6 +1109,7 @@ class ChunkedDriver:
             is_settle=False,
             descent_mask=descent_mask,
             preserve_tail_k1=True,
+            empty_cruise_fast_settle=pure_empty_cruise,
             on_chunk_done=_check_chunk,
         )
         stop, sent = exec_res.stop, exec_res.sent
@@ -1731,6 +1802,14 @@ class ChunkedDriver:
             return ""
 
         any_gentle = any(bool(sp.get("gentle", False)) for sp in specs.values())
+        any_closing = any(bool(arm_ctx[a]["closing"]) for a in ("left", "right"))
+        pure_empty_both = bool(
+            (not carrying_map["left"])
+            and (not carrying_map["right"])
+            and (not any_gentle)
+            and (not any_closing)
+            and (not any(combined_descent))
+        )
         exec_res = self.execute_chunked_steps(
             combined_steps,
             carrying=bool(carrying_map["left"] or carrying_map["right"]),
@@ -1739,6 +1818,7 @@ class ChunkedDriver:
             is_settle=False,
             descent_mask=combined_descent,
             preserve_tail_k1=True,
+            empty_cruise_fast_settle=pure_empty_both,
             on_chunk_done=_check_both,
         )
 

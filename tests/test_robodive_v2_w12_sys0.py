@@ -515,6 +515,89 @@ def test_s0_chunked_driver_both_dual_gripper_and_mixed_grip_goto() -> None:
         th.join(timeout=2.0)
 
 
+def test_s0_empty_cruise_fast_settle_boundaries_and_preemption() -> None:
+    """#186/#188: verify tail_k1=1 + [q_final, q_final] K=2 ONLY on pure empty non-descending cruise,
+    strictly preserving tail_k1>=2 on carrying/descending/contact/gentle + mid-cruise preemption!"""
+    pol = ChunkPolicyConfig(enabled=True, k_empty=6, k_carry=2, enable_empty_cruise_fast_settle=True)
+
+    # 1) compute_chunk_schedule boundaries
+    assert compute_chunk_schedule(7, carrying=False, empty_cruise_tail1=True, policy=pol) == [6, 1]
+    # Carrying / descent / contact / gentle MUST ignore empty_cruise_tail1 and keep tail_k1 >= 2!
+    assert compute_chunk_schedule(7, carrying=True, empty_cruise_tail1=True, policy=pol)[-2:] == [1, 1]
+    assert compute_chunk_schedule(7, gentle=True, empty_cruise_tail1=True, policy=pol)[-2:] == [1, 1]
+    assert compute_chunk_schedule(7, contact=True, empty_cruise_tail1=True, policy=pol) == [1] * 7
+    dmask = [False, False, False, False, False, True, True]
+    assert compute_chunk_schedule(7, descent_mask=dmask, empty_cruise_tail1=True, policy=pol)[-2:] == [1, 1]
+
+    # 2) ChunkedDriver.execute_chunked_steps fast arrival pair `[q_final, q_final]` + preemption before arrival!
+    bridge = ChunkedBridge(poll_s=2.0, policy=pol)
+    q0 = np.zeros(6, dtype=float)
+    obs0 = _make_synthetic_obs(q0, q0, step=0)
+    first = parse_obs(obs0, 1)
+
+    class _MiniHost:
+        def __init__(self) -> None:
+            self.snap = first
+            self.bridge = bridge
+            self.driver = Driver(self, first, speed=ik.SPEEDS["v2"], rig=ROBODOJO)
+
+        def act(self, action: dict) -> Any:
+            seq, obs = bridge.act(action)
+            self.snap = parse_obs(obs, seq, previous=self.snap)
+            return self.snap
+
+        def on_step(self, seq: int, obs: dict, action: dict) -> None:
+            pass
+
+    host = _MiniHost()
+    preempt_ev = threading.Event()
+    cdrv = install_chunked_driver(host, bridge, policy=pol, preempt_event=preempt_ev)
+    dispatched: List[List[float]] = []
+    preempt_after_first = [False]
+
+    def _sim() -> None:
+        step = 0
+        bridge.offer_obs(obs0)
+        while True:
+            ans = bridge.next_actions()
+            if not ans:
+                break
+            dispatched.append([a["left_arm_joint_state"][0] for a in ans])
+            step += len(ans)
+            lq = np.asarray(ans[-1]["left_arm_joint_state"], float)
+            rq = np.asarray(ans[-1]["right_arm_joint_state"], float)
+            bridge.offer_obs(_make_synthetic_obs(lq, rq, step=step))
+            if preempt_after_first[0] and len(dispatched) == 1:
+                preempt_ev.set()
+
+    th = threading.Thread(target=_sim, daemon=True)
+    th.start()
+    try:
+        while bridge.latest()[1] is None:
+            time.sleep(0.005)
+        steps5 = [{"left": np.full(6, 0.01 * i)} for i in range(1, 6)]  # 5 steps
+
+        # A) Pure empty non-descending cruise: 4-step cruise + [q_final, q_final] K=2 = 2 RPCs!
+        res_ok = cdrv.execute_chunked_steps(steps5, carrying=False, empty_cruise_fast_settle=True)
+        assert res_ok.sent == 5 and res_ok.chunk_sizes == [4, 2]
+        assert dispatched == [[0.01, 0.02, 0.03, 0.04], [0.05, 0.05]]
+
+        # B) Carrying cruise MUST NOT use fast arrival -> keeps [2, 1, 1, 1] (tail >= 2)!
+        dispatched.clear()
+        res_carry = cdrv.execute_chunked_steps(steps5, carrying=True, empty_cruise_fast_settle=True)
+        assert res_carry.chunk_sizes == [2, 1, 1, 1]
+
+        # C) Preemption right after cruise chunk aborts cleanly BEFORE sending [q_final, q_final]!
+        dispatched.clear()
+        preempt_after_first[0] = True
+        res_pre = cdrv.execute_chunked_steps(steps5, carrying=False, empty_cruise_fast_settle=True)
+        assert res_pre.preempted is True and res_pre.sent == 4
+        assert len(dispatched) == 1
+    finally:
+        bridge.finish()
+        th.join(timeout=2.0)
+
+
 # ---------------------------------------------------------------------------
 # 2. S1: Dynamic `ik.Speed` (`v4_adaptive`) Tests
 # ---------------------------------------------------------------------------
