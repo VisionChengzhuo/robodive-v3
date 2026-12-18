@@ -189,9 +189,12 @@ def test_s0_compute_chunk_schedule_enforces_all_safety_rules() -> None:
     assert max(sched_carry) <= 2
     assert sched_carry[-2:] == [1, 1]
 
-    # Contact, gentle, settle, disabled -> strictly all K=1
+    # Contact, settle, disabled -> strictly all K=1; non-contact gentle=True -> K<=2 mid-cruise + K=1 tail/descent (#130)!
     assert compute_chunk_schedule(10, contact=True, policy=pol) == [1] * 10
-    assert compute_chunk_schedule(10, gentle=True, policy=pol) == [1] * 10
+    assert compute_chunk_schedule(10, contact=True, gentle=True, policy=pol) == [1] * 10
+    sched_gentle = compute_chunk_schedule(10, gentle=True, contact=False, policy=pol)
+    assert sum(sched_gentle) == 10 and max(sched_gentle) <= 2 and sched_gentle[-2:] == [1, 1]
+    assert sched_gentle == [2, 2, 2, 2, 1, 1]
     assert compute_chunk_schedule(10, is_settle=True, policy=pol) == [1] * 10
     assert compute_chunk_schedule(10, policy=ChunkPolicyConfig(enabled=False)) == [1] * 10
 
@@ -544,11 +547,12 @@ def test_s1_v4_adaptive_speed_switching_and_bounds() -> None:
     assert tag_desc == "v2_final_descent"
     assert sp_desc == ik.SPEEDS["v2"]
 
-    # Contact or gentle -> strictly v1
+    # Contact or gentle -> strictly baseline v2 (never downgrade contact=True to v1, #129;
+    # upstream Driver.goto:654 itself applies v1 iff gentle=True)
     sp_c, tag_c = ctrl.select_speed(carrying=False, contact=True, gentle=False, dist_m=0.20)
-    assert tag_c == "v1_contact_gentle" and sp_c == ik.SPEEDS["v1"]
+    assert tag_c == "v2_contact_gentle" and sp_c == ik.SPEEDS["v2"]
     sp_g, tag_g = ctrl.select_speed(carrying=False, contact=False, gentle=True, dist_m=0.20)
-    assert tag_g == "v1_contact_gentle" and sp_g == ik.SPEEDS["v1"]
+    assert tag_g == "v2_contact_gentle" and sp_g == ik.SPEEDS["v2"]
 
     # Ablation toggle: profile="v2" stays strictly at v2 everywhere
     ctrl_v2 = AdaptiveSpeedController(profile="v2")
@@ -702,14 +706,34 @@ def test_s6_live_driver_auto_insert_and_v4_adaptive_hook() -> None:
     assert mock_driver.speed == ik.SPEEDS["v2"]
     assert hook.stats["v4_adaptive_fast_moves"] == 1
 
-    # 2) Carrying + contact=True vertical descent hitting rim jam -> uses v1 speed AND recovers via Auto-Insert!
+    # 2) Carrying + contact=True vertical descent hitting rim jam (7.5mm in [4, 25]mm) -> keeps baseline v2 & recovers via Auto-Insert!
     holding_flag[0] = True
     mock_driver.carrying = lambda arm: arm == "left"
     mv_ins = wrapped("goto", ("left", (0.20, 0.15, 0.21)), {"contact": True})
-    assert seen_speeds[1] == pytest.approx(ik.SPEEDS["v1"].cruise_m)
+    assert seen_speeds[1] == pytest.approx(ik.SPEEDS["v2"].cruise_m)
     assert hook.stats["auto_insert_attempts"] == 1
     assert hook.stats["auto_insert_recoveries"] == 1
     assert any("sys0_auto_insert" in str(n) for n in mv_ins.notes)
+
+    # 3) Gross 85mm collision (>25mm upper bound) MUST NOT trigger Auto-Insert (#124/#127)!
+    def _gross_collision_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+        if name == "state":
+            return SimpleNamespace(
+                step=20,
+                step_limit=400,
+                left=SimpleNamespace(at=(0.20, 0.15, 0.25), angles=(90.0, 0.0, 0.0), holding=True, width_m=0.03),
+                right=SimpleNamespace(at=(0.20, -0.15, 0.25), angles=(90.0, 0.0, 0.0), holding=False, width_m=0.0),
+            )
+        if name == "goto":
+            return SimpleNamespace(
+                arm="left", reached=False, moved=True, blocked=True, dropped=False,
+                lag_mm=85.0, err_mm=85.0, steps=6, at=(0.20, 0.15, 0.24), target=(0.20, 0.15, 0.21), notes=[]
+            )
+        return None
+
+    wrapped_gross = hook.wrap_dispatch(_gross_collision_dispatch, lock)
+    wrapped_gross("goto", ("left", (0.20, 0.15, 0.21)), {"contact": True})
+    assert hook.stats["auto_insert_attempts"] == 1  # Unchanged!
 
 
 def test_s0_no_quadratic_dry_run_storm_when_upstream_alternatives_present() -> None:

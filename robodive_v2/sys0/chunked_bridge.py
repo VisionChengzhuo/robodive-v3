@@ -79,6 +79,8 @@ from hexashell.xpl.session import RoboDojoSession
 HARD_MAX_K_EMPTY = 6
 #: Hard compliance ceiling while carrying (`#9`: preserves slip/stall/keeper checks).
 HARD_MAX_K_CARRY = 2
+#: Hard compliance ceiling for non-contact `gentle=True` mid-cruise (`#130` ruling: <=100ms).
+HARD_MAX_K_GENTLE = 2
 #: Hard compliance ceiling for initial gripper travel stroke.
 HARD_MAX_K_GRIPPER = 4
 #: Minimum final ramp steps strictly forced to `K=1`.
@@ -121,6 +123,7 @@ class ChunkPolicyConfig:
     enabled: bool = False
     k_empty: int = 6
     k_carry: int = 2
+    k_gentle: int = 2
     k_gripper: int = 4
     tail_k1_steps: int = 2
     descent_k1_margin_m: float = float(DESCENT_M)
@@ -128,6 +131,7 @@ class ChunkPolicyConfig:
     def __post_init__(self) -> None:
         object.__setattr__(self, "k_empty", _clamp_int(self.k_empty, 1, HARD_MAX_K_EMPTY, 6))
         object.__setattr__(self, "k_carry", _clamp_int(self.k_carry, 1, HARD_MAX_K_CARRY, 2))
+        object.__setattr__(self, "k_gentle", _clamp_int(self.k_gentle, 1, HARD_MAX_K_GENTLE, 2))
         object.__setattr__(self, "k_gripper", _clamp_int(self.k_gripper, 1, HARD_MAX_K_GRIPPER, 4))
         object.__setattr__(self, "tail_k1_steps", max(MIN_TAIL_K1_STEPS, int(self.tail_k1_steps)))
         object.__setattr__(self, "descent_k1_margin_m", max(0.02, float(self.descent_k1_margin_m)))
@@ -141,16 +145,18 @@ class ChunkPolicyConfig:
     ) -> "ChunkPolicyConfig":
         # Compliance `#9`: sync_baseline ALWAYS runs verbatim K=1.
         if str(mode or "").strip().lower() == "sync_baseline":
-            return cls(enabled=False, k_empty=1, k_carry=1, k_gripper=1, tail_k1_steps=2)
+            return cls(enabled=False, k_empty=1, k_carry=1, k_gentle=1, k_gripper=1, tail_k1_steps=2)
         enabled = _as_bool(_env_or_cfg(cfg, "enable_action_chunking", False), False)
         k_empty = _clamp_int(_env_or_cfg(cfg, "chunk_k_empty", 6), 1, HARD_MAX_K_EMPTY, 6)
         k_carry = _clamp_int(_env_or_cfg(cfg, "chunk_k_carry", 2), 1, HARD_MAX_K_CARRY, 2)
+        k_gentle = _clamp_int(_env_or_cfg(cfg, "chunk_k_gentle", 2), 1, HARD_MAX_K_GENTLE, 2)
         k_gripper = _clamp_int(_env_or_cfg(cfg, "chunk_k_gripper", 4), 1, HARD_MAX_K_GRIPPER, 4)
         tail_k1 = max(MIN_TAIL_K1_STEPS, int(_env_or_cfg(cfg, "chunk_tail_k1_steps", 2) or 2))
         return cls(
             enabled=enabled,
             k_empty=k_empty,
             k_carry=k_carry,
+            k_gentle=k_gentle,
             k_gripper=k_gripper,
             tail_k1_steps=tail_k1,
         )
@@ -180,10 +186,14 @@ def compute_chunk_schedule(
     if n <= 0:
         return []
     pol = policy or ChunkPolicyConfig(enabled=True)
-    if (not pol.enabled) or contact or gentle or is_settle:
+    # Compliance `#9` + `#130` ruling: contact=True & _settle() strictly K=1;
+    # non-contact gentle=True allows mid-cruise K<=2 (preserving final >=2 ramp & descent K=1).
+    if (not pol.enabled) or contact or is_settle:
         return [1] * n
 
     max_k = pol.k_carry if carrying else pol.k_empty
+    if gentle:
+        max_k = min(max_k, pol.k_gentle)
     if max_k <= 1:
         return [1] * n
 
@@ -650,6 +660,7 @@ class ChunkedDriver:
             d.aim[a] = None
             d.blocked[a] = False
             d.tips[a] = d.short[a] = d.alias[a] = None
+        home_chunks: list[int] = []
         if moving:
             paths = {
                 a: ik.actions_for(ik.Path([d.now.arms[a].joints.copy(), d.start_q[a].copy()], "swing"), d.speed)
@@ -663,6 +674,7 @@ class ChunkedDriver:
                 carrying=any_carry,
                 preserve_tail_k1=True,
             )
+            home_chunks.extend(res.chunk_sizes)
             if not res.preempted:
                 # `_settle` strictly K=1 via upstream Driver._settle
                 d._settle({a: d.start_q[a] for a in moving})
@@ -674,7 +686,15 @@ class ChunkedDriver:
             notes=drops + notes,
             dropped=bool(drops),
         )
-        d.log({"kind": "home", "arms": arms, "steps": result.steps, **({"dropped": True} if drops else {})})
+        d.log(
+            {
+                "kind": "home",
+                "arms": arms,
+                "steps": result.steps,
+                "chunks": home_chunks,
+                **({"dropped": True} if drops else {}),
+            }
+        )
         return result
 
     def gripper(self, arm: str, opening: Any, things: Sequence[Solid] = ()) -> Grip:
@@ -795,8 +815,8 @@ class ChunkedDriver:
         gentle: bool = False,
     ) -> Move:
         d = self._driver
-        # Compliance `#9`: dry_run, contact=True, gentle=True, disabled chunking, or active Pair -> K=1 verbatim
-        if (not self.policy.enabled) or dry_run or contact or gentle or d.pair is not None:
+        # Compliance `#9` + `#130`: dry_run, contact=True, disabled chunking, or active Pair -> K=1 verbatim
+        if (not self.policy.enabled) or dry_run or contact or d.pair is not None:
             return d.goto(
                 arm,
                 xyz=xyz,
@@ -816,7 +836,8 @@ class ChunkedDriver:
         if path not in ("auto", "line", "swing"):
             raise MotionError("path must be 'auto' (straight line, else a joint swing close to it), 'line' or 'swing'")
         chain = d.chains[arm]
-        speed = d.speed
+        # Exact upstream `driver.py:654` parity: `gentle=True` uses `v1` physics steps!
+        speed = ik.SPEEDS["v1"] if gentle else d.speed
         q_now = d.now.arms[arm].joints.copy()
         pose_now = d.grasp_pose(arm)
         cur = d.asked[arm] if d.asked[arm] is not None else display_angles(pose_now[:3, :3])
@@ -1014,7 +1035,7 @@ class ChunkedDriver:
             [{arm: q} for q in actions],
             carrying=(carry or keeper is not None),
             contact=False,
-            gentle=False,
+            gentle=bool(gentle),
             is_settle=False,
             descent_mask=descent_mask,
             preserve_tail_k1=True,
@@ -1390,15 +1411,17 @@ class ChunkedDriver:
             chk = d.goto(move_arm, dry_run=True, things=things, **move_spec)
             raise PairRefused(str(chk))
         final_pose = chain.grasp_pose(sol.q)
+        gentle_m = bool(move_spec.get("gentle", False))
+        spd_m = ik.SPEEDS["v1"] if gentle_m else d.speed
         path_mode = str(move_spec.get("path", "auto"))
-        plan, _ = ik.line_path(chain, q_now, sol.q, final_pose, d.speed) if path_mode in ("auto", "line") else (None, "")
+        plan, _ = ik.line_path(chain, q_now, sol.q, final_pose, spd_m) if path_mode in ("auto", "line") else (None, "")
         if plan is None and path_mode in ("auto", "swing"):
             plan, _ = ik.swing_path(chain, q_now, sol.q)
         if plan is None:
             chk = d.goto(move_arm, dry_run=True, things=things, **move_spec)
             raise PairRefused(str(chk))
         closing_m = goal_grip_m is not None and goal_grip_m <= 0.05 and not d.squeezing(move_arm)
-        actions = ik.actions_for(plan, d.speed, empty=d.holding(move_arm) is False and not closing_m)
+        actions = ik.actions_for(plan, spd_m, empty=d.holding(move_arm) is False and not closing_m)
         # Check static clearance against stationary grip_arm
         clash = d.arms_meet({move_arm: (actions, q_now), grip_arm: ([], d.now.arms[grip_arm].joints.copy())})
         if clash:
@@ -1453,7 +1476,7 @@ class ChunkedDriver:
             [{move_arm: q} for q in actions],
             carrying=eff_carry,
             contact=False,
-            gentle=False,
+            gentle=gentle_m,
             is_settle=False,
             descent_mask=dmask,
             preserve_tail_k1=True,
@@ -1562,9 +1585,10 @@ class ChunkedDriver:
                 return {arm: self.gripper(arm, spec["grip"], things=things)}
             return {arm: self.goto(arm, things=things, **spec)}
 
-        # Compliance `#9`: any contact=True or gentle=True stays strictly K=1 via upstream `Driver.both`
+        # Compliance `#9` + `#130`: any contact=True stays strictly K=1 via upstream `Driver.both`;
+        # non-contact gentle=True uses v1 physics steps + K<=2 mid-cruise (tail/descent/settle K=1).
         for spec in specs.values():
-            if bool(spec.get("contact", False)) or bool(spec.get("gentle", False)):
+            if bool(spec.get("contact", False)):
                 return d.both(left, right, together=together, things=things)
 
         grip_only_arms = [arm for arm, spec in specs.items() if set(spec) == {"grip"}]
@@ -1612,8 +1636,10 @@ class ChunkedDriver:
                 chk = d.goto(arm, dry_run=True, things=things, **spec)
                 raise PairRefused(str(chk))
             final_pose = chain.grasp_pose(sol.q)
+            arm_gentle = bool(spec.get("gentle", False))
+            arm_spd = ik.SPEEDS["v1"] if arm_gentle else d.speed
             path_mode = str(spec.get("path", "auto"))
-            plan, _ = ik.line_path(chain, q_now, sol.q, final_pose, d.speed) if path_mode in ("auto", "line") else (None, "")
+            plan, _ = ik.line_path(chain, q_now, sol.q, final_pose, arm_spd) if path_mode in ("auto", "line") else (None, "")
             if plan is None and path_mode in ("auto", "swing"):
                 swing, _ = ik.swing_path(chain, q_now, sol.q)
                 if swing is not None:
@@ -1626,7 +1652,7 @@ class ChunkedDriver:
                 chk = d.goto(arm, dry_run=True, things=things, **spec)
                 raise PairRefused(str(chk))
             closing = goal_grip is not None and goal_grip <= 0.05 and not d.squeezing(arm)
-            actions = ik.actions_for(plan, d.speed, empty=d.holding(arm) is False and not closing)
+            actions = ik.actions_for(plan, arm_spd, empty=d.holding(arm) is False and not closing)
             plans[arm] = (actions, q_now)
             arm_ctx[arm] = {
                 "chain": chain,
@@ -1704,11 +1730,12 @@ class ChunkedDriver:
                     return f"stall:{arm}"
             return ""
 
+        any_gentle = any(bool(sp.get("gentle", False)) for sp in specs.values())
         exec_res = self.execute_chunked_steps(
             combined_steps,
             carrying=bool(carrying_map["left"] or carrying_map["right"]),
             contact=False,
-            gentle=False,
+            gentle=any_gentle,
             is_settle=False,
             descent_mask=combined_descent,
             preserve_tail_k1=True,
