@@ -406,6 +406,7 @@ class AdaptiveEffortRouter:
             "adaptive_v3_cascade",
             "adaptive_same_low",
             "adaptive_same_med",
+            "adaptive_same_high",
         ):
             raise ValueError(f"Unknown effort_routing_mode={mode!r}")
         self.mode: EffortRoutingMode = clean_mode  # type: ignore[assignment]
@@ -416,6 +417,7 @@ class AdaptiveEffortRouter:
             "adaptive_v3_cascade",
             "adaptive_same_low",
             "adaptive_same_med",
+            "adaptive_same_high",
         )
         self.lat_win: OnlineLatencyWindow = (
             OnlineLatencyWindow(maxlen=24) if self._owns_lat_win else (latency_window or _PROCESS_LATENCY_WINDOW)
@@ -450,6 +452,8 @@ class AdaptiveEffortRouter:
             eff_fast_raw = "low"
         elif self.mode == "adaptive_same_med":
             eff_fast_raw = "medium"
+        elif self.mode == "adaptive_same_high":
+            eff_fast_raw = "high"
         else:
             eff_fast_raw = str(cascade_fast_effort or "low").strip().lower()
             # #94/#104/#105 live probe: qwen*-flash / gpt-5.6-luna / gpt-5.4-nano use reasoning_effort="none" (reas=0)
@@ -462,7 +466,7 @@ class AdaptiveEffortRouter:
             if self.mode in ("adaptive_safe", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate", "adaptive_same_med")
             else (
                 self.fast_effort
-                if self.mode in ("adaptive_v3_cascade", "adaptive_same_low")
+                if self.mode in ("adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_high")
                 else clamp_effort_downward("low", ceiling=self.base_effort)
             )
         )
@@ -554,7 +558,7 @@ class AdaptiveEffortRouter:
                 self._k2_gate_skips += 1
                 return False, self.base_effort, "k2_skip_consecutive_rejects"
 
-        if self.mode in ("adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med"):
+        if self.mode in ("adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med", "adaptive_same_high"):
             if self._phase == RouterPhase.LOCKED_BASE:
                 with self._lock:
                     self._k2_gate_skips += 1
@@ -563,7 +567,7 @@ class AdaptiveEffortRouter:
             default_p50 = (
                 1.8
                 if self.mode == "adaptive_v3_cascade"
-                else (2.8 if self.mode == "adaptive_same_low" else 3.8)
+                else (2.8 if self.mode == "adaptive_same_low" else (3.8 if self.mode == "adaptive_same_med" else 5.5))
             )
             est_cloud_p50 = self.lat_win.p50(k2_eff, default=default_p50)
         else:
@@ -625,7 +629,7 @@ class AdaptiveEffortRouter:
             return EffortDecision(effort=self.base_effort, reason="fixed_mode", escalated=False)
 
         if ctx.is_k2_standby:
-            if self.mode in ("adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med"):
+            if self.mode in ("adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med", "adaptive_same_high"):
                 if self._phase == RouterPhase.LOCKED_BASE:
                     return EffortDecision(
                         effort=self.base_effort,
@@ -659,7 +663,7 @@ class AdaptiveEffortRouter:
             eff = clamp_effort_downward("low", ceiling=self.base_effort)
             return EffortDecision(effort=eff, reason="k2_speculative_low", escalated=False)
 
-        if self.mode in ("adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med"):
+        if self.mode in ("adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med", "adaptive_same_high"):
             return self._select_v3_cascade(ctx)
         if self.mode == "adaptive_v2_safe":
             return self._select_v2_safe(ctx)
@@ -924,7 +928,7 @@ class AdaptiveEffortRouter:
                 remaining_turns_frac=ctx.remaining_turns_frac,
             )
 
-            is_same_model = self.mode in ("adaptive_same_low", "adaptive_same_med")
+            is_same_model = self.mode in ("adaptive_same_low", "adaptive_same_med", "adaptive_same_high")
             target_fast_model = (
                 self.ceiling_model if is_same_model else self.cascade_fast_model
             )
@@ -932,7 +936,7 @@ class AdaptiveEffortRouter:
             # Turn 0: initial scene exploration on Tier-H fixed effort by default; optional
             # `brace_turn0_base=False` starts straight in the same-model low/medium bucket.
             if ctx.turn_index <= 0:
-                if (not self.brace_turn0_base) and self.mode in ("adaptive_same_low", "adaptive_same_med"):
+                if (not self.brace_turn0_base) and is_same_model:
                     return EffortDecision(
                         effort=self.fast_effort,
                         reason=f"turn1_same_model_{self.fast_effort}",
@@ -1013,10 +1017,15 @@ class AdaptiveEffortRouter:
             # Wave-12 (#135/#137): voluntary `prev_had_contact_zoom` (`robot.look(crop/zoom)` or
             # clean `contact=True`) and benign localized `partly hidden` trigger a 1-turn Tier-H
             # precision check WITHOUT burning a BRACE strike or 2/4-turn lockout!
-            if is_same_model:
-                # #195/#197: in same-model Astra hot-bucket modes, escalate before long-horizon lock
-                # ONLY on genuine physical/runtime failures (NOT routine measure() warnings like
-                # `1 view`, `cameras agree only roughly`, or `dry_run NOT reachable`).
+            if self.mode == "adaptive_same_high":
+                # Wave 12.3 (#220/#221): `gpt-6.2-astra high` already emits ~324 reasoning tokens
+                # (17x medium!). Keep 100% pure hot `high` KV-cache bucket on Turn 0..19 with ZERO
+                # bucket ping-pong; monotonic 1-way `xhigh` latch handles Turn>=20 / low_budget /
+                # verify_finish / hard_stuck_triggered above!
+                direct_anomaly = False
+            elif is_same_model:
+                # #195/#197: in same-model Astra low/medium hot-bucket modes, escalate before
+                # long-horizon lock ONLY on genuine physical/runtime failures.
                 low_out_phys = (ctx.prev_stdout or "").lower()
                 phys_stdout_fail = any(
                     tok in low_out_phys for tok in ("blocked", "notexecuted", "no effect")

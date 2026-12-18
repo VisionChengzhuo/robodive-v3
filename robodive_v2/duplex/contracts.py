@@ -44,6 +44,7 @@ EffortRoutingMode = Literal[
     "adaptive_v3_cascade",
     "adaptive_same_low",
     "adaptive_same_med",
+    "adaptive_same_high",
 ]
 PromptProfile = Literal[
     "off",

@@ -250,7 +250,8 @@ class IntegratedConfig:
                 images_max_cap=90,
                 images_low_cap=60,
                 effort_routing_mode="fixed",
-                prompt_profile="w12_lean" if benchmark == "robodojo" else "w5b_sweet",
+                # Wave 12.3 (#220/#221): restore battle-proven w8d_rd_concise (88.2% L2 / 86.4% L3, -34~38% turns)
+                prompt_profile="w8d_rd_concise" if benchmark == "robodojo" else "w5b_sweet",
                 enable_compound_cell_prompt=True,
                 enable_prompt_cache_key=True,
                 responses_dev_input=True,
@@ -321,9 +322,18 @@ class IntegratedConfig:
             if str(base.get("prompt_profile") or "").strip().lower() == "off":
                 base["enable_compound_cell_prompt"] = False
             return cls(**base)
-        if key in ("w12_same_low", "w12_same_med"):
+        if key in ("w12_same_low", "w12_same_med", "w12_same_high"):
             eff_mode_same: EffortRoutingMode = (
-                "adaptive_same_low" if key == "w12_same_low" else "adaptive_same_med"
+                "adaptive_same_low"
+                if key == "w12_same_low"
+                else ("adaptive_same_med" if key == "w12_same_med" else "adaptive_same_high")
+            )
+            # Wave 12.3 (#220/#221): `w12_same_high` pairs verbatim `w8d_rd_concise` (-35% turns, 88% SR)
+            # with hot `high` bucket (324 reas tok, 1.56x) + 1-way monotonic Turn>=20 xhigh latch!
+            default_same_prompt = (
+                ("w8d_rd_concise" if key == "w12_same_high" else "w12_lean")
+                if benchmark == "robodojo"
+                else "w5b_sweet"
             )
             base = dict(
                 benchmark=benchmark,
@@ -340,11 +350,10 @@ class IntegratedConfig:
                 brace_decay_clean_turns=1,
                 # #151/#152: Astra KV cache is strictly bucketed by reasoning.effort -> start hot on Turn 0!
                 brace_turn0_base=False,
-                # #195/#197: remove early cum-anomaly Turn 6-9 lock (was firing on 14/33 eps!);
-                # keep monotonic Turn >= 20 long-horizon xhigh endgame latch for Long-Horizon SR!
+                # #195/#197/#220: monotonic Turn >= 20 long-horizon xhigh endgame latch (0 early cum lock!)
                 brace_long_horizon_lock_turn=20,
                 brace_cum_anomaly_lock=0,
-                prompt_profile="w12_lean" if benchmark == "robodojo" else "w5b_sweet",
+                prompt_profile=default_same_prompt,
                 enable_compound_cell_prompt=True,
                 enable_prompt_cache_key=True,
                 responses_dev_input=True,
@@ -374,7 +383,7 @@ class IntegratedConfig:
                 base["enable_compound_cell_prompt"] = False
             return cls(**base)
         raise ValueError(
-            f"Unknown Wave-12 preset {preset!r}; expected 'sync_baseline', 'w12_fixed_arch', 'w12_full_cascade', 'w12_same_low', or 'w12_same_med'"
+            f"Unknown Wave-12 preset {preset!r}; expected 'sync_baseline', 'w12_fixed_arch', 'w12_full_cascade', 'w12_same_low', 'w12_same_med', or 'w12_same_high'"
         )
 
     def effective_k2_double_buffer(self) -> bool:
@@ -1696,8 +1705,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--w12-preset",
         dest="w12_preset",
         default=None,
-        choices=("sync_baseline", "w12_fixed_arch", "w12_full_cascade", "w12_same_low", "w12_same_med"),
-        help="Wave-12 audited evaluation preset (sync_baseline | w12_fixed_arch | w12_full_cascade | w12_same_low | w12_same_med)",
+        choices=("sync_baseline", "w12_fixed_arch", "w12_full_cascade", "w12_same_low", "w12_same_med", "w12_same_high"),
+        help="Wave-12 audited evaluation preset (sync_baseline | w12_fixed_arch | w12_full_cascade | w12_same_low | w12_same_med | w12_same_high)",
     )
     ap.add_argument(
         "--motion-mode",
@@ -1711,7 +1720,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--adaptive-effort",
         dest="effort_routing_mode",
         default="fixed",
-        choices=("off", "fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate", "adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med"),
+        choices=("off", "fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate", "adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med", "adaptive_same_high"),
         help="Downward-only adaptive reasoning effort / cascade router (strictly fixed in sync_baseline)",
     )
     ap.add_argument("--cascade-fast-model", default=None, help="Tier-F fast cascade companion (claude-haiku-5-5 | qwen3.8-omni-flash | gpt-6.1-terra)")

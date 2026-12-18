@@ -587,3 +587,61 @@ def test_w12_same_med_ignores_benign_measure_warnings_and_degrades_midstream_rea
     )
     assert rep.completed is False
     assert rep.incomplete_reason == "stream_interrupted:ReadTimeout"
+
+
+def test_w12_same_high_and_fixed_arch_w8d_rd_concise_zero_bucket_pingpong(monkeypatch: pytest.MonkeyPatch) -> None:
+    from robodive_v2.duplex.effort_router import AdaptiveEffortRouter, EffortRoutingContext
+    from robodive_v2.eval.xpl_policy import build_robodojo_integrated_config
+
+    # 1. w12_fixed_arch now uses verbatim battle-proven w8d_rd_concise matching w12_same_high 1:1
+    monkeypatch.setenv("ROBODIVE_W12_PRESET", "w12_fixed_arch")
+    monkeypatch.delenv("ROBODIVE_PROMPT_PROFILE", raising=False)
+    monkeypatch.delenv("ROBODIVE_BRACE_TURN0_BASE", raising=False)
+    ic_fix = build_robodojo_integrated_config({})
+    assert ic_fix.effort_routing_mode == "fixed"
+    assert ic_fix.prompt_profile == "w8d_rd_concise"
+    assert ic_fix.responses_dev_input is True
+
+    # 2. w12_same_high preset config invariants
+    monkeypatch.setenv("ROBODIVE_W12_PRESET", "w12_same_high")
+    ic_hi = build_robodojo_integrated_config({})
+    assert ic_hi.mode == "robodive_v2"
+    assert ic_hi.effort_routing_mode == "adaptive_same_high"
+    assert ic_hi.prompt_profile == "w8d_rd_concise"
+    assert ic_hi.cascade_fast_model is None
+    assert ic_hi.responses_dev_input is True
+    assert ic_hi.enable_k2_double_buffer is False and ic_hi.enable_late_bound_k2 is False
+    assert ic_hi.brace_turn0_base is False
+    assert ic_hi.brace_long_horizon_lock_turn == 20
+    assert ic_hi.brace_cum_anomaly_lock == 0
+
+    # 3. ZERO bucket ping-pong on Turn 0..19 even with sporadic warnings/blocks; 1-way xhigh latch at Turn 20!
+    r = AdaptiveEffortRouter(
+        mode="adaptive_same_high",
+        base_effort="xhigh",
+        ceiling_model="gpt-6.2-astra",
+        brace_lock_on_strike3=False,
+        brace_turn0_base=False,
+        brace_long_horizon_lock_turn=20,
+        brace_cum_anomaly_lock=0,
+    )
+    for t in range(20):
+        d = r.select_effort(
+            EffortRoutingContext(
+                turn_index=t,
+                measured_thing_count=3 if t > 0 else 0,
+                prev_had_error=(t == 5),
+                prev_stdout="Move left: BLOCKED" if t == 8 else "Both: 10 steps",
+                is_bimanual=True,
+            )
+        )
+        assert d.effort == "high" and d.target_model == "gpt-6.2-astra", f"unexpected switch at turn {t}: {d}"
+    d20 = r.select_effort(EffortRoutingContext(turn_index=20, measured_thing_count=3, is_bimanual=True))
+    assert d20.effort == "xhigh" and d20.reason == "brace_long_horizon_locked_base"
+    assert r.telemetry_dict()["final_phase"] == "locked_base"
+
+    # verify_finish and hard_stuck_triggered still lock xhigh immediately before Turn 20!
+    r_vf = AdaptiveEffortRouter(mode="adaptive_same_high", base_effort="xhigh", ceiling_model="gpt-6.2-astra", brace_turn0_base=False, brace_long_horizon_lock_turn=20)
+    assert r_vf.select_effort(EffortRoutingContext(turn_index=10, measured_thing_count=3, verify_finish_escalation=True)).effort == "xhigh"
+    r_st = AdaptiveEffortRouter(mode="adaptive_same_high", base_effort="xhigh", ceiling_model="gpt-6.2-astra", brace_turn0_base=False, brace_long_horizon_lock_turn=20)
+    assert r_st.select_effort(EffortRoutingContext(turn_index=10, measured_thing_count=3, prev_stuck=True)).effort == "xhigh"

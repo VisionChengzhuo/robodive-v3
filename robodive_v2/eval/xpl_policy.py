@@ -223,7 +223,7 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
     eff_mode_raw = str(_env_or_cfg(raw, "effort_routing_mode", _env_or_cfg(raw, "adaptive_effort", "fixed"))).strip().lower()
     if eff_mode_raw == "off":
         eff_mode_raw = "fixed"
-    if eff_mode_raw not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate", "adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med"):
+    if eff_mode_raw not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate", "adaptive_v3_cascade", "adaptive_same_low", "adaptive_same_med", "adaptive_same_high"):
         raise ValueError(f"Invalid ROBODIVE_EFFORT_ROUTING_MODE={eff_mode_raw!r}")
     late_turn_frac = float(_env_or_cfg(raw, "late_turn_frac", 0.50))
     enable_compound = _as_bool(_env_or_cfg(raw, "enable_compound_cell_prompt", True), True) and (

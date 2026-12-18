@@ -2286,6 +2286,7 @@ class DuplexEpisodeRunner:
             _same_model_fast_k2 = self.effort_router is not None and self.effort_router.mode in (
                 "adaptive_same_low",
                 "adaptive_same_med",
+                "adaptive_same_high",
             )
             if self.cfg.enable_late_bound_k2 and (self._cascade_gateway is not None or _same_model_fast_k2):
                 init_things = {
