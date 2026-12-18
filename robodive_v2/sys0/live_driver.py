@@ -88,7 +88,8 @@ class AdaptiveSpeedController:
     - Switches strictly on generic robot state (`carrying`, `contact`, `gentle`, final approach
       distance, vertical final descent, gripper close) within ARX X5 actuator/sim limits.
     - Loaded/carrying, final approach, final descent, `contact=True`, `gentle=True` ALWAYS
-      stay at safe `v2` (or `v1` for `contact`/`gentle`).
+      stay at baseline `v2` (NEVER downgrade `contact=True` below baseline `v2`; upstream
+      `Driver.goto:654` itself applies `v1` strictly when `gentle=True`).
     - Restores previous `driver.speed` cleanly in `finally`.
     """
 
@@ -135,7 +136,9 @@ class AdaptiveSpeedController:
             return ik.SPEEDS[name], f"static_{name}"
 
         if gentle or contact:
-            return ik.SPEEDS["v1"], "v1_contact_gentle"
+            # Parity with baseline `motion="v2"` (`#129`): never downgrade `contact=True` to `v1`
+            # (2x more steps!); upstream `Driver.goto:654` already applies `v1` iff `gentle=True`.
+            return ik.SPEEDS["v2"], "v2_contact_gentle"
         if carrying or closing_grip:
             return ik.SPEEDS["v2"], "v2_carrying"
         if dist_m is not None and float(dist_m) < self.final_approach_m:

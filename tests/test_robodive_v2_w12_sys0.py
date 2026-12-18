@@ -544,11 +544,12 @@ def test_s1_v4_adaptive_speed_switching_and_bounds() -> None:
     assert tag_desc == "v2_final_descent"
     assert sp_desc == ik.SPEEDS["v2"]
 
-    # Contact or gentle -> strictly v1
+    # Contact or gentle -> strictly baseline v2 (never downgrade contact=True to v1, #129;
+    # upstream Driver.goto:654 itself applies v1 iff gentle=True)
     sp_c, tag_c = ctrl.select_speed(carrying=False, contact=True, gentle=False, dist_m=0.20)
-    assert tag_c == "v1_contact_gentle" and sp_c == ik.SPEEDS["v1"]
+    assert tag_c == "v2_contact_gentle" and sp_c == ik.SPEEDS["v2"]
     sp_g, tag_g = ctrl.select_speed(carrying=False, contact=False, gentle=True, dist_m=0.20)
-    assert tag_g == "v1_contact_gentle" and sp_g == ik.SPEEDS["v1"]
+    assert tag_g == "v2_contact_gentle" and sp_g == ik.SPEEDS["v2"]
 
     # Ablation toggle: profile="v2" stays strictly at v2 everywhere
     ctrl_v2 = AdaptiveSpeedController(profile="v2")
@@ -702,11 +703,11 @@ def test_s6_live_driver_auto_insert_and_v4_adaptive_hook() -> None:
     assert mock_driver.speed == ik.SPEEDS["v2"]
     assert hook.stats["v4_adaptive_fast_moves"] == 1
 
-    # 2) Carrying + contact=True vertical descent hitting rim jam (7.5mm in [4, 25]mm) -> recovers via Auto-Insert!
+    # 2) Carrying + contact=True vertical descent hitting rim jam (7.5mm in [4, 25]mm) -> keeps baseline v2 & recovers via Auto-Insert!
     holding_flag[0] = True
     mock_driver.carrying = lambda arm: arm == "left"
     mv_ins = wrapped("goto", ("left", (0.20, 0.15, 0.21)), {"contact": True})
-    assert seen_speeds[1] == pytest.approx(ik.SPEEDS["v1"].cruise_m)
+    assert seen_speeds[1] == pytest.approx(ik.SPEEDS["v2"].cruise_m)
     assert hook.stats["auto_insert_attempts"] == 1
     assert hook.stats["auto_insert_recoveries"] == 1
     assert any("sys0_auto_insert" in str(n) for n in mv_ins.notes)
