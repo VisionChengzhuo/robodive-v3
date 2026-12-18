@@ -98,6 +98,7 @@ def chat_messages_to_responses_input(
     messages: List[Dict[str, Any]],
     *,
     preserved_outputs: Optional[Mapping[int, List[Dict[str, Any]]]] = None,
+    system_as_input_role: Optional[str] = None,
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
     """Convert HexaShell Chat Completions `messages` into `(instructions, input_items)`."""
     sys_parts: List[str] = []
@@ -188,6 +189,14 @@ def chat_messages_to_responses_input(
             )
 
     instructions = "\n\n".join(sys_parts) if sys_parts else None
+    role_in_input = str(system_as_input_role or "").strip().lower()
+    if instructions and role_in_input in ("developer", "system"):
+        sys_item: Dict[str, Any] = {
+            "type": "message",
+            "role": role_in_input,
+            "content": [{"type": "input_text", "text": instructions}],
+        }
+        return None, [sys_item, *items]
     return instructions, items
 
 
@@ -382,6 +391,7 @@ class ResponsesApiGateway(Gateway):
         ca_file: str | None = None,
         prompt_cache_key: str | None = None,
         preserve_reasoning_output: bool = False,
+        system_as_input_role: str | None = None,
     ) -> None:
         super().__init__(
             base_url,
@@ -401,6 +411,8 @@ class ResponsesApiGateway(Gateway):
         if self.prompt_cache_key:
             self._http.headers["x-litellm-session-id"] = self.prompt_cache_key
         self.preserve_reasoning_output = bool(preserve_reasoning_output)
+        clean_sys_role = str(system_as_input_role or "").strip().lower()
+        self.system_as_input_role: Optional[str] = clean_sys_role if clean_sys_role in ("developer", "system") else None
         self._preserved_outputs: Dict[int, List[Dict[str, Any]]] = {}
         self._preserved_msg_fingerprints: Dict[int, str] = {}
         self._stripped_reasoning_ids: set[str] = set()
@@ -415,6 +427,7 @@ class ResponsesApiGateway(Gateway):
         log: Optional[Callable[[dict], None]] = None,
         prompt_cache_key: Optional[str] = None,
         preserve_reasoning_output: bool = False,
+        system_as_input_role: Optional[str] = None,
     ) -> "ResponsesApiGateway":
         """Create a `ResponsesApiGateway` reusing the exact auth header & transport config of `gw`."""
         auth = gw._http.headers.get("Authorization", "")
@@ -436,6 +449,7 @@ class ResponsesApiGateway(Gateway):
             log=log or gw.log,
             prompt_cache_key=prompt_cache_key,
             preserve_reasoning_output=preserve_reasoning_output,
+            system_as_input_role=system_as_input_role,
         )
 
     def settings(self) -> Dict[str, Any]:
@@ -445,6 +459,8 @@ class ResponsesApiGateway(Gateway):
             out["prompt_cache_key"] = self.prompt_cache_key
         if self.preserve_reasoning_output:
             out["preserve_reasoning_output"] = True
+        if self.system_as_input_role:
+            out["system_as_input_role"] = self.system_as_input_role
         return out
 
     def strip_corrupted_reasoning_from_error(self, error_text: str) -> int:
@@ -637,6 +653,7 @@ class ResponsesApiGateway(Gateway):
         instructions, input_items = chat_messages_to_responses_input(
             messages,
             preserved_outputs=(self._preserved_outputs if self.preserve_reasoning_output else None),
+            system_as_input_role=self.system_as_input_role,
         )
         body: Dict[str, Any] = {
             "model": self.model,

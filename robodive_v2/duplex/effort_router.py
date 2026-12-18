@@ -845,11 +845,22 @@ class AdaptiveEffortRouter:
             Anomaly #3 / stuck -> LOCKED_BASE
             2 consecutive clean localized turns -> decay strike by 1 back toward Tier-F cruise.
         """
-        hard_unloc = (
+        raw_hard_unloc = (
             classify_stdout_hard_unlocalized_v2(ctx.prev_stdout)
             if ctx.prev_stdout
             else ctx.prev_had_unlocalized_or_rough
         )
+        # Wave-12 (#135/#137): differentiate benign partial-occlusion note on a cleanly localized
+        # `center (...)` entity from genuine localization failure (`NOT FOUND`, `BLOCKED`, `>=20mm` ray dev).
+        benign_partly_hidden = False
+        hard_unloc = raw_hard_unloc
+        if raw_hard_unloc and ctx.prev_stdout:
+            low_out = ctx.prev_stdout.lower()
+            if ("partly hidden" in low_out) and ("center (" in low_out):
+                stripped = re.sub(r"partly\s+hidden", "", ctx.prev_stdout, flags=re.IGNORECASE)
+                if not classify_stdout_hard_unlocalized_v2(stripped):
+                    hard_unloc = False
+                    benign_partly_hidden = True
         self_corr = bool(ctx.prev_reply_text and _SELF_CORR_RE.search(ctx.prev_reply_text))
         churn_obs = 0.0
         if ctx.prev_motion_not_clean:
@@ -911,6 +922,9 @@ class AdaptiveEffortRouter:
                 )
 
             # Determine hard anomaly vs single mild short-of-target (preserving ef2e2cb fix!)
+            # Wave-12 (#135/#137): voluntary `prev_had_contact_zoom` (`robot.look(crop/zoom)` or
+            # clean `contact=True`) and benign localized `partly hidden` trigger a 1-turn Tier-H
+            # precision check WITHOUT burning a BRACE strike or 2/4-turn lockout!
             direct_anomaly = (
                 ctx.verify_finish_escalation
                 or ctx.prev_had_error
@@ -918,7 +932,6 @@ class AdaptiveEffortRouter:
                 or ctx.prev_grasp_empty
                 or ctx.prev_disturbance
                 or ctx.prev_instruction_changed
-                or ctx.prev_had_contact_zoom
                 or hard_unloc
                 or self_corr
             )
@@ -985,6 +998,22 @@ class AdaptiveEffortRouter:
                 return EffortDecision(
                     effort=self.base_effort,
                     reason=f"brace_recovery_hold({self._cooldown_left})",
+                    escalated=True,
+                    tier="tier_h",
+                    target_model=self.ceiling_model,
+                    hazard_snapshot=haz,
+                )
+
+            # Voluntary precision zoom/contact or benign localized partial-occlusion note:
+            # route THIS turn to Tier-H for sharp inspection without burning a BRACE strike!
+            if ctx.prev_had_contact_zoom or benign_partly_hidden:
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason=(
+                        "brace_precision_zoom_1turn"
+                        if ctx.prev_had_contact_zoom
+                        else "brace_partly_hidden_1turn"
+                    ),
                     escalated=True,
                     tier="tier_h",
                     target_model=self.ceiling_model,

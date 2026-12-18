@@ -288,6 +288,9 @@ class DuplexConfig:
     effort_late_turn_frac: float = 0.50
     enable_prompt_cache_key: bool = True
     preserve_reasoning_output: bool = False
+    # Wave-12 KV-cache fix (#135/#136): place system prompt in `input[0]` (`role="developer"`)
+    # instead of `body["instructions"]` on `/v1/responses` (strictly OFF in `sync_baseline`).
+    responses_dev_input: bool = False
 
     # Wave-12 Two-Tier Downward Cascade & BRACE 4-Hazard Router toggles
     cascade_fast_model: Optional[str] = None
@@ -451,6 +454,7 @@ class DuplexConfig:
         w12_fields = (
             "effort_routing_mode",
             "enable_prompt_cache_key",
+            "responses_dev_input",
             "cascade_fast_model",
             "cascade_fast_api_protocol",
             "cascade_fast_timeout_s",

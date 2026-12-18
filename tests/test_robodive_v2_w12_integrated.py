@@ -297,3 +297,35 @@ def test_w12_both_deploy_ymls_max_turns_50_zero_upstream_diff_and_static_scan() 
         assert not bad_tasks.search(text), f"Task hardcode in {p}"
         assert not bad_persist.search(text), f"Persistence/skills in {p}"
         assert not bad_oracle.search(text), f"Oracle/depth in {p}"
+
+
+def test_w12_responses_dev_input_preset_and_sync_baseline_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    from robodive_v2.eval.xpl_policy import build_robodojo_integrated_config
+    from robodive_v2.integrated import IntegratedConfig
+
+    # W12 presets enable responses_dev_input=True by default; sync_baseline forces False
+    c_fixed = IntegratedConfig.from_w12_preset("w12_fixed_arch", benchmark="robodojo")
+    c_casc = IntegratedConfig.from_w12_preset("w12_full_cascade", benchmark="robodojo")
+    c_sync = IntegratedConfig.from_w12_preset(
+        "sync_baseline",
+        benchmark="robodojo",
+        overrides={"responses_dev_input": True},
+    )
+    assert c_fixed.responses_dev_input is True
+    assert c_fixed.to_duplex_config().responses_dev_input is True
+    assert c_casc.responses_dev_input is True
+    assert c_casc.to_duplex_config().responses_dev_input is True
+    assert c_sync.responses_dev_input is False
+    assert c_sync.to_duplex_config().responses_dev_input is False
+
+    # Env override ROBODIVE_RESPONSES_DEV_INPUT=0 disables it on w12_full_cascade
+    monkeypatch.setenv("ROBODIVE_W12_PRESET", "w12_full_cascade")
+    monkeypatch.setenv("ROBODIVE_RESPONSES_DEV_INPUT", "0")
+    c_env_off = build_robodojo_integrated_config({})
+    assert c_env_off.responses_dev_input is False
+
+    # Env override ROBODIVE_RESPONSES_DEV_INPUT=1 stays strictly False on sync_baseline
+    monkeypatch.setenv("ROBODIVE_W12_PRESET", "sync_baseline")
+    monkeypatch.setenv("ROBODIVE_RESPONSES_DEV_INPUT", "1")
+    c_sync_env = build_robodojo_integrated_config({})
+    assert c_sync_env.responses_dev_input is False

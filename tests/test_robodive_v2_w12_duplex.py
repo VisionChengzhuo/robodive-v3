@@ -1363,3 +1363,117 @@ def test_kml_cascade_allowlist_zero_thinking_and_responses_gateway_selection() -
         primary_resp.close()
         if cgw is not None:
             cgw.fast.gateway.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. Wave-12 KV-Cache `input[0] role="developer"` & BRACE Non-Strike Precision
+# ---------------------------------------------------------------------------
+def test_responses_gateway_system_as_developer_input_for_kv_cache() -> None:
+    from robodive_v2.duplex.responses_gateway import (
+        ResponsesApiGateway,
+        chat_messages_to_responses_input,
+    )
+
+    msgs = [
+        {"role": "system", "content": "You control a two-arm robot."},
+        {"role": "user", "content": [{"type": "text", "text": "Move carefully."}]},
+    ]
+    # Default preserves top-level instructions (100% sync_baseline parity)
+    instr_def, items_def = chat_messages_to_responses_input(msgs)
+    assert instr_def == "You control a two-arm robot."
+    assert len(items_def) == 1 and items_def[0]["role"] == "user"
+
+    # Developer input[0] omits top-level instructions so Responses backends cache system prompt
+    instr_dev, items_dev = chat_messages_to_responses_input(msgs, system_as_input_role="developer")
+    assert instr_dev is None
+    assert len(items_dev) == 2
+    assert items_dev[0] == {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "You control a two-arm robot."}],
+    }
+    assert items_dev[1]["role"] == "user"
+
+    gw_dev = ResponsesApiGateway(
+        base_url="http://127.0.0.1:4141/v1",
+        api_key="dummy",
+        model="gpt-6.2-astra",
+        reasoning_effort="xhigh",
+        prompt_cache_key="rd-cache-dev",
+        system_as_input_role="developer",
+    )
+    try:
+        body = gw_dev.body(msgs, tools=[])
+        assert "instructions" not in body
+        assert body["input"][0]["role"] == "developer"
+        assert body["prompt_cache_key"] == "rd-cache-dev"
+        assert gw_dev.settings().get("system_as_input_role") == "developer"
+    finally:
+        gw_dev.close()
+
+
+def test_brace_voluntary_zoom_and_localized_partly_hidden_do_not_burn_strikes() -> None:
+    router = AdaptiveEffortRouter(
+        mode="adaptive_v3_cascade",
+        base_effort="xhigh",
+        ceiling_model="gpt-6.2-astra",
+        cascade_fast_model="gpt-5.6-sol-fast",
+        cascade_fast_effort="low",
+    )
+    # Turn 0 -> Tier-H
+    d0 = router.select_effort(EffortRoutingContext(turn_index=0, measured_thing_count=0))
+    assert d0.tier == "tier_h"
+
+    # Turn 1: localized Thing with benign "partly hidden" -> 1-turn Tier-H check, 0 strikes!
+    d1 = router.select_effort(
+        EffortRoutingContext(
+            turn_index=1,
+            measured_thing_count=3,
+            prev_stdout=(
+                "Thing#1 'at (131, 261)'  center (-0.392, -0.150, 0.771)  2 views ±2mm "
+                "⚠ partly hidden: may reach up to 60 mm further"
+            ),
+            is_bimanual=True,
+        )
+    )
+    assert d1.tier == "tier_h" and d1.reason == "brace_partly_hidden_1turn"
+    assert router.telemetry_dict()["brace_strike"] == 0
+
+    # Turn 2: clean -> immediately enters Tier-F cruise!
+    d2 = router.select_effort(
+        EffortRoutingContext(turn_index=2, measured_thing_count=3, prev_stdout="Both: 15 steps", is_bimanual=True)
+    )
+    assert d2.tier == "tier_f" and d2.target_model == "gpt-5.6-sol-fast"
+
+    # Turns 3..6: 4 repeated voluntary crop/zoom turns -> NEVER lock episode or burn strikes!
+    for idx in range(3, 7):
+        dz = router.select_effort(
+            EffortRoutingContext(
+                turn_index=idx,
+                measured_thing_count=3,
+                prev_had_contact_zoom=True,
+                prev_stdout="Camera left_wrist: 640x480",
+                is_bimanual=True,
+            )
+        )
+        assert dz.tier == "tier_h" and dz.reason == "brace_precision_zoom_1turn"
+    assert router.telemetry_dict()["brace_strike"] == 0
+    assert router.telemetry_dict()["final_phase"] != "locked_base"
+
+    # Turn 7: next clean turn immediately resumes Tier-F!
+    d7 = router.select_effort(
+        EffortRoutingContext(turn_index=7, measured_thing_count=3, prev_stdout="Move left: 8 steps", is_bimanual=True)
+    )
+    assert d7.tier == "tier_f" and d7.target_model == "gpt-5.6-sol-fast"
+
+    # Genuine unlocalized failure (NOT FOUND without center) STILL burns BRACE strike #1!
+    d8 = router.select_effort(
+        EffortRoutingContext(
+            turn_index=8,
+            measured_thing_count=3,
+            prev_stdout="Thing#1 NOT FOUND",
+            is_bimanual=True,
+        )
+    )
+    assert d8.tier == "tier_h" and d8.reason == "brace_anomaly_1_recovery_2turns"
+    assert router.telemetry_dict()["brace_strike"] == 1

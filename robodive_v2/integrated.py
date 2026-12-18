@@ -130,6 +130,8 @@ class IntegratedConfig:
     effort_late_turn_frac: float = 0.50
     enable_prompt_cache_key: bool = False
     preserve_reasoning_output: bool = False
+    # Wave-12 `/v1/responses` KV-cache fix (#135/#136): `input[0] role="developer"` (strictly OFF in sync_baseline)
+    responses_dev_input: bool = False
 
     # Independent System-1 / Perception ablation switches (advanced JEV OFF by default!)
     enable_sys1_jev_verify: bool = False
@@ -204,6 +206,7 @@ class IntegratedConfig:
                 enable_compound_cell_prompt=False,
                 enable_hysteresis_vision_window=False,
                 enable_prompt_cache_key=False,
+                responses_dev_input=False,
                 enable_async_compaction=False,
                 enable_late_bound_k2=False,
                 enable_k2_double_buffer=False,
@@ -229,6 +232,7 @@ class IntegratedConfig:
             base["enable_swan_prewarmer"] = False
             base["enable_async_sys1"] = False
             base["enable_late_bound_k2"] = False
+            base["responses_dev_input"] = False
             return cls(**base)
         if key == "w12_fixed_arch":
             base = dict(
@@ -242,6 +246,7 @@ class IntegratedConfig:
                 prompt_profile="w8d_rd_concise" if benchmark == "robodojo" else "w5b_sweet",
                 enable_compound_cell_prompt=True,
                 enable_prompt_cache_key=True,
+                responses_dev_input=True,
                 enable_hysteresis_vision_window=True,
                 vision_window_symmetric_parity=True,
                 enable_async_compaction=True,
@@ -278,6 +283,7 @@ class IntegratedConfig:
                 prompt_profile="w8d_rd_concise" if benchmark == "robodojo" else "w5b_sweet",
                 enable_compound_cell_prompt=True,
                 enable_prompt_cache_key=True,
+                responses_dev_input=True,
                 enable_hysteresis_vision_window=True,
                 vision_window_symmetric_parity=True,
                 enable_async_compaction=True,
@@ -348,6 +354,7 @@ class IntegratedConfig:
             effort_late_turn_frac=float(self.effort_late_turn_frac),
             enable_prompt_cache_key=bool(self.enable_prompt_cache_key),
             preserve_reasoning_output=bool(self.preserve_reasoning_output),
+            responses_dev_input=(is_v2 and bool(self.responses_dev_input)),
             cascade_fast_model=(self.cascade_fast_model if is_v2 else None),
             cascade_fast_api_protocol=self.cascade_fast_api_protocol,
             cascade_fast_timeout_s=float(self.cascade_fast_timeout_s),
@@ -460,6 +467,7 @@ class IntegratedConfig:
                 ),
                 "prompt_cache_key": bool(self.enable_prompt_cache_key),
                 "preserve_reasoning_output": bool(self.preserve_reasoning_output),
+                "responses_dev_input": bool(self.mode == "robodive_v2" and self.responses_dev_input),
                 "sys1_jev_verify": self.enable_sys1_jev_verify,
                 "sys1_motion_monitor": self.enable_sys1_motion_monitor,
                 "t3j_triangulation": self.enable_t3j_triangulation,

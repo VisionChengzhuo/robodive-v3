@@ -162,6 +162,8 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         cft = _env_or_cfg(raw, "cascade_fast_timeout_s", None)
         if cft is not None and str(cft).strip() != "":
             ov["cascade_fast_timeout_s"] = float(cft)
+        if _env_or_cfg(raw, "responses_dev_input", None) is not None:
+            ov["responses_dev_input"] = _as_bool(_env_or_cfg(raw, "responses_dev_input", True), True)
         if _env_or_cfg(raw, "enable_async_sys1", None) is not None:
             ov["enable_async_sys1"] = _as_bool(_env_or_cfg(raw, "enable_async_sys1", False), False)
         if _env_or_cfg(raw, "dev_proxy_only", None) is not None:
@@ -237,6 +239,11 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         effort_late_turn_frac=late_turn_frac,
         enable_prompt_cache_key=enable_cache_key,
         preserve_reasoning_output=preserve_reasoning,
+        responses_dev_input=(
+            _as_bool(_env_or_cfg(raw, "responses_dev_input", False), False)
+            if mode == "robodive_v2"
+            else False
+        ),
         enable_sys1_jev_verify=_as_bool(_env_or_cfg(raw, "enable_sys1_jev_verify", False), False),
         enable_sys1_motion_monitor=_as_bool(_env_or_cfg(raw, "enable_sys1_motion_monitor", True), True),
         enable_t3j_triangulation=_as_bool(_env_or_cfg(raw, "enable_t3j_triangulation", False), False),

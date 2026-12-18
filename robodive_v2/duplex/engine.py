@@ -2767,11 +2767,17 @@ class DuplexEpisodeRunner:
         old_gw = ep.gateway
         use_cache_key = bool(self.cfg.enable_prompt_cache_key)
         cache_key = f"robodive-{uuid.uuid4().hex[:20]}" if use_cache_key else None
+        sys_input_role = (
+            "developer"
+            if (self.cfg.mode == "robodive_v2" and bool(getattr(self.cfg, "responses_dev_input", False)))
+            else None
+        )
         ep.gateway = ResponsesApiGateway.from_hexashell_gateway(
             old_gw,
             log=ep.rec.event,
             prompt_cache_key=cache_key,
             preserve_reasoning_output=bool(self.cfg.preserve_reasoning_output),
+            system_as_input_role=sys_input_role,
         )
         try:
             old_gw.close()
@@ -2869,6 +2875,11 @@ class DuplexEpisodeRunner:
                     ca_file=ca_f,
                     prompt_cache_key=tier_f_cache_key,
                     preserve_reasoning_output=False,
+                    system_as_input_role=(
+                        "developer"
+                        if (self.cfg.mode == "robodive_v2" and bool(getattr(self.cfg, "responses_dev_input", False)))
+                        else None
+                    ),
                 )
             else:
                 fast_gw = HexaGateway(
