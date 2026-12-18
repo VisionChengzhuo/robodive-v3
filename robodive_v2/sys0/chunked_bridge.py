@@ -83,8 +83,29 @@ HARD_MAX_K_CARRY = 2
 HARD_MAX_K_GENTLE = 2
 #: Hard compliance ceiling for initial gripper travel stroke.
 HARD_MAX_K_GRIPPER = 4
+#: Hard compliance ceiling for low-altitude empty non-descending moves (`#238/#240` ruling).
+HARD_MAX_K_LOW_ALTITUDE = 2
 #: Minimum final ramp steps strictly forced to `K=1`.
 MIN_TAIL_K1_STEPS = 2
+#: Default free-space clearance above `rig.table_z` (`#238/#240`: table_z + 0.13m ~= 0.90m).
+DEFAULT_LOW_ALTITUDE_CLEARANCE_M = 0.13
+#: Fallback safe altitude when `rig.table_known` is False.
+FALLBACK_SAFE_Z_M = 0.90
+
+
+def driver_safe_z(
+    driver: Any,
+    clearance_m: float = DEFAULT_LOW_ALTITUDE_CLEARANCE_M,
+) -> float:
+    """Return static physical free-space altitude threshold from `rig.table_z` (100% generic)."""
+    rig = getattr(driver, "rig", None)
+    if rig is None and hasattr(driver, "_driver"):
+        rig = getattr(driver._driver, "rig", None)
+    if rig is not None and bool(getattr(rig, "table_known", False)):
+        tz = getattr(rig, "table_z", None)
+        if tz is not None:
+            return float(tz) + float(clearance_m)
+    return float(FALLBACK_SAFE_Z_M)
 
 
 class ChunkPreemptedError(RuntimeError):
@@ -125,10 +146,12 @@ class ChunkPolicyConfig:
     k_carry: int = 2
     k_gentle: int = 2
     k_gripper: int = 4
+    k_low_altitude: int = HARD_MAX_K_LOW_ALTITUDE
     tail_k1_steps: int = 2
     descent_k1_margin_m: float = float(DESCENT_M)
-    # `#186/#188` conditional pass: strictly for pure empty-hand, non-descending, non-contact,
-    # non-gentle, non-closing cruise (`tail_k1=1` + `[q_final, q_final]` K=2 PD arrival hold).
+    low_altitude_clearance_m: float = float(DEFAULT_LOW_ALTITUDE_CLEARANCE_M)
+    # `#186/#188` conditional pass: strictly for pure empty-hand, high-altitude, non-descending,
+    # non-contact, non-gentle, non-closing cruise (`tail_k1=1` + `[q_final, q_final]` K=2 PD hold).
     enable_empty_cruise_fast_settle: bool = True
 
     def __post_init__(self) -> None:
@@ -136,8 +159,14 @@ class ChunkPolicyConfig:
         object.__setattr__(self, "k_carry", _clamp_int(self.k_carry, 1, HARD_MAX_K_CARRY, 2))
         object.__setattr__(self, "k_gentle", _clamp_int(self.k_gentle, 1, HARD_MAX_K_GENTLE, 2))
         object.__setattr__(self, "k_gripper", _clamp_int(self.k_gripper, 1, HARD_MAX_K_GRIPPER, 4))
+        object.__setattr__(
+            self,
+            "k_low_altitude",
+            _clamp_int(self.k_low_altitude, 1, HARD_MAX_K_LOW_ALTITUDE, HARD_MAX_K_LOW_ALTITUDE),
+        )
         object.__setattr__(self, "tail_k1_steps", max(MIN_TAIL_K1_STEPS, int(self.tail_k1_steps)))
         object.__setattr__(self, "descent_k1_margin_m", max(0.02, float(self.descent_k1_margin_m)))
+        object.__setattr__(self, "low_altitude_clearance_m", max(0.0, float(self.low_altitude_clearance_m)))
 
     @classmethod
     def from_env(
@@ -154,6 +183,7 @@ class ChunkPolicyConfig:
                 k_carry=1,
                 k_gentle=1,
                 k_gripper=1,
+                k_low_altitude=1,
                 tail_k1_steps=2,
                 enable_empty_cruise_fast_settle=False,
             )
@@ -162,7 +192,14 @@ class ChunkPolicyConfig:
         k_carry = _clamp_int(_env_or_cfg(cfg, "chunk_k_carry", 2), 1, HARD_MAX_K_CARRY, 2)
         k_gentle = _clamp_int(_env_or_cfg(cfg, "chunk_k_gentle", 2), 1, HARD_MAX_K_GENTLE, 2)
         k_gripper = _clamp_int(_env_or_cfg(cfg, "chunk_k_gripper", 4), 1, HARD_MAX_K_GRIPPER, 4)
+        k_low_alt = _clamp_int(
+            _env_or_cfg(cfg, "chunk_k_low_altitude", HARD_MAX_K_LOW_ALTITUDE),
+            1,
+            HARD_MAX_K_LOW_ALTITUDE,
+            HARD_MAX_K_LOW_ALTITUDE,
+        )
         tail_k1 = max(MIN_TAIL_K1_STEPS, int(_env_or_cfg(cfg, "chunk_tail_k1_steps", 2) or 2))
+        low_alt_clr = float(_env_or_cfg(cfg, "low_altitude_clearance_m", DEFAULT_LOW_ALTITUDE_CLEARANCE_M) or DEFAULT_LOW_ALTITUDE_CLEARANCE_M)
         empty_fast_settle = _as_bool(_env_or_cfg(cfg, "chunk_empty_fast_settle", True), True)
         return cls(
             enabled=enabled,
@@ -170,7 +207,9 @@ class ChunkPolicyConfig:
             k_carry=k_carry,
             k_gentle=k_gentle,
             k_gripper=k_gripper,
+            k_low_altitude=k_low_alt,
             tail_k1_steps=tail_k1,
+            low_altitude_clearance_m=low_alt_clr,
             enable_empty_cruise_fast_settle=empty_fast_settle,
         )
 
@@ -183,25 +222,30 @@ def compute_chunk_schedule(
     gentle: bool = False,
     is_settle: bool = False,
     descent_mask: Sequence[bool] | None = None,
+    low_altitude_mask: Sequence[bool] | None = None,
     policy: ChunkPolicyConfig | None = None,
     preserve_tail_k1: bool = True,
     empty_cruise_tail1: bool = False,
 ) -> list[int]:
     """Partition `num_steps` planned actions into compliant chunk sizes summing to `num_steps`.
 
-    Enforces ALL `#9` compliance bounds:
-    - `enabled=False`, `contact=True`, `gentle=True`, `is_settle=True` -> strictly `[1] * num_steps`.
-    - `descent_mask[i]=True` (final descent) -> strictly `K=1` at step `i` (never merged across).
-    - Final `>= 2` ramp steps (`preserve_tail_k1=True`) -> strictly `K=1`.
+    Enforces ALL `#9`, `#130`, `#188`, and `#238/#240` compliance bounds:
+    - `enabled=False`, `contact=True`, `is_settle=True` -> strictly `[1] * num_steps`.
+    - `descent_mask[i]=True` (final or low-altitude descent) -> strictly `K=1` at step `i`.
+    - `low_altitude_mask[i]=True` (`z < table_z + 0.13m`):
+      * `gentle=True` -> strictly `K=1`;
+      * non-gentle non-descending -> capped to `min(max_k, policy.k_low_altitude)` (`<= 2`),
+        and `empty_cruise_tail1` is disabled.
+    - Final `>= 2` ramp steps (`preserve_tail_k1=True`, unless `#188` high-altitude empty tail1) -> `K=1`.
     - Carrying -> `K <= min(policy.k_carry, 2)`.
-    - Empty cruise -> `K <= min(policy.k_empty, 6)`.
+    - High-altitude empty cruise -> `K <= min(policy.k_empty, 6)`.
     """
     n = int(num_steps)
     if n <= 0:
         return []
     pol = policy or ChunkPolicyConfig(enabled=True)
     # Compliance `#9` + `#130` ruling: contact=True & _settle() strictly K=1;
-    # non-contact gentle=True allows mid-cruise K<=2 (preserving final >=2 ramp & descent K=1).
+    # non-contact gentle=True allows mid-cruise K<=2 ONLY above z_safe (low-altitude gentle -> K=1).
     if (not pol.enabled) or contact or is_settle:
         return [1] * n
 
@@ -214,7 +258,11 @@ def compute_chunk_schedule(
     dmask = list(descent_mask) if descent_mask is not None else None
     if dmask is not None and len(dmask) != n:
         raise ValueError(f"descent_mask length {len(dmask)} != num_steps {n}")
+    lmask = list(low_altitude_mask) if low_altitude_mask is not None else None
+    if lmask is not None and len(lmask) != n:
+        raise ValueError(f"low_altitude_mask length {len(lmask)} != num_steps {n}")
     has_descent = bool(dmask is not None and any(dmask))
+    has_low_alt = bool(lmask is not None and any(lmask))
     allow_tail1 = bool(
         empty_cruise_tail1
         and pol.enable_empty_cruise_fast_settle
@@ -223,6 +271,7 @@ def compute_chunk_schedule(
         and (not gentle)
         and (not is_settle)
         and (not has_descent)
+        and (not has_low_alt)
     )
     if not preserve_tail_k1:
         tail_k1 = 0
@@ -235,14 +284,19 @@ def compute_chunk_schedule(
     chunks: list[int] = []
     i = 0
     while i < n:
-        if i >= tail_start or (dmask is not None and bool(dmask[i])):
+        in_low = bool(lmask is not None and lmask[i])
+        if i >= tail_start or (dmask is not None and bool(dmask[i])) or (gentle and in_low):
             chunks.append(1)
             i += 1
             continue
-        limit = min(tail_start, i + max_k)
+        step_cap = min(max_k, pol.k_low_altitude) if in_low else max_k
+        limit = min(tail_start, i + step_cap)
         end = i
         while end < limit:
             if dmask is not None and bool(dmask[end]):
+                break
+            # Never merge across high-altitude <-> low-altitude zone boundary
+            if lmask is not None and bool(lmask[end]) != in_low:
                 break
             end += 1
         k = max(1, end - i)
@@ -258,27 +312,43 @@ def compute_descent_mask(
     final_z: float,
     *,
     descent_margin_m: float = float(DESCENT_M),
+    z_safe: float | None = None,
 ) -> list[bool]:
-    """Mark waypoints inside the final `descent_margin_m` of a genuine downward descent as `K=1`.
+    """Mark waypoints inside final descent OR low-altitude downward descent (`z < z_safe`) as `K=1`.
 
     Matches upstream `driver.py:806` (`DESCENT_M = 0.02m`): a move counts as descending ONLY when
-    `start_z - final_z >= descent_margin_m` (prevents 6-19mm Z jitter on horizontal cruise moves
-    from marking 100% of waypoints as `K=1`).
+    `start_z - final_z >= descent_margin_m`. When `z_safe` is provided (`#238/#240`), EVERY
+    descending waypoint below `z_safe` is marked `K=1` so downward plunges into table clutter
+    check stall on every step identically to `sync_baseline`.
     """
     n = len(actions)
     if n == 0:
         return []
     margin = max(0.02, float(descent_margin_m))
-    # Genuine vertical descent requires dropping at least `margin` (DESCENT_M = 2cm)
     is_descending = (float(start_z) - float(final_z)) >= margin
     if not is_descending:
         return [False] * n
     thresh_z = float(final_z) + margin
+    if z_safe is not None:
+        thresh_z = max(thresh_z, float(z_safe))
     mask: list[bool] = []
     for q in actions:
         z_q = float(chain.grasp_pose(q)[2, 3])
         mask.append(z_q <= thresh_z)
     return mask
+
+
+def compute_low_altitude_mask(
+    chain: Any,
+    actions: Sequence[np.ndarray],
+    *,
+    z_safe: float,
+) -> list[bool]:
+    """Mark waypoints inside the low-altitude workspace (`z < z_safe`, `#238/#240`)."""
+    if not actions:
+        return []
+    zs = float(z_safe)
+    return [float(chain.grasp_pose(q)[2, 3]) < zs for q in actions]
 
 
 class ChunkedBridge(Bridge):
@@ -575,6 +645,7 @@ class ChunkedDriver:
         gentle: bool = False,
         is_settle: bool = False,
         descent_mask: Sequence[bool] | None = None,
+        low_altitude_mask: Sequence[bool] | None = None,
         preserve_tail_k1: bool = True,
         empty_cruise_fast_settle: bool = False,
         on_chunk_done: Callable[[int, dict[str, np.ndarray] | None, Snapshot], str] | None = None,
@@ -586,6 +657,7 @@ class ChunkedDriver:
             return ChunkExecResult(sent=0, total=0)
         eff_ev = preempt_event if preempt_event is not None else self.preempt_event
         has_descent = bool(descent_mask is not None and any(descent_mask))
+        has_low_alt = bool(low_altitude_mask is not None and any(low_altitude_mask))
         use_fast_arrival = bool(
             empty_cruise_fast_settle
             and self.policy.enabled
@@ -595,12 +667,13 @@ class ChunkedDriver:
             and (not gentle)
             and (not is_settle)
             and (not has_descent)
+            and (not has_low_alt)
             and preserve_tail_k1
             and total >= 3
         )
         if use_fast_arrival:
-            # `#186/#188`: pure empty-hand non-descending cruise -> cruise `[:-1]` at K<=k_empty,
-            # then `[q_final, q_final]` as a single K=2 (100ms) PD arrival hold pair!
+            # `#186/#188/#238`: pure empty-hand HIGH-ALTITUDE non-descending cruise ->
+            # cruise `[:-1]` at K<=k_empty, then `[q_final, q_final]` as a single K=2 PD arrival hold!
             cruise_sched = compute_chunk_schedule(
                 total - 1,
                 carrying=False,
@@ -608,6 +681,7 @@ class ChunkedDriver:
                 gentle=False,
                 is_settle=False,
                 descent_mask=None,
+                low_altitude_mask=None,
                 policy=self.policy,
                 preserve_tail_k1=False,
             )
@@ -622,6 +696,7 @@ class ChunkedDriver:
                 gentle=gentle,
                 is_settle=is_settle,
                 descent_mask=descent_mask,
+                low_altitude_mask=low_altitude_mask,
                 policy=self.policy,
                 preserve_tail_k1=preserve_tail_k1,
             )
@@ -1071,13 +1146,16 @@ class ChunkedDriver:
         stall = Stall(chain, d.command[arm], q_now)
         keeper = other_arm(arm) if d.keeper_stop and d.carrying(other_arm(arm)) else None
 
+        z_safe = driver_safe_z(d, self.policy.low_altitude_clearance_m)
         descent_mask = compute_descent_mask(
             chain,
             actions,
             start_z=float(pose_now[2, 3]),
             final_z=float(final_pose[2, 3]),
             descent_margin_m=self.policy.descent_k1_margin_m,
+            z_safe=z_safe,
         )
+        low_altitude_mask = compute_low_altitude_mask(chain, actions, z_safe=z_safe)
 
         def _check_chunk(sent_so_far: int, last_j: dict[str, np.ndarray] | None, snap: Snapshot) -> str:
             q_end = last_j[arm] if (last_j and arm in last_j) else d.command[arm]
@@ -1100,6 +1178,7 @@ class ChunkedDriver:
             and (not gentle)
             and (not closing)
             and (not any(descent_mask))
+            and (not any(low_altitude_mask))
         )
         exec_res = self.execute_chunked_steps(
             [{arm: q} for q in actions],
@@ -1108,6 +1187,7 @@ class ChunkedDriver:
             gentle=bool(gentle),
             is_settle=False,
             descent_mask=descent_mask,
+            low_altitude_mask=low_altitude_mask,
             preserve_tail_k1=True,
             empty_cruise_fast_settle=pure_empty_cruise,
             on_chunk_done=_check_chunk,
@@ -1521,13 +1601,16 @@ class ChunkedDriver:
         # Keep K<=2 if move_arm carries OR grip_arm is still carrying (not releasing)
         eff_carry = bool(carry_m or (d.carrying(grip_arm) and goal_g <= 0.05))
         stall_m = Stall(chain, d.command[move_arm], q_now)
+        z_safe = driver_safe_z(d, self.policy.low_altitude_clearance_m)
         dmask = compute_descent_mask(
             chain,
             actions,
             start_z=float(pose_now[2, 3]),
             final_z=float(final_pose[2, 3]),
             descent_margin_m=self.policy.descent_k1_margin_m,
+            z_safe=z_safe,
         )
+        lmask = compute_low_altitude_mask(chain, actions, z_safe=z_safe)
         history_g = [before_g]
         stop_m = ""
 
@@ -1550,6 +1633,7 @@ class ChunkedDriver:
             gentle=gentle_m,
             is_settle=False,
             descent_mask=dmask,
+            low_altitude_mask=lmask,
             preserve_tail_k1=True,
             on_chunk_done=_check_mixed,
         )
@@ -1753,9 +1837,11 @@ class ChunkedDriver:
 
         max_steps = max(len(a) for a, _ in plans.values())
         start_actions = d.actions
+        z_safe = driver_safe_z(d, self.policy.low_altitude_clearance_m)
         stalls: dict[str, Stall] = {}
         carrying_map: dict[str, bool] = {}
         descent_masks: dict[str, list[bool]] = {}
+        low_alt_masks: dict[str, list[bool]] = {}
         for arm in ("left", "right"):
             ctx = arm_ctx[arm]
             acts = plans[arm][0]
@@ -1774,11 +1860,15 @@ class ChunkedDriver:
                 start_z=float(ctx["pose_now"][2, 3]),
                 final_z=float(ctx["final_pose"][2, 3]),
                 descent_margin_m=self.policy.descent_k1_margin_m,
+                z_safe=z_safe,
             )
+            lm = compute_low_altitude_mask(ctx["chain"], acts, z_safe=z_safe)
             descent_masks[arm] = dm + [False] * (max_steps - len(dm))
+            low_alt_masks[arm] = lm + [False] * (max_steps - len(lm))
 
         combined_steps: list[dict[str, np.ndarray]] = []
         combined_descent: list[bool] = []
+        combined_low_alt: list[bool] = []
         for i in range(max_steps):
             step_j: dict[str, np.ndarray] = {}
             for arm in ("left", "right"):
@@ -1787,6 +1877,7 @@ class ChunkedDriver:
                     step_j[arm] = acts[i]
             combined_steps.append(step_j)
             combined_descent.append(bool(descent_masks["left"][i] or descent_masks["right"][i]))
+            combined_low_alt.append(bool(low_alt_masks["left"][i] or low_alt_masks["right"][i]))
 
         stop_by_arm: dict[str, str] = {"left": "", "right": ""}
 
@@ -1809,6 +1900,7 @@ class ChunkedDriver:
             and (not any_gentle)
             and (not any_closing)
             and (not any(combined_descent))
+            and (not any(combined_low_alt))
         )
         exec_res = self.execute_chunked_steps(
             combined_steps,
@@ -1817,6 +1909,7 @@ class ChunkedDriver:
             gentle=any_gentle,
             is_settle=False,
             descent_mask=combined_descent,
+            low_altitude_mask=combined_low_alt,
             preserve_tail_k1=True,
             empty_cruise_fast_settle=pure_empty_both,
             on_chunk_done=_check_both,

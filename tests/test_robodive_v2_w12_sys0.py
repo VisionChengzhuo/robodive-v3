@@ -736,6 +736,7 @@ def test_s6_live_driver_auto_insert_and_v4_adaptive_hook() -> None:
     mock_driver = SimpleNamespace(
         speed=ik.SPEEDS["v2"],
         carrying=lambda arm: False,
+        rig=SimpleNamespace(table_known=True, table_z=0.05),
     )
     hook.bind_host(SimpleNamespace(driver=mock_driver))
 
@@ -1085,3 +1086,193 @@ def test_compliance_zero_upstream_diff_and_static_scan() -> None:
                 if rx.search(line):
                     errs.append(f"[{tag}] {fpath.name}:{lineno}: {line.strip()[:100]}")
     assert errs == [], "Compliance violations:\n" + "\n".join(errs)
+
+
+def test_w12_4_low_altitude_zsafe_gating_speed_and_chunking():
+    """Verify `#238/#240` physical `z_safe = table_z + 0.13m` gating on S1 speed & S0 chunking."""
+    import types
+    import numpy as np
+    from hexashell.motion import ik
+    from robodive_v2.sys0.chunked_bridge import (
+        ChunkPolicyConfig,
+        ChunkedBridge,
+        ChunkedDriver,
+        compute_chunk_schedule,
+        compute_descent_mask,
+        compute_low_altitude_mask,
+        driver_safe_z,
+    )
+    from robodive_v2.sys0.live_driver import AdaptiveSpeedController
+
+    # 1. Static physical table_z threshold (no task/object oracle)
+    drv_known = types.SimpleNamespace(rig=types.SimpleNamespace(table_known=True, table_z=0.768))
+    drv_unknown = types.SimpleNamespace(rig=types.SimpleNamespace(table_known=False, table_z=None))
+    assert abs(driver_safe_z(drv_known) - 0.898) < 1e-6
+    assert abs(driver_safe_z(drv_unknown) - 0.90) < 1e-6
+
+    # 2. AdaptiveSpeedController: v4_empty ONLY in high-altitude free space (start_z & final_z >= z_safe)
+    ctrl = AdaptiveSpeedController(profile="v4_adaptive")
+    spd_hi, tag_hi = ctrl.select_speed(
+        carrying=False, contact=False, gentle=False, dist_m=0.20, dz_m=0.0, horiz_m=0.20,
+        start_z=0.92, final_z=0.92, z_safe=0.898,
+    )
+    assert tag_hi == "v4_empty"
+    assert spd_hi is ctrl.v4_empty_speed
+
+    # Low-altitude horizontal sweep -> forced baseline v2
+    spd_lo, tag_lo = ctrl.select_speed(
+        carrying=False, contact=False, gentle=False, dist_m=0.20, dz_m=0.0, horiz_m=0.20,
+        start_z=0.82, final_z=0.82, z_safe=0.898,
+    )
+    assert tag_lo == "v2_low_altitude"
+    assert spd_lo is ik.SPEEDS["v2"]
+
+    # Plunge from high (0.92) into low clutter (0.785) -> forced baseline v2
+    spd_plunge, tag_plunge = ctrl.select_speed(
+        carrying=False, contact=False, gentle=False, dist_m=0.14, dz_m=-0.135, horiz_m=0.02,
+        start_z=0.92, final_z=0.785, z_safe=0.898,
+    )
+    assert tag_plunge == "v2_low_altitude"
+    assert spd_plunge is ik.SPEEDS["v2"]
+
+    # 3. compute_descent_mask with z_safe marks ALL descending waypoints below z_safe as K=1
+    class _FakeChain:
+        def grasp_pose(self, q):
+            T = np.eye(4)
+            T[2, 3] = float(q[0])
+            return T
+
+    chain = _FakeChain()
+    plunge_qs = [np.array([z]) for z in (0.91, 0.88, 0.85, 0.82, 0.785)]
+    dmask = compute_descent_mask(chain, plunge_qs, start_z=0.92, final_z=0.785, z_safe=0.898)
+    assert dmask == [False, True, True, True, True]
+    lmask = compute_low_altitude_mask(chain, plunge_qs, z_safe=0.898)
+    assert lmask == [False, True, True, True, True]
+
+    # 4. compute_chunk_schedule: low-altitude empty non-descending capped K<=2, no tail1, no boundary merge
+    pol = ChunkPolicyConfig(enabled=True, k_empty=6, k_carry=2, k_gentle=2, enable_empty_cruise_fast_settle=True)
+    sched_lo = compute_chunk_schedule(
+        6, carrying=False, contact=False, gentle=False,
+        low_altitude_mask=[True] * 6, policy=pol, preserve_tail_k1=True, empty_cruise_tail1=True,
+    )
+    assert sched_lo == [2, 2, 1, 1]
+
+    # High->low transition never merges across boundary
+    sched_cross = compute_chunk_schedule(
+        6, carrying=False, contact=False, gentle=False,
+        low_altitude_mask=[False, False, True, True, True, True],
+        policy=pol, preserve_tail_k1=True, empty_cruise_tail1=True,
+    )
+    assert sched_cross == [2, 2, 1, 1]
+
+    # Low-altitude gentle=True -> strictly K=1; high-altitude gentle=True -> K<=2 mid-cruise
+    sched_gentle_lo = compute_chunk_schedule(
+        6, carrying=True, contact=False, gentle=True,
+        low_altitude_mask=[True] * 6, policy=pol, preserve_tail_k1=True,
+    )
+    assert sched_gentle_lo == [1, 1, 1, 1, 1, 1]
+
+    sched_gentle_hi = compute_chunk_schedule(
+        6, carrying=True, contact=False, gentle=True,
+        low_altitude_mask=[False] * 6, policy=pol, preserve_tail_k1=True,
+    )
+    assert sched_gentle_hi == [2, 2, 1, 1]
+
+    # 5. execute_chunked_steps disables empty_cruise_fast_settle whenever low_altitude_mask has True
+    sent_chunks: list[list] = []
+
+    class _DummyBridge:
+        pass
+
+    class _DummyDriver:
+        def __init__(self):
+            self.actions = 0
+            self.rig = types.SimpleNamespace(table_known=True, table_z=0.768)
+
+    cdrv = ChunkedDriver(_DummyDriver(), types.SimpleNamespace(), _DummyBridge(), policy=pol)
+    cdrv.transmit_chunk = lambda chunk, preempt_event=None: (sent_chunks.append(list(chunk)), None)[1]
+    steps5 = [{"left": np.array([float(i)])} for i in range(5)]
+
+    res_lo = cdrv.execute_chunked_steps(
+        steps5, carrying=False, contact=False, gentle=False,
+        low_altitude_mask=[True] * 5, preserve_tail_k1=True, empty_cruise_fast_settle=True,
+    )
+    assert res_lo.chunk_sizes == [2, 1, 1, 1]
+    assert sum(len(c) for c in sent_chunks) == 5  # no duplicated q_final
+
+    sent_chunks.clear()
+    res_hi = cdrv.execute_chunked_steps(
+        steps5, carrying=False, contact=False, gentle=False,
+        low_altitude_mask=[False] * 5, preserve_tail_k1=True, empty_cruise_fast_settle=True,
+    )
+    assert res_hi.chunk_sizes == [4, 2]
+    assert sum(len(c) for c in sent_chunks) == 6  # [q_final, q_final] K=2 hold in high free space
+
+
+def test_w12_4_auto_insert_default_off_and_physics_step_cap():
+    """Verify `#238/#240`: AutoInsert default OFF, rejects dropped=True, and caps physics steps <= 12."""
+    import threading
+    import types
+    import numpy as np
+    from robodive_v2.eval.xpl_policy import Sys0Wave12RuntimeToggles
+    from robodive_v2.sys0.live_driver import LiveMotionHookConfig, Sys0LiveMotionHook
+
+    assert LiveMotionHookConfig().enable_auto_insert is False
+    assert Sys0Wave12RuntimeToggles.from_cfg({}, mode="robodive_v2").enable_auto_insert is False
+
+    # Even when explicitly enabled, physics step budget stops spiral before burning 90 steps!
+    engine = build_robodojo_sys0_engine({"left": np.zeros(6, dtype=float), "right": np.zeros(6, dtype=float)})
+    cfg = LiveMotionHookConfig(
+        benchmark="robodojo",
+        enable_auto_insert=True,
+        auto_insert_max_steps=10,
+        auto_insert_max_total_physics_steps=12,
+    )
+    ctrl = Sys0LiveMotionHook(engine, config=cfg)
+    calls = []
+
+    def _fake_dispatch(op, args, kwargs):
+        calls.append((op, args, kwargs))
+        # Simulate Xylophone blocked contact move taking 9 physics steps each (1 planned + 8 settle)
+        return types.SimpleNamespace(
+            ok=False, blocked=True, dropped=False, steps=9, lag_mm=10.0,
+            at=(-0.13, -0.09, 0.80), notes=[],
+        )
+
+    init_mv = types.SimpleNamespace(
+        ok=False, blocked=True, dropped=False, steps=11, lag_mm=6.5,
+        at=(-0.13, -0.09, 0.801), notes=[],
+    )
+    out_mv = ctrl._run_auto_insert_recovery(
+        _fake_dispatch,
+        threading.Lock(),
+        arm="left",
+        move_obj=init_mv,
+        target_xyz=np.array([-0.13, -0.09, 0.795]),
+        base_kwargs={"contact": True, "yaw": -28.0},
+        cur_angles_deg=(75.0, -28.0, 0.0),
+    )
+    # 2 calls * 9 steps = 18 >= 12 -> MUST stop at 2 calls instead of burning 10 * 9 = 90 steps!
+    assert len(calls) <= 2
+    assert out_mv.steps <= 11 + 18
+
+    # Also stops immediately after 1 step if dropped=True occurs during recovery
+    calls_drop = []
+
+    def _drop_dispatch(op, args, kwargs):
+        calls_drop.append(1)
+        return types.SimpleNamespace(
+            ok=False, blocked=True, dropped=True, steps=4, lag_mm=12.0,
+            at=(-0.13, -0.09, 0.80), notes=[],
+        )
+
+    ctrl._run_auto_insert_recovery(
+        _drop_dispatch,
+        threading.Lock(),
+        arm="left",
+        move_obj=init_mv,
+        target_xyz=np.array([-0.13, -0.09, 0.795]),
+        base_kwargs={"contact": True, "yaw": -28.0},
+        cur_angles_deg=(75.0, -28.0, 0.0),
+    )
+    assert len(calls_drop) == 1

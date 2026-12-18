@@ -128,6 +128,9 @@ class AdaptiveSpeedController:
         dz_m: Optional[float] = None,
         horiz_m: Optional[float] = None,
         closing_grip: bool = False,
+        start_z: Optional[float] = None,
+        final_z: Optional[float] = None,
+        z_safe: Optional[float] = None,
     ) -> Tuple[Any, str]:
         from hexashell.motion import ik
 
@@ -141,9 +144,19 @@ class AdaptiveSpeedController:
             return ik.SPEEDS["v2"], "v2_contact_gentle"
         if carrying or closing_grip:
             return ik.SPEEDS["v2"], "v2_carrying"
+        # `#238/#240` physical altitude zone: `v4_empty` ONLY in high-altitude free space
+        # (`start_z >= z_safe` AND `final_z >= z_safe`); low-altitude or descending moves stay `v2`.
+        if z_safe is not None:
+            zs = float(z_safe)
+            if (start_z is not None and float(start_z) < zs) or (
+                final_z is not None and float(final_z) < zs
+            ):
+                return ik.SPEEDS["v2"], "v2_low_altitude"
         if dist_m is not None and float(dist_m) < self.final_approach_m:
             return ik.SPEEDS["v2"], "v2_final_approach"
-        # Pure short vertical descent toward a grasp/place stays at safe v2
+        # Any significant downward descent stays at safe v2
+        if dz_m is not None and float(dz_m) <= -0.020:
+            return ik.SPEEDS["v2"], "v2_final_descent"
         if (
             dz_m is not None
             and float(dz_m) < -0.010
@@ -166,6 +179,9 @@ class AdaptiveSpeedController:
         dz_m: Optional[float] = None,
         horiz_m: Optional[float] = None,
         closing_grip: bool = False,
+        start_z: Optional[float] = None,
+        final_z: Optional[float] = None,
+        z_safe: Optional[float] = None,
     ) -> Iterator[str]:
         if driver is None or self.profile != "v4_adaptive" or not hasattr(driver, "speed"):
             yield self.profile
@@ -178,6 +194,9 @@ class AdaptiveSpeedController:
             dz_m=dz_m,
             horiz_m=horiz_m,
             closing_grip=closing_grip,
+            start_z=start_z,
+            final_z=final_z,
+            z_safe=z_safe,
         )
         if tag == "v4_empty":
             self.fast_moves += 1
@@ -301,10 +320,11 @@ class LiveMotionHookConfig:
     monitor_cams_robodojo: Tuple[str, ...] = ("head",)
     # Wave-12 S1/S6 toggles (all object/task-agnostic, cleanly ablatable)
     motion_profile: str = "v2"  # "v1" | "v2" | "v3" | "v4_adaptive"
-    enable_auto_insert: bool = False  # ROBODIVE_ENABLE_AUTO_INSERT=1
+    enable_auto_insert: bool = False  # ROBODIVE_ENABLE_AUTO_INSERT=1 (default OFF per `#238/#240`)
     auto_insert_min_lag_mm: float = 4.0
     auto_insert_max_lag_mm: float = 25.0  # Reject gross 50-90mm arm collisions (`#124/#127`)
     auto_insert_max_steps: int = 10
+    auto_insert_max_total_physics_steps: int = 12  # Hard physics step cap (`#238/#240`, never burn 90 steps!)
     auto_insert_search_radius_m: float = 0.010
     auto_insert_enable_check_lift: bool = True
     enable_pre_descend: bool = False  # ROBODIVE_ENABLE_PRE_DESCEND=1
@@ -1835,6 +1855,10 @@ class Sys0LiveMotionHook:
                 break
             extra_steps += int(getattr(mv_step, "steps", 0) or 0)
             last_mv = mv_step
+            if bool(getattr(mv_step, "dropped", False)):
+                break
+            if extra_steps >= int(self.cfg.auto_insert_max_total_physics_steps):
+                break
             at_s = getattr(mv_step, "at", None)
             if at_s is not None and len(at_s) >= 3:
                 meas_pose6 = cmd_pose6.copy()
@@ -2184,6 +2208,9 @@ class Sys0LiveMotionHook:
                 except Exception:
                     pass
             try:
+                from robodive_v2.sys0.chunked_bridge import driver_safe_z
+
+                _z_safe_goto = driver_safe_z(drv_live)
                 with self.speed_controller.scoped_speed(
                     drv_live,
                     carrying=carrying_s1,
@@ -2193,6 +2220,9 @@ class Sys0LiveMotionHook:
                     dz_m=dz_est,
                     horiz_m=horiz_m if (p_cur_est is not None and p_goal_est is not None) else None,
                     closing_grip=bool(embedded_close),
+                    start_z=float(p_cur_est[2]) if p_cur_est is not None else None,
+                    final_z=float(p_goal_est[2]) if p_goal_est is not None else None,
+                    z_safe=_z_safe_goto,
                 ) as _spd_tag:
                     if _spd_tag == "v4_empty":
                         self.stats["v4_adaptive_fast_moves"] += 1
@@ -2354,6 +2384,7 @@ class Sys0LiveMotionHook:
                 and -0.065 <= float(p_goal_est[2] - p_cur_est[2]) < -0.005
                 and horiz_m <= 0.045
                 and bool(getattr(mv, "blocked", False))
+                and (not bool(getattr(mv, "dropped", False)))
                 and float(self.cfg.auto_insert_min_lag_mm)
                 <= float(getattr(mv, "lag_mm", 0.0) or 0.0)
                 <= float(self.cfg.auto_insert_max_lag_mm)
@@ -3345,6 +3376,33 @@ class Sys0LiveMotionHook:
             isinstance(sp, Mapping) and self._classify_grip_cmd(sp.get("grip"))[1]
             for sp in (left_sp0, right_sp0)
         )
+        from robodive_v2.sys0.chunked_bridge import driver_safe_z
+
+        _z_safe_both = driver_safe_z(drv_both)
+        _both_start_zs: List[float] = []
+        _both_final_zs: List[float] = []
+        for _ba, _bsp in (("left", left_sp0), ("right", right_sp0)):
+            if not isinstance(_bsp, Mapping):
+                continue
+            _cur_z: Optional[float] = None
+            if drv_both is not None and hasattr(drv_both, "grasp_pose"):
+                try:
+                    _cur_z = float(drv_both.grasp_pose(_ba)[2, 3])
+                    _both_start_zs.append(_cur_z)
+                except Exception:
+                    pass
+            _xyz_b = _bsp.get("xyz")
+            _by_b = _bsp.get("by")
+            if _xyz_b is not None and len(_xyz_b) >= 3:
+                try:
+                    _both_final_zs.append(float(_xyz_b[2]))
+                except Exception:
+                    pass
+            elif _by_b is not None and len(_by_b) >= 3 and _cur_z is not None:
+                try:
+                    _both_final_zs.append(_cur_z + float(_by_b[2]))
+                except Exception:
+                    pass
         try:
             with self.speed_controller.scoped_speed(
                 drv_both,
@@ -3353,6 +3411,9 @@ class Sys0LiveMotionHook:
                 gentle=both_gentle,
                 dist_m=0.15,
                 closing_grip=both_closing,
+                start_z=min(_both_start_zs) if _both_start_zs else None,
+                final_z=min(_both_final_zs) if _both_final_zs else None,
+                z_safe=_z_safe_both,
             ) as _b_tag:
                 if _b_tag == "v4_empty":
                     self.stats["v4_adaptive_fast_moves"] += 1
