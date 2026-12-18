@@ -149,8 +149,160 @@ class IntegratedConfig:
     enable_soft_breakaway_lift: bool = True
     # RoboDojo bimanual `both()` decoupling (default ON in robodive_v2, strictly OFF in sync_baseline)
     robodojo_two_hands: Optional[bool] = None
-    # Optional RoboDojo System-0 motion speed profile (e.g. "v3" per V-Ruling #349; strictly None in sync_baseline)
+    # Optional RoboDojo System-0 motion speed profile (e.g. "v3"/"v4_adaptive"; strictly None in sync_baseline)
     robodojo_motion_profile: Optional[str] = None
+
+    # Wave-12 Unified Preset & Cross-Module Toggles (strictly OFF in sync_baseline)
+    w12_preset: Optional[str] = None  # None | "sync_baseline" | "w12_fixed_arch" | "w12_full_cascade"
+    # S2 Duplex W12
+    cascade_fast_model: Optional[str] = None
+    cascade_fast_api_protocol: ApiProtocol = "chat_completions"
+    cascade_fast_timeout_s: float = 10.0
+    cascade_fast_effort: str = "low"
+    cascade_fast_api_base: Optional[str] = None
+    cascade_fast_api_key: Optional[str] = None
+    vision_window_symmetric_parity: bool = True
+    enable_async_compaction: bool = False
+    async_compaction_trigger_frac: float = 0.70
+    stream_fast_cancel_httpx: bool = True
+    enable_late_bound_k2: bool = False
+    late_bound_k2_min_remaining_s: float = 4.0
+    late_bound_k2_bind_progress_frac: float = 0.70
+    # S4 Perception & Sys1 W12
+    enable_swan_prewarmer: bool = False
+    enable_sam3_single_flight: bool = False
+    enable_concurrent_measure_batch: bool = False
+    enable_async_sys1: bool = False  # Default OFF until L2 A/B confirms net win (#19/#24)
+    # S0/S1/S6 Sys0 W12
+    enable_chunked_bridge: bool = False
+    chunk_k_empty: int = 5
+    chunk_k_carry: int = 2
+    enable_auto_insert: bool = False
+    enable_bimanual_fuse: bool = False
+
+    @classmethod
+    def from_w12_preset(
+        cls,
+        preset: str,
+        *,
+        benchmark: Literal["liberopro2", "robodojo"] = "robodojo",
+        overrides: Optional[Mapping[str, Any]] = None,
+    ) -> "IntegratedConfig":
+        """Construct an audited Wave-12 evaluation preset (`sync_baseline`, `w12_fixed_arch`, `w12_full_cascade`)."""
+        key = str(preset or "").strip().lower()
+        ov = dict(overrides or {})
+        if key == "sync_baseline":
+            base: Dict[str, Any] = dict(
+                benchmark=benchmark,
+                mode="sync_baseline",
+                w12_preset="sync_baseline",
+                max_turns_cap=50 if benchmark == "robodojo" else 20,
+                images_max_cap=90,
+                images_low_cap=60,
+                effort_routing_mode="fixed",
+                prompt_profile="off",
+                enable_compound_cell_prompt=False,
+                enable_hysteresis_vision_window=False,
+                enable_prompt_cache_key=False,
+                enable_async_compaction=False,
+                enable_late_bound_k2=False,
+                enable_k2_double_buffer=False,
+                enable_swan_prewarmer=False,
+                enable_sam3_single_flight=False,
+                enable_concurrent_measure_batch=False,
+                enable_pre_descend_refine=False,
+                enable_async_sys1=False,
+                enable_chunked_bridge=False,
+                robodojo_motion_profile=None,
+                robodojo_two_hands=False,
+                enable_auto_insert=False,
+                enable_bimanual_fuse=False,
+            )
+            base.update(ov)
+            base["mode"] = "sync_baseline"
+            base["effort_routing_mode"] = "fixed"
+            base["enable_chunked_bridge"] = False
+            base["robodojo_motion_profile"] = None
+            base["robodojo_two_hands"] = False
+            base["enable_auto_insert"] = False
+            base["enable_bimanual_fuse"] = False
+            base["enable_swan_prewarmer"] = False
+            base["enable_async_sys1"] = False
+            base["enable_late_bound_k2"] = False
+            return cls(**base)
+        if key == "w12_fixed_arch":
+            base = dict(
+                benchmark=benchmark,
+                mode="robodive_v2",
+                w12_preset="w12_fixed_arch",
+                max_turns_cap=50 if benchmark == "robodojo" else 20,
+                images_max_cap=90,
+                images_low_cap=60,
+                effort_routing_mode="fixed",
+                prompt_profile="w8d_rd_concise" if benchmark == "robodojo" else "w5b_sweet",
+                enable_compound_cell_prompt=True,
+                enable_prompt_cache_key=True,
+                enable_hysteresis_vision_window=True,
+                vision_window_symmetric_parity=True,
+                enable_async_compaction=True,
+                stream_fast_cancel_httpx=True,
+                enable_k2_double_buffer=False,
+                enable_late_bound_k2=False,
+                enable_swan_prewarmer=True,
+                enable_sam3_single_flight=True,
+                enable_concurrent_measure_batch=True,
+                enable_pre_descend_refine=True,
+                enable_async_sys1=False,
+                enable_chunked_bridge=(benchmark == "robodojo"),
+                chunk_k_empty=5,
+                chunk_k_carry=2,
+                robodojo_motion_profile=("v4_adaptive" if benchmark == "robodojo" else None),
+                robodojo_two_hands=(True if benchmark == "robodojo" else None),
+                enable_auto_insert=True,
+                enable_bimanual_fuse=(benchmark == "robodojo"),
+            )
+            base.update(ov)
+            return cls(**base)
+        if key == "w12_full_cascade":
+            base = dict(
+                benchmark=benchmark,
+                mode="robodive_v2",
+                w12_preset="w12_full_cascade",
+                max_turns_cap=50 if benchmark == "robodojo" else 20,
+                images_max_cap=90,
+                images_low_cap=60,
+                effort_routing_mode="adaptive_v3_cascade",
+                cascade_fast_model="claude-haiku-5-5",
+                cascade_fast_timeout_s=10.0,
+                cascade_fast_effort="low",
+                prompt_profile="w8d_rd_concise" if benchmark == "robodojo" else "w5b_sweet",
+                enable_compound_cell_prompt=True,
+                enable_prompt_cache_key=True,
+                enable_hysteresis_vision_window=True,
+                vision_window_symmetric_parity=True,
+                enable_async_compaction=True,
+                stream_fast_cancel_httpx=True,
+                enable_k2_double_buffer=True,
+                enable_late_bound_k2=True,
+                late_bound_k2_min_remaining_s=4.0,
+                enable_swan_prewarmer=True,
+                enable_sam3_single_flight=True,
+                enable_concurrent_measure_batch=True,
+                enable_pre_descend_refine=True,
+                enable_async_sys1=False,
+                enable_chunked_bridge=(benchmark == "robodojo"),
+                chunk_k_empty=5,
+                chunk_k_carry=2,
+                robodojo_motion_profile=("v4_adaptive" if benchmark == "robodojo" else None),
+                robodojo_two_hands=(True if benchmark == "robodojo" else None),
+                enable_auto_insert=True,
+                enable_bimanual_fuse=(benchmark == "robodojo"),
+            )
+            base.update(ov)
+            return cls(**base)
+        raise ValueError(
+            f"Unknown Wave-12 preset {preset!r}; expected 'sync_baseline', 'w12_fixed_arch', or 'w12_full_cascade'"
+        )
 
     def effective_k2_double_buffer(self) -> bool:
         if self.mode != "robodive_v2":
@@ -185,7 +337,7 @@ class IntegratedConfig:
             realtime_stress_hz=self.realtime_stress_hz * max(0.05, float(self.stress_clock_scale)),
             enable_stream_ast_dispatch=is_v2 and self.enable_stream_ast_dispatch,
             enable_speculative_prefetch=is_v2 and self.enable_speculative_prefetch,
-            enable_k2_double_buffer=self.effective_k2_double_buffer(),
+            enable_k2_double_buffer=(self.effective_k2_double_buffer() or (is_v2 and self.enable_late_bound_k2)),
             enable_sys1_jev_verify=is_v2 and self.enable_sys1_jev_verify,
             enable_sys0_midmotion_preempt=is_v2 and self.enable_sys0_midmotion_preempt,
             enable_commit_lock_barrier=is_v2 and self.enable_commit_lock_barrier,
@@ -196,6 +348,19 @@ class IntegratedConfig:
             effort_late_turn_frac=float(self.effort_late_turn_frac),
             enable_prompt_cache_key=bool(self.enable_prompt_cache_key),
             preserve_reasoning_output=bool(self.preserve_reasoning_output),
+            cascade_fast_model=(self.cascade_fast_model if is_v2 else None),
+            cascade_fast_api_protocol=self.cascade_fast_api_protocol,
+            cascade_fast_timeout_s=float(self.cascade_fast_timeout_s),
+            cascade_fast_effort=str(self.cascade_fast_effort),
+            cascade_fast_api_base=(self.cascade_fast_api_base if is_v2 else None),
+            cascade_fast_api_key=(self.cascade_fast_api_key if is_v2 else None),
+            vision_window_symmetric_parity=bool(self.vision_window_symmetric_parity),
+            enable_async_compaction=is_v2 and bool(self.enable_async_compaction),
+            async_compaction_trigger_frac=float(self.async_compaction_trigger_frac),
+            stream_fast_cancel_httpx=is_v2 and bool(self.stream_fast_cancel_httpx),
+            enable_late_bound_k2=is_v2 and bool(self.enable_late_bound_k2),
+            late_bound_k2_min_remaining_s=float(self.late_bound_k2_min_remaining_s),
+            late_bound_k2_bind_progress_frac=float(self.late_bound_k2_bind_progress_frac),
             pinned_model=self.pinned_model,
             pinned_reasoning_effort=eff,
             allow_effort_downgrade=self.dev_proxy_only,
@@ -216,6 +381,9 @@ class IntegratedConfig:
             enable_speculative_prefetch=is_v2 and self.enable_speculative_prefetch,
             enable_active_look_from=is_v2 and self.enable_active_look_from,
             enable_pre_descend_refinement=is_v2 and self.enable_pre_descend_refine,
+            enable_swan_prewarmer=is_v2 and self.enable_swan_prewarmer,
+            enable_sam3_single_flight=is_v2 and (self.enable_sam3_single_flight or self.enable_swan_prewarmer),
+            enable_concurrent_measure_batch=is_v2 and self.enable_concurrent_measure_batch,
         )
 
     def to_sys1_config(self) -> Sys1Config:
@@ -302,6 +470,18 @@ class IntegratedConfig:
                 "bimanual_k4_alignment": self.enable_bimanual_k4_alignment,
                 "robodojo_two_hands": self.effective_robodojo_two_hands(),
                 "robodojo_motion_profile": (self.robodojo_motion_profile if self.mode == "robodive_v2" else None),
+                "w12_preset": self.w12_preset,
+                "cascade_fast_model": (self.cascade_fast_model if self.mode == "robodive_v2" else None),
+                "async_compaction": bool(self.mode == "robodive_v2" and self.enable_async_compaction),
+                "late_bound_k2": bool(self.mode == "robodive_v2" and self.enable_late_bound_k2),
+                "swan_prewarmer": bool(self.mode == "robodive_v2" and self.enable_swan_prewarmer),
+                "sam3_single_flight": bool(self.mode == "robodive_v2" and (self.enable_sam3_single_flight or self.enable_swan_prewarmer)),
+                "async_sys1": bool(self.mode == "robodive_v2" and self.enable_async_sys1),
+                "chunked_bridge": bool(self.mode == "robodive_v2" and self.enable_chunked_bridge),
+                "chunk_k_empty": int(self.chunk_k_empty) if (self.mode == "robodive_v2" and self.enable_chunked_bridge) else 1,
+                "chunk_k_carry": int(self.chunk_k_carry) if (self.mode == "robodive_v2" and self.enable_chunked_bridge) else 1,
+                "auto_insert": bool(self.mode == "robodive_v2" and self.enable_auto_insert),
+                "bimanual_fuse": bool(self.mode == "robodive_v2" and self.enable_bimanual_fuse),
             },
         }
 
@@ -700,6 +880,13 @@ class RoboDiveV2Runtime:
                 base_url=str(config.checkpoint_tracker_url),
                 timeout_s=1.50,
             )
+        if config.mode == "robodive_v2" and config.enable_async_sys1 and jev_transport_fn is None and not config.enable_sys1_jev_verify:
+            from .sys1.live_hook import build_gateway_async_sys1_verifier
+
+            gw_verifier = build_gateway_async_sys1_verifier(force_enable=True)
+            if gw_verifier is not None:
+                self.sys1_verifier = gw_verifier
+                self.verifier_bridge = Sys1VerifierToDuplexBridge(self.sys1_verifier)
         self.live_sys1_hook = LiveSimSys1Hook(
             self.motion_monitor,
             self.perception,
@@ -711,6 +898,10 @@ class RoboDiveV2Runtime:
             enable_checkpoint_mask_tracker=(config.mode == "robodive_v2" and config.enable_checkpoint_mask_tracker),
             enable_carry_receptacle_tracking=(config.mode == "robodive_v2" and config.enable_carry_receptacle_tracking),
         )
+        if config.mode != "robodive_v2":
+            self.live_sys1_hook._async_sys1_enabled = False
+        elif config.enable_async_sys1:
+            self.live_sys1_hook._async_sys1_enabled = True
 
         self.live_sys0_hook = Sys0LiveMotionHook(
             self.sys0_engine,
@@ -751,6 +942,13 @@ class RoboDiveV2Runtime:
             self.live_sys1_hook.set_binding_provider(self.live_sys0_hook.get_binding_tuple)
 
         self._last_tracked_anchor_by_arm: Dict[str, Tuple[str, int, int]] = {}
+        if config.mode == "robodive_v2" and hasattr(self.live_sys0_hook, "configure_wave12"):
+            self.live_sys0_hook.configure_wave12(
+                motion_profile=config.robodojo_motion_profile or "v2",
+                enable_auto_insert=bool(config.enable_auto_insert),
+                enable_pre_descend=bool(config.enable_pre_descend_refine),
+                enable_bimanual_fuse=bool(config.enable_bimanual_fuse),
+            )
         self.runner = DuplexEpisodeRunner(
             self.duplex_cfg,
             sys1_perception=self.perc_bridge,
@@ -1367,7 +1565,8 @@ def play_robodojo(
     if icfg.mode == "robodive_v2" and hasattr(settings, "two_hands"):
         settings.two_hands = icfg.effective_robodojo_two_hands()
     if icfg.mode == "robodive_v2" and icfg.robodojo_motion_profile and hasattr(settings, "motion"):
-        settings.motion = str(icfg.robodojo_motion_profile).strip()
+        prof = str(icfg.robodojo_motion_profile).strip()
+        settings.motion = "v2" if prof == "v4_adaptive" else prof
     runtime = RoboDiveV2Runtime(icfg)
     return runtime.run_episode(RoboDojoSession(bridge, info), settings, Path(result_dir))
 
@@ -1412,20 +1611,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
     )
     ap.add_argument(
+        "--w12-preset",
+        dest="w12_preset",
+        default=None,
+        choices=("sync_baseline", "w12_fixed_arch", "w12_full_cascade"),
+        help="Wave-12 audited evaluation preset (sync_baseline | w12_fixed_arch | w12_full_cascade)",
+    )
+    ap.add_argument(
         "--motion-mode",
         dest="robodojo_motion_profile",
         default=None,
-        choices=("v1", "v2", "v3"),
-        help="Phase-2 opt-in System-0 motion speed profile (e.g. v3 per V-Ruling #349; strictly robodive_v2-only, ignored in sync_baseline)",
+        choices=("v1", "v2", "v3", "v4_adaptive"),
+        help="System-0 motion speed profile (v1/v2/v3/v4_adaptive; strictly robodive_v2-only, ignored in sync_baseline)",
     )
     ap.add_argument(
         "--effort-routing",
         "--adaptive-effort",
         dest="effort_routing_mode",
         default="fixed",
-        choices=("off", "fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate"),
-        help="rev 439 downward-only adaptive reasoning effort router (off/fixed = 100%% same-effort ablation; adaptive_v2_safe = cache-aware monotonic 2-tier; strictly fixed in sync_baseline)",
+        choices=("off", "fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate", "adaptive_v3_cascade"),
+        help="Downward-only adaptive reasoning effort / cascade router (strictly fixed in sync_baseline)",
     )
+    ap.add_argument("--cascade-fast-model", default=None, help="Tier-F fast cascade companion (claude-haiku-5-5 | qwen3.8-omni-flash | gpt-6.1-terra)")
+    ap.add_argument("--enable-late-bound-k2", action="store_true")
+    ap.add_argument("--enable-async-compaction", action="store_true")
+    ap.add_argument("--enable-swan-prewarmer", action="store_true")
+    ap.add_argument("--enable-async-sys1", action="store_true")
+    ap.add_argument("--enable-chunked-bridge", action="store_true")
+    ap.add_argument("--enable-auto-insert", action="store_true")
+    ap.add_argument("--enable-bimanual-fuse", action="store_true")
     ap.add_argument("--late-turn-frac", type=float, default=0.50, help="Fraction of max_turns where effort_router enters late-turn urgency (default 0.50; Phase-2 ablation e.g. 0.80)")
     ap.add_argument("--enable-checkpoint-tracker", action="store_true", help="Phase-2 opt-in Sam3TrackerBase checkpoint mask tracker sidecar (default OFF)")
     ap.add_argument("--checkpoint-tracker-url", default=None, help="Loopback URL for Sam3TrackerBase sidecar (e.g. http://127.0.0.1:18550)")
@@ -1444,6 +1658,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def config_from_args(args: argparse.Namespace) -> IntegratedConfig:
+    preset_name = getattr(args, "w12_preset", None)
+    if preset_name:
+        ov: Dict[str, Any] = {}
+        if getattr(args, "reasoning_effort", None):
+            ov["reasoning_effort"] = args.reasoning_effort
+        if getattr(args, "cascade_fast_model", None):
+            ov["cascade_fast_model"] = str(args.cascade_fast_model).strip()
+        if getattr(args, "max_turns", None) is not None:
+            ov["max_turns_cap"] = args.max_turns
+        if getattr(args, "api_protocol", None):
+            ov["api_protocol"] = args.api_protocol
+        if getattr(args, "dev_proxy_only", False):
+            ov["dev_proxy_only"] = True
+        if getattr(args, "eval_tier_tag", ""):
+            ov["eval_tier_tag"] = str(args.eval_tier_tag)
+        return IntegratedConfig.from_w12_preset(preset_name, benchmark=args.bench, overrides=ov)
     raw_eff_mode = str(getattr(args, "effort_routing_mode", "fixed") or "fixed").strip().lower()
     norm_eff_mode: EffortRoutingMode = "fixed" if raw_eff_mode in ("off", "fixed") else raw_eff_mode  # type: ignore[assignment]
     return IntegratedConfig(
@@ -1476,6 +1706,14 @@ def config_from_args(args: argparse.Namespace) -> IntegratedConfig:
         enable_t3j_triangulation=bool(args.enable_t3j),
         enable_pre_descend_refine=bool(args.enable_pre_descend),
         robodojo_motion_profile=(args.robodojo_motion_profile if args.mode == "robodive_v2" else None),
+        cascade_fast_model=(str(args.cascade_fast_model).strip() if getattr(args, "cascade_fast_model", None) else None),
+        enable_late_bound_k2=bool(getattr(args, "enable_late_bound_k2", False)),
+        enable_async_compaction=bool(getattr(args, "enable_async_compaction", False)),
+        enable_swan_prewarmer=bool(getattr(args, "enable_swan_prewarmer", False)),
+        enable_async_sys1=bool(getattr(args, "enable_async_sys1", False)),
+        enable_chunked_bridge=bool(getattr(args, "enable_chunked_bridge", False)),
+        enable_auto_insert=bool(getattr(args, "enable_auto_insert", False)),
+        enable_bimanual_fuse=bool(getattr(args, "enable_bimanual_fuse", False)),
     )
 
 

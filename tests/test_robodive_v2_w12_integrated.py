@@ -1,0 +1,299 @@
+"""RoboDive v2 Wave-12 Full-Stack Integrated L0 Test Suite (0 API Tokens).
+
+Verifies the merged `feat/wave12-robodojo-2x` branch combining:
+- `w12/perception-swan-sam3-sys1` (SWAN prewarmer, single-flight SAM3, GPU FPN wrapper, AsyncSys1)
+- `w12/sys0-chunk-motion-insert` (S0 ChunkedBridge/Driver, S1 v4_adaptive, S6 AutoInsert/pre_descend/both() fusion)
+- `w12/duplex-brace-cascade` (S2 BRACE 4-hazard cascade, HysteresisVisionWindow, AsyncCompaction, Late-Bound K=2, D4 telemetry, diag_breakdown)
+- Glue-1 (`max_turns: 50` in BOTH deploy YAMLs) & Glue-2 (unified presets + end-to-end telemetry plumbing).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import subprocess
+from typing import Any, Dict
+
+import pytest
+
+from robodive_v2.duplex.contracts import DuplexConfig
+from robodive_v2.duplex.engine import DuplexEpisodeRunner
+from robodive_v2.eval.diag_breakdown import evaluate_paired_runs, load_episodes_from_dir, main as diag_main
+from robodive_v2.eval.xpl_policy import (
+    RoboDivePolicyHost,
+    Sys0Wave12RuntimeToggles,
+    _persist_sys0_wave12_telemetry,
+    build_robodojo_integrated_config,
+)
+from robodive_v2.integrated import (
+    IntegratedConfig,
+    RoboDiveV2Runtime,
+    build_arg_parser,
+    config_from_args,
+)
+from robodive_v2.sys0.chunked_bridge import ChunkPolicyConfig, ChunkedBridge
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+# ---------------------------------------------------------------------------
+# 1. Wave-12 Audited Presets (`sync_baseline`, `w12_fixed_arch`, `w12_full_cascade`)
+# ---------------------------------------------------------------------------
+def test_w12_presets_sync_baseline_fixed_arch_and_full_cascade(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A. sync_baseline: strict baseline parity, all W12 features OFF, Bridge(K=1)
+    monkeypatch.setenv("ROBODIVE_W12_PRESET", "sync_baseline")
+    ic_base = build_robodojo_integrated_config({})
+    tg_base = Sys0Wave12RuntimeToggles.from_cfg({}, mode=ic_base.mode, two_hands=ic_base.effective_robodojo_two_hands(), icfg=ic_base)
+    assert ic_base.mode == "sync_baseline"
+    assert ic_base.max_turns_cap == 50
+    assert ic_base.effort_routing_mode == "fixed"
+    assert ic_base.images_max_cap == 90 and ic_base.images_low_cap == 60
+    assert not ic_base.enable_chunked_bridge and not tg_base.chunk_policy.enabled
+    assert ic_base.robodojo_motion_profile is None and tg_base.motion_profile is None
+    assert not ic_base.effective_robodojo_two_hands() and not tg_base.two_hands
+    assert not ic_base.enable_auto_insert and not ic_base.enable_bimanual_fuse
+    assert not ic_base.enable_swan_prewarmer and not ic_base.enable_async_sys1
+    assert not ic_base.enable_late_bound_k2
+
+    host_base = RoboDivePolicyHost({"poll_s": 5.0, "result_dir": "/tmp"})
+    assert not isinstance(host_base.bridge, ChunkedBridge)
+
+    # B. w12_fixed_arch (L2-A mandatory pure-architecture fixed-effort control)
+    monkeypatch.setenv("ROBODIVE_W12_PRESET", "w12_fixed_arch")
+    ic_fix = build_robodojo_integrated_config({})
+    tg_fix = Sys0Wave12RuntimeToggles.from_cfg({}, mode=ic_fix.mode, two_hands=ic_fix.effective_robodojo_two_hands(), icfg=ic_fix)
+    assert ic_fix.mode == "robodive_v2"
+    assert ic_fix.max_turns_cap == 50
+    assert ic_fix.images_max_cap == 90 and ic_fix.images_low_cap == 60
+    assert ic_fix.effort_routing_mode == "fixed"
+    assert ic_fix.enable_prompt_cache_key is True
+    assert ic_fix.enable_hysteresis_vision_window is True and ic_fix.vision_window_symmetric_parity is True
+    assert ic_fix.enable_async_compaction is True
+    assert ic_fix.enable_late_bound_k2 is False
+    assert ic_fix.enable_swan_prewarmer is True and ic_fix.enable_sam3_single_flight is True
+    assert ic_fix.enable_pre_descend_refine is True
+    assert ic_fix.enable_async_sys1 is False  # Default OFF per #19/#24!
+    assert tg_fix.chunk_policy.enabled and tg_fix.chunk_policy.k_empty == 5 and tg_fix.chunk_policy.k_carry == 2
+    assert tg_fix.motion_profile == "v4_adaptive"
+    assert tg_fix.enable_auto_insert and tg_fix.enable_pre_descend and tg_fix.enable_bimanual_fuse and tg_fix.two_hands
+
+    host_fix = RoboDivePolicyHost({"poll_s": 5.0, "result_dir": "/tmp"})
+    assert isinstance(host_fix.bridge, ChunkedBridge)
+    assert host_fix.bridge.policy.k_empty == 5 and host_fix.bridge.policy.k_carry == 2
+
+    # C. w12_full_cascade (L2-B full stack) + fast model override
+    monkeypatch.setenv("ROBODIVE_W12_PRESET", "w12_full_cascade")
+    monkeypatch.setenv("ROBODIVE_CASCADE_FAST_MODEL", "qwen3.8-omni-flash")
+    ic_full = build_robodojo_integrated_config({})
+    assert ic_full.mode == "robodive_v2"
+    assert ic_full.effort_routing_mode == "adaptive_v3_cascade"
+    assert ic_full.cascade_fast_model == "qwen3.8-omni-flash"
+    assert ic_full.enable_late_bound_k2 is True and ic_full.late_bound_k2_min_remaining_s == 4.0
+    assert ic_full.enable_prompt_cache_key is True and ic_full.enable_async_compaction is True
+    assert ic_full.enable_swan_prewarmer is True and ic_full.enable_chunked_bridge is True
+    assert ic_full.enable_async_sys1 is False
+
+    # D. CLI `--w12-preset` round-trip
+    ns = build_arg_parser().parse_args(
+        ["--bench", "robodojo", "--task", "t", "--seed", "0", "--out", "/tmp/o", "--w12-preset", "w12_full_cascade"]
+    )
+    ic_cli = config_from_args(ns)
+    assert ic_cli.w12_preset == "w12_full_cascade"
+    assert ic_cli.effort_routing_mode == "adaptive_v3_cascade"
+    assert ic_cli.cascade_fast_model == "claude-haiku-5-5"
+    assert ic_cli.max_turns_cap == 50
+
+
+# ---------------------------------------------------------------------------
+# 2. Full Runtime Construction Across All 4 Subsystems
+# ---------------------------------------------------------------------------
+def test_w12_full_runtime_construction_and_all_subsystems_wired() -> None:
+    rt_base = RoboDiveV2Runtime(IntegratedConfig.from_w12_preset("sync_baseline", benchmark="robodojo"))
+    try:
+        assert not rt_base.perception.swan_prewarmer.enabled
+        assert not rt_base.live_sys1_hook._async_sys1_enabled
+        assert rt_base.duplex_cfg.effort_routing_mode == "fixed"
+        assert rt_base.duplex_cfg.enable_late_bound_k2 is False
+    finally:
+        rt_base.close()
+
+    rt_fix = RoboDiveV2Runtime(IntegratedConfig.from_w12_preset("w12_fixed_arch", benchmark="robodojo"))
+    try:
+        assert rt_fix.perception.swan_prewarmer.enabled is True
+        assert rt_fix.perc_cfg.enable_sam3_single_flight is True
+        assert rt_fix.live_sys1_hook._async_sys1_enabled is False
+        assert rt_fix.duplex_cfg.effort_routing_mode == "fixed"
+        assert rt_fix.duplex_cfg.enable_async_compaction is True
+        assert rt_fix.duplex_cfg.enable_prompt_cache_key is True
+        assert rt_fix.live_sys0_hook.cfg.motion_profile == "v4_adaptive"
+        assert rt_fix.live_sys0_hook.cfg.enable_auto_insert is True
+        assert rt_fix.live_sys0_hook.cfg.enable_pre_descend is True
+        assert rt_fix.live_sys0_hook.cfg.enable_bimanual_fuse is True
+    finally:
+        rt_fix.close()
+
+    rt_full = RoboDiveV2Runtime(IntegratedConfig.from_w12_preset("w12_full_cascade", benchmark="robodojo"))
+    try:
+        assert rt_full.perception.swan_prewarmer.enabled is True
+        assert rt_full.duplex_cfg.effort_routing_mode == "adaptive_v3_cascade"
+        assert rt_full.duplex_cfg.cascade_fast_model == "claude-haiku-5-5"
+        assert rt_full.duplex_cfg.enable_late_bound_k2 is True
+        assert rt_full.duplex_cfg.enable_k2_double_buffer is True
+        assert rt_full.duplex_cfg.stream_fast_cancel_httpx is True
+        meta = rt_full.config.metadata_dict()
+        assert meta["switches"]["w12_preset"] == "w12_full_cascade"
+        assert meta["switches"]["swan_prewarmer"] is True
+        assert meta["switches"]["chunked_bridge"] is True
+        assert meta["switches"]["auto_insert"] is True
+        assert meta["switches"]["bimanual_fuse"] is True
+        assert meta["switches"]["late_bound_k2"] is True
+        assert meta["switches"]["async_sys1"] is False
+    finally:
+        rt_full.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. End-to-End ChunkedBridge + D4 + Parity Telemetry -> result.json -> diag_breakdown.py
+# ---------------------------------------------------------------------------
+def test_w12_end_to_end_chunked_bridge_d4_telemetry_to_diag_breakdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROBODIVE_GPU_SKU", "NVIDIA GeForce RTX 4090")
+
+    # Simulate a ChunkedBridge that executed 15 actions across 4 chunk dispatches (5, 5, 4, 1) -> chunk_k_mean=3.75
+    br = ChunkedBridge(poll_s=5.0, policy=ChunkPolicyConfig(enabled=True, k_empty=5, k_carry=2))
+    br.get_obs_calls = 5
+    br.take_action_calls = 15
+    br.chunk_dispatches = 4
+
+    class _FakeSession:
+        bridge = br
+        host = None
+        chunked_driver = None
+
+    def _emit_episode(ep_dir: Path, *, mode: str, task: str, ep_id: str, wall_s: float, turns: int, success: bool, use_chunk: bool) -> None:
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        # Seed initial HexaShell-like result.json
+        (ep_dir / "result.json").write_text(
+            json.dumps(
+                {
+                    "task": task,
+                    "episode_id": ep_id,
+                    "success": success,
+                    "turns": turns,
+                    "seconds": wall_s,
+                    "settings": {"max_turns": 50, "skills": False, "depth": False, "images_max": 90, "images_low": 60},
+                }
+            ),
+            encoding="utf-8",
+        )
+        t_box = [0.0]
+
+        def clk() -> float:
+            return t_box[0]
+
+        cfg = DuplexConfig(
+            mode=mode,  # type: ignore[arg-type]
+            effort_routing_mode=("adaptive_v3_cascade" if mode == "robodive_v2" else "fixed"),
+            cascade_fast_model=("claude-haiku-5-5" if mode == "robodive_v2" else None),
+        )
+        runner = DuplexEpisodeRunner(cfg, clock=clk)
+        runner._active_model_name = "gpt-6.2-astra"
+        runner._ep_max_turns = 50
+        runner._ep_skills = False
+        runner._ep_use_depth = False
+        runner.tracker.start_episode()
+        with runner.tracker.span("cloud_wait"):
+            t_box[0] += wall_s * 0.55
+        runner.tracker.record_cloud_turn_timing(ttft_s=wall_s * 0.42, total_s=wall_s * 0.55)
+        with runner.tracker.span("perception_wait"):
+            t_box[0] += wall_s * 0.10
+        with runner.tracker.span("sim_motion"):
+            t_box[0] += wall_s * 0.35
+        runner.tracker.record_ipc_poll(wall_s * 0.04)
+        runner.tracker.record_model_turn("gpt-6.2-astra", effort="xhigh", usage={"prompt": 4000, "completion": 100, "cached": 3500, "reasoning": 30})
+        if mode == "robodive_v2":
+            runner.tracker.record_model_turn("claude-haiku-5-5", effort="low", usage={"prompt": 2000, "completion": 80, "cached": 1600, "reasoning": 0})
+        runner.tracker.record_turn(turns)
+        if use_chunk:
+            runner._harvest_session_chunk_telemetry(_FakeSession())
+        else:
+            runner.tracker.record_action_chunk_stats(chunk_k_mean=1.0, get_obs_calls=15, take_action_calls=15)
+        bd = runner.tracker.finalize()
+        runner._write_breakdown(ep_dir, bd)
+        if use_chunk:
+            toggles = Sys0Wave12RuntimeToggles.from_cfg(
+                {},
+                mode="robodive_v2",
+                two_hands=True,
+                icfg=IntegratedConfig.from_w12_preset("w12_full_cascade", benchmark="robodojo"),
+            )
+            _persist_sys0_wave12_telemetry(ep_dir, br, type("H", (), {"telemetry_snapshot": lambda self: {}})(), toggles)
+
+    base_root = tmp_path / "base"
+    cand_root = tmp_path / "cand"
+    tasks = [
+        ("stack_blocks", True, 300.0, True, 130.0),
+        ("insert_tubes", False, 310.0, True, 145.0),
+        ("organize_table", True, 320.0, True, 150.0),
+        ("swap_blocks", True, 270.0, True, 120.0),
+    ]
+    for task, b_ok, b_s, c_ok, c_s in tasks:
+        _emit_episode(base_root / task / "l10", mode="sync_baseline", task=task, ep_id="l10", wall_s=b_s, turns=18, success=b_ok, use_chunk=False)
+        _emit_episode(cand_root / task / "l10", mode="robodive_v2", task=task, ep_id="l10", wall_s=c_s, turns=11, success=c_ok, use_chunk=True)
+
+    # Verify candidate result.json has ChunkedBridge + D4 + #15/#20 parity fields
+    cand_res = json.loads((cand_root / "insert_tubes" / "l10" / "result.json").read_text(encoding="utf-8"))
+    assert cand_res["chunk_k_mean"] == pytest.approx(3.75)
+    assert cand_res["get_obs_calls"] == 5 and cand_res["take_action_calls"] == 15
+    assert cand_res["latency_breakdown"]["chunk_k_mean"] == pytest.approx(3.75)
+    assert cand_res["gpu_sku"] == "NVIDIA GeForce RTX 4090"
+    assert cand_res["max_turns"] == 50 and cand_res["skills"] is False and cand_res["use_depth"] is False
+    assert cand_res["model_call_counts"] == {"gpt-6.2-astra": 1, "claude-haiku-5-5": 1}
+
+    # Feed directly into diag_breakdown.py with strict parity ON -> 0 violations, Stretch PASS!
+    base_recs = load_episodes_from_dir(base_root)
+    cand_recs = load_episodes_from_dir(cand_root)
+    report = evaluate_paired_runs(base_recs, cand_recs, official_denom=4, strict_parity=True, require_gpu_sku=True, n_boot=1000)
+    assert report["parity_violations"] == []
+    assert report["sr"]["v2_wins"] == 1 and report["sr"]["base_wins"] == 0
+    assert report["speed"]["common_success"]["mean_speedup"] > 2.0
+    assert report["d4_components"]["candidate"]["chunk_k_mean"] == pytest.approx(3.75)
+    assert report["d4_components"]["candidate"]["get_obs_calls"] == pytest.approx(5.0)
+    assert report["d4_components"]["baseline"]["chunk_k_mean"] == pytest.approx(1.0)
+    assert report["rev503_acceptance"]["stretch_pass"] is True
+    assert diag_main(["--baseline", str(base_root), "--candidate", str(cand_root), "--official-denom", "4"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# 4. Glue-1 Both Deploy YAMLs Locked max_turns=50 + Zero Upstream Diff + Static Scan
+# ---------------------------------------------------------------------------
+def test_w12_both_deploy_ymls_max_turns_50_zero_upstream_diff_and_static_scan() -> None:
+    for rel in ("robodive_v2/eval/deploy_robodive_v2.yml", "robodive_v2/eval/xpl_robodive/deploy.yml"):
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert re.search(r"^max_turns:\s*50\b", txt, re.M) is not None, f"{rel} missing max_turns: 50"
+        assert re.search(r"^skills:\s*false\b", txt, re.M) is not None, f"{rel} missing skills: false"
+
+    out = subprocess.check_output(
+        ["git", "diff", "--name-only", "origin/feat/robodojo-phase2-ready..HEAD", "--", "hexashell/", "xpolicylab/"],
+        cwd=str(REPO_ROOT),
+    ).decode("utf-8").strip()
+    assert out == "", f"Upstream files modified: {out}"
+
+    bad_tasks = re.compile(
+        r"\b(insert_tubes|insert_key|plug_in_charger|fasten_screws|press_by_number|"
+        r"stack_blocks|organize_table|arrange_largest|fill_egg_holder|open_drawer|"
+        r"close_drawer|sort_blocks|fold_cloth|screwdriver|charger|egg_holder)\b",
+        re.I,
+    )
+    bad_persist = re.compile(r"\b(pickle|sqlite3|shelve|memory_bank|skill_bank)\b|skills\s*=\s*True")
+    bad_oracle = re.compile(r"\b(get_contact_forces|get_world_pose|check_success|is_success|use_depth\s*=\s*True)\b")
+    for p in sorted((REPO_ROOT / "robodive_v2").rglob("*.py")):
+        if "/tests/" in str(p) or p.name.startswith("test_"):
+            continue
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        assert not bad_tasks.search(text), f"Task hardcode in {p}"
+        assert not bad_persist.search(text), f"Persistence/skills in {p}"
+        assert not bad_oracle.search(text), f"Oracle/depth in {p}"

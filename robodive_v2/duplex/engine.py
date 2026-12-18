@@ -1948,6 +1948,7 @@ class DuplexEpisodeRunner:
                 session.dispatch = orig_dispatch
                 if session.step is not None:
                     self.tracker.set_sim_steps(int(session.step))
+                self._harvest_session_chunk_telemetry(session)
                 breakdown = self.tracker.finalize()
                 self.last_record_dir = ep.rec.dir
                 self._write_breakdown(ep.rec.dir, breakdown)
@@ -2784,7 +2785,12 @@ class DuplexEpisodeRunner:
 
     def _harvest_session_chunk_telemetry(self, session: Any) -> None:
         """Harvest `chunk_k_mean`, `get_obs_calls`, `take_action_calls`, `ipc_poll_s` if exposed by bridge/driver."""
-        objs = [session, getattr(session, "host", None)]
+        objs = [
+            session,
+            getattr(session, "bridge", None),
+            getattr(session, "chunked_driver", None),
+            getattr(session, "host", None),
+        ]
         host = getattr(session, "host", None)
         if host is not None:
             objs.extend([getattr(host, "bridge", None), getattr(host, "driver", None)])

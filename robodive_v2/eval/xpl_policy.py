@@ -67,9 +67,10 @@ class Sys0Wave12RuntimeToggles:
         *,
         mode: str = "robodive_v2",
         two_hands: bool = True,
+        icfg: IntegratedConfig | None = None,
     ) -> "Sys0Wave12RuntimeToggles":
         raw = dict(cfg or {})
-        eff_mode = str(mode or "robodive_v2").strip().lower()
+        eff_mode = str(icfg.mode if icfg is not None else (mode or "robodive_v2")).strip().lower()
         if eff_mode == "sync_baseline":
             return cls(
                 chunk_policy=ChunkPolicyConfig.from_env(raw, mode="sync_baseline"),
@@ -80,19 +81,32 @@ class Sys0Wave12RuntimeToggles:
                 two_hands=False,
             )
         chunk_pol = ChunkPolicyConfig.from_env(raw, mode=eff_mode)
+        if icfg is not None and icfg.enable_chunked_bridge and not chunk_pol.enabled:
+            chunk_pol = ChunkPolicyConfig(
+                enabled=True,
+                k_empty=int(icfg.chunk_k_empty),
+                k_carry=int(icfg.chunk_k_carry),
+            )
         motion_raw = _env_or_cfg(raw, "motion_profile", _env_or_cfg(raw, "motion_mode", None))
+        if motion_raw is None and icfg is not None:
+            motion_raw = icfg.robodojo_motion_profile
         motion_prof = str(motion_raw).strip().lower() if motion_raw else None
         if motion_prof is not None and motion_prof not in ("v1", "v2", "v3", "v4_adaptive"):
             raise ValueError(f"Invalid ROBODIVE_MOTION_PROFILE={motion_prof!r}")
-        enable_auto_insert = _as_bool(_env_or_cfg(raw, "enable_auto_insert", False), False)
+        enable_auto_insert = _as_bool(
+            _env_or_cfg(raw, "enable_auto_insert", icfg.enable_auto_insert if icfg is not None else False),
+            bool(icfg.enable_auto_insert) if icfg is not None else False,
+        )
         pd_cfg = Sys0PreDescendConfig.from_env(raw, mode=eff_mode)
+        pd_enabled = pd_cfg.enabled or bool(icfg is not None and icfg.enable_pre_descend_refine)
         bf_cfg = BimanualFuseConfig.from_env(raw, mode=eff_mode, two_hands_available=bool(two_hands))
+        bf_enabled = bf_cfg.enabled or (bool(two_hands) and bool(icfg is not None and icfg.enable_bimanual_fuse))
         return cls(
             chunk_policy=chunk_pol,
             motion_profile=motion_prof,
             enable_auto_insert=enable_auto_insert,
-            enable_pre_descend=pd_cfg.enabled,
-            enable_bimanual_fuse=bf_cfg.enabled,
+            enable_pre_descend=pd_enabled,
+            enable_bimanual_fuse=bf_enabled,
             two_hands=bool(two_hands),
         )
 
@@ -107,9 +121,42 @@ class Sys0Wave12RuntimeToggles:
         )
 
 
+def _resolve_w12_preset_name(cfg: Mapping[str, Any]) -> str | None:
+    val = _env_or_cfg(cfg, "w12_preset", _env_or_cfg(cfg, "preset", None))
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    return s if s else None
+
+
 def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> IntegratedConfig:
     """Build `IntegratedConfig(benchmark='robodojo', ...)` from `ROBODIVE_*` env + deploy cfg."""
     raw = dict(cfg or {})
+    preset_name = _resolve_w12_preset_name(raw)
+    if preset_name is not None:
+        ov: dict[str, Any] = {}
+        api_proto = _env_or_cfg(raw, "api_protocol", None)
+        if api_proto:
+            ov["api_protocol"] = str(api_proto).strip().lower()
+        eff_raw = _env_or_cfg(raw, "reasoning_effort", None)
+        if eff_raw:
+            ov["reasoning_effort"] = str(eff_raw).strip().lower()
+        mt_raw = _as_opt_int(_env_or_cfg(raw, "max_turns_cap", _env_or_cfg(raw, "max_turns", None)))
+        if mt_raw is not None:
+            ov["max_turns_cap"] = mt_raw
+        cfm = _env_or_cfg(raw, "cascade_fast_model", None)
+        if cfm:
+            ov["cascade_fast_model"] = str(cfm).strip()
+        cft = _env_or_cfg(raw, "cascade_fast_timeout_s", None)
+        if cft is not None and str(cft).strip() != "":
+            ov["cascade_fast_timeout_s"] = float(cft)
+        if _env_or_cfg(raw, "enable_async_sys1", None) is not None:
+            ov["enable_async_sys1"] = _as_bool(_env_or_cfg(raw, "enable_async_sys1", False), False)
+        if _env_or_cfg(raw, "dev_proxy_only", None) is not None:
+            ov["dev_proxy_only"] = _as_bool(_env_or_cfg(raw, "dev_proxy_only", False), False)
+        if _env_or_cfg(raw, "eval_tier_tag", None):
+            ov["eval_tier_tag"] = str(_env_or_cfg(raw, "eval_tier_tag", "")).strip()
+        return IntegratedConfig.from_w12_preset(preset_name, benchmark="robodojo", overrides=ov)
     mode = str(_env_or_cfg(raw, "mode", "robodive_v2")).strip().lower()
     if mode not in ("sync_baseline", "robodive_v2"):
         raise ValueError(f"Invalid ROBODIVE_MODE={mode!r}; expected 'sync_baseline' or 'robodive_v2'")
@@ -138,7 +185,7 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
     eff_mode_raw = str(_env_or_cfg(raw, "effort_routing_mode", _env_or_cfg(raw, "adaptive_effort", "fixed"))).strip().lower()
     if eff_mode_raw == "off":
         eff_mode_raw = "fixed"
-    if eff_mode_raw not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate"):
+    if eff_mode_raw not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate", "adaptive_v3_cascade"):
         raise ValueError(f"Invalid ROBODIVE_EFFORT_ROUTING_MODE={eff_mode_raw!r}")
     late_turn_frac = float(_env_or_cfg(raw, "late_turn_frac", 0.50))
     enable_compound = _as_bool(_env_or_cfg(raw, "enable_compound_cell_prompt", True), True) and (
@@ -190,6 +237,20 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         enable_soft_breakaway_lift=_as_bool(_env_or_cfg(raw, "enable_soft_breakaway_lift", True), True),
         robodojo_two_hands=two_hands_val,
         robodojo_motion_profile=(motion_prof if mode == "robodive_v2" else None),
+        cascade_fast_model=(str(_env_or_cfg(raw, "cascade_fast_model", "")).strip() or None) if mode == "robodive_v2" else None,
+        cascade_fast_timeout_s=float(_env_or_cfg(raw, "cascade_fast_timeout_s", 10.0)),
+        cascade_fast_effort=str(_env_or_cfg(raw, "cascade_fast_effort", "low")).strip().lower(),
+        enable_async_compaction=_as_bool(_env_or_cfg(raw, "enable_async_compaction", False), False),
+        enable_late_bound_k2=_as_bool(_env_or_cfg(raw, "enable_late_bound_k2", False), False),
+        enable_swan_prewarmer=_as_bool(_env_or_cfg(raw, "enable_swan_prewarmer", False), False),
+        enable_sam3_single_flight=_as_bool(_env_or_cfg(raw, "enable_sam3_single_flight", False), False),
+        enable_concurrent_measure_batch=_as_bool(_env_or_cfg(raw, "enable_concurrent_measure_batch", False), False),
+        enable_async_sys1=_as_bool(_env_or_cfg(raw, "enable_async_sys1", False), False),
+        enable_chunked_bridge=_as_bool(_env_or_cfg(raw, "enable_chunked_bridge", _env_or_cfg(raw, "chunk_enabled", False)), False),
+        chunk_k_empty=int(_env_or_cfg(raw, "chunk_k_empty", 5)),
+        chunk_k_carry=int(_env_or_cfg(raw, "chunk_k_carry", 2)),
+        enable_auto_insert=_as_bool(_env_or_cfg(raw, "enable_auto_insert", False), False),
+        enable_bimanual_fuse=_as_bool(_env_or_cfg(raw, "enable_bimanual_fuse", False), False),
     )
 
 
@@ -216,6 +277,10 @@ def _persist_sys0_wave12_telemetry(
             data["get_obs_calls"] = br_tel["get_obs_calls"]
             data["take_action_calls"] = br_tel["take_action_calls"]
             data["chunk_dispatches"] = br_tel["chunk_dispatches"]
+            if isinstance(data.get("latency_breakdown"), dict):
+                data["latency_breakdown"]["chunk_k_mean"] = br_tel["chunk_k_mean"]
+                data["latency_breakdown"]["get_obs_calls"] = br_tel["get_obs_calls"]
+                data["latency_breakdown"]["take_action_calls"] = br_tel["take_action_calls"]
         data["live_sys0_telemetry"] = sys0_tel
         data["sys0_wave12_switches"] = {
             "action_chunking": toggles.chunk_policy.enabled,
@@ -282,10 +347,17 @@ class RoboDivePolicyHost(PolicyHost):
         self.bridge = self._make_bridge()
 
     def _make_bridge(self) -> Bridge:
-        mode = str(_env_or_cfg(self.cfg, "mode", "robodive_v2")).strip().lower()
-        chunk_pol = ChunkPolicyConfig.from_env(self.cfg, mode=mode)
-        if mode == "robodive_v2" and chunk_pol.enabled:
-            return ChunkedBridge(self.poll_s, policy=chunk_pol)
+        icfg = build_robodojo_integrated_config(self.cfg)
+        if icfg.mode == "sync_baseline":
+            return Bridge(self.poll_s)
+        toggles = Sys0Wave12RuntimeToggles.from_cfg(
+            self.cfg,
+            mode=icfg.mode,
+            two_hands=icfg.effective_robodojo_two_hands(),
+            icfg=icfg,
+        )
+        if toggles.chunk_policy.enabled:
+            return ChunkedBridge(self.poll_s, policy=toggles.chunk_policy)
         return Bridge(self.poll_s)
 
     def reset(self) -> None:
@@ -303,6 +375,7 @@ class RoboDivePolicyHost(PolicyHost):
                 self.cfg,
                 mode=icfg.mode,
                 two_hands=icfg.effective_robodojo_two_hands(),
+                icfg=icfg,
             )
             if (
                 play_robodojo is _ORIG_PLAY_ROBODOJO
