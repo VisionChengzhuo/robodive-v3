@@ -48,8 +48,13 @@ class Sys0PreDescendConfig:
     """Configuration for S6 1-shot wrist pre-descend refinement inside System-0."""
 
     enabled: bool = False
-    max_correction_m: float = 0.035
+    # Forensic fix (#66/#67): cap XY correction strictly <= 10mm (prior 35mm shifted grasps by
+    # 10.8-34.3mm onto 30mm object edges / adjacent distractors!).
+    max_correction_m: float = 0.010
     min_correction_m: float = 0.003
+    # Forensic fix (#66/#67): require real SAM3 mask (`mask_override`/`mask_provider_fn`); disable
+    # blind 7x7 LAB color flood-fill fallback by default so distractors/shadows never hijack XY!
+    allow_uncalibrated_lab_fallback: bool = False
     max_latency_ms: float = 20.0
     min_descent_dz_m: float = 0.030
     max_horiz_m: float = 0.060
@@ -58,8 +63,8 @@ class Sys0PreDescendConfig:
     min_topdown_cos: float = 0.55
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "max_correction_m", max(0.005, min(0.035, float(self.max_correction_m))))
-        object.__setattr__(self, "min_correction_m", max(0.001, min(0.015, float(self.min_correction_m))))
+        object.__setattr__(self, "max_correction_m", max(0.005, min(0.012, float(self.max_correction_m))))
+        object.__setattr__(self, "min_correction_m", max(0.001, min(0.008, float(self.min_correction_m))))
         object.__setattr__(self, "max_latency_ms", max(5.0, float(self.max_latency_ms)))
 
     @classmethod
@@ -189,6 +194,11 @@ class Sys0PreDescendAdapter:
                 return orig, None
 
         if wrist_rgb is None or wrist_camera is None:
+            self.noops += 1
+            return orig, None
+
+        # Forensic guard (#66/#67): refuse blind LAB color-seed flood-fill unless explicitly opted in
+        if (mask_override is None and mask_provider_fn is None) and not self.cfg.allow_uncalibrated_lab_fallback:
             self.noops += 1
             return orig, None
 
