@@ -1177,7 +1177,7 @@ def test_w12_live_smoke_regressions_cascade_build_vision_parity_and_k2_fast_gate
         cascade_fast_model="qwen3.8-omni-flash",
     )
     ok_45, eff_45, why_45 = router.should_spawn_k2(4.5, holding_now=False, stream_done=True, is_bimanual=True)
-    assert ok_45 is True and eff_45 == "low"
+    assert ok_45 is True and eff_45 == "none"
     ok_15, _, why_15 = router.should_spawn_k2(1.5, holding_now=False, stream_done=True, is_bimanual=True)
     assert ok_15 is False and "no_overlap" in why_15
 
@@ -1215,3 +1215,54 @@ def test_w12_live_smoke_regressions_cascade_build_vision_parity_and_k2_fast_gate
     win.apply_to_conversation(conv_stub)
     tel = win.telemetry_dict()
     assert tel["symmetric_parity"] is True and tel["prefix_stable_turns"] == 1
+
+
+
+# ---------------------------------------------------------------------------
+# 13. #94 Live Probe Fix: qwen*-flash Cascade Sends reasoning_effort="none"
+# ---------------------------------------------------------------------------
+def test_qwen_flash_cascade_uses_reasoning_effort_none_on_wire() -> None:
+    from robodive_v2.duplex.effort_router import clamp_effort_downward, is_qwen_flash_model
+
+    assert is_qwen_flash_model("qwen3.8-omni-flash") is True
+    assert is_qwen_flash_model("claude-haiku-5-5") is False
+    assert clamp_effort_downward("none", ceiling="xhigh") == "none"
+    assert clamp_effort_downward("none", ceiling="low") == "none"
+
+    # AdaptiveEffortRouter defaults fast_effort="none" for qwen3.8-omni-flash and "low" for claude-haiku-5-5
+    r_qwen = AdaptiveEffortRouter(
+        mode="adaptive_v3_cascade",
+        base_effort="xhigh",
+        ceiling_model="gpt-6.2-astra",
+        cascade_fast_model="qwen3.8-omni-flash",
+    )
+    d_q = r_qwen.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=3, is_bimanual=True))
+    assert d_q.tier == "tier_f" and d_q.target_model == "qwen3.8-omni-flash" and d_q.effort == "none"
+
+    r_haiku = AdaptiveEffortRouter(
+        mode="adaptive_v3_cascade",
+        base_effort="xhigh",
+        ceiling_model="gpt-6.2-astra",
+        cascade_fast_model="claude-haiku-5-5",
+    )
+    d_h = r_haiku.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=3, is_bimanual=True))
+    assert d_h.tier == "tier_f" and d_h.target_model == "claude-haiku-5-5" and d_h.effort == "low"
+
+    # Wire body sent by CascadingStreamingGateway carries reasoning_effort="none" for qwen3.8-omni-flash!
+    captured_fast: List[Dict[str, Any]] = []
+    captured_primary: List[Dict[str, Any]] = []
+    cascade = CascadingStreamingGateway(
+        primary=StreamingGatewayAdapter(stream_factory=lambda b: (captured_primary.append(b) or _make_tool_sse("x=1"))),
+        fast=StreamingGatewayAdapter(stream_factory=lambda b: (captured_fast.append(b) or _make_tool_sse("x=2")), bypass_ceiling_pin=True),
+        ceiling_model="gpt-6.2-astra",
+        fast_model="qwen3.8-omni-flash",
+        base_effort="xhigh",
+        fast_effort="low",  # auto-coerced to "none" for qwen*-flash!
+    )
+    rep_f = cascade.ask_streaming([{"role": "user", "content": "move"}], [], deadline=time.monotonic() + 30.0, tier="tier_f")
+    assert rep_f.tier == "tier_f" and rep_f.reasoning_effort == "none"
+    assert captured_fast[0]["reasoning_effort"] == "none"
+
+    rep_h = cascade.ask_streaming([{"role": "user", "content": "move"}], [], deadline=time.monotonic() + 30.0, tier="tier_h")
+    assert rep_h.tier == "tier_h" and rep_h.reasoning_effort == "xhigh"
+    assert captured_primary[0]["reasoning_effort"] == "xhigh"

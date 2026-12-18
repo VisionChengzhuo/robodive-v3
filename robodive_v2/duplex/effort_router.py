@@ -36,7 +36,7 @@ from .contracts import (
     validate_downward_cascade_model,
 )
 
-EffortLevel = Literal["low", "medium", "high", "xhigh"]
+EffortLevel = Literal["none", "low", "medium", "high", "xhigh"]
 CascadeTier = Literal["tier_h", "tier_f"]
 EffortRoutingMode = Literal[
     "fixed",
@@ -50,11 +50,18 @@ EffortRoutingMode = Literal[
 ]
 
 _EFFORT_RANK: Dict[str, int] = {
+    "none": -1,
     "low": 0,
     "medium": 1,
     "high": 2,
     "xhigh": 3,
 }
+
+
+def is_qwen_flash_model(model_name: Optional[str]) -> bool:
+    """Return True for Qwen flash cascade models requiring `reasoning_effort='none'` (#94)."""
+    clean = str(model_name or "").strip().lower()
+    return ("qwen" in clean) and ("flash" in clean)
 _RANK_TO_EFFORT: Dict[int, EffortLevel] = {v: k for k, v in _EFFORT_RANK.items()}  # type: ignore[misc]
 
 _RAY_DEV_MM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*mm\b", re.IGNORECASE)
@@ -397,7 +404,6 @@ class AdaptiveEffortRouter:
         self.k2_max_consecutive_rejects: int = max(1, int(k2_max_consecutive_rejects))
         self.ceiling_model: Optional[str] = str(ceiling_model).strip() if ceiling_model else None
         self.dev_proxy_only: bool = bool(dev_proxy_only)
-        self.fast_effort: EffortLevel = clamp_effort_downward(cascade_fast_effort, ceiling=self.base_effort)
         self.cascade_fast_model: Optional[str] = None
         if self.mode == "adaptive_v3_cascade":
             chosen_fast = str(cascade_fast_model or DEFAULT_CASCADE_FAST_MODEL).strip()
@@ -412,6 +418,11 @@ class AdaptiveEffortRouter:
                 fast_model=str(cascade_fast_model).strip(),
                 dev_proxy_only=self.dev_proxy_only,
             )
+        eff_fast_raw = str(cascade_fast_effort or "low").strip().lower()
+        # #94 live probe: qwen*-flash requires reasoning_effort="none" to zero reasoning tokens (1.46s, reas=0)
+        if self.cascade_fast_model and is_qwen_flash_model(self.cascade_fast_model) and eff_fast_raw == "low":
+            eff_fast_raw = "none"
+        self.fast_effort: EffortLevel = clamp_effort_downward(eff_fast_raw, ceiling=self.base_effort)
 
         self.cruise_effort: EffortLevel = (
             clamp_effort_downward("medium", ceiling=self.base_effort)
@@ -439,10 +450,10 @@ class AdaptiveEffortRouter:
         self._k2_consecutive_rejects: int = 0
         self._k2_gate_skips: int = 0
         self._effort_switches: int = 0
-        self._call_counts: Dict[str, int] = {"low": 0, "medium": 0, "high": 0, "xhigh": 0}
-        self._k2_call_counts: Dict[str, int] = {"low": 0, "medium": 0, "high": 0, "xhigh": 0}
-        self._latency_sum_s: Dict[str, float] = {"low": 0.0, "medium": 0.0, "high": 0.0, "xhigh": 0.0}
-        self._latency_counts: Dict[str, int] = {"low": 0, "medium": 0, "high": 0, "xhigh": 0}
+        self._call_counts: Dict[str, int] = {"none": 0, "low": 0, "medium": 0, "high": 0, "xhigh": 0}
+        self._k2_call_counts: Dict[str, int] = {"none": 0, "low": 0, "medium": 0, "high": 0, "xhigh": 0}
+        self._latency_sum_s: Dict[str, float] = {"none": 0.0, "low": 0.0, "medium": 0.0, "high": 0.0, "xhigh": 0.0}
+        self._latency_counts: Dict[str, int] = {"none": 0, "low": 0, "medium": 0, "high": 0, "xhigh": 0}
         self._model_call_counts: Dict[str, int] = {}
         self._model_latency_sum_s: Dict[str, float] = {}
         self._model_latency_counts: Dict[str, int] = {}

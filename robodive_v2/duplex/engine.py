@@ -2837,6 +2837,13 @@ class DuplexEpisodeRunner:
             if not fast_key:
                 fast_key = str(os.environ.get("LLM_GATEWAY_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
 
+            from .effort_router import is_qwen_flash_model
+
+            eff_fast_effort = (
+                "none"
+                if (is_qwen_flash_model(fast_model) and str(fast_effort or "low").strip().lower() == "low")
+                else str(fast_effort or "low").strip().lower()
+            )
             ca_f = str(getattr(s, "ca_file", "") or "").strip() or None
             fast_gw = HexaGateway(
                 base_url=fast_base,
@@ -2844,7 +2851,7 @@ class DuplexEpisodeRunner:
                 model=fast_model,
                 max_tokens=min(int(getattr(s, "max_tokens", 8192) or 8192), 8192),
                 stream=True,
-                reasoning_effort=fast_effort,
+                reasoning_effort=eff_fast_effort,
                 ca_file=ca_f,
                 log=ep.rec.event,
             )
@@ -2861,7 +2868,7 @@ class DuplexEpisodeRunner:
                 ceiling_model=self._active_model_name or str(getattr(s, "model", "gpt-6.2-astra")),
                 fast_model=fast_model,
                 base_effort=base_effort,
-                fast_effort=fast_effort,
+                fast_effort=eff_fast_effort,
                 fast_timeout_s=self.cfg.cascade_fast_timeout_s,
                 dev_proxy_only=self.cfg.dev_proxy_only,
                 clock=self._clock,

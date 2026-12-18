@@ -27,7 +27,7 @@ from .contracts import (
     mono_now,
     validate_downward_cascade_model,
 )
-from .effort_router import clamp_effort_downward
+from .effort_router import clamp_effort_downward, is_qwen_flash_model
 
 ToolDeltaCallback = Callable[[int, str, str, float], None]
 StreamChunkFactory = Callable[[Dict[str, Any]], Iterable[str]]
@@ -1081,7 +1081,10 @@ class CascadingStreamingGateway:
         self.primary = primary
         self.fast = fast
         self.base_effort = str(base_effort or "xhigh").strip().lower()
-        self.fast_effort = str(fast_effort or "low").strip().lower()
+        fe = str(fast_effort or "low").strip().lower()
+        if is_qwen_flash_model(self.fast_model) and fe == "low":
+            fe = "none"
+        self.fast_effort = fe
         self.fast_timeout_s = max(0.2, float(fast_timeout_s))
         self._clock = clock
         self._on_fallback = on_fallback
@@ -1173,7 +1176,14 @@ class CascadingStreamingGateway:
                 tool_choice=tool_choice,
                 on_tool_arg_delta=_buffer_delta,
                 cancel_event=cancel_event,
-                reasoning_effort_override=reasoning_effort_override or self.fast_effort,
+                reasoning_effort_override=(
+                    "none"
+                    if (
+                        is_qwen_flash_model(self.fast_model)
+                        and (reasoning_effort_override is None or str(reasoning_effort_override).strip().lower() == "low")
+                    )
+                    else (reasoning_effort_override or self.fast_effort)
+                ),
             )
         except Exception as exc:
             fallback_reason = f"fast_gateway_error:{type(exc).__name__}"
