@@ -122,6 +122,7 @@ class LatencyBreakdownTracker:
         self._effort_call_counts: Dict[str, int] = {}
         self._token_usage_by_model: Dict[str, Dict[str, int]] = {}
         self._cached_tokens: int = 0
+        self._cache_creation_tokens: int = 0
         self._prompt_tokens: int = 0
         self._k2_late_bound_launches: int = 0
         self._k2_late_bound_commits: int = 0
@@ -346,18 +347,31 @@ class LatencyBreakdownTracker:
                     self._effort_call_counts[ekey] = self._effort_call_counts.get(ekey, 0) + 1
             if usage:
                 bucket = self._token_usage_by_model.setdefault(
-                    mkey, {"prompt": 0, "completion": 0, "cached": 0, "reasoning": 0}
+                    mkey,
+                    {"prompt": 0, "completion": 0, "cached": 0, "cache_creation": 0, "reasoning": 0},
                 )
                 p_tok = int(usage.get("prompt", 0) or 0)
                 c_tok = int(usage.get("completion", 0) or 0)
-                ca_tok = int(usage.get("cached", 0) or 0)
+                ca_tok = int(
+                    usage.get("cached")
+                    or usage.get("cache_read_input_tokens")
+                    or usage.get("cache_read")
+                    or 0
+                )
+                cc_tok = int(
+                    usage.get("cache_creation")
+                    or usage.get("cache_creation_input_tokens")
+                    or 0
+                )
                 r_tok = int(usage.get("reasoning", 0) or 0)
                 bucket["prompt"] += p_tok
                 bucket["completion"] += c_tok
                 bucket["cached"] += ca_tok
+                bucket["cache_creation"] = bucket.get("cache_creation", 0) + cc_tok
                 bucket["reasoning"] += r_tok
                 self._prompt_tokens += p_tok
                 self._cached_tokens += ca_tok
+                self._cache_creation_tokens += cc_tok
 
     def record_k2_late_bound_launch(self) -> None:
         with self._lock:
@@ -453,6 +467,7 @@ class LatencyBreakdownTracker:
                 ),
                 token_usage_by_model={k: dict(v) for k, v in self._token_usage_by_model.items()},
                 cached_tokens=int(self._cached_tokens),
+                cache_creation_tokens=int(self._cache_creation_tokens),
                 prompt_tokens=int(self._prompt_tokens),
                 prompt_cache_hit_ratio=(
                     round(float(self._cached_tokens) / float(self._prompt_tokens), 4)

@@ -808,6 +808,7 @@ class EpisodeLatencyBreakdown:
     effort_ratios: Dict[str, float] = field(default_factory=dict)
     token_usage_by_model: Dict[str, Dict[str, int]] = field(default_factory=dict)
     cached_tokens: int = 0
+    cache_creation_tokens: int = 0
     prompt_tokens: int = 0
     prompt_cache_hit_ratio: float = 0.0
     k2_late_bound_launches: int = 0

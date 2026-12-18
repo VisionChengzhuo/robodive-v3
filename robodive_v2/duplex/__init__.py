@@ -99,6 +99,8 @@ from .streaming_gateway import (
     CascadingStreamingGateway,
     StreamingGatewayAdapter,
     StreamingReply,
+    inject_anthropic_cache_control,
+    is_anthropic_claude_model,
     sanitize_messages_for_model_switch,
     validate_fast_tier_reply,
 )
@@ -190,6 +192,8 @@ __all__ = [
     "detect_gpu_sku",
     "detect_inplace_detail_mutation",
     "infer_model_capability_rank",
+    "inject_anthropic_cache_control",
+    "is_anthropic_claude_model",
     "parse_whole_responses_json",
     "read_responses_usage",
     "sanitize_messages_for_model_switch",

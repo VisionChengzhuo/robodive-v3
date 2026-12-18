@@ -1037,10 +1037,23 @@ class AdaptiveEffortRouter:
                 self._model_latency_counts[mkey] = self._model_latency_counts.get(mkey, 0) + 1
             if usage:
                 bucket = self._token_usage_by_model.setdefault(
-                    mkey, {"prompt": 0, "completion": 0, "cached": 0, "reasoning": 0}
+                    mkey,
+                    {"prompt": 0, "completion": 0, "cached": 0, "cache_creation": 0, "reasoning": 0},
                 )
-                for k in ("prompt", "completion", "cached", "reasoning"):
-                    bucket[k] += int(usage.get(k, 0) or 0)
+                bucket["prompt"] += int(usage.get("prompt", 0) or 0)
+                bucket["completion"] += int(usage.get("completion", 0) or 0)
+                bucket["cached"] += int(
+                    usage.get("cached")
+                    or usage.get("cache_read_input_tokens")
+                    or usage.get("cache_read")
+                    or 0
+                )
+                bucket["cache_creation"] = bucket.get("cache_creation", 0) + int(
+                    usage.get("cache_creation")
+                    or usage.get("cache_creation_input_tokens")
+                    or 0
+                )
+                bucket["reasoning"] += int(usage.get("reasoning", 0) or 0)
 
     def record_cascade_fallback(self, reason: str) -> None:
         rkey = str(reason or "unknown").strip() or "unknown"

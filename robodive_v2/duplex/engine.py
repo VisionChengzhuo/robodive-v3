@@ -4254,6 +4254,7 @@ class DuplexEpisodeRunner:
                     "get_obs_calls",
                     "take_action_calls",
                     "cached_tokens",
+                    "cache_creation_tokens",
                     "prompt_tokens",
                     "prompt_cache_hit_ratio",
                     "first_turn_ttft_s",

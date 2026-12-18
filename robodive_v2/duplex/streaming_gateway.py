@@ -136,16 +136,105 @@ def sanitize_messages_for_model_switch(
     return cleaned
 
 
+def is_anthropic_claude_model(model_name: Optional[str]) -> bool:
+    """Return True when `model_name` targets an Anthropic Claude model (e.g. `claude-haiku-5-5`)."""
+    clean = str(model_name or "").strip().lower()
+    return clean.startswith("claude") or "/claude" in clean
+
+
+def _strip_cache_control_from_msg(msg: Dict[str, Any]) -> None:
+    msg.pop("cache_control", None)
+    content = msg.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict):
+                part.pop("cache_control", None)
+
+
+def _attach_ephemeral_breakpoint(msg: Dict[str, Any]) -> bool:
+    """Attach `cache_control: {"type": "ephemeral"}` to the last content block of `msg`."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        if not content:
+            return False
+        msg["content"] = [
+            {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}
+        ]
+        return True
+    if isinstance(content, list) and content:
+        for idx in range(len(content) - 1, -1, -1):
+            part = content[idx]
+            if isinstance(part, dict) and part.get("type") in ("text", "image_url"):
+                part["cache_control"] = {"type": "ephemeral"}
+                return True
+    return False
+
+
+def inject_anthropic_cache_control(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    model_name: Optional[str],
+    enable_history_breakpoint: bool = True,
+) -> List[Dict[str, Any]]:
+    """Inject up to 2 Anthropic `cache_control: {"type": "ephemeral"}` breakpoints for `claude-*`.
+
+    Never mutates caller's `messages` in place!
+    1. Breakpoint #1: `system` message block (flips `claude-haiku-5-5` from 0% to 99.8% KV cache hit!).
+    2. Breakpoint #2: last stable prior `user` message before the newest message (keeps multi-turn
+       images & observations hot across up to 50 turns while staying well under Anthropic's 4-block cap).
+    """
+    if not is_anthropic_claude_model(model_name):
+        return [dict(m) for m in messages]
+    out = [copy.deepcopy(dict(m)) for m in messages]
+    for m in out:
+        _strip_cache_control_from_msg(m)
+
+    # Breakpoint #1: system prompt
+    sys_idx: Optional[int] = None
+    for idx, m in enumerate(out):
+        if str(m.get("role") or "") == "system":
+            if _attach_ephemeral_breakpoint(m):
+                sys_idx = idx
+                break
+
+    # Breakpoint #2: last stable prior `user` message (strictly before the newest message)
+    if enable_history_breakpoint and len(out) >= 3:
+        for idx in range(len(out) - 2, -1, -1):
+            if idx == sys_idx:
+                continue
+            if str(out[idx].get("role") or "") == "user":
+                if _attach_ephemeral_breakpoint(out[idx]):
+                    break
+    return out
+
+
 def _read_usage(usage: Optional[Dict[str, Any]]) -> Dict[str, int]:
     u = usage or {}
     p_det = u.get("prompt_tokens_details") or u.get("input_tokens_details") or {}
     c_det = u.get("completion_tokens_details") or u.get("output_tokens_details") or {}
-    return {
-        "prompt": int(u.get("prompt_tokens") or u.get("input_tokens") or 0),
+    cached = int(
+        p_det.get("cached_tokens")
+        or u.get("cache_read_input_tokens")
+        or p_det.get("cache_read_input_tokens")
+        or 0
+    )
+    cache_creation = int(
+        u.get("cache_creation_input_tokens")
+        or p_det.get("cache_creation_input_tokens")
+        or 0
+    )
+    raw_prompt = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
+    if (u.get("prompt_tokens") is None) and (cached + cache_creation > 0) and raw_prompt < cached:
+        raw_prompt = raw_prompt + cached + cache_creation
+    out = {
+        "prompt": raw_prompt,
         "completion": int(u.get("completion_tokens") or u.get("output_tokens") or 0),
-        "cached": int(p_det.get("cached_tokens") or 0),
+        "cached": cached,
         "reasoning": int(c_det.get("reasoning_tokens") or 0),
     }
+    if cache_creation > 0 or ("cache_creation_input_tokens" in u) or ("cache_creation_input_tokens" in p_det):
+        out["cache_creation"] = cache_creation
+    return out
 
 
 def _iter_sse_data_lines(byte_chunks: Iterable[bytes]) -> Iterator[str]:
@@ -533,8 +622,14 @@ class StreamingGatewayAdapter:
         t0 = mono_now(self._clock)
         assembler = _StreamAssembler(t0=t0, on_tool_arg_delta=on_tool_arg_delta, clock=self._clock)
 
+        gw_model_name = str(getattr(self.gateway, "model", "") or "") if self.gateway is not None else ""
         if self._stream_factory is not None:
-            body: Dict[str, Any] = {"messages": messages, "tools": tools, "tool_choice": tool_choice, "stream": True}
+            eff_msgs = (
+                inject_anthropic_cache_control(messages, model_name=gw_model_name)
+                if (self.cfg.mode == "robodive_v2" and self.cfg.enable_prompt_cache_key and is_anthropic_claude_model(gw_model_name))
+                else messages
+            )
+            body: Dict[str, Any] = {"messages": eff_msgs, "tools": tools, "tool_choice": tool_choice, "stream": True}
             self._apply_effort_to_body(body, eff_effort)
             return self._consume_sse_iterable(
                 self._stream_factory(body),
@@ -575,10 +670,16 @@ class StreamingGatewayAdapter:
                 incomplete_reason=(f"finish_reason:{reply.finish_reason}" if not is_comp else None),
             )
 
-        body = self.gateway.body(messages, tools, tool_choice)
+        eff_msgs = (
+            inject_anthropic_cache_control(messages, model_name=gw_model_name)
+            if (self.cfg.mode == "robodive_v2" and self.cfg.enable_prompt_cache_key and is_anthropic_claude_model(gw_model_name))
+            else messages
+        )
+        body = self.gateway.body(eff_msgs, tools, tool_choice)
         body["stream"] = True
         self._apply_effort_to_body(body, eff_effort)
-        if self._prompt_cache_key and "prompt_cache_key" not in body:
+        # Send OpenAI-style prompt_cache_key on non-Claude models; Claude models use cache_control breakpoints!
+        if self._prompt_cache_key and (not is_anthropic_claude_model(gw_model_name)) and "prompt_cache_key" not in body:
             body["prompt_cache_key"] = self._prompt_cache_key
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
         base_gw_eff = str(getattr(self.gateway, "reasoning_effort", "") or "").strip().lower()
@@ -1045,8 +1146,14 @@ class CascadingStreamingGateway:
             rep.fallback_triggered = False
             return rep
 
-        # Tier-F: sanitize messages across model boundary & buffer tool deltas until validated
+        # Tier-F: sanitize messages across model boundary & inject Anthropic cache_control for claude-* (#61/#62/#63)
         sanitized_msgs = sanitize_messages_for_model_switch(messages)
+        if is_anthropic_claude_model(self.fast_model):
+            sanitized_msgs = inject_anthropic_cache_control(
+                sanitized_msgs,
+                model_name=self.fast_model,
+                enable_history_breakpoint=True,
+            )
         now = mono_now(self._clock)
         fast_deadline = min(float(deadline), now + self.fast_timeout_s)
         t_fast0 = now

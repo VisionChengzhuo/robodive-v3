@@ -60,6 +60,9 @@ from robodive_v2.duplex.streaming_gateway import (
     CascadingStreamingGateway,
     StreamingGatewayAdapter,
     StreamingReply,
+    _read_usage,
+    inject_anthropic_cache_control,
+    is_anthropic_claude_model,
     sanitize_messages_for_model_switch,
 )
 from robodive_v2.duplex.vision_window import (
@@ -946,3 +949,128 @@ def test_w12_duplex_zero_upstream_diff_and_compliance_scan() -> None:
         assert not bad_tasks.search(text), f"Task hardcode in {p}"
         assert not bad_persist.search(text), f"Persistence/skills in {p}"
         assert not bad_oracle.search(text), f"Oracle/depth in {p}"
+
+
+
+# ---------------------------------------------------------------------------
+# 11. Anthropic cache_control Breakpoints & Cache Read/Creation Telemetry (#61/#62/#63)
+# ---------------------------------------------------------------------------
+def test_anthropic_cache_control_breakpoints_and_usage_telemetry() -> None:
+    assert is_anthropic_claude_model("claude-haiku-5-5") is True
+    assert is_anthropic_claude_model("anthropic/claude-haiku-5-5") is True
+    assert is_anthropic_claude_model("gpt-6.2-astra") is False
+    assert is_anthropic_claude_model("qwen3.8-omni-flash") is False
+
+    orig_msgs: List[Dict[str, Any]] = [
+        {"role": "system", "content": "RoboDojo system prompt (8.5k tokens)"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Turn 0 initial scene"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAA"}},
+            ],
+        },
+        {"role": "assistant", "content": "move 1"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Turn 1 obs"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BBB"}},
+            ],
+        },
+        {"role": "assistant", "content": "move 2"},
+        {"role": "user", "content": "Turn 2 latest obs"},
+    ]
+
+    # Non-Claude models remain untouched (no Anthropic cache_control injected)
+    for non_claude in ("gpt-6.2-astra", "qwen3.8-omni-flash"):
+        untouched = inject_anthropic_cache_control(orig_msgs, model_name=non_claude)
+        assert isinstance(untouched[0]["content"], str)
+        assert "cache_control" not in json.dumps(untouched)
+
+    # Claude model gets exactly 2 ephemeral breakpoints: system prompt + last stable prior user msg (index 3)
+    cc_msgs = inject_anthropic_cache_control(orig_msgs, model_name="claude-haiku-5-5")
+    # Original list strictly untouched!
+    assert isinstance(orig_msgs[0]["content"], str)
+    assert "cache_control" not in json.dumps(orig_msgs)
+    # Breakpoint #1: system prompt converted to text block with ephemeral cache_control
+    assert isinstance(cc_msgs[0]["content"], list)
+    assert cc_msgs[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+    # Breakpoint #2: penultimate stable user message (Turn 1 obs, idx 3) last content block tagged
+    assert cc_msgs[3]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    # Newest message (idx 5) is NOT tagged; Turn 0 (idx 1) has no stale duplicate tag
+    assert "cache_control" not in json.dumps(cc_msgs[1])
+    assert "cache_control" not in json.dumps(cc_msgs[5])
+    # Re-injecting on already-tagged messages strips stale breakpoints so count stays <= 2
+    cc_msgs2 = inject_anthropic_cache_control(cc_msgs + [{"role": "assistant", "content": "m3"}, {"role": "user", "content": "Turn 3"}], model_name="claude-haiku-5-5")
+    assert json.dumps(cc_msgs2).count("ephemeral") == 2
+
+    # CascadingStreamingGateway injects cache_control on Tier-F claude-haiku-5-5 and NOT on Tier-H Astra fallback!
+    captured_fast_bodies: List[Dict[str, Any]] = []
+    captured_primary_bodies: List[Dict[str, Any]] = []
+
+    def fast_factory(body: Dict[str, Any]) -> List[str]:
+        captured_fast_bodies.append(body)
+        c1 = {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_h1",
+                                "type": "function",
+                                "function": {"name": "python", "arguments": json.dumps({"code": "robot.goto('left', (0.3, 0.0, 0.2))"})},
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ]
+        }
+        # Anthropic-style usage payload with cache_read_input_tokens & cache_creation_input_tokens
+        c2 = {
+            "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+            "usage": {
+                "prompt_tokens": 8561,
+                "completion_tokens": 45,
+                "cache_read_input_tokens": 8543,
+                "cache_creation_input_tokens": 18,
+            },
+        }
+        return [json.dumps(c1), json.dumps(c2), "[DONE]"]
+
+    def primary_factory(body: Dict[str, Any]) -> List[str]:
+        captured_primary_bodies.append(body)
+        return _make_tool_sse("robot.goto('left', (0.3, 0.0, 0.2))", call_id="call_a1")
+
+    cascade = CascadingStreamingGateway(
+        primary=StreamingGatewayAdapter(stream_factory=primary_factory),
+        fast=StreamingGatewayAdapter(stream_factory=fast_factory, bypass_ceiling_pin=True),
+        ceiling_model="gpt-6.2-astra",
+        fast_model="claude-haiku-5-5",
+        base_effort="xhigh",
+    )
+    rep_f = cascade.ask_streaming(orig_msgs, [], deadline=time.monotonic() + 30.0, tier="tier_f")
+    assert rep_f.tier == "tier_f"
+    assert len(captured_fast_bodies) == 1
+    assert json.dumps(captured_fast_bodies[0]["messages"]).count("ephemeral") == 2
+    # Anthropic cache_read_input_tokens & cache_creation_input_tokens parsed cleanly!
+    assert rep_f.usage["cached"] == 8543
+    assert rep_f.usage["cache_creation"] == 18
+    assert rep_f.usage["prompt"] == 8561
+
+    # Also verify pure Anthropic usage (input_tokens = non-cached remainder only) normalizes total prompt cleanly
+    u_anth = _read_usage({"input_tokens": 18, "output_tokens": 40, "cache_read_input_tokens": 8543, "cache_creation_input_tokens": 0})
+    assert u_anth["cached"] == 8543 and u_anth["prompt"] == 8561 and u_anth["cache_creation"] == 0
+
+    # Tracker records cached_tokens, cache_creation_tokens, and 99.8% prompt_cache_hit_ratio!
+    tr = LatencyBreakdownTracker(mode="robodive_v2")
+    tr.start_episode()
+    tr.record_model_turn("claude-haiku-5-5", effort="low", usage=rep_f.usage)
+    bd = tr.finalize()
+    assert bd.cached_tokens == 8543
+    assert bd.cache_creation_tokens == 18
+    assert bd.prompt_tokens == 8561
+    assert bd.prompt_cache_hit_ratio == pytest.approx(8543 / 8561, abs=1e-3)
+    assert bd.token_usage_by_model["claude-haiku-5-5"]["cache_creation"] == 18

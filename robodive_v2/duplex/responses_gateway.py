@@ -45,16 +45,33 @@ from hexashell.runtime.llm import (
 
 
 def read_responses_usage(usage: Optional[Mapping[str, Any]]) -> Dict[str, int]:
-    """Extract canonical `{prompt, completion, cached, reasoning}` from Responses API usage."""
+    """Extract canonical `{prompt, completion, cached, cache_creation, reasoning}` from API usage."""
     u = usage or {}
     in_det = u.get("input_tokens_details") or u.get("prompt_tokens_details") or {}
     out_det = u.get("output_tokens_details") or u.get("completion_tokens_details") or {}
-    return {
-        "prompt": int(u.get("input_tokens") or u.get("prompt_tokens") or 0),
+    cached = int(
+        in_det.get("cached_tokens")
+        or u.get("cache_read_input_tokens")
+        or in_det.get("cache_read_input_tokens")
+        or 0
+    )
+    cache_creation = int(
+        u.get("cache_creation_input_tokens")
+        or in_det.get("cache_creation_input_tokens")
+        or 0
+    )
+    raw_prompt = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
+    if (u.get("prompt_tokens") is None) and (cached + cache_creation > 0) and raw_prompt < cached:
+        raw_prompt = raw_prompt + cached + cache_creation
+    out = {
+        "prompt": raw_prompt,
         "completion": int(u.get("output_tokens") or u.get("completion_tokens") or 0),
-        "cached": int(in_det.get("cached_tokens") or 0),
+        "cached": cached,
         "reasoning": int(out_det.get("reasoning_tokens") or 0),
     }
+    if cache_creation > 0 or ("cache_creation_input_tokens" in u) or ("cache_creation_input_tokens" in in_det):
+        out["cache_creation"] = cache_creation
+    return out
 
 
 def chat_tools_to_responses(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
