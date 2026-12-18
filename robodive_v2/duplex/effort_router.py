@@ -62,6 +62,14 @@ def is_qwen_flash_model(model_name: Optional[str]) -> bool:
     """Return True for Qwen flash cascade models requiring `reasoning_effort='none'` (#94)."""
     clean = str(model_name or "").strip().lower()
     return ("qwen" in clean) and ("flash" in clean)
+
+
+def is_zero_thinking_fast_model(model_name: Optional[str]) -> bool:
+    """Return True for verified fast cascade models whose optimal zero-thinking effort is `'none'` (#94/#104/#105)."""
+    clean = str(model_name or "").strip().lower()
+    if is_qwen_flash_model(clean):
+        return True
+    return clean in ("gpt-5.6-luna", "gpt-5.4-nano")
 _RANK_TO_EFFORT: Dict[int, EffortLevel] = {v: k for k, v in _EFFORT_RANK.items()}  # type: ignore[misc]
 
 _RAY_DEV_MM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*mm\b", re.IGNORECASE)
@@ -419,8 +427,8 @@ class AdaptiveEffortRouter:
                 dev_proxy_only=self.dev_proxy_only,
             )
         eff_fast_raw = str(cascade_fast_effort or "low").strip().lower()
-        # #94 live probe: qwen*-flash requires reasoning_effort="none" to zero reasoning tokens (1.46s, reas=0)
-        if self.cascade_fast_model and is_qwen_flash_model(self.cascade_fast_model) and eff_fast_raw == "low":
+        # #94/#104/#105 live probe: qwen*-flash / gpt-5.6-luna / gpt-5.4-nano use reasoning_effort="none" (reas=0)
+        if self.cascade_fast_model and is_zero_thinking_fast_model(self.cascade_fast_model) and eff_fast_raw == "low":
             eff_fast_raw = "none"
         self.fast_effort: EffortLevel = clamp_effort_downward(eff_fast_raw, ceiling=self.base_effort)
 

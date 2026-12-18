@@ -1266,3 +1266,100 @@ def test_qwen_flash_cascade_uses_reasoning_effort_none_on_wire() -> None:
     rep_h = cascade.ask_streaming([{"role": "user", "content": "move"}], [], deadline=time.monotonic() + 30.0, tier="tier_h")
     assert rep_h.tier == "tier_h" and rep_h.reasoning_effort == "xhigh"
     assert captured_primary[0]["reasoning_effort"] == "xhigh"
+
+
+
+# ---------------------------------------------------------------------------
+# 14. KML Cascade Allowlist (#104/#105/#106): gpt-5.6-luna/5.4-nano/5.6-sol-fast/qwen3.8-27b + ResponsesApiGateway
+# ---------------------------------------------------------------------------
+def test_kml_cascade_allowlist_zero_thinking_and_responses_gateway_selection() -> None:
+    from robodive_v2.duplex.engine import DuplexEpisodeRunner
+    from robodive_v2.duplex.responses_gateway import ResponsesApiGateway
+
+    # All 4 KML verified models pass downward-only guard under gpt-6.2-astra
+    for m in ("gpt-5.6-luna", "gpt-5.4-nano", "gpt-5.6-sol-fast", "qwen3.8-27b"):
+        assert validate_downward_cascade_model(ceiling_model="gpt-6.2-astra", fast_model=m) == m
+
+    # gpt-6-luna remains permanently disqualified (#14/#104/#105)
+    with pytest.raises(ComplianceError):
+        validate_downward_cascade_model(ceiling_model="gpt-6.2-astra", fast_model="gpt-6-luna")
+
+    # gpt-5.6-luna & gpt-5.4-nano auto-select effort="none"; gpt-5.6-sol-fast & qwen3.8-27b keep "low"
+    for m_none in ("gpt-5.6-luna", "gpt-5.4-nano"):
+        r = AdaptiveEffortRouter(
+            mode="adaptive_v3_cascade",
+            base_effort="xhigh",
+            ceiling_model="gpt-6.2-astra",
+            cascade_fast_model=m_none,
+        )
+        d = r.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=3, is_bimanual=True))
+        assert d.tier == "tier_f" and d.target_model == m_none and d.effort == "none"
+
+    for m_low in ("gpt-5.6-sol-fast", "qwen3.8-27b"):
+        r = AdaptiveEffortRouter(
+            mode="adaptive_v3_cascade",
+            base_effort="xhigh",
+            ceiling_model="gpt-6.2-astra",
+            cascade_fast_model=m_low,
+        )
+        d = r.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=3, is_bimanual=True))
+        assert d.tier == "tier_f" and d.target_model == m_low and d.effort == "low"
+
+    # When primary runs on /v1/responses (KML Copilot :4141), gpt-5.6-luna builds ResponsesApiGateway + prompt_cache_key + effort="none"!
+    primary_resp = ResponsesApiGateway(
+        "http://127.0.0.1:4141/v1",
+        "kml-test-key",
+        "gpt-6.2-astra",
+        reasoning_effort="xhigh",
+        stream=True,
+        prompt_cache_key="ep:tierH",
+    )
+    events: List[Dict[str, Any]] = []
+    fake_ep = type(
+        "Ep",
+        (),
+        {
+            "s": type(
+                "S",
+                (),
+                {
+                    "api_base": "http://127.0.0.1:4141/v1",
+                    "api_key": lambda self: "kml-test-key",
+                    "api_key_file": "",
+                    "model": "gpt-6.2-astra",
+                    "max_tokens": 32000,
+                    "ca_file": "",
+                },
+            )(),
+            "gateway": primary_resp,
+            "rec": type("Rec", (), {"event": lambda self, ev: events.append(ev)})(),
+        },
+    )()
+    cfg_kml = DuplexConfig(
+        mode="robodive_v2",
+        api_protocol="responses",
+        effort_routing_mode="adaptive_v3_cascade",
+        cascade_fast_model="gpt-5.6-luna",
+        enable_prompt_cache_key=True,
+    )
+    runner = DuplexEpisodeRunner(cfg_kml)
+    runner._active_model_name = "gpt-6.2-astra"
+    cgw = runner._build_cascade_gateway(
+        fake_ep,
+        primary_adapter=StreamingGatewayAdapter(primary_resp, config=cfg_kml),
+        fast_model="gpt-5.6-luna",
+        base_effort="xhigh",
+        fast_effort="low",
+        ep_cache_id="kml99",
+    )
+    try:
+        assert cgw is not None
+        assert isinstance(cgw.fast.gateway, ResponsesApiGateway)
+        assert cgw.fast.gateway.model == "gpt-5.6-luna"
+        assert cgw.fast.gateway.reasoning_effort == "none"
+        assert cgw.fast.gateway.prompt_cache_key == "robodive-kml99:tierF"
+        assert any(e.get("kind") == "cascade_gateway_ready" and e.get("fast_protocol") == "responses" for e in events)
+    finally:
+        primary_resp.close()
+        if cgw is not None:
+            cgw.fast.gateway.close()

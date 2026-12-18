@@ -2837,29 +2837,55 @@ class DuplexEpisodeRunner:
             if not fast_key:
                 fast_key = str(os.environ.get("LLM_GATEWAY_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
 
-            from .effort_router import is_qwen_flash_model
+            from .effort_router import is_zero_thinking_fast_model
+            from .responses_gateway import ResponsesApiGateway
+            from .streaming_gateway import is_anthropic_claude_model
 
             eff_fast_effort = (
                 "none"
-                if (is_qwen_flash_model(fast_model) and str(fast_effort or "low").strip().lower() == "low")
+                if (is_zero_thinking_fast_model(fast_model) and str(fast_effort or "low").strip().lower() == "low")
                 else str(fast_effort or "low").strip().lower()
             )
             ca_f = str(getattr(s, "ca_file", "") or "").strip() or None
-            fast_gw = HexaGateway(
-                base_url=fast_base,
-                api_key=fast_key,
-                model=fast_model,
-                max_tokens=min(int(getattr(s, "max_tokens", 8192) or 8192), 8192),
-                stream=True,
-                reasoning_effort=eff_fast_effort,
-                ca_file=ca_f,
-                log=ep.rec.event,
+            tier_f_cache_key = f"robodive-{ep_cache_id}:tierF" if self.cfg.enable_prompt_cache_key else None
+            use_responses_fast = (
+                self.cfg.cascade_fast_api_protocol == "responses"
+                or (
+                    self.cfg.api_protocol == "responses"
+                    and (not self.cfg.cascade_fast_api_base)
+                    and (not is_anthropic_claude_model(fast_model))
+                    and (not str(fast_model).strip().lower().startswith("qwen"))
+                )
             )
+            if use_responses_fast:
+                fast_gw: Any = ResponsesApiGateway(
+                    fast_base,
+                    fast_key,
+                    fast_model,
+                    reasoning_effort=eff_fast_effort,
+                    max_tokens=min(int(getattr(s, "max_tokens", 8192) or 8192), 8192),
+                    stream=True,
+                    log=ep.rec.event,
+                    ca_file=ca_f,
+                    prompt_cache_key=tier_f_cache_key,
+                    preserve_reasoning_output=False,
+                )
+            else:
+                fast_gw = HexaGateway(
+                    base_url=fast_base,
+                    api_key=fast_key,
+                    model=fast_model,
+                    max_tokens=min(int(getattr(s, "max_tokens", 8192) or 8192), 8192),
+                    stream=True,
+                    reasoning_effort=eff_fast_effort,
+                    ca_file=ca_f,
+                    log=ep.rec.event,
+                )
             fast_adapter = StreamingGatewayAdapter(
                 fast_gw,
                 config=self.cfg,
                 clock=self._clock,
-                prompt_cache_key=(f"robodive-{ep_cache_id}:tierF" if self.cfg.enable_prompt_cache_key else None),
+                prompt_cache_key=tier_f_cache_key,
                 bypass_ceiling_pin=True,
             )
             cgw = CascadingStreamingGateway(
@@ -2885,6 +2911,8 @@ class DuplexEpisodeRunner:
                         "ceiling_model": cgw.ceiling_model,
                         "fast_model": cgw.fast_model,
                         "base_url": fast_base,
+                        "fast_protocol": ("responses" if use_responses_fast else "chat_completions"),
+                        "fast_effort": eff_fast_effort,
                         "fast_timeout_s": cgw.fast_timeout_s,
                     }
                 )

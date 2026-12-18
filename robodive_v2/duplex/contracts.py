@@ -128,6 +128,11 @@ APPROVED_CASCADE_FAST_MODELS = frozenset(
         "claude-haiku-5-5",
         "qwen3.8-omni-flash",
         "gpt-6.1-terra",
+        # KML Copilot :4141 & local A800 verified downward-only fast models (#104/#105/#106)
+        "gpt-5.6-luna",
+        "gpt-5.6-sol-fast",
+        "gpt-5.4-nano",
+        "qwen3.8-27b",
     }
 )
 
@@ -159,7 +164,10 @@ MODEL_CAPABILITY_RANK: Dict[str, int] = {
     "gpt-6.2-sol": 65,
     "gpt-6-luna": 60,
     "gpt-6.1-terra": 55,
+    "gpt-5.6-sol-fast": 52,
+    "gpt-5.6-luna": 48,
     "claude-haiku-5-5": 45,
+    "gpt-5.4-nano": 42,
     "qwen3.8-omni-flash": 40,
     "qwen3.8-27b": 40,
 }
@@ -192,6 +200,12 @@ def infer_model_capability_rank(model_name: str) -> Optional[int]:
         return 65
     if "gpt-6-luna" in clean:
         return 60
+    if "gpt-5.6-sol-fast" in clean:
+        return 52
+    if "gpt-5.6-luna" in clean:
+        return 48
+    if "gpt-5.4-nano" in clean:
+        return 42
     if "gpt-6.1-terra" in clean or "terra" in clean:
         return 55
     if "haiku" in clean:

@@ -147,6 +147,18 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         cfm = _env_or_cfg(raw, "cascade_fast_model", None)
         if cfm:
             ov["cascade_fast_model"] = str(cfm).strip()
+        cfp = _env_or_cfg(raw, "cascade_fast_api_protocol", None)
+        if cfp:
+            ov["cascade_fast_api_protocol"] = str(cfp).strip().lower()
+        cfb = _env_or_cfg(raw, "cascade_fast_api_base", None)
+        if cfb:
+            ov["cascade_fast_api_base"] = str(cfb).strip()
+        cfk = _env_or_cfg(raw, "cascade_fast_api_key", None)
+        if cfk:
+            ov["cascade_fast_api_key"] = str(cfk).strip()
+        cfe = _env_or_cfg(raw, "cascade_fast_effort", None)
+        if cfe:
+            ov["cascade_fast_effort"] = str(cfe).strip().lower()
         cft = _env_or_cfg(raw, "cascade_fast_timeout_s", None)
         if cft is not None and str(cft).strip() != "":
             ov["cascade_fast_timeout_s"] = float(cft)

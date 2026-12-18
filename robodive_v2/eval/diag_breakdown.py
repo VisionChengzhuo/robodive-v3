@@ -666,6 +666,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--n-boot", type=int, default=10_000, help="Bootstrap resamples (default 10000)")
     ap.add_argument("--seed", type=int, default=42, help="Bootstrap RNG seed")
     ap.add_argument("--allow-missing-sku", action="store_true", help="Relax non-empty gpu_sku check (still fails on mismatch)")
+    ap.add_argument("--strict-compliance", action="store_true", help="Explicitly enforce fail-closed rev 503 compliance parity (default ON)")
     ap.add_argument("--no-strict-parity", action="store_true", help="Report parity violations without raising")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path")
     ap.add_argument("--md-out", type=Path, default=None, help="Optional Markdown output path")
