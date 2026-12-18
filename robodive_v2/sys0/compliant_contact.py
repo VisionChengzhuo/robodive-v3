@@ -792,3 +792,276 @@ class MinResistancePullPushPrimitive:
             "running",
             f"travel={traveled*100:.1f}cm,defl={defl_deg:.1f}deg",
         )
+
+
+# ---------------------------------------------------------------------------
+# S6: Auto-Insert Alternating-Twist + Micro-Spiral Compliance (Pure Proprioception)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class AutoInsertConfig:
+    """Bounded, 100% object-agnostic compliance parameters for `SpiralSearchInsertPrimitive`."""
+
+    max_travel_m: float = 0.035
+    axial_step_m: float = 0.0025
+    twist_step_rad: float = 0.04  # Auto-Insert alternating micro-twist (+/- 0.04 rad/step)
+    search_radius_m: float = 0.010  # Hard-clamped <= 0.012m per compliance `#9`
+    spiral_turns: float = 2.0
+    jam_lag_thresh_m: float = 0.004  # Pure proprioception: ||p_cmd - p_actual|| along axis >= 4mm
+    yield_drop_ratio: float = 0.50  # Axial lag drops <= 50% of peak rim-jam lag -> hole found!
+    yield_drop_min_m: float = 0.0025  # Minimum absolute lag drop (2.5mm) confirming axial yield
+    max_joint_torque_nm: float = 18.0
+    max_steps: int = 20  # Bounded per `#9` (<= 20 ticks)
+    exit_on_yield: bool = True
+    enable_check_lift: bool = True
+    check_lift_m: float = 0.020  # Optional 20mm proof-lift check before release
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "max_travel_m", max(0.003, min(0.080, float(self.max_travel_m))))
+        object.__setattr__(self, "axial_step_m", max(0.0005, min(0.006, float(self.axial_step_m))))
+        object.__setattr__(self, "twist_step_rad", max(0.005, min(0.06, float(self.twist_step_rad))))
+        object.__setattr__(self, "search_radius_m", max(0.001, min(0.012, float(self.search_radius_m))))
+        object.__setattr__(self, "jam_lag_thresh_m", max(0.0015, float(self.jam_lag_thresh_m)))
+        object.__setattr__(self, "yield_drop_ratio", max(0.10, min(0.85, float(self.yield_drop_ratio))))
+        object.__setattr__(self, "yield_drop_min_m", max(0.001, float(self.yield_drop_min_m)))
+        object.__setattr__(self, "max_joint_torque_nm", max(2.0, float(self.max_joint_torque_nm)))
+        object.__setattr__(self, "max_steps", max(1, min(20, int(self.max_steps))))
+        object.__setattr__(self, "check_lift_m", max(0.005, min(0.025, float(self.check_lift_m))))
+
+
+class SpiralSearchInsertPrimitive:
+    """Pure-proprioception alternating-twist + micro-spiral insertion compliance primitive (S6).
+
+    100% object- and task-agnostic (zero F/T sensor, zero sim contact-force oracle):
+    - Uses ONLY real-robot observable proprioception: FK TCP pose `p_actual`, commanded TCP
+      pose `p_cmd` (tracking residual `p_cmd - p_actual`), and optional joint torque vector.
+    - When axial tracking lag (`dot(p_cmd - p_actual, insert_axis)`) indicates a chamfer/rim
+      jam (`>= jam_lag_thresh_m`), executes bounded alternating wrist micro-twist
+      (`yaw = origin_yaw +/- 0.04 rad/step`, adapted from Auto-Insert `arXiv:2612.22108`)
+      combined with an Archimedean micro-spiral orthogonal to `insert_axis` (`r <= 12mm`).
+    - Exits immediately upon detecting an axial yield drop (sharp drop in axial tracking lag
+      after rim jam), neutralizing wrist twist back to `origin_yaw`.
+    - Provides bounded `20mm` proof check-lift helper to verify seated engagement prior to release.
+    """
+
+    def __init__(
+        self,
+        start_pose: Sequence[float],
+        insert_axis: Sequence[float] = (0.0, 0.0, -1.0),
+        *,
+        config: Optional[AutoInsertConfig] = None,
+        max_travel_m: Optional[float] = None,
+        axial_step_m: Optional[float] = None,
+        twist_step_rad: Optional[float] = None,
+        search_radius_m: Optional[float] = None,
+        max_steps: Optional[int] = None,
+        exit_on_yield: Optional[bool] = None,
+        enable_check_lift: Optional[bool] = None,
+    ) -> None:
+        base_cfg = config or AutoInsertConfig()
+        self.cfg = AutoInsertConfig(
+            max_travel_m=base_cfg.max_travel_m if max_travel_m is None else max_travel_m,
+            axial_step_m=base_cfg.axial_step_m if axial_step_m is None else axial_step_m,
+            twist_step_rad=base_cfg.twist_step_rad if twist_step_rad is None else twist_step_rad,
+            search_radius_m=base_cfg.search_radius_m if search_radius_m is None else search_radius_m,
+            spiral_turns=base_cfg.spiral_turns,
+            jam_lag_thresh_m=base_cfg.jam_lag_thresh_m,
+            yield_drop_ratio=base_cfg.yield_drop_ratio,
+            yield_drop_min_m=base_cfg.yield_drop_min_m,
+            max_joint_torque_nm=base_cfg.max_joint_torque_nm,
+            max_steps=base_cfg.max_steps if max_steps is None else max_steps,
+            exit_on_yield=base_cfg.exit_on_yield if exit_on_yield is None else exit_on_yield,
+            enable_check_lift=base_cfg.enable_check_lift if enable_check_lift is None else enable_check_lift,
+            check_lift_m=base_cfg.check_lift_m,
+        )
+        self.start_pose = np.asarray(start_pose, dtype=np.float64).reshape(6).copy()
+        u = np.asarray(insert_axis, dtype=np.float64).reshape(3)
+        self.insert_axis = u / max(1e-9, float(np.linalg.norm(u)))
+        self._tangent_a, self._tangent_b = self._orthonormal_basis(self.insert_axis)
+
+        self._steps: int = 0
+        self._spiral_idx: int = 0
+        self._cmd_depth_m: float = 0.0
+        self._last_cmd_pose: np.ndarray = self.start_pose.copy()
+        self._locked_lateral_offset: np.ndarray = np.zeros(3, dtype=np.float64)
+
+        self.jam_detected: bool = False
+        self.yield_detected: bool = False
+        self._jam_start_travel_m: float = 0.0
+        self.peak_axial_lag_m: float = 0.0
+        self.last_axial_lag_m: float = 0.0
+        self.last_lateral_lag_m: float = 0.0
+        self.twist_history_rad: list[float] = []
+        self.spiral_radii_m: list[float] = []
+
+    @staticmethod
+    def _orthonormal_basis(axis: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if abs(float(np.dot(axis, ref))) > 0.90:
+            ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        t1 = np.cross(axis, ref)
+        t1 = t1 / max(1e-9, float(np.linalg.norm(t1)))
+        t2 = np.cross(axis, t1)
+        t2 = t2 / max(1e-9, float(np.linalg.norm(t2)))
+        return t1, t2
+
+    def _spiral_offset(self, idx: int) -> Tuple[np.ndarray, float]:
+        """Compute bounded Archimedean micro-spiral lateral offset orthogonal to `insert_axis`."""
+        denom = max(1, self.cfg.max_steps - 1)
+        frac = min(1.0, float(idx + 1) / float(denom))
+        radius = min(self.cfg.search_radius_m, self.cfg.search_radius_m * frac)
+        theta = 2.0 * math.pi * self.cfg.spiral_turns * frac
+        offset = radius * (math.cos(theta) * self._tangent_a + math.sin(theta) * self._tangent_b)
+        return offset, radius
+
+    def step(
+        self,
+        meas_tcp_pose: Sequence[float],
+        cmd_tcp_pose: Optional[Sequence[float]] = None,
+        *,
+        joint_torques: Optional[Sequence[float]] = None,
+    ) -> PrimitiveStepOutput:
+        """Advance one compliance tick using pure proprioception (`p_cmd - p_actual` + optional torque)."""
+        self._steps += 1
+        meas = np.asarray(meas_tcp_pose, dtype=np.float64).reshape(6)
+        ref_cmd = self._last_cmd_pose if cmd_tcp_pose is None else np.asarray(cmd_tcp_pose, dtype=np.float64).reshape(6)
+
+        # Optional pure-proprioception joint torque overload guard
+        if joint_torques is not None:
+            tau = np.asarray(joint_torques, dtype=np.float64).reshape(-1)
+            if tau.size > 0 and float(np.max(np.abs(tau))) > self.cfg.max_joint_torque_nm:
+                safe_cmd = meas.copy()
+                safe_cmd[5] = float(self.start_pose[5])
+                self._last_cmd_pose = safe_cmd.copy()
+                return PrimitiveStepOutput(
+                    safe_cmd,
+                    True,
+                    "aborted_overload",
+                    f"joint_torque_overload={float(np.max(np.abs(tau))):.1f}Nm",
+                )
+
+        # Proprioceptive tracking residual: e = p_cmd - p_actual
+        residual = ref_cmd[:3] - meas[:3]
+        axial_lag_m = float(np.dot(residual, self.insert_axis))
+        lateral_vec = residual - axial_lag_m * self.insert_axis
+        lateral_lag_m = float(np.linalg.norm(lateral_vec))
+        self.last_axial_lag_m = axial_lag_m
+        self.last_lateral_lag_m = lateral_lag_m
+
+        axial_travel_m = float(np.dot(meas[:3] - self.start_pose[:3], self.insert_axis))
+
+        # 1) Detect axial rim jam
+        if axial_lag_m >= self.cfg.jam_lag_thresh_m:
+            if not self.jam_detected:
+                self._jam_start_travel_m = axial_travel_m
+            self.jam_detected = True
+            if axial_lag_m > self.peak_axial_lag_m:
+                self.peak_axial_lag_m = axial_lag_m
+
+        # 2) Detect axial yield drop (requires BOTH lag drop AND real physical downward advancement!)
+        yield_advance_m = axial_travel_m - self._jam_start_travel_m
+        if (
+            self.jam_detected
+            and not self.yield_detected
+            and self.peak_axial_lag_m >= self.cfg.jam_lag_thresh_m
+            and yield_advance_m >= 0.0015
+            and axial_lag_m <= self.peak_axial_lag_m * self.cfg.yield_drop_ratio
+            and (self.peak_axial_lag_m - axial_lag_m) >= self.cfg.yield_drop_min_m
+        ):
+            self.yield_detected = True
+            # Lock the lateral alignment where insertion yielded
+            lat_now = (meas[:3] - self.start_pose[:3]) - axial_travel_m * self.insert_axis
+            lat_norm = float(np.linalg.norm(lat_now))
+            if lat_norm > self.cfg.search_radius_m and lat_norm > 1e-9:
+                lat_now = lat_now * (self.cfg.search_radius_m / lat_norm)
+            self._locked_lateral_offset = lat_now
+            if self.cfg.exit_on_yield:
+                out_cmd = meas.copy()
+                out_cmd[3:6] = self.start_pose[3:6]  # Restore neutral origin orientation/yaw
+                self._last_cmd_pose = out_cmd.copy()
+                return PrimitiveStepOutput(
+                    out_cmd,
+                    True,
+                    "succeeded",
+                    f"axial_yield_drop(peak={self.peak_axial_lag_m*1000:.1f}mm->now={axial_lag_m*1000:.1f}mm,steps={self._steps})",
+                )
+
+        # 3) Check target depth reached
+        if axial_travel_m >= self.cfg.max_travel_m - 1e-4:
+            out_cmd = meas.copy()
+            out_cmd[3:6] = self.start_pose[3:6]
+            self._last_cmd_pose = out_cmd.copy()
+            return PrimitiveStepOutput(
+                out_cmd,
+                True,
+                "succeeded",
+                f"target_depth_reached(travel={axial_travel_m*1000:.1f}mm,steps={self._steps})",
+            )
+
+        # 4) Step budget exhausted
+        if self._steps >= self.cfg.max_steps:
+            out_cmd = meas.copy()
+            out_cmd[3:6] = self.start_pose[3:6]
+            self._last_cmd_pose = out_cmd.copy()
+            return PrimitiveStepOutput(
+                out_cmd,
+                True,
+                "max_steps",
+                f"max_steps_reached(travel={axial_travel_m*1000:.1f}mm,peak_lag={self.peak_axial_lag_m*1000:.1f}mm)",
+            )
+
+        # 5) Compute next command:
+        #    - Before jam or after yield: smooth straight axial press at neutral orientation
+        #    - During rim jam: bounded alternating micro-twist (+/- 0.04 rad) + micro-spiral (<= 12mm)
+        jam_floor = (axial_travel_m + self.cfg.jam_lag_thresh_m + 0.001) if self.jam_detected else 0.0
+        self._cmd_depth_m = min(
+            self.cfg.max_travel_m,
+            max(self._cmd_depth_m + self.cfg.axial_step_m, axial_travel_m + self.cfg.axial_step_m, jam_floor),
+        )
+        cmd = self.start_pose.copy()
+        if self.jam_detected and not self.yield_detected:
+            lat_off, rad = self._spiral_offset(self._spiral_idx)
+            sign = 1.0 if (self._spiral_idx % 2 == 0) else -1.0
+            twist = sign * self.cfg.twist_step_rad
+            self._spiral_idx += 1
+            self.twist_history_rad.append(twist)
+            self.spiral_radii_m.append(rad)
+            cmd[:3] = self.start_pose[:3] + lat_off + self._cmd_depth_m * self.insert_axis
+            cmd[5] = float(self.start_pose[5]) + twist
+            note = f"rim_jam_twist_spiral(lag={axial_lag_m*1000:.1f}mm,r={rad*1000:.1f}mm,dyaw={twist:+.3f}rad)"
+        else:
+            cmd[:3] = self.start_pose[:3] + self._locked_lateral_offset + self._cmd_depth_m * self.insert_axis
+            cmd[5] = float(self.start_pose[5])
+            note = f"axial_press(depth={self._cmd_depth_m*1000:.1f}mm,lag={axial_lag_m*1000:.1f}mm)"
+
+        self._last_cmd_pose = cmd.copy()
+        return PrimitiveStepOutput(cmd, False, "running", note)
+
+    def check_lift_target(self, seated_pose: Sequence[float]) -> np.ndarray:
+        """Compute optional bounded 20mm check-lift pose opposite `insert_axis` (Auto-Insert)."""
+        p = np.asarray(seated_pose, dtype=np.float64).reshape(6).copy()
+        p[:3] = p[:3] - self.cfg.check_lift_m * self.insert_axis
+        p[3:6] = self.start_pose[3:6]
+        return p
+
+    def verify_check_lift(
+        self,
+        seated_pose: Sequence[float],
+        after_lift_pose: Sequence[float],
+        *,
+        is_holding: bool = True,
+    ) -> Tuple[bool, str]:
+        """Verify seated engagement from pure proprioception during a bounded check-lift."""
+        if not self.cfg.enable_check_lift:
+            return True, "check_lift_disabled"
+        p0 = np.asarray(seated_pose, dtype=np.float64).reshape(6)
+        p1 = np.asarray(after_lift_pose, dtype=np.float64).reshape(6)
+        lifted_m = float(np.dot(p1[:3] - p0[:3], -self.insert_axis))
+        if not is_holding:
+            return False, f"lost_grasp_during_check_lift(lifted={lifted_m*1000:.1f}mm)"
+        if lifted_m < -0.005:
+            return False, f"unexpected_drop_during_check_lift(lifted={lifted_m*1000:.1f}mm)"
+        return True, f"check_lift_ok(lifted={lifted_m*1000:.1f}mm)"
+
+
+#: Alias exposing `AutoInsertPrimitive` alongside the docstring-declared `SpiralSearchInsertPrimitive`.
+AutoInsertPrimitive = SpiralSearchInsertPrimitive

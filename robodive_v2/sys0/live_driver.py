@@ -30,14 +30,172 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from contextlib import contextmanager
+from dataclasses import dataclass, replace as dataclass_replace
+import os
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .bimanual_fuse import BimanualFuseConfig, BimanualFuseCoordinator
+from .compliant_contact import AutoInsertConfig, SpiralSearchInsertPrimitive
 from .contracts import PreemptReceipt, PreemptSignal
 from .engine import Sys0ControlEngine
 from .otg import euler_xyz_to_mat, mat_to_euler_xyz, prune_backward_waypoints
+from .pre_descend import Sys0PreDescendAdapter, Sys0PreDescendConfig
+
+
+# ---------------------------------------------------------------------------
+# S1: Adaptive Proprioceptive `ik.Speed` Controller (`ROBODIVE_MOTION_PROFILE=v4_adaptive`)
+# ---------------------------------------------------------------------------
+#: Hard physical/sim limits for ARX X5 empty-hand cruise (S1 compliance `#9`).
+V4_EMPTY_MAX_CRUISE_M = 0.080
+V4_EMPTY_MAX_JOINT_CRUISE = 0.400
+
+
+def build_v4_empty_speed(
+    *,
+    cruise_m: float = 0.075,
+    cruise_rad: float = math.radians(18.0),
+    joint_cruise: float = 0.38,
+    ramp_empty: int = 1,
+) -> Any:
+    """Build physically bounded `ik.Speed` for empty-hand free-space cruise (`v4_adaptive`)."""
+    from hexashell.motion import ik
+
+    cm = max(0.040, min(V4_EMPTY_MAX_CRUISE_M, float(cruise_m)))
+    cr = max(math.radians(12.0), min(math.radians(22.0), float(cruise_rad)))
+    jc = max(0.220, min(V4_EMPTY_MAX_JOINT_CRUISE, float(joint_cruise)))
+    re_steps = max(1, min(2, int(ramp_empty)))
+    return ik.Speed(
+        line_m=ik.LINE_STEP_M,
+        line_rad=ik.LINE_STEP_RAD,
+        cruise_m=cm,
+        cruise_rad=cr,
+        joint=0.15,
+        joint_cruise=jc,
+        ramp=2,
+        fine_m=0.01,
+        fine_rad=math.radians(4.0),
+        ramp_empty=re_steps,
+    )
+
+
+class AdaptiveSpeedController:
+    """100% object/task-agnostic proprioceptive `ik.Speed` selector (`v2` vs `v4_adaptive`).
+
+    Compliance `#9` §7 S1 guarantees:
+    - Switches strictly on generic robot state (`carrying`, `contact`, `gentle`, final approach
+      distance, vertical final descent, gripper close) within ARX X5 actuator/sim limits.
+    - Loaded/carrying, final approach, final descent, `contact=True`, `gentle=True` ALWAYS
+      stay at safe `v2` (or `v1` for `contact`/`gentle`).
+    - Restores previous `driver.speed` cleanly in `finally`.
+    """
+
+    def __init__(
+        self,
+        profile: str = "v2",
+        *,
+        cruise_m: float = 0.075,
+        joint_cruise: float = 0.38,
+        ramp_empty: int = 1,
+        final_approach_m: float = 0.06,
+    ) -> None:
+        self.profile = str(profile or "v2").strip().lower()
+        self.final_approach_m = max(0.03, float(final_approach_m))
+        self.v4_empty_speed = build_v4_empty_speed(
+            cruise_m=cruise_m,
+            joint_cruise=joint_cruise,
+            ramp_empty=ramp_empty,
+        )
+        self.fast_moves: int = 0
+        self.v2_moves: int = 0
+        self.v1_moves: int = 0
+
+    def reset_episode(self) -> None:
+        self.fast_moves = 0
+        self.v2_moves = 0
+        self.v1_moves = 0
+
+    def select_speed(
+        self,
+        *,
+        carrying: bool = False,
+        contact: bool = False,
+        gentle: bool = False,
+        dist_m: Optional[float] = None,
+        dz_m: Optional[float] = None,
+        horiz_m: Optional[float] = None,
+        closing_grip: bool = False,
+    ) -> Tuple[Any, str]:
+        from hexashell.motion import ik
+
+        if self.profile != "v4_adaptive":
+            name = self.profile if self.profile in ik.SPEEDS else "v2"
+            return ik.SPEEDS[name], f"static_{name}"
+
+        if gentle or contact:
+            return ik.SPEEDS["v1"], "v1_contact_gentle"
+        if carrying or closing_grip:
+            return ik.SPEEDS["v2"], "v2_carrying"
+        if dist_m is not None and float(dist_m) < self.final_approach_m:
+            return ik.SPEEDS["v2"], "v2_final_approach"
+        # Pure short vertical descent toward a grasp/place stays at safe v2
+        if (
+            dz_m is not None
+            and float(dz_m) < -0.010
+            and horiz_m is not None
+            and float(horiz_m) < 0.040
+            and (dist_m is None or float(dist_m) < 0.120)
+        ):
+            return ik.SPEEDS["v2"], "v2_final_descent"
+        return self.v4_empty_speed, "v4_empty"
+
+    @contextmanager
+    def scoped_speed(
+        self,
+        driver: Any,
+        *,
+        carrying: bool = False,
+        contact: bool = False,
+        gentle: bool = False,
+        dist_m: Optional[float] = None,
+        dz_m: Optional[float] = None,
+        horiz_m: Optional[float] = None,
+        closing_grip: bool = False,
+    ) -> Iterator[str]:
+        if driver is None or self.profile != "v4_adaptive" or not hasattr(driver, "speed"):
+            yield self.profile
+            return
+        chosen, tag = self.select_speed(
+            carrying=carrying,
+            contact=contact,
+            gentle=gentle,
+            dist_m=dist_m,
+            dz_m=dz_m,
+            horiz_m=horiz_m,
+            closing_grip=closing_grip,
+        )
+        if tag == "v4_empty":
+            self.fast_moves += 1
+        elif tag.startswith("v1"):
+            self.v1_moves += 1
+        else:
+            self.v2_moves += 1
+        prev = driver.speed
+        driver.speed = chosen
+        try:
+            yield tag
+        finally:
+            driver.speed = prev
+
+    def telemetry_dict(self) -> Dict[str, Any]:
+        return {
+            "motion_profile": self.profile,
+            "v4_adaptive_fast_moves": int(self.fast_moves),
+            "v4_adaptive_v2_moves": int(self.v2_moves),
+            "v4_adaptive_v1_moves": int(self.v1_moves),
+        }
 
 
 @dataclass(frozen=True)
@@ -138,6 +296,15 @@ class LiveMotionHookConfig:
     # Cameras polled for pure-RGB mid-motion monitoring (never depth!)
     monitor_cams_liberopro2: Tuple[str, ...] = ("agentview",)
     monitor_cams_robodojo: Tuple[str, ...] = ("head",)
+    # Wave-12 S1/S6 toggles (all object/task-agnostic, cleanly ablatable)
+    motion_profile: str = "v2"  # "v1" | "v2" | "v3" | "v4_adaptive"
+    enable_auto_insert: bool = False  # ROBODIVE_ENABLE_AUTO_INSERT=1
+    auto_insert_min_lag_mm: float = 4.0
+    auto_insert_max_steps: int = 16
+    auto_insert_search_radius_m: float = 0.010
+    auto_insert_enable_check_lift: bool = True
+    enable_pre_descend: bool = False  # ROBODIVE_ENABLE_PRE_DESCEND=1
+    enable_bimanual_fuse: bool = False  # ROBODIVE_ENABLE_BIMANUAL_FUSE=1
 
 
 class RepeatedCorridorObstructionTracker:
@@ -416,7 +583,88 @@ class Sys0LiveMotionHook:
             "k4_midpoint_aborts": 0,
             "embedded_open_intercepts": 0,
             "stale_binding_receipts_dropped": 0,
+            "v4_adaptive_fast_moves": 0,
+            "v4_adaptive_v2_moves": 0,
+            "auto_insert_attempts": 0,
+            "auto_insert_recoveries": 0,
+            "pre_descend_applied": 0,
+            "bimanual_ast_pairs_fused": 0,
         }
+        self._bound_host: Any = None
+        self._bound_bridge: Any = None
+        self.speed_controller = AdaptiveSpeedController(profile=self.cfg.motion_profile)
+        self.pre_descend = Sys0PreDescendAdapter(
+            Sys0PreDescendConfig(enabled=bool(self.cfg.enable_pre_descend))
+        )
+        self.bimanual_fuser = BimanualFuseCoordinator(
+            BimanualFuseConfig(enabled=bool(self.cfg.enable_bimanual_fuse))
+        )
+
+    def bind_host(self, host: Any, *, bridge: Any = None) -> None:
+        """Attach live HexaShell `RobotHost` and optional `ChunkedBridge` for S0/S1/S6."""
+        self._bound_host = host
+        if bridge is not None:
+            self._bound_bridge = bridge
+        elif host is not None and getattr(host, "bridge", None) is not None:
+            self._bound_bridge = getattr(host, "bridge", None)
+
+    def _live_driver(self) -> Any:
+        if self._bound_host is None:
+            return None
+        return getattr(self._bound_host, "driver", None)
+
+    def configure_wave12(
+        self,
+        *,
+        motion_profile: Optional[str] = None,
+        enable_auto_insert: Optional[bool] = None,
+        enable_pre_descend: Optional[bool] = None,
+        enable_bimanual_fuse: Optional[bool] = None,
+    ) -> None:
+        """Apply Wave-12 S1/S6 feature toggles cleanly at episode setup time."""
+        updates: Dict[str, Any] = {}
+        if motion_profile is not None:
+            prof = str(motion_profile).strip().lower()
+            updates["motion_profile"] = prof
+            self.speed_controller = AdaptiveSpeedController(profile=prof)
+        if enable_auto_insert is not None:
+            updates["enable_auto_insert"] = bool(enable_auto_insert)
+        if enable_pre_descend is not None:
+            updates["enable_pre_descend"] = bool(enable_pre_descend)
+            self.pre_descend = Sys0PreDescendAdapter(
+                Sys0PreDescendConfig(enabled=bool(enable_pre_descend))
+            )
+        if enable_bimanual_fuse is not None:
+            updates["enable_bimanual_fuse"] = bool(enable_bimanual_fuse)
+            self.bimanual_fuser = BimanualFuseCoordinator(
+                BimanualFuseConfig(enabled=bool(enable_bimanual_fuse))
+            )
+        if updates:
+            self.cfg = dataclass_replace(self.cfg, **updates)
+
+    def trigger_chunk_preempt(self) -> None:
+        """Signal `ChunkedDriver` to abort cleanly before dispatching the next chunk."""
+        drv = self._live_driver()
+        if drv is not None and hasattr(drv, "trigger_preempt"):
+            drv.trigger_preempt()
+
+    def clear_chunk_preempt(self) -> None:
+        drv = self._live_driver()
+        if drv is not None and hasattr(drv, "clear_preempt"):
+            drv.clear_preempt()
+
+    def telemetry_snapshot(self) -> Dict[str, Any]:
+        """Return full System-0 telemetry including S0 chunking, S1 speed, and S6 compliance."""
+        out: Dict[str, Any] = dict(self.stats)
+        out.update(self.speed_controller.telemetry_dict())
+        out.update(self.pre_descend.telemetry_dict())
+        out.update(self.bimanual_fuser.telemetry_dict())
+        if self._bound_bridge is not None and hasattr(self._bound_bridge, "telemetry_dict"):
+            out.update(self._bound_bridge.telemetry_dict())
+        drv = self._live_driver()
+        if drv is not None and hasattr(drv, "telemetry_dict"):
+            out.update(drv.telemetry_dict())
+        return out
 
     def reset_episode(self) -> None:
         """Clear all per-episode state and counters (zero cross-episode memory)."""
@@ -443,6 +691,9 @@ class Sys0LiveMotionHook:
             self.corridor_tracker.reset()
             self.blocked_inventory.reset()
             self.engine.preempt_engine.reset()
+            self.speed_controller.reset_episode()
+            self.pre_descend.reset_episode()
+            self.bimanual_fuser.reset_episode()
             for k in self.stats:
                 self.stats[k] = 0
 
@@ -1449,6 +1700,129 @@ class Sys0LiveMotionHook:
             "adjust yaw/pitch/clearance instead of calling home()"
         )
 
+    def _run_auto_insert_recovery(
+        self,
+        raw_dispatch: Callable[[str, tuple, dict], Any],
+        dispatch_lock: Any,
+        *,
+        arm: str,
+        move_obj: Any,
+        target_xyz: np.ndarray,
+        base_kwargs: Mapping[str, Any],
+        cur_angles_deg: Optional[Tuple[float, float, float]],
+    ) -> Any:
+        """S6 pure-proprioception alternating micro-twist + micro-spiral rim-jam recovery."""
+        at0 = getattr(move_obj, "at", None)
+        if at0 is None or len(at0) < 3:
+            return move_obj
+        p0 = np.asarray([float(at0[0]), float(at0[1]), float(at0[2])], dtype=np.float64)
+        p_tgt = np.asarray(target_xyz, dtype=np.float64).reshape(3)
+        rem_vec = p_tgt - p0
+        rem_norm = float(np.linalg.norm(rem_vec))
+        insert_axis = rem_vec / rem_norm if rem_norm > 1e-4 else np.array([0.0, 0.0, -1.0], dtype=np.float64)
+
+        pitch_deg = base_kwargs.get("pitch")
+        if pitch_deg is None and cur_angles_deg is not None:
+            pitch_deg = cur_angles_deg[0]
+        yaw_deg = base_kwargs.get("yaw")
+        if yaw_deg is None and cur_angles_deg is not None:
+            yaw_deg = cur_angles_deg[1]
+        roll_deg = base_kwargs.get("roll")
+        if roll_deg is None and cur_angles_deg is not None:
+            roll_deg = cur_angles_deg[2]
+
+        origin_yaw_rad = math.radians(float(yaw_deg or 0.0))
+        start_pose6 = np.array(
+            [p0[0], p0[1], p0[2], math.radians(float(roll_deg or 0.0)), math.radians(float(pitch_deg or 90.0)), origin_yaw_rad],
+            dtype=np.float64,
+        )
+        prim = SpiralSearchInsertPrimitive(
+            start_pose6,
+            insert_axis,
+            config=AutoInsertConfig(
+                max_travel_m=max(0.015, min(0.045, rem_norm + 0.010)),
+                search_radius_m=float(self.cfg.auto_insert_search_radius_m),
+                max_steps=int(self.cfg.auto_insert_max_steps),
+                enable_check_lift=bool(self.cfg.auto_insert_enable_check_lift),
+            ),
+        )
+        self.stats["auto_insert_attempts"] += 1
+        # Seed initial rim jam from the blocked move's commanded vs actual pose
+        cmd_pose6 = start_pose6.copy()
+        cmd_pose6[:3] = p_tgt
+        meas_pose6 = start_pose6.copy()
+        last_mv = move_obj
+        extra_steps = 0
+
+        for _ in range(int(self.cfg.auto_insert_max_steps)):
+            out = prim.step(meas_pose6, cmd_pose6)
+            if out.done and out.status != "running":
+                if out.status == "succeeded":
+                    self.stats["auto_insert_recoveries"] += 1
+                    # Restore neutral yaw gently on exit if twisted
+                    if abs(float(meas_pose6[5]) - origin_yaw_rad) > 0.01:
+                        kw_neu = {
+                            "contact": True,
+                            "gentle": True,
+                            "yaw": float(yaw_deg or 0.0),
+                        }
+                        if pitch_deg is not None:
+                            kw_neu["pitch"] = float(pitch_deg)
+                        if roll_deg is not None:
+                            kw_neu["roll"] = float(roll_deg)
+                        args_neu = (
+                            (arm, (float(out.target_tcp_pose[0]), float(out.target_tcp_pose[1]), float(out.target_tcp_pose[2])))
+                            if self.cfg.benchmark == "robodojo"
+                            else ((float(out.target_tcp_pose[0]), float(out.target_tcp_pose[1]), float(out.target_tcp_pose[2])),)
+                        )
+                        try:
+                            with dispatch_lock:
+                                mv_n = raw_dispatch("goto", args_neu, kw_neu)
+                            extra_steps += int(getattr(mv_n, "steps", 0) or 0)
+                            last_mv = mv_n
+                        except Exception as exc_n:
+                            if self._is_episode_termination_exc(exc_n):
+                                raise
+                    if hasattr(last_mv, "notes") and isinstance(last_mv.notes, list):
+                        last_mv.notes.append(f"[sys0_auto_insert] recovered rim jam: {out.notes}")
+                break
+
+            cmd_pose6 = out.target_tcp_pose.copy()
+            step_kw: Dict[str, Any] = {
+                "contact": True,
+                "gentle": True,
+                "yaw": math.degrees(float(cmd_pose6[5])),
+            }
+            if pitch_deg is not None:
+                step_kw["pitch"] = float(pitch_deg)
+            if roll_deg is not None:
+                step_kw["roll"] = float(roll_deg)
+            step_xyz = (float(cmd_pose6[0]), float(cmd_pose6[1]), float(cmd_pose6[2]))
+            step_args = (arm, step_xyz) if self.cfg.benchmark == "robodojo" else (step_xyz,)
+            try:
+                with dispatch_lock:
+                    mv_step = raw_dispatch("goto", step_args, step_kw)
+            except Exception as exc_s:
+                if self._is_episode_termination_exc(exc_s):
+                    raise
+                break
+            extra_steps += int(getattr(mv_step, "steps", 0) or 0)
+            last_mv = mv_step
+            at_s = getattr(mv_step, "at", None)
+            if at_s is not None and len(at_s) >= 3:
+                meas_pose6 = cmd_pose6.copy()
+                meas_pose6[:3] = np.asarray([float(at_s[0]), float(at_s[1]), float(at_s[2])], dtype=np.float64)
+            else:
+                meas_pose6 = cmd_pose6.copy()
+
+        if extra_steps > 0 and hasattr(last_mv, "steps"):
+            try:
+                base_steps = int(getattr(move_obj, "steps", 0) or 0)
+                last_mv.steps = base_steps + extra_steps
+            except Exception:
+                pass
+        return last_mv
+
     def _dispatch_preemptible_goto(
         self,
         raw_dispatch: Callable[[str, tuple, dict], Any],
@@ -1733,10 +2107,72 @@ class Sys0LiveMotionHook:
             and horiz_m >= self.cfg.segment_min_horiz_m
         )
 
+        # S6 1-Shot Pre-Descend wrist visual XY refinement (<20ms CPU, pure RGB, empty pre-grasp descent only)
+        pre_descend_note: Optional[str] = None
+        if (
+            self.pre_descend.cfg.enabled
+            and not do_segmented
+            and p_cur_est is not None
+            and p_goal_est is not None
+            and not bool(holding_before)
+            and not bool(eff_kwargs.get("contact", False))
+        ):
+            _, _, g_rev_pd, _, _, _ = self.get_binding_tuple(arm, sim_step_before)
+            grasp_id_pd = (
+                f"{arm}:{g_rev_pd}:{round(float(p_goal_est[0]), 2):.2f}:{round(float(p_goal_est[1]), 2):.2f}"
+            )
+            refined_xyz, pd_res = self.pre_descend.maybe_refine_target(
+                arm,
+                p_cur_est,
+                p_goal_est,
+                grasp_id=grasp_id_pd,
+                carrying=bool(holding_before),
+                contact=bool(eff_kwargs.get("contact", False)),
+                dry_run=False,
+                host=self._bound_host,
+            )
+            if pd_res is not None and pd_res.applied:
+                self.stats["pre_descend_applied"] += 1
+                p_goal_est = np.asarray(refined_xyz, dtype=np.float64)
+                eff_kwargs = dict(eff_kwargs)
+                eff_kwargs.pop("by", None)
+                eff_kwargs.pop("xyz", None)
+                eff_args = (arm, refined_xyz) if self.cfg.benchmark == "robodojo" else (refined_xyz,)
+                pre_descend_note = (
+                    f"[sys0_pre_descend] wrist-RGB 1-shot XY refine ({pd_res.correction_norm_mm:.1f}mm, "
+                    f"{pd_res.latency_ms:.1f}ms)"
+                )
+
         if not do_segmented:
+            dz_est = (
+                float(p_goal_est[2] - p_cur_est[2])
+                if (p_cur_est is not None and p_goal_est is not None)
+                else None
+            )
+            drv_live = self._live_driver()
+            carrying_s1 = bool(holding_before)
+            if not carrying_s1 and drv_live is not None and hasattr(drv_live, "carrying"):
+                try:
+                    carrying_s1 = bool(drv_live.carrying(arm))
+                except Exception:
+                    pass
             try:
-                with dispatch_lock:
-                    mv = raw_dispatch("goto", eff_args, eff_kwargs)
+                with self.speed_controller.scoped_speed(
+                    drv_live,
+                    carrying=carrying_s1,
+                    contact=bool(eff_kwargs.get("contact", False)),
+                    gentle=bool(eff_kwargs.get("gentle", False)),
+                    dist_m=dist_m if (p_cur_est is not None and p_goal_est is not None) else None,
+                    dz_m=dz_est,
+                    horiz_m=horiz_m if (p_cur_est is not None and p_goal_est is not None) else None,
+                    closing_grip=bool(embedded_close),
+                ) as _spd_tag:
+                    if _spd_tag == "v4_empty":
+                        self.stats["v4_adaptive_fast_moves"] += 1
+                    elif _spd_tag.startswith("v2"):
+                        self.stats["v4_adaptive_v2_moves"] += 1
+                    with dispatch_lock:
+                        mv = raw_dispatch("goto", eff_args, eff_kwargs)
             except Exception as exc:
                 if (
                     p_goal_est is not None
@@ -1874,8 +2310,31 @@ class Sys0LiveMotionHook:
                     pass
             if low_wrist_lift_note and hasattr(mv, "notes") and isinstance(mv.notes, list):
                 mv.notes.append(low_wrist_lift_note)
+            if pre_descend_note and hasattr(mv, "notes") and isinstance(mv.notes, list):
+                mv.notes.append(pre_descend_note)
             if embedded_open_blocked_note and hasattr(mv, "notes") and isinstance(mv.notes, list):
                 mv.notes.append(embedded_open_blocked_note)
+            # S6 Auto-Insert: pure-proprioception alternating micro-twist + micro-spiral on rim jam
+            if (
+                self.cfg.enable_auto_insert
+                and bool(holding_before)
+                and (bool(eff_kwargs.get("contact", False)) or bool(eff_kwargs.get("gentle", False)))
+                and p_cur_est is not None
+                and p_goal_est is not None
+                and float(p_goal_est[2] - p_cur_est[2]) < -0.005
+                and horiz_m <= 0.045
+                and bool(getattr(mv, "blocked", False))
+                and float(getattr(mv, "lag_mm", 0.0) or 0.0) >= float(self.cfg.auto_insert_min_lag_mm)
+            ):
+                mv = self._run_auto_insert_recovery(
+                    raw_dispatch,
+                    dispatch_lock,
+                    arm=arm,
+                    move_obj=mv,
+                    target_xyz=p_goal_est,
+                    base_kwargs=eff_kwargs,
+                    cur_angles_deg=cur_angles_deg,
+                )
             return self._finalize_goto_move(
                 raw_dispatch,
                 dispatch_lock,
@@ -2833,9 +3292,42 @@ class Sys0LiveMotionHook:
         """RoboDojo `both()` with live-joint K=4 homotopy recovery & safe sequential fallback."""
         self.stats["both_calls"] += 1
         step_before_both = self._measure_sim_step(raw_dispatch, dispatch_lock)
+        left_sp0 = kwargs.get("left") if "left" in kwargs else (args[0] if len(args) >= 1 else None)
+        right_sp0 = kwargs.get("right") if "right" in kwargs else (args[1] if len(args) >= 2 else None)
+        drv_both = self._live_driver()
+        both_carrying = False
+        if drv_both is not None and hasattr(drv_both, "carrying"):
+            try:
+                both_carrying = bool(drv_both.carrying("left") or drv_both.carrying("right"))
+            except Exception:
+                both_carrying = True
+        both_contact = any(
+            isinstance(sp, Mapping) and bool(sp.get("contact", False))
+            for sp in (left_sp0, right_sp0)
+        )
+        both_gentle = any(
+            isinstance(sp, Mapping) and bool(sp.get("gentle", False))
+            for sp in (left_sp0, right_sp0)
+        )
+        both_closing = any(
+            isinstance(sp, Mapping) and self._classify_grip_cmd(sp.get("grip"))[1]
+            for sp in (left_sp0, right_sp0)
+        )
         try:
-            with dispatch_lock:
-                return raw_dispatch("both", args, kwargs)
+            with self.speed_controller.scoped_speed(
+                drv_both,
+                carrying=both_carrying,
+                contact=both_contact,
+                gentle=both_gentle,
+                dist_m=0.15,
+                closing_grip=both_closing,
+            ) as _b_tag:
+                if _b_tag == "v4_empty":
+                    self.stats["v4_adaptive_fast_moves"] += 1
+                elif _b_tag.startswith("v2"):
+                    self.stats["v4_adaptive_v2_moves"] += 1
+                with dispatch_lock:
+                    return raw_dispatch("both", args, kwargs)
         except Exception as exc:
             if self._is_episode_termination_exc(exc):
                 raise
@@ -3137,6 +3629,27 @@ class Sys0LiveMotionHook:
                 return self._dispatch_gripper(raw_dispatch, dispatch_lock, args, kwargs)
             if op == "both" and self.cfg.benchmark == "robodojo":
                 return self._dispatch_both(raw_dispatch, dispatch_lock, args, kwargs)
+            if op == "home" and self.cfg.benchmark == "robodojo":
+                drv_h = self._live_driver()
+                home_carrying = False
+                if drv_h is not None and hasattr(drv_h, "carrying"):
+                    try:
+                        home_carrying = bool(drv_h.carrying("left") or drv_h.carrying("right"))
+                    except Exception:
+                        home_carrying = True
+                with self.speed_controller.scoped_speed(
+                    drv_h,
+                    carrying=home_carrying,
+                    contact=False,
+                    gentle=False,
+                    dist_m=0.30,
+                ) as _h_tag:
+                    if _h_tag == "v4_empty":
+                        self.stats["v4_adaptive_fast_moves"] += 1
+                    elif _h_tag.startswith("v2"):
+                        self.stats["v4_adaptive_v2_moves"] += 1
+                    with dispatch_lock:
+                        return raw_dispatch(name, args, kwargs)
             with dispatch_lock:
                 res = raw_dispatch(name, args, kwargs)
             if op in ("look", "image", "measure"):
