@@ -438,6 +438,80 @@ def test_s0_chunked_driver_gripper_close_and_open_release_chunking() -> None:
         th.join(timeout=2.0)
 
 
+def test_s0_chunked_driver_both_dual_gripper_and_mixed_grip_goto() -> None:
+    """Verify `ChunkedDriver.both()` chunks dual-gripper close/open AND mixed grip+goto without K=1 fallback."""
+    pol = ChunkPolicyConfig(enabled=True, k_empty=6, k_carry=2, k_gripper=4)
+    bridge = ChunkedBridge(poll_s=2.0, policy=pol)
+    q0 = np.zeros(6, dtype=float)
+    obs0 = _make_synthetic_obs(q0, q0, left_grip=1.0, right_grip=1.0, step=0)
+    first = parse_obs(obs0, 1)
+
+    class _MiniHost:
+        def __init__(self) -> None:
+            self.snap = first
+            self.bridge = bridge
+            self.driver = Driver(self, first, speed=ik.SPEEDS["v2"], rig=ROBODOJO)
+
+        def act(self, action: dict) -> Any:
+            seq, obs = bridge.act(action)
+            self.snap = parse_obs(obs, seq, previous=self.snap)
+            return self.snap
+
+        def on_step(self, seq: int, obs: dict, action: dict) -> None:
+            pass
+
+    host = _MiniHost()
+    cdrv = install_chunked_driver(host, bridge, policy=pol)
+    chunks_seen: List[int] = []
+
+    def _sim() -> None:
+        step = 0
+        lq = q0.copy()
+        rq = q0.copy()
+        lg, rg = 1.0, 1.0
+        bridge.offer_obs(obs0)
+        while True:
+            ans = bridge.next_actions()
+            if not ans:
+                break
+            chunks_seen.append(len(ans))
+            for act in ans:
+                step += 1
+                lq = np.asarray(act["left_arm_joint_state"], float)
+                rq = np.asarray(act["right_arm_joint_state"], float)
+                gl = float(act["left_ee_joint_state"][0])
+                gr = float(act["right_ee_joint_state"][0])
+                lg = max(0.25, lg - 0.20) if gl < lg else min(gl, lg + 0.20)
+                rg = max(0.25, rg - 0.20) if gr < rg else min(gr, rg + 0.20)
+            bridge.offer_obs(_make_synthetic_obs(lq, rq, left_grip=lg, right_grip=rg, step=step))
+
+    th = threading.Thread(target=_sim, daemon=True)
+    th.start()
+    try:
+        while bridge.latest()[1] is None:
+            time.sleep(0.005)
+        # 1) Dual-gripper close: both(left=dict(grip='close'), right=dict(grip='close')) -> K=4 first chunk!
+        res_close = cdrv.both({"grip": "close"}, {"grip": "close"})
+        assert res_close["left"].holding is True and res_close["right"].holding is True
+        assert chunks_seen[0] == 4
+
+        # 2) Dual-gripper open release while carrying -> K=3 first chunk + K=2 leads!
+        chunks_seen.clear()
+        res_open = cdrv.both({"grip": "open"}, {"grip": "open"})
+        assert res_open["left"].opening >= 0.99 and res_open["right"].opening >= 0.99
+        assert chunks_seen[0] == 3
+
+        # 3) Mixed grip + goto: left closes while right lifts 14cm -> chunks cleanly (no K=1 Pair fallback!)
+        chunks_seen.clear()
+        res_mix = cdrv.both({"grip": "close"}, {"by": (0.0, 0.0, 0.14)})
+        assert res_mix["left"].holding is True
+        assert res_mix["right"].moved is True
+        assert any(c >= 2 for c in chunks_seen)
+    finally:
+        bridge.finish()
+        th.join(timeout=2.0)
+
+
 # ---------------------------------------------------------------------------
 # 2. S1: Dynamic `ik.Speed` (`v4_adaptive`) Tests
 # ---------------------------------------------------------------------------

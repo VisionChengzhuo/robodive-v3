@@ -1178,6 +1178,369 @@ class ChunkedDriver:
         )
         return move
 
+    def _finalize_grip_result(
+        self,
+        arm: str,
+        goal: float,
+        before: float,
+        was_squeezing: bool,
+        short: int | None,
+        released: float | None,
+        start_actions: int,
+        chunk_sizes: list[int],
+        things: Sequence[Solid],
+    ) -> Grip:
+        d = self._driver
+        reading = d.now.arms[arm].gripper
+        squeezing = goal <= 0.05
+        holding = d.holding(arm) if squeezing else False
+        if not squeezing or holding is not True:
+            d.grasped[arm] = False
+        elif not was_squeezing:
+            d.grasped[arm] = True
+            d._caught(arm, things)
+        notes: list[str] = []
+        if d.grasped[arm] and not was_squeezing and short is not None:
+            notes.append(
+                f"it closed where the open descent stopped {short} mm short, held up on something: holds "
+                f"about {100 * d.rig.gripper.gap(reading, True):.1f} cm - check that it caught the right thing"
+            )
+        if squeezing and holding is None:
+            notes.append(
+                "the fingers stayed about fully open: they are blocked (pressed on the table or against "
+                "something) or around something as wide as the open gripper - look before lifting"
+            )
+        caught = False
+        if goal > 0.05 and reading < goal - 0.05:
+            caught = (
+                released is not None
+                and reading < goal - RELEASE_SHORT
+                and d.rig.gripper.gap(reading, False) < released + FREE_GAP_M
+            )
+            notes.append(
+                short_open_note(
+                    reading,
+                    d.rig.table_known and d.grasp_pose(arm)[2, 3] <= d.rig.table_z + NEAR_TABLE_M,
+                    caught,
+                )
+            )
+        elif 0.05 < goal < 0.95 and reading > goal + 0.05:
+            notes.append(f"stopped at {reading:.2f} instead of {goal:.2f}: something is between the fingers")
+        grip = Grip(
+            arm=arm,
+            opening=round(reading, 3),
+            width_m=d.rig.gripper.gap(reading, squeezing),
+            holding=holding,
+            steps=d.actions - start_actions,
+            goal=goal,
+            steps_left=d.steps_left(),
+            notes=notes,
+            halt="Blocked" if caught else "",
+        )
+        d.log(
+            {
+                "kind": "gripper",
+                "arm": arm,
+                "goal": goal,
+                "reading": reading,
+                "steps": grip.steps,
+                "chunks": chunk_sizes,
+                "holding": grip.holding,
+                **({"halt": grip.halt} if grip.halt else {}),
+            }
+        )
+        return grip
+
+    def _both_dual_gripper(
+        self,
+        specs: dict[str, dict[str, Any]],
+        *,
+        together: bool,
+        things: Sequence[Solid],
+    ) -> dict[str, Grip]:
+        """Chunk simultaneous dual-arm `both(left={'grip': ...}, right={'grip': ...})` under `#9` bounds."""
+        d = self._driver
+        goals: dict[str, float] = {}
+        befores: dict[str, float] = {}
+        was_squeezing: dict[str, bool] = {}
+        est_steps: list[int] = []
+        for arm in ("left", "right"):
+            g = parse_opening(specs[arm]["grip"])
+            b = float(d.now.arms[arm].gripper)
+            ws = d.squeezing(arm)
+            # Refusal case -> delegate verbatim to upstream `Driver.both`
+            if g <= 0.05 and d.tips[arm] is not None and not ws:
+                return d.both(specs.get("left"), specs.get("right"), together=together, things=things)
+            delta = abs(g - b)
+            is_open_rel = g >= 0.85 and g > b + 0.25
+            is_close_emp = g <= 0.05 and (not d.carrying(arm)) and delta >= 0.30
+            if not (is_open_rel or is_close_emp):
+                return d.both(specs.get("left"), specs.get("right"), together=together, things=things)
+            goals[arm] = g
+            befores[arm] = b
+            was_squeezing[arm] = ws
+            est_steps.append(max(1, int(math.floor(delta / 0.21))))
+
+        shorts: dict[str, int | None] = {}
+        released: dict[str, float | None] = {}
+        for arm in ("left", "right"):
+            if goals[arm] <= 0.05:
+                d.tips[arm] = None
+                shorts[arm], d.short[arm] = d.short[arm], None
+            else:
+                shorts[arm] = None
+            released[arm] = d.held_width[arm] if goals[arm] > 0.05 and d.carrying(arm) else None
+            d.grip_goal[arm] = goals[arm]
+
+        start = d.actions
+        histories: dict[str, list[float]] = {arm: [befores[arm]] for arm in ("left", "right")}
+        chunk_sizes: list[int] = []
+        init_k = min(self.policy.k_gripper, max(1, GRIP_ACTIONS - 2), min(est_steps))
+        if init_k > 1:
+            self.transmit_chunk([None] * init_k)
+            chunk_sizes.append(init_k)
+            for arm in ("left", "right"):
+                histories[arm].append(float(d.now.arms[arm].gripper))
+        while d.actions - start < GRIP_ACTIONS:
+            d.send()
+            chunk_sizes.append(1)
+            for arm in ("left", "right"):
+                histories[arm].append(float(d.now.arms[arm].gripper))
+            if d.actions - start >= 2 and all(
+                _drv_mod._grip_still(histories[arm], goals[arm]) for arm in ("left", "right")
+            ):
+                break
+        if d.rig.gripper.leads and any(goals[arm] > befores[arm] + 0.05 for arm in ("left", "right")):
+            self.transmit_chunk([None, None])
+            chunk_sizes.append(2)
+
+        results = {
+            arm: self._finalize_grip_result(
+                arm,
+                goals[arm],
+                befores[arm],
+                was_squeezing[arm],
+                shorts[arm],
+                released[arm],
+                start,
+                chunk_sizes,
+                things,
+            )
+            for arm in ("left", "right")
+        }
+        d.log(
+            {
+                "kind": "both",
+                "arms": ["left", "right"],
+                "together": bool(together),
+                "steps": d.actions - start,
+                "chunks": chunk_sizes,
+            }
+        )
+        return results
+
+    def _both_mixed_grip_and_goto(
+        self,
+        grip_arm: str,
+        grip_spec: dict[str, Any],
+        move_arm: str,
+        move_spec: dict[str, Any],
+        *,
+        together: bool,
+        things: Sequence[Solid],
+    ) -> dict[str, Any]:
+        """Chunk `both()` when one arm is `{'grip': ...}` and the other is a non-contact `goto`."""
+        d = self._driver
+        goal_g = parse_opening(grip_spec["grip"])
+        before_g = float(d.now.arms[grip_arm].gripper)
+        was_sq_g = d.squeezing(grip_arm)
+        if goal_g <= 0.05 and d.tips[grip_arm] is not None and not was_sq_g:
+            return d.both(
+                grip_spec if grip_arm == "left" else move_spec,
+                grip_spec if grip_arm == "right" else move_spec,
+                together=together,
+                things=things,
+            )
+
+        # Plan moving arm once (skip double dry_run!)
+        chain = d.chains[move_arm]
+        q_now = d.now.arms[move_arm].joints.copy()
+        pose_now = d.grasp_pose(move_arm)
+        cur = d.asked[move_arm] if d.asked[move_arm] is not None else display_angles(pose_now[:3, :3])
+        xyz_in = move_spec.get("xyz")
+        by_in = move_spec.get("by")
+        point = pose_now[:3, 3].copy() if xyz_in is None else _drv_mod._vec3(xyz_in, "xyz")
+        if by_in is not None:
+            point = point + _drv_mod._vec3(by_in, "by")
+        want = (
+            cur[0] if move_spec.get("pitch") is None else float(move_spec["pitch"]),
+            cur[1] if move_spec.get("yaw") is None else float(move_spec["yaw"]),
+            cur[2] if move_spec.get("roll") is None else float(move_spec["roll"]),
+        )
+        goal_grip_m = None if move_spec.get("grip") is None else parse_opening(move_spec["grip"])
+        if all(abs(wrap_deg(a - b)) <= SAME_DEG for a, b in zip(want, cur)):
+            held = d.aim[move_arm] if d.aim[move_arm] is not None else pose_now[:3, :3]
+            target = homogeneous(held, point)
+        else:
+            target = homogeneous(rotation_of(*want), point)
+        opening_after = d.grip_goal[move_arm] if goal_grip_m is None else goal_grip_m
+        flip = opening_after >= 0.9 and move_spec.get("roll") is None and abs(want[0]) >= FLIP_PITCH
+        (rank, label, goal, sol), _ = d._solve(move_arm, target, q_now, flip)
+        if rank[0] == 2:
+            chk = d.goto(move_arm, dry_run=True, things=things, **move_spec)
+            raise PairRefused(str(chk))
+        final_pose = chain.grasp_pose(sol.q)
+        path_mode = str(move_spec.get("path", "auto"))
+        plan, _ = ik.line_path(chain, q_now, sol.q, final_pose, d.speed) if path_mode in ("auto", "line") else (None, "")
+        if plan is None and path_mode in ("auto", "swing"):
+            plan, _ = ik.swing_path(chain, q_now, sol.q)
+        if plan is None:
+            chk = d.goto(move_arm, dry_run=True, things=things, **move_spec)
+            raise PairRefused(str(chk))
+        closing_m = goal_grip_m is not None and goal_grip_m <= 0.05 and not d.squeezing(move_arm)
+        actions = ik.actions_for(plan, d.speed, empty=d.holding(move_arm) is False and not closing_m)
+        # Check static clearance against stationary grip_arm
+        clash = d.arms_meet({move_arm: (actions, q_now), grip_arm: ([], d.now.arms[grip_arm].joints.copy())})
+        if clash:
+            raise PairRefused(clash)
+
+        # Arm both grip_arm and move_arm state
+        short_g = None
+        if goal_g <= 0.05:
+            d.tips[grip_arm] = None
+            short_g, d.short[grip_arm] = d.short[grip_arm], None
+        released_g = d.held_width[grip_arm] if goal_g > 0.05 and d.carrying(grip_arm) else None
+        d.grip_goal[grip_arm] = goal_g
+        if goal_g > 0.05:
+            d.grasped[grip_arm] = False
+
+        if goal_grip_m is not None:
+            d.grip_goal[move_arm] = goal_grip_m
+            if goal_grip_m > 0.05:
+                d.grasped[move_arm] = False
+        d.asked[move_arm] = display_angles(goal[:3, :3]) if label else want
+        d.aim[move_arm] = goal[:3, :3].copy()
+        d.grip_low[move_arm] = float(d.now.arms[move_arm].gripper)
+
+        start = d.actions
+        carry_m = d.carrying(move_arm)
+        # Keep K<=2 if move_arm carries OR grip_arm is still carrying (not releasing)
+        eff_carry = bool(carry_m or (d.carrying(grip_arm) and goal_g <= 0.05))
+        stall_m = Stall(chain, d.command[move_arm], q_now)
+        dmask = compute_descent_mask(
+            chain,
+            actions,
+            start_z=float(pose_now[2, 3]),
+            final_z=float(final_pose[2, 3]),
+            descent_margin_m=self.policy.descent_k1_margin_m,
+        )
+        history_g = [before_g]
+        stop_m = ""
+
+        def _check_mixed(sent_so_far: int, last_j: dict[str, np.ndarray] | None, snap: Snapshot) -> str:
+            nonlocal stop_m
+            history_g.append(float(snap.arms[grip_arm].gripper))
+            q_end = last_j[move_arm] if (last_j and move_arm in last_j) else d.command[move_arm]
+            if carry_m and snap.arms[move_arm].gripper <= DROP_READING and sent_so_far < len(actions):
+                stop_m = "slip"
+                return "slip"
+            if stall_m.step(q_end, snap.arms[move_arm].joints) and sent_so_far < len(actions):
+                stop_m = "stall"
+                return "stall"
+            return ""
+
+        exec_res = self.execute_chunked_steps(
+            [{move_arm: q} for q in actions],
+            carrying=eff_carry,
+            contact=False,
+            gentle=False,
+            is_settle=False,
+            descent_mask=dmask,
+            preserve_tail_k1=True,
+            on_chunk_done=_check_mixed,
+        )
+        final_q = d.now.arms[move_arm].joints.copy() if exec_res.stop else (actions[-1] if actions else sol.q)
+        if exec_res.stop:
+            d.command[move_arm] = final_q.copy()
+
+        all_chunks = list(exec_res.chunk_sizes)
+        if not exec_res.preempted:
+            grip_arms_settle: list[str] = []
+            if goal_grip_m is not None and (
+                abs(float(d.now.arms[move_arm].gripper) - float(goal_grip_m)) >= 0.01
+                or abs(float(d.grip_low[move_arm]) - float(goal_grip_m)) >= 0.01
+            ):
+                grip_arms_settle.append(move_arm)
+            d._settle({move_arm: final_q}, grip_arms=grip_arms_settle, still=True)
+            history_g.append(float(d.now.arms[grip_arm].gripper))
+            # Finish any remaining grip_arm travel if move_arm was shorter than GRIP_ACTIONS
+            while d.actions - start < GRIP_ACTIONS and not _drv_mod._grip_still(history_g, goal_g):
+                d.send()
+                all_chunks.append(1)
+                history_g.append(float(d.now.arms[grip_arm].gripper))
+            if d.rig.gripper.leads and goal_g > before_g + 0.05 and (d.actions - start) < 7:
+                self.transmit_chunk([None, None])
+                all_chunks.append(2)
+
+        if closing_m:
+            d.grasped[move_arm] = d.holding(move_arm) is True and d.grip_low[move_arm] > d.rig.gripper.closed
+            if d.grasped[move_arm]:
+                d._caught(move_arm, things)
+        dropped_m = d._dropped(move_arm)
+        reading_m = d.now.arms[move_arm]
+        pose_m = slide(reading_m.flange, d.rig.grasp_reach)
+        err_m = float(np.linalg.norm(pose_m[:3, 3] - target[:3, 3]))
+        err_deg = math.degrees(
+            min(angle_between(pose_m[:3, :3], target[:3, :3]), angle_between(pose_m[:3, :3], finger_flip(target[:3, :3])))
+        )
+        short_v = chain.grasp_pose(final_q)[:3, 3] - pose_m[:3, 3]
+        lag = float(np.linalg.norm(short_v))
+        blocked_m = lag > BLOCK_LAG_M
+        d.blocked[move_arm] = blocked_m
+        notes_m: list[str] = []
+        if exec_res.preempted:
+            notes_m.append(f"[sys0_chunk_preempt] preempted mid-both after {exec_res.sent} of {len(actions)} actions")
+        if dropped_m:
+            notes_m.append(dropped_m)
+        halt_m = ""
+        if stop_m == "slip" or dropped_m:
+            halt_m = "Dropped"
+        elif blocked_m and (stop_m == "stall" or round(1000 * lag) > round(1000 * RAISE_LAG_M)):
+            halt_m = "Blocked"
+        move_res = Move(
+            arm=move_arm,
+            reached=err_m <= REACH_M and err_deg <= REACH_DEG,
+            moved=True,
+            target=tuple(round(float(v), 4) for v in point),
+            target_angles=want,
+            at=tuple(round(float(v), 4) for v in pose_m[:3, 3]),
+            angles=display_angles(pose_m[:3, :3]),
+            err_mm=1000 * err_m,
+            err_deg=err_deg,
+            steps=d.actions - start,
+            path=plan.kind,
+            blocked=blocked_m,
+            dropped=bool(dropped_m),
+            lag_mm=1000 * lag,
+            skipped=max(0, len(actions) - exec_res.sent),
+            halt=halt_m,
+            notes=notes_m,
+            steps_left=d.steps_left(),
+        )
+        grip_res = self._finalize_grip_result(
+            grip_arm, goal_g, before_g, was_sq_g, short_g, released_g, start, all_chunks, things
+        )
+        d.log(
+            {
+                "kind": "both",
+                "arms": ["left", "right"],
+                "together": bool(together),
+                "steps": d.actions - start,
+                "chunks": all_chunks,
+            }
+        )
+        return {move_arm: move_res, grip_arm: grip_res}
+
     def both(
         self,
         left: dict | None,
@@ -1186,7 +1549,7 @@ class ChunkedDriver:
         together: bool = False,
         things: Sequence[Solid] = (),
     ) -> dict:
-        """Run dual-arm `both()` with compliant synchronized chunking when both arms are non-contact gotos."""
+        """Run dual-arm `both()` with `#9`-compliant synchronized chunking (dual-goto, dual-grip, & mixed)."""
         d = self._driver
         if not self.policy.enabled:
             return d.both(left, right, together=together, things=things)
@@ -1198,15 +1561,23 @@ class ChunkedDriver:
             if set(spec) == {"grip"}:
                 return {arm: self.gripper(arm, spec["grip"], things=things)}
             return {arm: self.goto(arm, things=things, **spec)}
+
+        # Compliance `#9`: any contact=True or gentle=True stays strictly K=1 via upstream `Driver.both`
         for spec in specs.values():
-            if set(spec) == {"grip"} or bool(spec.get("contact", False)) or bool(spec.get("gentle", False)):
+            if bool(spec.get("contact", False)) or bool(spec.get("gentle", False)):
                 return d.both(left, right, together=together, things=things)
 
-        for arm, spec in specs.items():
-            chk = d.goto(arm, dry_run=True, things=things, **spec)
-            if not chk.reached:
-                raise PairRefused(str(chk))
+        grip_only_arms = [arm for arm, spec in specs.items() if set(spec) == {"grip"}]
+        if len(grip_only_arms) == 2:
+            return self._both_dual_gripper(specs, together=together, things=things)
+        if len(grip_only_arms) == 1:
+            g_arm = grip_only_arms[0]
+            m_arm = "right" if g_arm == "left" else "left"
+            return self._both_mixed_grip_and_goto(
+                g_arm, specs[g_arm], m_arm, specs[m_arm], together=together, things=things
+            )
 
+        # Dual-arm goto: plan each arm ONCE (eliminating prior double dry_run IK overhead!)
         plans: dict[str, tuple[list[np.ndarray], np.ndarray]] = {}
         arm_ctx: dict[str, dict[str, Any]] = {}
         for arm, spec in specs.items():
@@ -1230,18 +1601,30 @@ class ChunkedDriver:
                 target = homogeneous(held, point)
             else:
                 target = homogeneous(rotation_of(*want), point)
+            table_z = d.rig.table_z
+            if d.rig.table_known and point[2] < table_z + 0.003:
+                chk = d.goto(arm, dry_run=True, things=things, **spec)
+                raise PairRefused(str(chk))
             opening_after = d.grip_goal[arm] if goal_grip is None else goal_grip
             flip = opening_after >= 0.9 and spec.get("roll") is None and abs(want[0]) >= FLIP_PITCH
             (rank, label, goal, sol), _ = d._solve(arm, target, q_now, flip)
             if rank[0] == 2:
-                return d.both(left, right, together=together, things=things)
+                chk = d.goto(arm, dry_run=True, things=things, **spec)
+                raise PairRefused(str(chk))
             final_pose = chain.grasp_pose(sol.q)
             path_mode = str(spec.get("path", "auto"))
             plan, _ = ik.line_path(chain, q_now, sol.q, final_pose, d.speed) if path_mode in ("auto", "line") else (None, "")
             if plan is None and path_mode in ("auto", "swing"):
-                plan, _ = ik.swing_path(chain, q_now, sol.q)
+                swing, _ = ik.swing_path(chain, q_now, sol.q)
+                if swing is not None:
+                    off, dip = ik.swing_curve(chain, q_now, sol.q)
+                    if path_mode == "auto" and (off > SWING_OFF_M or dip > SWING_DIP_M):
+                        chk = d.goto(arm, dry_run=True, things=things, **spec)
+                        raise PairRefused(str(chk))
+                    plan = swing
             if plan is None:
-                return d.both(left, right, together=together, things=things)
+                chk = d.goto(arm, dry_run=True, things=things, **spec)
+                raise PairRefused(str(chk))
             closing = goal_grip is not None and goal_grip <= 0.05 and not d.squeezing(arm)
             actions = ik.actions_for(plan, d.speed, empty=d.holding(arm) is False and not closing)
             plans[arm] = (actions, q_now)
@@ -1341,7 +1724,11 @@ class ChunkedDriver:
                 d.command[arm] = finals[arm].copy()
             else:
                 finals[arm] = acts[-1] if acts else arm_ctx[arm]["sol"].q
-            if arm_ctx[arm]["goal_grip"] is not None:
+            gg = arm_ctx[arm]["goal_grip"]
+            if gg is not None and (
+                abs(float(d.now.arms[arm].gripper) - float(gg)) >= 0.01
+                or abs(float(d.grip_low[arm]) - float(gg)) >= 0.01
+            ):
                 grip_arms.append(arm)
         if not exec_res.preempted:
             d._settle(finals, grip_arms=grip_arms, still=True)
