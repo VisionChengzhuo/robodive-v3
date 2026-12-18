@@ -887,7 +887,36 @@ class StreamingGatewayAdapter:
                     except Exception:
                         pass
                 return _fallback_to_gateway_ask()
-            raise GatewayError(f"stream interrupted: {type(exc).__name__}: {exc}", "failing") from exc
+            # #195/#197: mid-stream transient timeout/transport drop degrades cleanly to
+            # `completed=False` so engine.py rolls back / reports IncompleteStreamError and continues
+            # instead of crashing the entire episode (100% wall-clock accounted in cloud_wait_s!).
+            exc_name = type(exc).__name__
+            if isinstance(exc, TimeoutError) or exc_name in (
+                "ReadTimeout",
+                "RemoteProtocolError",
+                "ReadError",
+                "TimeoutException",
+                "ConnectError",
+                "ProtocolError",
+            ):
+                if callable(gw_log):
+                    try:
+                        gw_log(
+                            {
+                                "kind": "stream_interrupted_degraded",
+                                "error_type": exc_name,
+                                "error": str(exc)[:300],
+                            }
+                        )
+                    except Exception:
+                        pass
+                return assembler.build_reply(
+                    cancelled=False,
+                    reasoning_effort=eff_effort,
+                    completed=False,
+                    incomplete_reason=f"stream_interrupted:{exc_name}",
+                )
+            raise GatewayError(f"stream interrupted: {exc_name}: {exc}", "failing") from exc
         finally:
             stream_done_ev.set()
             with self._active_lock:

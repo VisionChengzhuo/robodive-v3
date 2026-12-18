@@ -340,9 +340,10 @@ class IntegratedConfig:
                 brace_decay_clean_turns=1,
                 # #151/#152: Astra KV cache is strictly bucketed by reasoning.effort -> start hot on Turn 0!
                 brace_turn0_base=False,
-                # #170: monotonic long-horizon (Turn >= 18) & cumulative-anomaly (>= 4) xhigh endgame latch!
-                brace_long_horizon_lock_turn=18,
-                brace_cum_anomaly_lock=4,
+                # #195/#197: remove early cum-anomaly Turn 6-9 lock (was firing on 14/33 eps!);
+                # keep monotonic Turn >= 20 long-horizon xhigh endgame latch for Long-Horizon SR!
+                brace_long_horizon_lock_turn=20,
+                brace_cum_anomaly_lock=0,
                 prompt_profile="w12_lean" if benchmark == "robodojo" else "w5b_sweet",
                 enable_compound_cell_prompt=True,
                 enable_prompt_cache_key=True,

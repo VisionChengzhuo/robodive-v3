@@ -1013,16 +1013,35 @@ class AdaptiveEffortRouter:
             # Wave-12 (#135/#137): voluntary `prev_had_contact_zoom` (`robot.look(crop/zoom)` or
             # clean `contact=True`) and benign localized `partly hidden` trigger a 1-turn Tier-H
             # precision check WITHOUT burning a BRACE strike or 2/4-turn lockout!
-            direct_anomaly = (
-                ctx.verify_finish_escalation
-                or ctx.prev_had_error
-                or ctx.prev_hard_anomaly
-                or ctx.prev_grasp_empty
-                or ctx.prev_disturbance
-                or ctx.prev_instruction_changed
-                or hard_unloc
-                or self_corr
-            )
+            if is_same_model:
+                # #195/#197: in same-model Astra hot-bucket modes, escalate before long-horizon lock
+                # ONLY on genuine physical/runtime failures (NOT routine measure() warnings like
+                # `1 view`, `cameras agree only roughly`, or `dry_run NOT reachable`).
+                low_out_phys = (ctx.prev_stdout or "").lower()
+                phys_stdout_fail = any(
+                    tok in low_out_phys for tok in ("blocked", "notexecuted", "no effect")
+                )
+                direct_anomaly = (
+                    ctx.verify_finish_escalation
+                    or ctx.prev_had_error
+                    or ctx.prev_hard_anomaly
+                    or ctx.prev_grasp_empty
+                    or ctx.prev_disturbance
+                    or ctx.prev_instruction_changed
+                    or phys_stdout_fail
+                    or self_corr
+                )
+            else:
+                direct_anomaly = (
+                    ctx.verify_finish_escalation
+                    or ctx.prev_had_error
+                    or ctx.prev_hard_anomaly
+                    or ctx.prev_grasp_empty
+                    or ctx.prev_disturbance
+                    or ctx.prev_instruction_changed
+                    or hard_unloc
+                    or self_corr
+                )
 
             mild_short_only = bool(ctx.prev_motion_not_clean) and (not direct_anomaly)
             if mild_short_only:

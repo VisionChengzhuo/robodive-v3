@@ -383,8 +383,8 @@ def test_w12_same_model_low_and_med_presets_and_router(monkeypatch: pytest.Monke
         assert ic.responses_dev_input is True
         assert ic.prompt_profile == "w12_lean"
         assert ic.enable_late_bound_k2 is False
-        assert ic.brace_long_horizon_lock_turn == 18
-        assert ic.brace_cum_anomaly_lock == 4
+        assert ic.brace_long_horizon_lock_turn == 20
+        assert ic.brace_cum_anomaly_lock == 0
         assert ic.brace_lock_on_strike3 is False
 
         router = AdaptiveEffortRouter(
@@ -490,3 +490,95 @@ def test_w12_same_med_monotonic_long_horizon_and_cum_anomaly_latch() -> None:
     dv = r3.select_effort(EffortRoutingContext(turn_index=10, measured_thing_count=3, verify_finish_escalation=True, is_bimanual=True))
     assert dv.effort == "xhigh" and dv.reason == "verify_finish_high_effort"
     assert r3.telemetry_dict()["final_phase"] == "locked_base"
+
+
+def test_w12_same_med_ignores_benign_measure_warnings_and_degrades_midstream_readtimeout() -> None:
+    from robodive_v2.duplex.contracts import DuplexConfig
+    from robodive_v2.duplex.effort_router import AdaptiveEffortRouter, EffortRoutingContext
+    from robodive_v2.duplex.streaming_gateway import StreamingGatewayAdapter
+
+    # 1. Same-model medium stays hot across repeated measure() warnings (`1 view`, `cameras agree only roughly`)
+    #    through Turn 19, then latches ONCE to xhigh at Turn 20!
+    r = AdaptiveEffortRouter(
+        mode="adaptive_same_med",
+        base_effort="xhigh",
+        ceiling_model="gpt-6.2-astra",
+        brace_lock_on_strike3=False,
+        brace_anomaly1_turns=1,
+        brace_anomaly2_turns=2,
+        brace_decay_clean_turns=1,
+        brace_turn0_base=False,
+        brace_long_horizon_lock_turn=20,
+        brace_cum_anomaly_lock=0,
+    )
+    for t in range(20):
+        out = (
+            "Thing#2 ⚠ 1 view (head) | Thing#3 ⚠ the cameras agree only roughly (55%)"
+            if t in (1, 3, 5, 7, 9)
+            else "Both: 12 steps"
+        )
+        d = r.select_effort(EffortRoutingContext(turn_index=t, measured_thing_count=3, prev_stdout=out, is_bimanual=True))
+        assert d.effort == "medium", f"unexpected escalation at turn {t}: {d}"
+    # Genuine physical failure (`BLOCKED`) STILL escalates 1 turn!
+    r2 = AdaptiveEffortRouter(
+        mode="adaptive_same_med",
+        base_effort="xhigh",
+        ceiling_model="gpt-6.2-astra",
+        brace_lock_on_strike3=False,
+        brace_anomaly1_turns=1,
+        brace_anomaly2_turns=2,
+        brace_decay_clean_turns=1,
+        brace_turn0_base=False,
+        brace_long_horizon_lock_turn=20,
+        brace_cum_anomaly_lock=0,
+    )
+    db = r2.select_effort(EffortRoutingContext(turn_index=4, measured_thing_count=3, prev_stdout="Move left: BLOCKED", is_bimanual=True))
+    assert db.effort == "xhigh"
+    # Turn 20 latches monotonically to xhigh
+    d20 = r.select_effort(EffortRoutingContext(turn_index=20, measured_thing_count=3, is_bimanual=True))
+    assert d20.effort == "xhigh" and d20.reason == "brace_long_horizon_locked_base"
+
+    # 2. Mid-stream ReadTimeout after first_tool_delta degrades cleanly to completed=False instead of raising!
+    class _ReadTimeout(Exception):
+        pass
+    _ReadTimeout.__name__ = "ReadTimeout"
+
+    class _FakeResp:
+        status_code = 200
+        def iter_lines(self):
+            yield 'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"python"}}'
+            yield 'data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"code\":\"x=1"}'
+            raise _ReadTimeout("timed out")
+        def close(self):
+            pass
+
+    class _FakeCtx:
+        def __enter__(self):
+            return _FakeResp()
+        def __exit__(self, *a):
+            return False
+
+    class _FakeHttp:
+        def stream(self, *a, **kw):
+            return _FakeCtx()
+
+    class _FakeGw:
+        model = "gpt-6.2-astra"
+        url = "http://127.0.0.1:4141/v1/responses"
+        reasoning_effort = "xhigh"
+        request_timeout_s = 60.0
+        _http = _FakeHttp()
+        def body(self, messages, tools, tool_choice="auto"):
+            return {"model": self.model, "input": [], "tools": [], "stream": True}
+        def log(self, evt):
+            pass
+
+    ad = StreamingGatewayAdapter(_FakeGw(), config=DuplexConfig(mode="robodive_v2"))
+    rep = ad.ask_streaming(
+        [{"role": "user", "content": "hi"}],
+        [],
+        deadline=time.monotonic() + 30.0,
+        reasoning_effort_override="medium",
+    )
+    assert rep.completed is False
+    assert rep.incomplete_reason == "stream_interrupted:ReadTimeout"
