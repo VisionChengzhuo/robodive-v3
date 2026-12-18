@@ -2,13 +2,16 @@
 
 Subclasses `hexashell.xpl.adapter.PolicyHost` without modifying any upstream file under
 `hexashell/` or `xpolicylab/HexaShell/`. Routes episode execution through
-`robodive_v2.integrated.play_robodojo(...)` according to `ROBODIVE_MODE` and `ROBODIVE_*`
-environment variables (or `deploy.yml` keys), ensuring both `sync_baseline` and `robodive_v2`
-emit transparent latency breakdowns and protocol metadata identically.
+`robodive_v2.integrated.play_robodojo(...)` (or Wave-12 Sys0 runtime wrapper with `ChunkedBridge`
++ `ChunkedDriver` + `v4_adaptive` + `Auto-Insert` + `pre_descend` + `both()` fusion) according to
+`ROBODIVE_MODE` and `ROBODIVE_*` environment variables (or `deploy.yml` keys), ensuring both
+`sync_baseline` and `robodive_v2` emit transparent latency breakdowns and protocol metadata identically.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import traceback
@@ -17,7 +20,12 @@ from typing import Any, Mapping
 from hexashell.xpl.adapter import PolicyHost
 from hexashell.xpl.bridge import Bridge
 
-from ..integrated import IntegratedConfig, play_robodojo
+from ..integrated import IntegratedConfig, RoboDiveV2Runtime, play_robodojo
+from ..sys0.bimanual_fuse import BimanualFuseConfig
+from ..sys0.chunked_bridge import ChunkPolicyConfig, ChunkedBridge, ChunkedRoboDojoSession
+from ..sys0.pre_descend import Sys0PreDescendConfig
+
+_ORIG_PLAY_ROBODOJO = play_robodojo
 
 
 def _env_or_cfg(cfg: Mapping[str, Any], key: str, default: Any = None) -> Any:
@@ -39,6 +47,64 @@ def _as_opt_int(val: Any) -> int | None:
     if val is None or str(val).strip() == "":
         return None
     return int(val)
+
+
+@dataclass(frozen=True)
+class Sys0Wave12RuntimeToggles:
+    """Cleanly ablatable Wave-12 System-0 feature toggles (`sync_baseline` forces all OFF)."""
+
+    chunk_policy: ChunkPolicyConfig
+    motion_profile: str | None
+    enable_auto_insert: bool
+    enable_pre_descend: bool
+    enable_bimanual_fuse: bool
+    two_hands: bool
+
+    @classmethod
+    def from_cfg(
+        cls,
+        cfg: Mapping[str, Any] | None = None,
+        *,
+        mode: str = "robodive_v2",
+        two_hands: bool = True,
+    ) -> "Sys0Wave12RuntimeToggles":
+        raw = dict(cfg or {})
+        eff_mode = str(mode or "robodive_v2").strip().lower()
+        if eff_mode == "sync_baseline":
+            return cls(
+                chunk_policy=ChunkPolicyConfig.from_env(raw, mode="sync_baseline"),
+                motion_profile=None,
+                enable_auto_insert=False,
+                enable_pre_descend=False,
+                enable_bimanual_fuse=False,
+                two_hands=False,
+            )
+        chunk_pol = ChunkPolicyConfig.from_env(raw, mode=eff_mode)
+        motion_raw = _env_or_cfg(raw, "motion_profile", _env_or_cfg(raw, "motion_mode", None))
+        motion_prof = str(motion_raw).strip().lower() if motion_raw else None
+        if motion_prof is not None and motion_prof not in ("v1", "v2", "v3", "v4_adaptive"):
+            raise ValueError(f"Invalid ROBODIVE_MOTION_PROFILE={motion_prof!r}")
+        enable_auto_insert = _as_bool(_env_or_cfg(raw, "enable_auto_insert", False), False)
+        pd_cfg = Sys0PreDescendConfig.from_env(raw, mode=eff_mode)
+        bf_cfg = BimanualFuseConfig.from_env(raw, mode=eff_mode, two_hands_available=bool(two_hands))
+        return cls(
+            chunk_policy=chunk_pol,
+            motion_profile=motion_prof,
+            enable_auto_insert=enable_auto_insert,
+            enable_pre_descend=pd_cfg.enabled,
+            enable_bimanual_fuse=bf_cfg.enabled,
+            two_hands=bool(two_hands),
+        )
+
+    @property
+    def any_sys0_v2_active(self) -> bool:
+        return bool(
+            self.chunk_policy.enabled
+            or self.motion_profile == "v4_adaptive"
+            or self.enable_auto_insert
+            or self.enable_pre_descend
+            or self.enable_bimanual_fuse
+        )
 
 
 def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> IntegratedConfig:
@@ -63,7 +129,7 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
     two_hands_val: bool | None = None if two_hands_raw is None else _as_bool(two_hands_raw, True)
     motion_prof_raw = _env_or_cfg(raw, "motion_profile", _env_or_cfg(raw, "motion_mode", None))
     motion_prof = str(motion_prof_raw).strip().lower() if motion_prof_raw else None
-    if motion_prof is not None and motion_prof not in ("v1", "v2", "v3"):
+    if motion_prof is not None and motion_prof not in ("v1", "v2", "v3", "v4_adaptive"):
         raise ValueError(f"Invalid ROBODIVE_MOTION_PROFILE={motion_prof!r}")
 
     prompt_profile = str(_env_or_cfg(raw, "prompt_profile", "w5b_sweet")).strip().lower()
@@ -81,6 +147,10 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
     enable_hysteresis = _as_bool(_env_or_cfg(raw, "enable_hysteresis_vision_window", False), False)
     enable_cache_key = _as_bool(_env_or_cfg(raw, "enable_prompt_cache_key", False), False)
     preserve_reasoning = _as_bool(_env_or_cfg(raw, "preserve_reasoning_output", False), False)
+    pd_raw = _env_or_cfg(raw, "enable_pre_descend", None)
+    if pd_raw is None:
+        pd_raw = _env_or_cfg(raw, "enable_pre_descend_refine", False)
+    enable_pre_descend = _as_bool(pd_raw, False)
 
     return IntegratedConfig(
         benchmark="robodojo",
@@ -113,7 +183,7 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         enable_t3j_triangulation=_as_bool(_env_or_cfg(raw, "enable_t3j_triangulation", False), False),
         enable_episode_thing_cache=_as_bool(_env_or_cfg(raw, "enable_episode_thing_cache", True), True),
         enable_active_look_from=_as_bool(_env_or_cfg(raw, "enable_active_look_from", False), False),
-        enable_pre_descend_refine=_as_bool(_env_or_cfg(raw, "enable_pre_descend_refine", False), False),
+        enable_pre_descend_refine=enable_pre_descend,
         enable_sys0_midmotion_preempt=_as_bool(_env_or_cfg(raw, "enable_sys0_midmotion_preempt", True), True),
         enable_bimanual_k4_alignment=_as_bool(_env_or_cfg(raw, "enable_bimanual_k4_alignment", True), True),
         enable_dual_arm_fault_isolation=_as_bool(_env_or_cfg(raw, "enable_dual_arm_fault_isolation", True), True),
@@ -123,13 +193,132 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
     )
 
 
+def _persist_sys0_wave12_telemetry(
+    episode_dir: Path | None,
+    bridge: Bridge,
+    live_sys0_hook: Any,
+    toggles: Sys0Wave12RuntimeToggles,
+) -> None:
+    """Persist S0/S1/S6 counters (`chunk_k_mean`, `get_obs_calls`, `take_action_calls`, etc.) to `result.json`."""
+    if episode_dir is None:
+        return
+    res_path = Path(episode_dir) / "result.json"
+    if not res_path.is_file():
+        return
+    try:
+        data = json.loads(res_path.read_text(encoding="utf-8"))
+        sys0_tel = live_sys0_hook.telemetry_snapshot() if hasattr(live_sys0_hook, "telemetry_snapshot") else {}
+        if isinstance(bridge, ChunkedBridge):
+            br_tel = bridge.telemetry_dict()
+            sys0_tel.update(br_tel)
+            # Top-level transparent fields required by `#9` for `latency_tracker` / `diag_breakdown.py`
+            data["chunk_k_mean"] = br_tel["chunk_k_mean"]
+            data["get_obs_calls"] = br_tel["get_obs_calls"]
+            data["take_action_calls"] = br_tel["take_action_calls"]
+            data["chunk_dispatches"] = br_tel["chunk_dispatches"]
+        data["live_sys0_telemetry"] = sys0_tel
+        data["sys0_wave12_switches"] = {
+            "action_chunking": toggles.chunk_policy.enabled,
+            "chunk_k_empty": toggles.chunk_policy.k_empty,
+            "chunk_k_carry": toggles.chunk_policy.k_carry,
+            "motion_profile": toggles.motion_profile,
+            "enable_auto_insert": toggles.enable_auto_insert,
+            "enable_pre_descend": toggles.enable_pre_descend,
+            "enable_bimanual_fuse": toggles.enable_bimanual_fuse,
+            "two_hands": toggles.two_hands,
+        }
+        res_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _play_robodojo_sys0_v2(
+    bridge: Bridge,
+    info: dict[str, Any],
+    cfg: dict[str, Any],
+    result_dir: Path,
+    *,
+    icfg: IntegratedConfig,
+    toggles: Sys0Wave12RuntimeToggles,
+) -> Any:
+    """Execute RoboDojo episode with S0 `ChunkedDriver`, S1 `v4_adaptive`, and S6 compliance/fusion."""
+    from hexashell.runtime.episode import Settings
+
+    settings = Settings.from_config(cfg)
+    if hasattr(settings, "two_hands"):
+        settings.two_hands = icfg.effective_robodojo_two_hands()
+    if icfg.robodojo_motion_profile and hasattr(settings, "motion"):
+        # Upstream `ik.speed_named()` accepts 'v1'|'v2'|'v3'; `v4_adaptive` initializes at safe 'v2'
+        # and switches dynamically inside `Sys0LiveMotionHook.speed_controller`.
+        settings.motion = "v2" if icfg.robodojo_motion_profile == "v4_adaptive" else str(icfg.robodojo_motion_profile)
+
+    runtime = RoboDiveV2Runtime(icfg)
+    runtime.live_sys0_hook.configure_wave12(
+        motion_profile=toggles.motion_profile or getattr(settings, "motion", "v2"),
+        enable_auto_insert=toggles.enable_auto_insert,
+        enable_pre_descend=toggles.enable_pre_descend,
+        enable_bimanual_fuse=toggles.enable_bimanual_fuse,
+    )
+
+    def _on_host_ready(host: Any, br: Bridge) -> None:
+        runtime.live_sys0_hook.bind_host(host, bridge=br)
+
+    session = ChunkedRoboDojoSession(
+        bridge,
+        info,
+        chunk_policy=toggles.chunk_policy,
+        on_host_ready=_on_host_ready,
+    )
+    breakdown = runtime.run_episode(session, settings, Path(result_dir))
+    _persist_sys0_wave12_telemetry(runtime.runner.last_record_dir, bridge, runtime.live_sys0_hook, toggles)
+    return breakdown
+
+
 class RoboDivePolicyHost(PolicyHost):
     """Drop-in XPolicyLab PolicyHost routing episodes to `robodive_v2.integrated.play_robodojo`."""
+
+    def __init__(self, cfg: dict[str, Any]):
+        super().__init__(cfg)
+        self.bridge = self._make_bridge()
+
+    def _make_bridge(self) -> Bridge:
+        mode = str(_env_or_cfg(self.cfg, "mode", "robodive_v2")).strip().lower()
+        chunk_pol = ChunkPolicyConfig.from_env(self.cfg, mode=mode)
+        if mode == "robodive_v2" and chunk_pol.enabled:
+            return ChunkedBridge(self.poll_s, policy=chunk_pol)
+        return Bridge(self.poll_s)
+
+    def reset(self) -> None:
+        self.last_obs = {}
+        if self.debug:
+            return
+        self.bridge.abandon()
+        self.bridge = self._make_bridge()
+        self.thread = None
 
     def _episode(self, bridge: Bridge, info: dict[str, Any]) -> None:
         try:
             icfg = build_robodojo_integrated_config(self.cfg)
-            play_robodojo(bridge, info, self.cfg, Path(self.result_dir), integrated_cfg=icfg)
+            toggles = Sys0Wave12RuntimeToggles.from_cfg(
+                self.cfg,
+                mode=icfg.mode,
+                two_hands=icfg.effective_robodojo_two_hands(),
+            )
+            if (
+                play_robodojo is _ORIG_PLAY_ROBODOJO
+                and icfg.mode == "robodive_v2"
+                and (isinstance(bridge, ChunkedBridge) or toggles.any_sys0_v2_active)
+            ):
+                _play_robodojo_sys0_v2(
+                    bridge,
+                    info,
+                    self.cfg,
+                    Path(self.result_dir),
+                    icfg=icfg,
+                    toggles=toggles,
+                )
+            else:
+                play_robodojo(bridge, info, self.cfg, Path(self.result_dir), integrated_cfg=icfg)
         except Exception:  # noqa: BLE001 - reported, and the client is released below
             print("[RoboDiveV2] the episode failed:\n" + traceback.format_exc(), flush=True)
         finally:

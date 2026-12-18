@@ -1,0 +1,768 @@
+"""Wave-12 System-0 L0 Unit, Preemption & Compliance Tests (`w12/sys0-chunk-motion-insert`).
+
+Covers:
+1. S0 Native Action Chunking (`ChunkedBridge`, `ChunkPolicyConfig`, `compute_chunk_schedule`,
+   `ChunkedDriver`) — `#9` chunk bounds, final ramp/settle/contact/gentle/descent K=1,
+   wire-level `deploy.py` loop parity, mid-cruise dynamic preemption, telemetry counters.
+2. S1 Adaptive `ik.Speed` (`ROBODIVE_MOTION_PROFILE=v4_adaptive` vs `v2` ablation).
+3. S6 `SpiralSearchInsertPrimitive` / `AutoInsertPrimitive` simulated rim-jam recovery,
+   `Sys0PreDescendAdapter` `<20ms` CPU wrist refinement & 1-shot safety, `bimanual_fuse`
+   AST/runtime `both()` fusion & collision/dependency guards, and `xpl_policy.py` toggles.
+4. Compliance gate: `git diff --name-only hexashell/ xpolicylab/` == empty and zero
+   task/object/oracle/depth hardcoding in `robodive_v2/sys0/*` and `robodive_v2/eval/xpl_policy.py`.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import pathlib
+import re
+import subprocess
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any, Dict, List
+
+import numpy as np
+import pytest
+
+from hexashell.motion import ik
+from hexashell.motion.driver import Driver, EpisodeOver
+from hexashell.motion.rig import ROBODOJO
+from hexashell.state import parse_obs
+from hexashell.xpl.bridge import Bridge
+
+from robodive_v2.eval import xpl_policy
+from robodive_v2.sys0.bimanual_fuse import (
+    BimanualFuseConfig,
+    BimanualFuseCoordinator,
+    fuse_bimanual_cell_source,
+)
+from robodive_v2.sys0.chunked_bridge import (
+    HARD_MAX_K_CARRY,
+    HARD_MAX_K_EMPTY,
+    ChunkPolicyConfig,
+    ChunkPreemptedError,
+    ChunkedBridge,
+    ChunkedDriver,
+    compute_chunk_schedule,
+    compute_descent_mask,
+    install_chunked_driver,
+)
+from robodive_v2.sys0.compliant_contact import (
+    AutoInsertConfig,
+    AutoInsertPrimitive,
+    SpiralSearchInsertPrimitive,
+)
+from robodive_v2.sys0.hexashell_bridge import build_robodojo_sys0_engine
+from robodive_v2.sys0.live_driver import (
+    AdaptiveSpeedController,
+    LiveMotionHookConfig,
+    Sys0LiveMotionHook,
+)
+from robodive_v2.sys0.pre_descend import Sys0PreDescendAdapter, Sys0PreDescendConfig
+
+
+# ---------------------------------------------------------------------------
+# Helpers for synthetic RoboDojo observations / mock deploy.py client
+# ---------------------------------------------------------------------------
+def _make_synthetic_obs(
+    left_q: np.ndarray,
+    right_q: np.ndarray,
+    *,
+    left_grip: float = 1.0,
+    right_grip: float = 1.0,
+    step: int = 0,
+    step_limit: int = 400,
+) -> Dict[str, Any]:
+    from hexashell.motion.chain import arm_chain
+
+    def _ee_pose(arm: str, q: np.ndarray) -> List[float]:
+        ch = arm_chain(arm, ROBODOJO)
+        T = ch.flange(np.asarray(q, float))
+        p = T[:3, 3]
+        R = T[:3, :3]
+        # Convert rotation matrix to wxyz quaternion
+        tr = float(R[0, 0] + R[1, 1] + R[2, 2])
+        if tr > 0:
+            s = math.sqrt(tr + 1.0) * 2.0
+            qw = 0.25 * s
+            qx = (R[2, 1] - R[1, 2]) / s
+            qy = (R[0, 2] - R[2, 0]) / s
+            qz = (R[1, 0] - R[0, 1]) / s
+        elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+            s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2.0
+            qw = (R[2, 1] - R[1, 2]) / s
+            qx = 0.25 * s
+            qy = (R[0, 1] + R[1, 0]) / s
+            qz = (R[0, 2] + R[2, 0]) / s
+        elif R[1, 1] > R[2, 2]:
+            s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2.0
+            qw = (R[0, 2] - R[2, 0]) / s
+            qx = (R[0, 1] + R[1, 0]) / s
+            qy = 0.25 * s
+            qz = (R[1, 2] + R[2, 1]) / s
+        else:
+            s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2.0
+            qw = (R[1, 0] - R[0, 1]) / s
+            qx = (R[0, 2] + R[2, 0]) / s
+            qy = (R[1, 2] + R[2, 1]) / s
+            qz = 0.25 * s
+        return [float(p[0]), float(p[1]), float(p[2]), float(qw), float(qx), float(qy), float(qz)]
+
+    return {
+        "state": {
+            "left_arm_joint_state": [float(x) for x in left_q],
+            "right_arm_joint_state": [float(x) for x in right_q],
+            "left_ee_joint_state": [float(left_grip)],
+            "right_ee_joint_state": [float(right_grip)],
+            "left_ee_pose": _ee_pose("left", left_q),
+            "right_ee_pose": _ee_pose("right", right_q),
+        },
+        "images": {},
+        "additional_info": {
+            "hexashell": {
+                "step": int(step),
+                "step_limit": int(step_limit),
+                "pictures_behind": 0,
+            }
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. S0: Native Action Chunking Tests
+# ---------------------------------------------------------------------------
+def test_s0_chunk_policy_hard_compliance_clamps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compliance `#9`: K_empty <= 6, K_carry <= 2, tail >= 2, sync_baseline strictly OFF."""
+    monkeypatch.setenv("ROBODIVE_ENABLE_ACTION_CHUNKING", "1")
+    monkeypatch.setenv("ROBODIVE_CHUNK_K_EMPTY", "99")
+    monkeypatch.setenv("ROBODIVE_CHUNK_K_CARRY", "12")
+    monkeypatch.setenv("ROBODIVE_CHUNK_TAIL_K1_STEPS", "0")
+
+    pol_v2 = ChunkPolicyConfig.from_env(mode="robodive_v2")
+    assert pol_v2.enabled is True
+    assert pol_v2.k_empty == HARD_MAX_K_EMPTY == 6
+    assert pol_v2.k_carry == HARD_MAX_K_CARRY == 2
+    assert pol_v2.tail_k1_steps == 2
+
+    pol_sync = ChunkPolicyConfig.from_env(mode="sync_baseline")
+    assert pol_sync.enabled is False
+    assert pol_sync.k_empty == 1
+    assert pol_sync.k_carry == 1
+
+
+def test_s0_compute_chunk_schedule_enforces_all_safety_rules() -> None:
+    """Verify K_empty, K_carry, final >=2 ramp K=1, descent K=1, settle/contact/gentle K=1."""
+    pol = ChunkPolicyConfig(enabled=True, k_empty=5, k_carry=2, tail_k1_steps=2)
+
+    # Empty cruise 12 steps -> [5, 5, 1, 1] (last 2 ramp steps forced K=1!)
+    sched_empty = compute_chunk_schedule(12, carrying=False, policy=pol)
+    assert sum(sched_empty) == 12
+    assert sched_empty == [5, 5, 1, 1]
+    assert sched_empty[-2:] == [1, 1]
+
+    # Carrying cruise 9 steps -> [2, 2, 2, 1, 1, 1] (every chunk <= 2, last 2 forced K=1!)
+    sched_carry = compute_chunk_schedule(9, carrying=True, policy=pol)
+    assert sum(sched_carry) == 9
+    assert max(sched_carry) <= 2
+    assert sched_carry[-2:] == [1, 1]
+
+    # Contact, gentle, settle, disabled -> strictly all K=1
+    assert compute_chunk_schedule(10, contact=True, policy=pol) == [1] * 10
+    assert compute_chunk_schedule(10, gentle=True, policy=pol) == [1] * 10
+    assert compute_chunk_schedule(10, is_settle=True, policy=pol) == [1] * 10
+    assert compute_chunk_schedule(10, policy=ChunkPolicyConfig(enabled=False)) == [1] * 10
+
+    # Final descent mask: steps 7..11 inside DESCENT_M must ALL be K=1 and never crossed by a chunk!
+    dmask = [False] * 7 + [True] * 5
+    sched_desc = compute_chunk_schedule(12, carrying=False, descent_mask=dmask, policy=pol)
+    assert sum(sched_desc) == 12
+    assert sched_desc == [5, 2, 1, 1, 1, 1, 1]
+
+
+def test_s0_chunked_bridge_deploy_loop_and_telemetry() -> None:
+    """Simulate unmodified `xpolicylab/HexaShell/deploy.py:87-101` multi-step action loop."""
+    pol = ChunkPolicyConfig(enabled=True, k_empty=5, k_carry=2)
+    bridge = ChunkedBridge(poll_s=2.0, policy=pol)
+    take_actions_log: List[Dict[str, Any]] = []
+    get_obs_count = [0]
+
+    def _sim_deploy_loop() -> None:
+        step = 0
+        # Initial observation before loop
+        get_obs_count[0] += 1
+        bridge.offer_obs({"step": step})
+        while True:
+            answer = bridge.next_actions()
+            if not answer:
+                break
+            for action in answer:
+                take_actions_log.append(action)
+                step += 1
+            get_obs_count[0] += 1
+            bridge.offer_obs({"step": step})
+
+    th = threading.Thread(target=_sim_deploy_loop, daemon=True)
+    th.start()
+    try:
+        # Wait for first obs
+        while bridge.latest()[1] is None:
+            time.sleep(0.005)
+        # Dispatch chunk of 5, chunk of 5, then 2 K=1 tail steps (= 12 actions in 4 RPCs!)
+        seq1, obs1 = bridge.step_chunk([{"a": i} for i in range(5)])
+        assert obs1["step"] == 5 and seq1 == 2
+        seq2, obs2 = bridge.step_chunk([{"a": i} for i in range(5, 10)])
+        assert obs2["step"] == 10 and seq2 == 3
+        bridge.act({"a": 10})
+        bridge.act({"a": 11})
+    finally:
+        bridge.finish()
+        th.join(timeout=2.0)
+
+    assert len(take_actions_log) == 12
+    tel = bridge.telemetry_dict()
+    assert tel["take_action_calls"] == 12
+    assert tel["chunk_dispatches"] == 4
+    assert tel["get_obs_calls"] == 5  # 1 initial + 4 post-chunk obs (saved 8 full renders!)
+    assert tel["obs_saved"] == 8
+    assert tel["chunk_k_mean"] == pytest.approx(3.0, abs=1e-4)
+    assert tel["max_chunk_sent"] == 5
+
+
+def test_s0_chunked_driver_mid_cruise_dynamic_preemption() -> None:
+    """Verify `preempt_event` aborts between chunks cleanly without sending remaining chunks."""
+    pol = ChunkPolicyConfig(enabled=True, k_empty=4, k_carry=2)
+    bridge = ChunkedBridge(poll_s=2.0, policy=pol)
+    q0 = np.zeros(6, dtype=float)
+    obs0 = _make_synthetic_obs(q0, q0, step=0)
+    first = parse_obs(obs0, 1)
+
+    class _FakeHost:
+        def __init__(self) -> None:
+            self.snap = first
+            self.on_step_calls = 0
+
+        def act(self, action: dict) -> Any:
+            seq, obs = bridge.act(action)
+            self.snap = parse_obs(obs, seq, previous=self.snap)
+            return self.snap
+
+        def on_step(self, seq: int, obs: dict, action: dict) -> None:
+            self.on_step_calls += 1
+
+    host = _FakeHost()
+    drv = Driver(host, first, speed=ik.SPEEDS["v2"], rig=ROBODOJO)
+    preempt_ev = threading.Event()
+    cdrv = ChunkedDriver(drv, host, bridge, policy=pol, preempt_event=preempt_ev)
+
+    dispatched_chunks: List[int] = []
+
+    def _sim_client() -> None:
+        step = 0
+        bridge.offer_obs(obs0)
+        while True:
+            ans = bridge.next_actions()
+            if not ans:
+                break
+            dispatched_chunks.append(len(ans))
+            step += len(ans)
+            last_act = ans[-1]
+            lq = np.asarray(last_act["left_arm_joint_state"], float)
+            rq = np.asarray(last_act["right_arm_joint_state"], float)
+            bridge.offer_obs(_make_synthetic_obs(lq, rq, step=step))
+            # Fire dynamic preemption immediately after the 1st chunk completes!
+            if len(dispatched_chunks) == 1:
+                preempt_ev.set()
+
+    th = threading.Thread(target=_sim_client, daemon=True)
+    th.start()
+    try:
+        while bridge.latest()[1] is None:
+            time.sleep(0.005)
+        steps = [{"left": np.full(6, 0.01 * i)} for i in range(1, 15)]  # 14 steps -> [4, 4, 4, 1, 1]
+        res = cdrv.execute_chunked_steps(steps, carrying=False, preserve_tail_k1=True)
+    finally:
+        bridge.finish()
+        th.join(timeout=2.0)
+
+    assert res.preempted is True
+    assert res.stop == "preempt"
+    assert res.sent == 4  # Stopped right after chunk 1; remaining 10 steps NEVER sent!
+    assert dispatched_chunks == [4]
+    assert cdrv.total_preempts >= 1
+
+
+def test_s0_chunked_driver_wait_and_real_driver_wrap() -> None:
+    """Verify `install_chunked_driver` wraps `Driver` and chunks `wait(10)` into [5, 5]."""
+    pol = ChunkPolicyConfig(enabled=True, k_empty=5, k_carry=2)
+    bridge = ChunkedBridge(poll_s=2.0, policy=pol)
+    q0 = np.zeros(6, dtype=float)
+    obs0 = _make_synthetic_obs(q0, q0, step=0)
+    first = parse_obs(obs0, 1)
+
+    class _MiniHost:
+        def __init__(self) -> None:
+            self.snap = first
+            self.bridge = bridge
+            self.driver = Driver(self, first, speed=ik.SPEEDS["v2"], rig=ROBODOJO)
+
+        def act(self, action: dict) -> Any:
+            seq, obs = bridge.act(action)
+            self.snap = parse_obs(obs, seq, previous=self.snap)
+            return self.snap
+
+        def on_step(self, seq: int, obs: dict, action: dict) -> None:
+            pass
+
+    host = _MiniHost()
+    cdrv = install_chunked_driver(host, bridge, policy=pol)
+    assert host.driver is cdrv
+
+    chunks_seen: List[int] = []
+
+    def _sim() -> None:
+        step = 0
+        bridge.offer_obs(obs0)
+        while True:
+            ans = bridge.next_actions()
+            if not ans:
+                break
+            chunks_seen.append(len(ans))
+            step += len(ans)
+            bridge.offer_obs(_make_synthetic_obs(q0, q0, step=step))
+
+    th = threading.Thread(target=_sim, daemon=True)
+    th.start()
+    try:
+        while bridge.latest()[1] is None:
+            time.sleep(0.005)
+        waited = host.driver.wait(10)
+    finally:
+        bridge.finish()
+        th.join(timeout=2.0)
+
+    assert waited == 10
+    assert chunks_seen == [5, 5]
+    assert bridge.telemetry_dict()["chunk_k_mean"] == pytest.approx(5.0)
+    assert bridge.telemetry_dict()["take_action_calls"] == 10
+
+
+# ---------------------------------------------------------------------------
+# 2. S1: Dynamic `ik.Speed` (`v4_adaptive`) Tests
+# ---------------------------------------------------------------------------
+def test_s1_v4_adaptive_speed_switching_and_bounds() -> None:
+    """Verify proprioception-only switching: empty cruise -> v4_empty; carrying/approach/contact/gentle -> v2/v1."""
+    ctrl = AdaptiveSpeedController(profile="v4_adaptive")
+    assert ctrl.v4_empty_speed.cruise_m == pytest.approx(0.075)
+    assert ctrl.v4_empty_speed.joint_cruise == pytest.approx(0.38)
+    assert ctrl.v4_empty_speed.ramp_empty == 1
+    assert ctrl.v4_empty_speed.cruise_m <= 0.080
+    assert ctrl.v4_empty_speed.joint_cruise <= 0.400
+
+    # Empty-hand long cruise -> v4_empty
+    sp_empty, tag_empty = ctrl.select_speed(carrying=False, contact=False, gentle=False, dist_m=0.25, dz_m=0.0, horiz_m=0.25)
+    assert tag_empty == "v4_empty"
+    assert sp_empty.cruise_m == pytest.approx(0.075)
+
+    # Carrying -> strictly v2
+    sp_carry, tag_carry = ctrl.select_speed(carrying=True, contact=False, gentle=False, dist_m=0.25, dz_m=0.0, horiz_m=0.25)
+    assert tag_carry == "v2_carrying"
+    assert sp_carry == ik.SPEEDS["v2"]
+
+    # Final approach (< 6cm) -> strictly v2
+    sp_app, tag_app = ctrl.select_speed(carrying=False, contact=False, gentle=False, dist_m=0.04, dz_m=-0.02, horiz_m=0.03)
+    assert tag_app == "v2_final_approach"
+    assert sp_app == ik.SPEEDS["v2"]
+
+    # Short vertical descent -> strictly v2
+    sp_desc, tag_desc = ctrl.select_speed(carrying=False, contact=False, gentle=False, dist_m=0.08, dz_m=-0.08, horiz_m=0.01)
+    assert tag_desc == "v2_final_descent"
+    assert sp_desc == ik.SPEEDS["v2"]
+
+    # Contact or gentle -> strictly v1
+    sp_c, tag_c = ctrl.select_speed(carrying=False, contact=True, gentle=False, dist_m=0.20)
+    assert tag_c == "v1_contact_gentle" and sp_c == ik.SPEEDS["v1"]
+    sp_g, tag_g = ctrl.select_speed(carrying=False, contact=False, gentle=True, dist_m=0.20)
+    assert tag_g == "v1_contact_gentle" and sp_g == ik.SPEEDS["v1"]
+
+    # Ablation toggle: profile="v2" stays strictly at v2 everywhere
+    ctrl_v2 = AdaptiveSpeedController(profile="v2")
+    sp_ab, _ = ctrl_v2.select_speed(carrying=False, dist_m=0.30, horiz_m=0.30)
+    assert sp_ab == ik.SPEEDS["v2"]
+
+    # scoped_speed always restores driver.speed even on exception
+    mock_drv = SimpleNamespace(speed=ik.SPEEDS["v2"])
+    with pytest.raises(RuntimeError):
+        with ctrl.scoped_speed(mock_drv, carrying=False, dist_m=0.25, horiz_m=0.25) as tag:
+            assert tag == "v4_empty"
+            assert mock_drv.speed.cruise_m == pytest.approx(0.075)
+            raise RuntimeError("boom")
+    assert mock_drv.speed == ik.SPEEDS["v2"]
+
+
+# ---------------------------------------------------------------------------
+# 3. S6: Auto-Insert Rim-Jam Recovery, Pre-Descend & Bimanual AST Fusion Tests
+# ---------------------------------------------------------------------------
+def test_s6_auto_insert_simulated_rim_jam_recovery_and_check_lift() -> None:
+    """Simulate a chamfer/rim jam (p_cmd - p_actual lag spike) followed by hole yield drop."""
+    assert AutoInsertPrimitive is SpiralSearchInsertPrimitive
+
+    start_pose = np.array([0.30, 0.00, 0.15, 0.0, math.pi / 2.0, 0.20], dtype=float)
+    prim = SpiralSearchInsertPrimitive(
+        start_pose,
+        insert_axis=(0.0, 0.0, -1.0),
+        config=AutoInsertConfig(search_radius_m=0.050, max_steps=30),  # Verify compliance clamps <=12mm & <=20 steps!
+    )
+    assert prim.cfg.search_radius_m <= 0.012
+    assert prim.cfg.max_steps <= 20
+
+    # Simulated hole is offset by (-4mm, -4mm) in XY at rim height z = 0.150m so multiple
+    # alternating micro-twist (+0.04 / -0.04) + spiral steps run before hitting the bore!
+    hole_xy = np.array([0.296, -0.004], dtype=float)
+    hole_capture_r = 0.0040
+    meas = start_pose.copy()
+    cmd = start_pose.copy()
+    cmd[2] -= 0.006  # Initial 6mm axial lag against chamfer rim
+
+    succeeded = False
+    for step_idx in range(20):
+        out = prim.step(meas, cmd)
+        if out.done:
+            assert out.status == "succeeded"
+            assert "axial_yield_drop" in out.notes
+            # Neutral origin yaw restored on exit!
+            assert out.target_tcp_pose[5] == pytest.approx(start_pose[5], abs=1e-6)
+            succeeded = True
+            break
+        cmd = out.target_tcp_pose.copy()
+        # Simulate plant: TCP tracks lateral XY & yaw, but Z stays jammed on rim until aligned with hole_xy
+        meas[0] = cmd[0]
+        meas[1] = cmd[1]
+        meas[5] = cmd[5]
+        if float(np.linalg.norm(meas[:2] - hole_xy)) <= hole_capture_r:
+            # Aligned with bore -> peg drops smoothly to commanded Z (axial lag drops to ~0.3mm!)
+            meas[2] = cmd[2] + 0.0003
+        else:
+            # Still jammed on rim at z = 0.150m
+            meas[2] = start_pose[2]
+
+    assert succeeded is True
+    assert prim.jam_detected is True
+    assert prim.yield_detected is True
+    # Alternating micro-twist +/- 0.04 rad/step verified
+    assert len(prim.twist_history_rad) >= 2
+    assert abs(prim.twist_history_rad[0]) == pytest.approx(0.04)
+    assert prim.twist_history_rad[0] == -prim.twist_history_rad[1]
+    assert all(r <= 0.012 + 1e-9 for r in prim.spiral_radii_m)
+
+    # Optional 20mm proof check-lift
+    lift_pose = prim.check_lift_target(meas)
+    assert lift_pose[2] - meas[2] == pytest.approx(0.020, abs=1e-6)
+    ok_hold, _ = prim.verify_check_lift(meas, lift_pose, is_holding=True)
+    ok_drop, _ = prim.verify_check_lift(meas, lift_pose, is_holding=False)
+    assert ok_hold is True
+    assert ok_drop is False
+
+    # Pure proprioception joint torque overload guard
+    prim_ov = SpiralSearchInsertPrimitive(start_pose)
+    out_ov = prim_ov.step(start_pose, cmd, joint_torques=[1.0, 2.0, 25.0, 0.5, 0.5, 0.5])
+    assert out_ov.done is True and out_ov.status == "aborted_overload"
+
+
+def test_s6_live_driver_auto_insert_and_v4_adaptive_hook() -> None:
+    """Verify `Sys0LiveMotionHook` triggers S6 Auto-Insert on blocked contact descent and S1 v4_adaptive."""
+    engine = build_robodojo_sys0_engine({"left": np.zeros(6, dtype=float), "right": np.zeros(6, dtype=float)})
+    hook = Sys0LiveMotionHook(
+        engine,
+        config=LiveMotionHookConfig(
+            benchmark="robodojo",
+            motion_profile="v4_adaptive",
+            enable_auto_insert=True,
+            enable_loaded_lift_soft_breakaway=False,
+        ),
+    )
+    mock_driver = SimpleNamespace(
+        speed=ik.SPEEDS["v2"],
+        carrying=lambda arm: False,
+    )
+    hook.bind_host(SimpleNamespace(driver=mock_driver))
+
+    seen_speeds: List[float] = []
+    goto_calls: List[Dict[str, Any]] = []
+    lock = threading.Lock()
+    holding_flag = [False]
+
+    def _raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+        if name == "state":
+            return SimpleNamespace(
+                step=10,
+                step_limit=400,
+                left=SimpleNamespace(at=(0.20, 0.15, 0.25), angles=(90.0, 0.0, 0.0), holding=holding_flag[0], width_m=0.03),
+                right=SimpleNamespace(at=(0.20, -0.15, 0.25), angles=(90.0, 0.0, 0.0), holding=False, width_m=0.0),
+            )
+        if name == "goto":
+            seen_speeds.append(float(mock_driver.speed.cruise_m))
+            goto_calls.append({"args": args, "kwargs": dict(kwargs)})
+            if kwargs.get("contact") and len(goto_calls) == 2:
+                # Simulate initial rim jam on vertical contact descent
+                return SimpleNamespace(
+                    arm="left", reached=False, moved=True, blocked=True, dropped=False,
+                    lag_mm=7.5, err_mm=7.5, steps=5, at=(0.20, 0.15, 0.24), target=(0.20, 0.15, 0.21), notes=[]
+                )
+            if kwargs.get("contact") and len(goto_calls) >= 4:
+                # Second micro-twist step yields smoothly to target Z!
+                tgt = args[1]
+                return SimpleNamespace(
+                    arm="left", reached=True, moved=True, blocked=False, dropped=False,
+                    lag_mm=0.4, err_mm=0.4, steps=2, at=tgt, target=tgt, notes=[]
+                )
+            if kwargs.get("contact"):
+                # Still jammed on first micro-twist step
+                tgt = args[1]
+                return SimpleNamespace(
+                    arm="left", reached=False, moved=True, blocked=True, dropped=False,
+                    lag_mm=6.5, err_mm=6.5, steps=2, at=(tgt[0], tgt[1], 0.24), target=tgt, notes=[]
+                )
+            return SimpleNamespace(
+                arm="left", reached=True, moved=True, blocked=False, dropped=False,
+                lag_mm=0.5, err_mm=0.5, steps=4, at=(0.40, 0.15, 0.25), target=(0.40, 0.15, 0.25), notes=[]
+            )
+        return None
+
+    wrapped = hook.wrap_dispatch(_raw_dispatch, lock)
+
+    # 1) Empty-hand 20cm horizontal cruise -> uses v4_empty (0.075 m/step) and restores v2!
+    wrapped("goto", ("left", (0.40, 0.15, 0.25)), {})
+    assert seen_speeds[0] == pytest.approx(0.075)
+    assert mock_driver.speed == ik.SPEEDS["v2"]
+    assert hook.stats["v4_adaptive_fast_moves"] == 1
+
+    # 2) Carrying + contact=True vertical descent hitting rim jam -> uses v1 speed AND recovers via Auto-Insert!
+    holding_flag[0] = True
+    mock_driver.carrying = lambda arm: arm == "left"
+    mv_ins = wrapped("goto", ("left", (0.20, 0.15, 0.21)), {"contact": True})
+    assert seen_speeds[1] == pytest.approx(ik.SPEEDS["v1"].cruise_m)
+    assert hook.stats["auto_insert_attempts"] == 1
+    assert hook.stats["auto_insert_recoveries"] == 1
+    assert any("sys0_auto_insert" in str(n) for n in mv_ins.notes)
+
+
+def test_s6_pre_descend_fast_cpu_refinement_and_safety() -> None:
+    """Verify `<20ms` CPU wrist visual refinement, 1-shot guard, and carrying/contact safety."""
+    adapter = Sys0PreDescendAdapter(Sys0PreDescendConfig(enabled=True))
+
+    # Synthetic top-down wrist camera at (0.30, 0.00, 0.30) looking straight down (-Z in world = +Z in CV cam)
+    K = np.array([[200.0, 0.0, 80.0], [0.0, 200.0, 60.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    # Camera CV frame: +X = +X_world, +Y = -Y_world, +Z = -Z_world
+    T_world_cam = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.30],
+            [0.0, -1.0, 0.0, 0.00],
+            [0.0, 0.0, -1.0, 0.30],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    cam = {"K": K, "T_frame_cam": T_world_cam}
+
+    # True object center is at (0.312, 0.000, 0.10) -> 12mm offset from planned (0.300, 0.000, 0.10)
+    # At depth z_cam = 0.20m, dx = +0.012m -> u = 80 + 200*(0.012/0.20) = 92, v = 60
+    rgb = np.full((120, 160, 3), 220, dtype=np.uint8)
+    mask = np.zeros((120, 160), dtype=bool)
+    mask[52:69, 84:101] = True  # centered at (u=92, v=60)
+    rgb[mask] = (20, 180, 40)
+
+    refined, res = adapter.maybe_refine_target(
+        "left",
+        cur_xyz=(0.30, 0.00, 0.22),
+        target_xyz=(0.30, 0.00, 0.10),
+        grasp_id="left:g1",
+        carrying=False,
+        contact=False,
+        wrist_rgb=rgb,
+        wrist_camera=cam,
+        mask_override=mask,
+    )
+    assert res is not None and res.applied is True
+    assert res.latency_ms < 20.0
+    assert refined[0] == pytest.approx(0.312, abs=0.002)
+    assert refined[1] == pytest.approx(0.000, abs=0.002)
+    assert refined[2] == pytest.approx(0.100, abs=1e-6)
+
+    # Strictly 1-shot per grasp_id: duplicate call must NOT apply!
+    refined2, res2 = adapter.maybe_refine_target(
+        "left",
+        cur_xyz=(0.30, 0.00, 0.22),
+        target_xyz=(0.30, 0.00, 0.10),
+        grasp_id="left:g1",
+        carrying=False,
+        contact=False,
+        wrist_rgb=rgb,
+        wrist_camera=cam,
+        mask_override=mask,
+    )
+    assert res2 is not None and res2.applied is False
+    assert refined2 == (0.30, 0.00, 0.10)
+
+    # Carrying or contact moves are NEVER eligible
+    _, res_carry = adapter.maybe_refine_target(
+        "left",
+        cur_xyz=(0.30, 0.00, 0.22),
+        target_xyz=(0.30, 0.00, 0.10),
+        grasp_id="left:g2",
+        carrying=True,
+        wrist_rgb=rgb,
+        wrist_camera=cam,
+        mask_override=mask,
+    )
+    assert res_carry is None
+
+
+def test_s6_bimanual_ast_and_runtime_fusion_safety() -> None:
+    """Verify safe AST fusion of independent left/right `goto` into `robot.both()`, rejecting unsafe pairs."""
+    cfg = BimanualFuseConfig(enabled=True, two_hands_available=True, min_target_separation_m=0.10)
+
+    # 1) Independent far-apart left + right gotos -> fused!
+    src_ok = (
+        "robot.goto('left', (0.25, 0.20, 0.22), pitch=90)\n"
+        "robot.goto('right', (0.25, -0.20, 0.22), pitch=90)\n"
+    )
+    r_ok = fuse_bimanual_cell_source(src_ok, config=cfg)
+    assert r_ok.changed is True and r_ok.fused_count == 1
+    assert "robot.both(" in r_ok.code
+    assert "together=False" in r_ok.code
+
+    # 2) Assigned variables preserved accurately (even in right-then-left order)
+    src_assign = (
+        "mr = robot.goto('right', (0.25, -0.20, 0.22))\n"
+        "ml = robot.goto('left', (0.25, 0.20, 0.22))\n"
+        "print(ml, mr)\n"
+    )
+    r_as = fuse_bimanual_cell_source(src_assign, config=cfg)
+    assert r_as.changed is True and r_as.fused_count == 1
+    assert "ml = _fused_both_0.left" in r_as.code
+    assert "mr = _fused_both_0.right" in r_as.code
+
+    # 3) Data dependency -> MUST NOT fuse!
+    src_dep = (
+        "ml = robot.goto('left', (0.25, 0.20, 0.22))\n"
+        "mr = robot.goto('right', ml.at)\n"
+    )
+    r_dep = fuse_bimanual_cell_source(src_dep, config=cfg)
+    assert r_dep.changed is False and "data_dependency" in r_dep.skipped_reasons
+
+    # 4) Colliding static targets (< 10cm apart) -> MUST NOT fuse!
+    src_close = (
+        "robot.goto('left', (0.25, 0.02, 0.22))\n"
+        "robot.goto('right', (0.25, -0.02, 0.22))\n"
+    )
+    r_close = fuse_bimanual_cell_source(src_close, config=cfg)
+    assert r_close.changed is False
+    assert any("targets_too_close" in s for s in r_close.skipped_reasons)
+
+    # 5) contact=True or gentle=True or same arm -> MUST NOT fuse!
+    for bad_src in (
+        "robot.goto('left', (0.25, 0.20, 0.22), contact=True)\nrobot.goto('right', (0.25, -0.20, 0.22))\n",
+        "robot.goto('left', (0.25, 0.20, 0.22), gentle=True)\nrobot.goto('right', (0.25, -0.20, 0.22))\n",
+        "robot.goto('left', (0.25, 0.20, 0.22))\nrobot.goto('left', (0.25, 0.15, 0.22))\n",
+    ):
+        rb = fuse_bimanual_cell_source(bad_src, config=cfg)
+        assert rb.changed is False
+
+    # 6) Runtime coordinator check
+    coord = BimanualFuseCoordinator(cfg)
+    kw = coord.build_both_kwargs({"xyz": (0.25, 0.20, 0.22)}, {"xyz": (0.25, -0.20, 0.22)})
+    assert kw is not None and kw["together"] is False
+    assert coord.build_both_kwargs({"xyz": (0.25, 0.01, 0.22)}, {"xyz": (0.25, -0.01, 0.22)}) is None
+
+
+def test_xpl_policy_wave12_toggles_and_result_json_telemetry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """Verify `xpl_policy.py` cleanly supports all W12 Sys0 toggles, `two_hands=True`, and `result.json`."""
+    monkeypatch.setenv("ROBODIVE_MODE", "robodive_v2")
+    monkeypatch.setenv("ROBODIVE_ENABLE_ACTION_CHUNKING", "1")
+    monkeypatch.setenv("ROBODIVE_CHUNK_K_EMPTY", "5")
+    monkeypatch.setenv("ROBODIVE_CHUNK_K_CARRY", "2")
+    monkeypatch.setenv("ROBODIVE_MOTION_PROFILE", "v4_adaptive")
+    monkeypatch.setenv("ROBODIVE_ENABLE_AUTO_INSERT", "1")
+    monkeypatch.setenv("ROBODIVE_ENABLE_PRE_DESCEND", "1")
+    monkeypatch.setenv("ROBODIVE_ENABLE_BIMANUAL_FUSE", "1")
+    monkeypatch.setenv("ROBODIVE_TWO_HANDS", "1")
+
+    icfg = xpl_policy.build_robodojo_integrated_config({})
+    assert icfg.robodojo_motion_profile == "v4_adaptive"
+    assert icfg.enable_pre_descend_refine is True
+    assert icfg.effective_robodojo_two_hands() is True
+
+    host_v2 = xpl_policy.RoboDivePolicyHost({"action_type": "joint", "result_dir": str(tmp_path)})
+    assert isinstance(host_v2.bridge, ChunkedBridge)
+    assert host_v2.bridge.policy.k_empty == 5
+    assert host_v2.bridge.policy.k_carry == 2
+
+    # Telemetry persistence into result.json
+    res_json = tmp_path / "result.json"
+    res_json.write_text(json.dumps({"success": True}), encoding="utf-8")
+    toggles = xpl_policy.Sys0Wave12RuntimeToggles.from_cfg({}, mode="robodive_v2", two_hands=True)
+    hook = Sys0LiveMotionHook(
+        build_robodojo_sys0_engine({"left": np.zeros(6, dtype=float), "right": np.zeros(6, dtype=float)}),
+        config=LiveMotionHookConfig(benchmark="robodojo"),
+    )
+    xpl_policy._persist_sys0_wave12_telemetry(tmp_path, host_v2.bridge, hook, toggles)
+    saved = json.loads(res_json.read_text(encoding="utf-8"))
+    assert "chunk_k_mean" in saved
+    assert "get_obs_calls" in saved
+    assert "take_action_calls" in saved
+    assert saved["sys0_wave12_switches"]["motion_profile"] == "v4_adaptive"
+    assert saved["sys0_wave12_switches"]["enable_auto_insert"] is True
+    assert saved["sys0_wave12_switches"]["enable_pre_descend"] is True
+    assert saved["sys0_wave12_switches"]["enable_bimanual_fuse"] is True
+    assert saved["sys0_wave12_switches"]["two_hands"] is True
+
+    # In sync_baseline, RoboDivePolicyHost MUST stay verbatim K=1 plain Bridge and two_hands=False!
+    monkeypatch.setenv("ROBODIVE_MODE", "sync_baseline")
+    host_sync = xpl_policy.RoboDivePolicyHost({"action_type": "joint", "result_dir": str(tmp_path)})
+    assert type(host_sync.bridge) is Bridge
+    icfg_sync = xpl_policy.build_robodojo_integrated_config({})
+    assert icfg_sync.effective_robodojo_two_hands() is False
+    assert icfg_sync.robodojo_motion_profile is None
+
+
+# ---------------------------------------------------------------------------
+# 4. Compliance Gate Tests (Zero Upstream Diff & Zero Hardcoding)
+# ---------------------------------------------------------------------------
+def test_compliance_zero_upstream_diff_and_static_scan() -> None:
+    """Verify `git diff hexashell/ xpolicylab/` == empty and zero task/object/oracle hardcoding."""
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    diff_work = subprocess.check_output(
+        ["git", "diff", "--name-only", "--", "hexashell/", "xpolicylab/"],
+        cwd=repo_root,
+        text=True,
+    ).strip()
+    assert diff_work == "", f"Upstream files modified in working tree: {diff_work}"
+
+    owned_files = [
+        repo_root / "robodive_v2/sys0/chunked_bridge.py",
+        repo_root / "robodive_v2/sys0/live_driver.py",
+        repo_root / "robodive_v2/sys0/compliant_contact.py",
+        repo_root / "robodive_v2/sys0/bimanual_fuse.py",
+        repo_root / "robodive_v2/sys0/pre_descend.py",
+        repo_root / "robodive_v2/eval/xpl_policy.py",
+    ]
+    bad_tasks = re.compile(
+        r"\b(insert_tubes|insert_key|plug_in_charger|fasten_screws|press_by_number|"
+        r"stack_blocks|organize_table|arrange_largest|fill_egg_holder|open_drawer|"
+        r"close_drawer|sort_blocks|fold_cloth|screwdriver|charger|egg_holder)\b",
+        re.I,
+    )
+    bad_persist = re.compile(r"\b(pickle|sqlite3|shelve|memory_bank|skill_bank)\b|skills\s*=\s*True")
+    bad_oracle = re.compile(r"\b(get_contact_forces|get_world_pose|check_success|is_success|use_depth\s*=\s*True)\b")
+    errs: List[str] = []
+    for fpath in owned_files:
+        for lineno, line in enumerate(fpath.read_text(encoding="utf-8").splitlines(), 1):
+            for tag, rx in (("TASK_HARDCODE", bad_tasks), ("PERSIST", bad_persist), ("ORACLE", bad_oracle)):
+                if rx.search(line):
+                    errs.append(f"[{tag}] {fpath.name}:{lineno}: {line.strip()[:100]}")
+    assert errs == [], "Compliance violations:\n" + "\n".join(errs)
