@@ -382,7 +382,9 @@ def test_w12_same_model_low_and_med_presets_and_router(monkeypatch: pytest.Monke
         assert ic.cascade_fast_model is None
         assert ic.responses_dev_input is True
         assert ic.prompt_profile == "w12_lean"
-        assert ic.enable_late_bound_k2 is True
+        assert ic.enable_late_bound_k2 is False
+        assert ic.brace_long_horizon_lock_turn == 18
+        assert ic.brace_cum_anomaly_lock == 4
         assert ic.brace_lock_on_strike3 is False
 
         router = AdaptiveEffortRouter(
@@ -433,3 +435,58 @@ def test_w12_same_model_low_and_med_presets_and_router(monkeypatch: pytest.Monke
         brace_turn0_base=True,
     )
     assert r_t0.select_effort(EffortRoutingContext(turn_index=0, measured_thing_count=0)).effort == "xhigh"
+
+
+def test_w12_same_med_monotonic_long_horizon_and_cum_anomaly_latch() -> None:
+    from robodive_v2.duplex.effort_router import AdaptiveEffortRouter, EffortRoutingContext
+
+    # 1. Clean episode stays in hot medium through Turn 17, then latches ONCE to xhigh at Turn 18!
+    r1 = AdaptiveEffortRouter(
+        mode="adaptive_same_med",
+        base_effort="xhigh",
+        ceiling_model="gpt-6.2-astra",
+        brace_lock_on_strike3=False,
+        brace_anomaly1_turns=1,
+        brace_anomaly2_turns=2,
+        brace_decay_clean_turns=1,
+        brace_turn0_base=False,
+        brace_long_horizon_lock_turn=18,
+        brace_cum_anomaly_lock=4,
+    )
+    for t in range(18):
+        d = r1.select_effort(EffortRoutingContext(turn_index=t, measured_thing_count=3, is_bimanual=True))
+        assert d.effort == "medium"
+    d18 = r1.select_effort(EffortRoutingContext(turn_index=18, measured_thing_count=3, is_bimanual=True))
+    assert d18.effort == "xhigh" and d18.reason == "brace_long_horizon_locked_base"
+    assert r1.telemetry_dict()["final_phase"] == "locked_base"
+    for t in range(19, 25):
+        dt = r1.select_effort(EffortRoutingContext(turn_index=t, measured_thing_count=3, is_bimanual=True))
+        assert dt.effort == "xhigh" and dt.reason == "brace_locked_base"
+
+    # 2. Cumulative 4 real anomalies latch to xhigh even before Turn 18!
+    r2 = AdaptiveEffortRouter(
+        mode="adaptive_same_med",
+        base_effort="xhigh",
+        ceiling_model="gpt-6.2-astra",
+        brace_lock_on_strike3=False,
+        brace_anomaly1_turns=1,
+        brace_anomaly2_turns=2,
+        brace_decay_clean_turns=1,
+        brace_turn0_base=False,
+        brace_long_horizon_lock_turn=18,
+        brace_cum_anomaly_lock=4,
+    )
+    for t in (1, 3, 5):
+        da = r2.select_effort(EffortRoutingContext(turn_index=t, measured_thing_count=3, prev_had_error=True, is_bimanual=True))
+        assert da.effort == "xhigh"
+        dc = r2.select_effort(EffortRoutingContext(turn_index=t + 1, measured_thing_count=3, is_bimanual=True))
+        assert dc.effort == "medium"
+    d4 = r2.select_effort(EffortRoutingContext(turn_index=7, measured_thing_count=3, prev_had_error=True, is_bimanual=True))
+    assert d4.effort == "xhigh" and d4.reason == "brace_cum_anomaly_locked_base"
+    assert r2.telemetry_dict()["final_phase"] == "locked_base"
+
+    # 3. Verify verify_finish_escalation locks LOCKED_BASE!
+    r3 = AdaptiveEffortRouter(mode="adaptive_same_med", base_effort="xhigh", ceiling_model="gpt-6.2-astra", brace_turn0_base=False)
+    dv = r3.select_effort(EffortRoutingContext(turn_index=10, measured_thing_count=3, verify_finish_escalation=True, is_bimanual=True))
+    assert dv.effort == "xhigh" and dv.reason == "verify_finish_high_effort"
+    assert r3.telemetry_dict()["final_phase"] == "locked_base"

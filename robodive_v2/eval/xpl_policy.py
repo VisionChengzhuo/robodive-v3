@@ -184,6 +184,10 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
             ov["brace_decay_clean_turns"] = int(_env_or_cfg(raw, "brace_decay_clean_turns", 1))
         if _env_or_cfg(raw, "brace_turn0_base", None) is not None:
             ov["brace_turn0_base"] = _as_bool(_env_or_cfg(raw, "brace_turn0_base", True), True)
+        if _env_or_cfg(raw, "brace_long_horizon_lock_turn", None) is not None:
+            ov["brace_long_horizon_lock_turn"] = int(_env_or_cfg(raw, "brace_long_horizon_lock_turn", 18))
+        if _env_or_cfg(raw, "brace_cum_anomaly_lock", None) is not None:
+            ov["brace_cum_anomaly_lock"] = int(_env_or_cfg(raw, "brace_cum_anomaly_lock", 4))
         if _env_or_cfg(raw, "enable_async_sys1", None) is not None:
             ov["enable_async_sys1"] = _as_bool(_env_or_cfg(raw, "enable_async_sys1", False), False)
         if _env_or_cfg(raw, "dev_proxy_only", None) is not None:

@@ -270,7 +270,7 @@ ROBODIVE_V2_PROMPT_W12_LEAN = """
 
 # Concise Execution & Dual-Arm Note
 
-- Keep every `python` cell short and direct (3–6 lines; avoid helper functions or long multi-stage scripts).
+- Keep each `python` cell concise and focused on one clear sub-goal (avoid oversized multi-stage scripts).
 - When both arms can move collision-free in parallel, use `robot.both(left=dict(...), right=dict(...), together=False)` (`left`/`right` are `robot.goto` kwargs without `dry_run`, or `dict(grip='open'|'close')`; returns `.left`, `.right`, `.steps`).
 - Place `robot.measure(...)` near the top of a cell; check `Thing` validity with `t.found` (only `Move` has `.ok`, `Grip` has `.holding`).
 - Skip pure `robot.look()` or `robot.state()` confirmation turns after clean moves (verify only tight contact or anomalies).
@@ -1820,6 +1820,8 @@ class DuplexEpisodeRunner:
             brace_anomaly2_turns=int(getattr(self.cfg, "brace_anomaly2_turns", 4)),
             brace_decay_clean_turns=int(getattr(self.cfg, "brace_decay_clean_turns", 2)),
             brace_turn0_base=bool(getattr(self.cfg, "brace_turn0_base", True)),
+            brace_long_horizon_lock_turn=int(getattr(self.cfg, "brace_long_horizon_lock_turn", 0)),
+            brace_cum_anomaly_lock=int(getattr(self.cfg, "brace_cum_anomaly_lock", 0)),
         )
 
         if self.cfg.mode == "sync_baseline":
@@ -4078,7 +4080,37 @@ class DuplexEpisodeRunner:
                                 f"IncompleteStreamError: turn did not complete cleanly ({inc_why}); tool call skipped without execution.",
                             )
                         else:
-                            ep.conv.tool(call["id"], ep._answer(call))
+                            call_fn_name = str((call.get("function") or {}).get("name") or "").strip().lower()
+                            if (
+                                call_fn_name == "finish"
+                                and (not ep.session.over)
+                                and self.effort_router is not None
+                                and self.effort_router.mode != "fixed"
+                                and eff_dec is not None
+                                and eff_dec.effort != self.effort_router.base_effort
+                                and (not verify_finish_used_once)
+                                and ep.turns < int(getattr(s, "max_turns", 50)) - 1
+                                and (rem_steps is None or rem_steps >= 15)
+                            ):
+                                verify_finish_used_once = True
+                                verify_finish_pending = True
+                                self.effort_router.record_verify_finish_intercept()
+                                ep.rec.event(
+                                    {
+                                        "kind": "verify_finish_escalate",
+                                        "turn": ep.turns,
+                                        "source": "finish_tool",
+                                        "from_effort": eff_dec.effort,
+                                        "to_effort": self.effort_router.base_effort,
+                                    }
+                                )
+                                ep.conv.tool(
+                                    call["id"],
+                                    "Finish deferred for high-effort verification: the environment has not yet confirmed task completion. "
+                                    "Inspect the current scene and either complete any remaining steps cleanly or call finish() again if truly done/impossible.",
+                                )
+                            else:
+                                ep.conv.tool(call["id"], ep._answer(call))
 
             # Wave-6/6b P0-1 (#290-3/#292-2): ONLY on hard failed/blocked/NO-EFFECT/empty-grasp turns
             # (excludes benign 5mm `short of target`; <=3/ep + 1.5cm pose cooldown in live_sys1_hook;

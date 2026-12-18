@@ -391,6 +391,8 @@ class AdaptiveEffortRouter:
         brace_anomaly2_turns: int = 4,
         brace_decay_clean_turns: int = 2,
         brace_turn0_base: bool = True,
+        brace_long_horizon_lock_turn: int = 0,
+        brace_cum_anomaly_lock: int = 0,
     ) -> None:
         clean_mode = str(mode or "fixed").strip().lower()
         if clean_mode not in (
@@ -428,6 +430,8 @@ class AdaptiveEffortRouter:
         self.brace_anomaly2_turns: int = max(1, int(brace_anomaly2_turns))
         self.brace_decay_clean_turns: int = max(1, int(brace_decay_clean_turns))
         self.brace_turn0_base: bool = bool(brace_turn0_base)
+        self.brace_long_horizon_lock_turn: int = max(0, int(brace_long_horizon_lock_turn))
+        self.brace_cum_anomaly_lock: int = max(0, int(brace_cum_anomaly_lock))
         self.cascade_fast_model: Optional[str] = None
         if self.mode == "adaptive_v3_cascade":
             chosen_fast = str(cascade_fast_model or DEFAULT_CASCADE_FAST_MODEL).strip()
@@ -473,6 +477,7 @@ class AdaptiveEffortRouter:
         self._cooldown_left: int = 0
         self._backoff_stage: int = 0
         self._brace_strike: int = 0
+        self._cum_anomalies: int = 0
         self._brace_hazard = BraceHazardState()
         self._base_code_len_ema: float = 0.0
         self._last_fg_effort: Optional[EffortLevel] = None
@@ -501,6 +506,7 @@ class AdaptiveEffortRouter:
             self._cooldown_left = 0
             self._backoff_stage = 0
             self._brace_strike = 0
+            self._cum_anomalies = 0
             self._brace_hazard.reset()
             if self._owns_lat_win:
                 self.lat_win = OnlineLatencyWindow(maxlen=24)
@@ -954,7 +960,7 @@ class AdaptiveEffortRouter:
                     hazard_snapshot=haz,
                 )
 
-            # Stuck immediately locks to Tier-H base effort for the remainder of the episode
+            # Stuck or verify_finish immediately locks to Tier-H base effort for the remainder of the episode
             if ctx.prev_stuck:
                 self._brace_strike = 3
                 self._cooldown_left = 0
@@ -963,6 +969,40 @@ class AdaptiveEffortRouter:
                 return EffortDecision(
                     effort=self.base_effort,
                     reason="brace_stuck_locked_base",
+                    escalated=True,
+                    tier="tier_h",
+                    target_model=self.ceiling_model,
+                    hazard_snapshot=haz,
+                )
+            if ctx.verify_finish_escalation:
+                self._cooldown_left = 0
+                self._clean_streak = 0
+                self._phase = RouterPhase.LOCKED_BASE
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason="verify_finish_high_effort",
+                    escalated=True,
+                    tier="tier_h",
+                    target_model=self.ceiling_model,
+                    hazard_snapshot=haz,
+                )
+            # Monotonic long-horizon / low-budget endgame latch (#170): fast tasks (<=18t) stay 100%
+            # in hot medium/low bucket; long grinding tasks switch ONCE to hot xhigh with zero thrash!
+            if is_same_model and (
+                (self.brace_long_horizon_lock_turn > 0 and ctx.turn_index >= self.brace_long_horizon_lock_turn)
+                or ctx.low_budget_urgency
+            ):
+                self._cooldown_left = 0
+                self._clean_streak = 0
+                self._phase = RouterPhase.LOCKED_BASE
+                why_lh = (
+                    "brace_long_horizon_locked_base"
+                    if (self.brace_long_horizon_lock_turn > 0 and ctx.turn_index >= self.brace_long_horizon_lock_turn)
+                    else "brace_low_budget_locked_base"
+                )
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason=why_lh,
                     escalated=True,
                     tier="tier_h",
                     target_model=self.ceiling_model,
@@ -1009,6 +1049,22 @@ class AdaptiveEffortRouter:
             if direct_anomaly:
                 self._clean_streak = 0
                 self._brace_strike += 1
+                self._cum_anomalies += 1
+                if (
+                    is_same_model
+                    and self.brace_cum_anomaly_lock > 0
+                    and self._cum_anomalies >= self.brace_cum_anomaly_lock
+                ):
+                    self._phase = RouterPhase.LOCKED_BASE
+                    self._cooldown_left = 0
+                    return EffortDecision(
+                        effort=self.base_effort,
+                        reason="brace_cum_anomaly_locked_base",
+                        escalated=True,
+                        tier="tier_h",
+                        target_model=self.ceiling_model,
+                        hazard_snapshot=haz,
+                    )
                 if self._brace_strike == 1:
                     self._phase = RouterPhase.BASE_WARM
                     self._cooldown_left = max(0, self.brace_anomaly1_turns - 1)

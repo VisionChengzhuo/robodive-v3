@@ -168,6 +168,8 @@ class IntegratedConfig:
     brace_anomaly2_turns: int = 4
     brace_decay_clean_turns: int = 2
     brace_turn0_base: bool = True
+    brace_long_horizon_lock_turn: int = 0
+    brace_cum_anomaly_lock: int = 0
     vision_window_symmetric_parity: bool = True
     enable_async_compaction: bool = False
     async_compaction_trigger_frac: float = 0.70
@@ -338,6 +340,9 @@ class IntegratedConfig:
                 brace_decay_clean_turns=1,
                 # #151/#152: Astra KV cache is strictly bucketed by reasoning.effort -> start hot on Turn 0!
                 brace_turn0_base=False,
+                # #170: monotonic long-horizon (Turn >= 18) & cumulative-anomaly (>= 4) xhigh endgame latch!
+                brace_long_horizon_lock_turn=18,
+                brace_cum_anomaly_lock=4,
                 prompt_profile="w12_lean" if benchmark == "robodojo" else "w5b_sweet",
                 enable_compound_cell_prompt=True,
                 enable_prompt_cache_key=True,
@@ -346,8 +351,9 @@ class IntegratedConfig:
                 vision_window_symmetric_parity=True,
                 enable_async_compaction=True,
                 stream_fast_cancel_httpx=True,
-                enable_k2_double_buffer=True,
-                enable_late_bound_k2=True,
+                # L2-B 34-ep empirical data: 44/0 K=2 commits -> disable wasted speculative K=2 proxy calls!
+                enable_k2_double_buffer=False,
+                enable_late_bound_k2=False,
                 late_bound_k2_min_remaining_s=4.0,
                 enable_swan_prewarmer=True,
                 enable_sam3_single_flight=True,
@@ -426,6 +432,8 @@ class IntegratedConfig:
             brace_anomaly2_turns=int(self.brace_anomaly2_turns),
             brace_decay_clean_turns=int(self.brace_decay_clean_turns),
             brace_turn0_base=bool(self.brace_turn0_base),
+            brace_long_horizon_lock_turn=int(self.brace_long_horizon_lock_turn),
+            brace_cum_anomaly_lock=int(self.brace_cum_anomaly_lock),
             vision_window_symmetric_parity=bool(self.vision_window_symmetric_parity),
             enable_async_compaction=is_v2 and bool(self.enable_async_compaction),
             async_compaction_trigger_frac=float(self.async_compaction_trigger_frac),

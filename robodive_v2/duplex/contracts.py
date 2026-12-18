@@ -309,6 +309,9 @@ class DuplexConfig:
     brace_anomaly2_turns: int = 4
     brace_decay_clean_turns: int = 2
     brace_turn0_base: bool = True
+    # Monotonic long-horizon / cumulative-anomaly xhigh latch (#170): 0 = disabled
+    brace_long_horizon_lock_turn: int = 0
+    brace_cum_anomaly_lock: int = 0
 
     # Wave-12 KV-cache-safe HysteresisVisionWindow & AsyncBackgroundCompactor
     vision_window_symmetric_parity: bool = True
@@ -476,6 +479,8 @@ class DuplexConfig:
             "brace_anomaly2_turns",
             "brace_decay_clean_turns",
             "brace_turn0_base",
+            "brace_long_horizon_lock_turn",
+            "brace_cum_anomaly_lock",
             "vision_window_symmetric_parity",
             "enable_async_compaction",
             "async_compaction_trigger_frac",
