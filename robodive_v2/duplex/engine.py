@@ -3705,7 +3705,7 @@ class DuplexEpisodeRunner:
                             prev_motion_calls=prev_motion_calls,
                             prev_reply_text=prev_reply_text,
                             prev_stdout=prev_stdout,
-                            prev_stuck=bool(self._stuck_detector.nudges_emitted > 0),
+                            prev_stuck=bool(self._stuck_detector.hard_stuck_triggered),
                             context_usage_frac=(
                                 min(1.0, float(ep._context_tokens()) / float(ep.compact_at))
                                 if int(getattr(ep, "compact_at", 0) or 0) > 0

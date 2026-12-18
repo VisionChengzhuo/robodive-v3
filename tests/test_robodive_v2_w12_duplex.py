@@ -1530,3 +1530,42 @@ def test_brace_non_sticky_long_horizon_recovery_and_stuck_only_lock() -> None:
     )
     assert d_stuck.tier == "tier_h" and d_stuck.reason == "brace_stuck_locked_base"
     assert router.telemetry_dict()["final_phase"] == "locked_base"
+
+
+def test_zero_motion_perception_nudge_does_not_lock_brace_base() -> None:
+    from robodive_v2.duplex.stuck_detector import EmbodiedStuckDetector
+
+    sd = EmbodiedStuckDetector()
+    # Turn 1..3 pure perception/geometry turns emit mild `zero_motion_stagnation` nudge
+    for t in (1, 2, 3):
+        v = sd.observe(
+            turn_idx=t,
+            call_names=("measure", "to_world"),
+            fk_after={"at": (0.1, 0.2, 0.9), "holding": False},
+            had_motion=False,
+            had_error=False,
+            hard_anomaly=False,
+            grasp_empty=False,
+            no_effect=False,
+            not_executed=False,
+        )
+    assert sd.nudges_emitted == 1
+    assert v.pattern == "zero_motion_stagnation"
+    # MUST NOT trigger hard_stuck_triggered / LOCKED_BASE!
+    assert sd.hard_stuck_triggered is False
+
+    # 3 consecutive repeated BLOCKED at same pose (`repeat_abort`) DOES trigger hard_stuck_triggered!
+    for t in (4, 5, 6):
+        v2 = sd.observe(
+            turn_idx=t,
+            call_names=("goto",),
+            fk_after={"at": (0.1, 0.2, 0.9), "holding": False},
+            had_motion=True,
+            had_error=False,
+            hard_anomaly=True,
+            grasp_empty=False,
+            no_effect=False,
+            not_executed=False,
+        )
+    assert v2.stage == "repeat_abort"
+    assert sd.hard_stuck_triggered is True

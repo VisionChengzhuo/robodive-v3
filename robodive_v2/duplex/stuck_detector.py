@@ -86,20 +86,28 @@ class EmbodiedStuckDetector:
         self._history: List[TurnExecutionSignature] = []
         self._last_nudged_turn: int = -1
         self._nudges_emitted: int = 0
+        self._hard_stuck_triggered: bool = False
 
     def reset_episode(self) -> None:
         self._history.clear()
         self._last_nudged_turn = -1
         self._nudges_emitted = 0
+        self._hard_stuck_triggered = False
 
     def mark_resumed(self) -> None:
         """Reset detection window after dynamic instruction change or disturbance recovery."""
         self._history.clear()
         self._last_nudged_turn = -1
+        self._hard_stuck_triggered = False
 
     @property
     def nudges_emitted(self) -> int:
         return self._nudges_emitted
+
+    @property
+    def hard_stuck_triggered(self) -> bool:
+        """True ONLY on genuine embodied deadlock (`repeat_abort` or `ab_oscillation`), NEVER on mild `zero_motion_stagnation` nudges."""
+        return self._hard_stuck_triggered
 
     def observe(
         self,
@@ -156,6 +164,7 @@ class EmbodiedStuckDetector:
                 if self._last_nudged_turn != turn_idx - 1:
                     self._last_nudged_turn = turn_idx
                     self._nudges_emitted += 1
+                    self._hard_stuck_triggered = True
                     return StuckVerdict(
                         is_stuck=True,
                         stage="nudge",
@@ -184,6 +193,8 @@ class EmbodiedStuckDetector:
                     return StuckVerdict(is_stuck=True, stage="clear", pattern="repeated_failure_at_pose")
                 self._last_nudged_turn = turn_idx
                 self._nudges_emitted += 1
+                if stage == "repeat_abort":
+                    self._hard_stuck_triggered = True
                 return StuckVerdict(
                     is_stuck=True,
                     stage=stage,
