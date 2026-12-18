@@ -72,15 +72,15 @@ def test_w12_presets_sync_baseline_fixed_arch_and_full_cascade(monkeypatch: pyte
     assert ic_fix.enable_async_compaction is True
     assert ic_fix.enable_late_bound_k2 is False
     assert ic_fix.enable_swan_prewarmer is True and ic_fix.enable_sam3_single_flight is True
-    assert ic_fix.enable_pre_descend_refine is True
+    assert ic_fix.enable_pre_descend_refine is False
     assert ic_fix.enable_async_sys1 is False  # Default OFF per #19/#24!
-    assert tg_fix.chunk_policy.enabled and tg_fix.chunk_policy.k_empty == 5 and tg_fix.chunk_policy.k_carry == 2
+    assert tg_fix.chunk_policy.enabled and tg_fix.chunk_policy.k_empty == 6 and tg_fix.chunk_policy.k_carry == 2
     assert tg_fix.motion_profile == "v4_adaptive"
-    assert tg_fix.enable_auto_insert and tg_fix.enable_pre_descend and tg_fix.enable_bimanual_fuse and tg_fix.two_hands
+    assert tg_fix.enable_auto_insert and (not tg_fix.enable_pre_descend) and tg_fix.enable_bimanual_fuse and tg_fix.two_hands
 
     host_fix = RoboDivePolicyHost({"poll_s": 5.0, "result_dir": "/tmp"})
     assert isinstance(host_fix.bridge, ChunkedBridge)
-    assert host_fix.bridge.policy.k_empty == 5 and host_fix.bridge.policy.k_carry == 2
+    assert host_fix.bridge.policy.k_empty == 6 and host_fix.bridge.policy.k_carry == 2
 
     # C. w12_full_cascade (L2-B full stack) + fast model override
     monkeypatch.setenv("ROBODIVE_W12_PRESET", "w12_full_cascade")
@@ -128,7 +128,7 @@ def test_w12_full_runtime_construction_and_all_subsystems_wired() -> None:
         assert rt_fix.duplex_cfg.enable_prompt_cache_key is True
         assert rt_fix.live_sys0_hook.cfg.motion_profile == "v4_adaptive"
         assert rt_fix.live_sys0_hook.cfg.enable_auto_insert is True
-        assert rt_fix.live_sys0_hook.cfg.enable_pre_descend is True
+        assert rt_fix.live_sys0_hook.cfg.enable_pre_descend is False
         assert rt_fix.live_sys0_hook.cfg.enable_bimanual_fuse is True
     finally:
         rt_fix.close()

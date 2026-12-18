@@ -175,7 +175,7 @@ class IntegratedConfig:
     enable_async_sys1: bool = False  # Default OFF until L2 A/B confirms net win (#19/#24)
     # S0/S1/S6 Sys0 W12
     enable_chunked_bridge: bool = False
-    chunk_k_empty: int = 5
+    chunk_k_empty: int = 6
     chunk_k_carry: int = 2
     enable_auto_insert: bool = False
     enable_bimanual_fuse: bool = False
@@ -251,10 +251,10 @@ class IntegratedConfig:
                 enable_swan_prewarmer=True,
                 enable_sam3_single_flight=True,
                 enable_concurrent_measure_batch=True,
-                enable_pre_descend_refine=True,
+                enable_pre_descend_refine=False,
                 enable_async_sys1=False,
                 enable_chunked_bridge=(benchmark == "robodojo"),
-                chunk_k_empty=5,
+                chunk_k_empty=6,
                 chunk_k_carry=2,
                 robodojo_motion_profile=("v4_adaptive" if benchmark == "robodojo" else None),
                 robodojo_two_hands=(True if benchmark == "robodojo" else None),
@@ -288,10 +288,10 @@ class IntegratedConfig:
                 enable_swan_prewarmer=True,
                 enable_sam3_single_flight=True,
                 enable_concurrent_measure_batch=True,
-                enable_pre_descend_refine=True,
+                enable_pre_descend_refine=False,
                 enable_async_sys1=False,
                 enable_chunked_bridge=(benchmark == "robodojo"),
-                chunk_k_empty=5,
+                chunk_k_empty=6,
                 chunk_k_carry=2,
                 robodojo_motion_profile=("v4_adaptive" if benchmark == "robodojo" else None),
                 robodojo_two_hands=(True if benchmark == "robodojo" else None),
