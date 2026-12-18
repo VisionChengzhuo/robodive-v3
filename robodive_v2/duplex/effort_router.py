@@ -386,6 +386,10 @@ class AdaptiveEffortRouter:
         cascade_fast_model: Optional[str] = None,
         cascade_fast_effort: str = "low",
         dev_proxy_only: bool = False,
+        brace_lock_on_strike3: bool = True,
+        brace_anomaly1_turns: int = 2,
+        brace_anomaly2_turns: int = 4,
+        brace_decay_clean_turns: int = 2,
     ) -> None:
         clean_mode = str(mode or "fixed").strip().lower()
         if clean_mode not in (
@@ -412,6 +416,10 @@ class AdaptiveEffortRouter:
         self.k2_max_consecutive_rejects: int = max(1, int(k2_max_consecutive_rejects))
         self.ceiling_model: Optional[str] = str(ceiling_model).strip() if ceiling_model else None
         self.dev_proxy_only: bool = bool(dev_proxy_only)
+        self.brace_lock_on_strike3: bool = bool(brace_lock_on_strike3)
+        self.brace_anomaly1_turns: int = max(1, int(brace_anomaly1_turns))
+        self.brace_anomaly2_turns: int = max(1, int(brace_anomaly2_turns))
+        self.brace_decay_clean_turns: int = max(1, int(brace_decay_clean_turns))
         self.cascade_fast_model: Optional[str] = None
         if self.mode == "adaptive_v3_cascade":
             chosen_fast = str(cascade_fast_model or DEFAULT_CASCADE_FAST_MODEL).strip()
@@ -961,10 +969,14 @@ class AdaptiveEffortRouter:
                 self._brace_strike += 1
                 if self._brace_strike == 1:
                     self._phase = RouterPhase.BASE_WARM
-                    self._cooldown_left = 1  # current turn + 1 hold = 2 base xhigh turns
+                    self._cooldown_left = max(0, self.brace_anomaly1_turns - 1)
                     return EffortDecision(
                         effort=self.base_effort,
-                        reason="brace_anomaly_1_recovery_2turns",
+                        reason=(
+                            "brace_anomaly_1_recovery_2turns"
+                            if self.brace_anomaly1_turns == 2
+                            else f"brace_anomaly_1_recovery_{self.brace_anomaly1_turns}turns"
+                        ),
                         escalated=True,
                         tier="tier_h",
                         target_model=self.ceiling_model,
@@ -972,10 +984,27 @@ class AdaptiveEffortRouter:
                     )
                 if self._brace_strike == 2:
                     self._phase = RouterPhase.BASE_WARM
-                    self._cooldown_left = 3  # current turn + 3 hold = 4 base xhigh turns
+                    self._cooldown_left = max(0, self.brace_anomaly2_turns - 1)
                     return EffortDecision(
                         effort=self.base_effort,
-                        reason="brace_anomaly_2_recovery_4turns",
+                        reason=(
+                            "brace_anomaly_2_recovery_4turns"
+                            if self.brace_anomaly2_turns == 4
+                            else f"brace_anomaly_2_recovery_{self.brace_anomaly2_turns}turns"
+                        ),
+                        escalated=True,
+                        tier="tier_h",
+                        target_model=self.ceiling_model,
+                        hazard_snapshot=haz,
+                    )
+                if not self.brace_lock_on_strike3:
+                    # Non-sticky bounded recovery (#141/#142): cap sporadic anomalies on long
+                    # 25-50 turn episodes to bounded recovery; ONLY `prev_stuck` locks LOCKED_BASE.
+                    self._phase = RouterPhase.BASE_WARM
+                    self._cooldown_left = max(0, self.brace_anomaly2_turns - 1)
+                    return EffortDecision(
+                        effort=self.base_effort,
+                        reason=f"brace_anomaly_3_bounded_{self.brace_anomaly2_turns}turns",
                         escalated=True,
                         tier="tier_h",
                         target_model=self.ceiling_model,
@@ -1056,7 +1085,7 @@ class AdaptiveEffortRouter:
             self._phase = RouterPhase.CRUISE_DOWN
             self._clean_streak += 1
             decayed = False
-            if self._clean_streak >= 2 and self._brace_strike > 0:
+            if self._clean_streak >= self.brace_decay_clean_turns and self._brace_strike > 0:
                 self._brace_strike = max(0, self._brace_strike - 1)
                 self._clean_streak = 0
                 decayed = True

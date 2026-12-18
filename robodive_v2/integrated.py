@@ -163,6 +163,10 @@ class IntegratedConfig:
     cascade_fast_effort: str = "low"
     cascade_fast_api_base: Optional[str] = None
     cascade_fast_api_key: Optional[str] = None
+    brace_lock_on_strike3: bool = True
+    brace_anomaly1_turns: int = 2
+    brace_anomaly2_turns: int = 4
+    brace_decay_clean_turns: int = 2
     vision_window_symmetric_parity: bool = True
     enable_async_compaction: bool = False
     async_compaction_trigger_frac: float = 0.70
@@ -243,7 +247,7 @@ class IntegratedConfig:
                 images_max_cap=90,
                 images_low_cap=60,
                 effort_routing_mode="fixed",
-                prompt_profile="w8d_rd_concise" if benchmark == "robodojo" else "w5b_sweet",
+                prompt_profile="w12_lean" if benchmark == "robodojo" else "w5b_sweet",
                 enable_compound_cell_prompt=True,
                 enable_prompt_cache_key=True,
                 responses_dev_input=True,
@@ -267,6 +271,8 @@ class IntegratedConfig:
                 enable_bimanual_fuse=(benchmark == "robodojo"),
             )
             base.update(ov)
+            if str(base.get("prompt_profile") or "").strip().lower() == "off":
+                base["enable_compound_cell_prompt"] = False
             return cls(**base)
         if key == "w12_full_cascade":
             base = dict(
@@ -277,10 +283,14 @@ class IntegratedConfig:
                 images_max_cap=90,
                 images_low_cap=60,
                 effort_routing_mode="adaptive_v3_cascade",
-                cascade_fast_model="claude-haiku-5-5",
+                cascade_fast_model="gpt-5.6-luna",
                 cascade_fast_timeout_s=10.0,
-                cascade_fast_effort="low",
-                prompt_profile="w8d_rd_concise" if benchmark == "robodojo" else "w5b_sweet",
+                cascade_fast_effort="none",
+                brace_lock_on_strike3=False,
+                brace_anomaly1_turns=1,
+                brace_anomaly2_turns=2,
+                brace_decay_clean_turns=1,
+                prompt_profile="w12_lean" if benchmark == "robodojo" else "w5b_sweet",
                 enable_compound_cell_prompt=True,
                 enable_prompt_cache_key=True,
                 responses_dev_input=True,
@@ -305,6 +315,8 @@ class IntegratedConfig:
                 enable_bimanual_fuse=(benchmark == "robodojo"),
             )
             base.update(ov)
+            if str(base.get("prompt_profile") or "").strip().lower() == "off":
+                base["enable_compound_cell_prompt"] = False
             return cls(**base)
         raise ValueError(
             f"Unknown Wave-12 preset {preset!r}; expected 'sync_baseline', 'w12_fixed_arch', or 'w12_full_cascade'"
@@ -361,6 +373,10 @@ class IntegratedConfig:
             cascade_fast_effort=str(self.cascade_fast_effort),
             cascade_fast_api_base=(self.cascade_fast_api_base if is_v2 else None),
             cascade_fast_api_key=(self.cascade_fast_api_key if is_v2 else None),
+            brace_lock_on_strike3=bool(self.brace_lock_on_strike3),
+            brace_anomaly1_turns=int(self.brace_anomaly1_turns),
+            brace_anomaly2_turns=int(self.brace_anomaly2_turns),
+            brace_decay_clean_turns=int(self.brace_decay_clean_turns),
             vision_window_symmetric_parity=bool(self.vision_window_symmetric_parity),
             enable_async_compaction=is_v2 and bool(self.enable_async_compaction),
             async_compaction_trigger_frac=float(self.async_compaction_trigger_frac),
@@ -1615,7 +1631,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--prompt-profile",
         default="w5b_sweet",
-        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_light_inline", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise", "w8d_rd_concise", "w9_concise_safe", "w9b_concise_fast", "w9c_two_phase", "w9g_gold_inline"),
+        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_light_inline", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise", "w8d_rd_concise", "w12_lean", "w9_concise_safe", "w9b_concise_fast", "w9c_two_phase", "w9g_gold_inline"),
         help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
     )
     ap.add_argument(

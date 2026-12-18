@@ -266,6 +266,16 @@ This runtime executes top-level Python statements incrementally as you stream th
 4. **Skip redundant confirmation turns & read motion notes**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean move. If a motion returns `BLOCKED` or `short of target`, read its `notes` and change clearance or approach geometry rather than retrying the identical segment.
 """
 
+ROBODIVE_V2_PROMPT_W12_LEAN = """
+
+# Concise Execution & Dual-Arm Note
+
+- Keep every `python` cell short and direct (3–6 lines; avoid helper functions or long multi-stage scripts).
+- When both arms can move collision-free in parallel, use `robot.both(left=dict(...), right=dict(...), together=False)` (`left`/`right` are `robot.goto` kwargs without `dry_run`, or `dict(grip='open'|'close')`; returns `.left`, `.right`, `.steps`).
+- Place `robot.measure(...)` near the top of a cell; check `Thing` validity with `t.found` (only `Move` has `.ok`, `Grip` has `.holding`).
+- Skip pure `robot.look()` or `robot.state()` confirmation turns after clean moves (verify only tight contact or anomalies).
+"""
+
 ROBODIVE_V2_TWO_HANDS_API_NOTE = """
 
 ## Coordinated Dual-Arm API (`two_hands=True`)
@@ -305,6 +315,10 @@ def build_robodive_v2_harness_addendum(
         parts.append(ROBODIVE_V2_PROMPT_W9B_CONCISE_FAST)
     elif prof == "w9_concise_safe":
         parts.append(ROBODIVE_V2_PROMPT_W9_CONCISE_SAFE)
+    elif prof == "w12_lean":
+        # Ultra-lean anti-bloat prompt (#141/#142): already embeds the 1-line `robot.both(...)` API
+        # so we intentionally return early without appending the 10-line TWO_HANDS_API_NOTE!
+        return ROBODIVE_V2_PROMPT_W12_LEAN
     elif prof == "w8d_rd_concise":
         parts.append(ROBODIVE_V2_PROMPT_W8D_RD_CONCISE)
     elif prof == "w8d_concise":
@@ -1801,6 +1815,10 @@ class DuplexEpisodeRunner:
             cascade_fast_model=(self.cfg.cascade_fast_model if self.cfg.mode == "robodive_v2" else None),
             cascade_fast_effort=self.cfg.cascade_fast_effort,
             dev_proxy_only=self.cfg.dev_proxy_only,
+            brace_lock_on_strike3=bool(getattr(self.cfg, "brace_lock_on_strike3", True)),
+            brace_anomaly1_turns=int(getattr(self.cfg, "brace_anomaly1_turns", 2)),
+            brace_anomaly2_turns=int(getattr(self.cfg, "brace_anomaly2_turns", 4)),
+            brace_decay_clean_turns=int(getattr(self.cfg, "brace_decay_clean_turns", 2)),
         )
 
         if self.cfg.mode == "sync_baseline":

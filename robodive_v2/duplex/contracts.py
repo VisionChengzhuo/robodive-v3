@@ -60,6 +60,7 @@ PromptProfile = Literal[
     "w8_fast",
     "w8d_concise",
     "w8d_rd_concise",
+    "w12_lean",
     "w9_concise_safe",
     "w9b_concise_fast",
     "w9c_two_phase",
@@ -299,6 +300,12 @@ class DuplexConfig:
     cascade_fast_effort: str = "low"
     cascade_fast_api_base: Optional[str] = None
     cascade_fast_api_key: Optional[str] = None
+    # Non-sticky BRACE recovery controls (#141/#142): keep default True/2/4/2 for legacy tests;
+    # w12_full_cascade sets False/1/2/1 so only true `stuck_detector` loops lock LOCKED_BASE.
+    brace_lock_on_strike3: bool = True
+    brace_anomaly1_turns: int = 2
+    brace_anomaly2_turns: int = 4
+    brace_decay_clean_turns: int = 2
 
     # Wave-12 KV-cache-safe HysteresisVisionWindow & AsyncBackgroundCompactor
     vision_window_symmetric_parity: bool = True
@@ -461,6 +468,10 @@ class DuplexConfig:
             "cascade_fast_effort",
             "cascade_fast_api_base",
             "cascade_fast_api_key",
+            "brace_lock_on_strike3",
+            "brace_anomaly1_turns",
+            "brace_anomaly2_turns",
+            "brace_decay_clean_turns",
             "vision_window_symmetric_parity",
             "enable_async_compaction",
             "async_compaction_trigger_frac",

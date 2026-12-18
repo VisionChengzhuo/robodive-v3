@@ -1477,3 +1477,56 @@ def test_brace_voluntary_zoom_and_localized_partly_hidden_do_not_burn_strikes() 
     )
     assert d8.tier == "tier_h" and d8.reason == "brace_anomaly_1_recovery_2turns"
     assert router.telemetry_dict()["brace_strike"] == 1
+
+
+def test_brace_non_sticky_long_horizon_recovery_and_stuck_only_lock() -> None:
+    router = AdaptiveEffortRouter(
+        mode="adaptive_v3_cascade",
+        base_effort="xhigh",
+        ceiling_model="gpt-6.2-astra",
+        cascade_fast_model="gpt-5.6-luna",
+        cascade_fast_effort="none",
+        brace_lock_on_strike3=False,
+        brace_anomaly1_turns=1,
+        brace_anomaly2_turns=2,
+        brace_decay_clean_turns=1,
+    )
+    # Replay long 20-turn episode with sporadic bumps on T1, T2, T6 (like PreGate organize_table)
+    tier_f_turns = 0
+    for t in range(20):
+        prev_out = "Both: 12 steps"
+        prev_err = False
+        if t == 1:
+            prev_out = "Thing#8 ⚠ the cameras agree only roughly (58%)"
+        elif t == 2:
+            prev_out = "Spot ⚠ 1 view"
+        elif t == 6:
+            prev_err = True
+            prev_out = "NotExecuted: NOT reachable"
+        d = router.select_effort(
+            EffortRoutingContext(
+                turn_index=t,
+                measured_thing_count=3 if t > 0 else 0,
+                prev_had_error=prev_err,
+                prev_stdout=prev_out,
+                is_bimanual=True,
+            )
+        )
+        if d.tier == "tier_f":
+            assert d.target_model == "gpt-5.6-luna" and d.effort == "none"
+            tier_f_turns += 1
+    assert router.telemetry_dict()["final_phase"] != "locked_base"
+    # Instead of 0/20 locked_base, >=14/20 (70%+) cleanly cruise on Tier-F!
+    assert tier_f_turns >= 14
+
+    # Genuine stuck_detector deadlock STILL locks LOCKED_BASE immediately
+    d_stuck = router.select_effort(
+        EffortRoutingContext(
+            turn_index=20,
+            measured_thing_count=3,
+            prev_stuck=True,
+            is_bimanual=True,
+        )
+    )
+    assert d_stuck.tier == "tier_h" and d_stuck.reason == "brace_stuck_locked_base"
+    assert router.telemetry_dict()["final_phase"] == "locked_base"

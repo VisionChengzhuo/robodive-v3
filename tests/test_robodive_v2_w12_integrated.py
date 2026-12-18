@@ -101,7 +101,7 @@ def test_w12_presets_sync_baseline_fixed_arch_and_full_cascade(monkeypatch: pyte
     ic_cli = config_from_args(ns)
     assert ic_cli.w12_preset == "w12_full_cascade"
     assert ic_cli.effort_routing_mode == "adaptive_v3_cascade"
-    assert ic_cli.cascade_fast_model == "claude-haiku-5-5"
+    assert ic_cli.cascade_fast_model == "gpt-5.6-luna"
     assert ic_cli.max_turns_cap == 50
 
 
@@ -137,7 +137,7 @@ def test_w12_full_runtime_construction_and_all_subsystems_wired() -> None:
     try:
         assert rt_full.perception.swan_prewarmer.enabled is True
         assert rt_full.duplex_cfg.effort_routing_mode == "adaptive_v3_cascade"
-        assert rt_full.duplex_cfg.cascade_fast_model == "claude-haiku-5-5"
+        assert rt_full.duplex_cfg.cascade_fast_model == "gpt-5.6-luna"
         assert rt_full.duplex_cfg.enable_late_bound_k2 is True
         assert rt_full.duplex_cfg.enable_k2_double_buffer is True
         assert rt_full.duplex_cfg.stream_fast_cancel_httpx is True
@@ -329,3 +329,37 @@ def test_w12_responses_dev_input_preset_and_sync_baseline_guard(monkeypatch: pyt
     monkeypatch.setenv("ROBODIVE_RESPONSES_DEV_INPUT", "1")
     c_sync_env = build_robodojo_integrated_config({})
     assert c_sync_env.responses_dev_input is False
+
+
+def test_w12_lean_and_off_prompt_profiles_and_non_sticky_brace_preset(monkeypatch: pytest.MonkeyPatch) -> None:
+    from robodive_v2.duplex.engine import build_robodive_v2_harness_addendum
+    from robodive_v2.eval.xpl_policy import build_robodojo_integrated_config
+    from robodive_v2.integrated import IntegratedConfig
+
+    # `off` adds zero bytes even when two_hands=True
+    assert build_robodive_v2_harness_addendum(prompt_profile="off", enable_compound_cell_prompt=True, two_hands=True) == ""
+
+    # `w12_lean` is ultra-short (<=4 bullet lines, <700 chars) and includes robot.both without 10-line bloat
+    lean = build_robodive_v2_harness_addendum(prompt_profile="w12_lean", enable_compound_cell_prompt=True, two_hands=True)
+    assert len(lean) < 700
+    assert "robot.both(" in lean
+    assert "Coordinated Dual-Arm API" not in lean
+    bullets = [ln for ln in lean.splitlines() if ln.strip().startswith("- ")]
+    assert len(bullets) <= 4
+
+    # Default w12_full_cascade uses w12_lean + gpt-5.6-luna(none) + non-sticky BRACE
+    c_full = IntegratedConfig.from_w12_preset("w12_full_cascade", benchmark="robodojo")
+    assert c_full.prompt_profile == "w12_lean"
+    assert c_full.cascade_fast_model == "gpt-5.6-luna"
+    assert c_full.cascade_fast_effort == "none"
+    assert c_full.brace_lock_on_strike3 is False
+    assert c_full.brace_anomaly1_turns == 1
+    assert c_full.brace_anomaly2_turns == 2
+    assert c_full.brace_decay_clean_turns == 1
+
+    # ROBODIVE_PROMPT_PROFILE=off overrides preset cleanly to zero-addendum baseline prompt
+    monkeypatch.setenv("ROBODIVE_W12_PRESET", "w12_full_cascade")
+    monkeypatch.setenv("ROBODIVE_PROMPT_PROFILE", "off")
+    c_off = build_robodojo_integrated_config({})
+    assert c_off.prompt_profile == "off"
+    assert c_off.enable_compound_cell_prompt is False
