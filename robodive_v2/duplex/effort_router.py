@@ -29,9 +29,15 @@ from dataclasses import dataclass
 from enum import Enum
 import re
 import threading
-from typing import Any, Deque, Dict, Literal, Optional, Tuple
+from typing import Any, Deque, Dict, Literal, Mapping, Optional, Tuple
+
+from .contracts import (
+    DEFAULT_CASCADE_FAST_MODEL,
+    validate_downward_cascade_model,
+)
 
 EffortLevel = Literal["low", "medium", "high", "xhigh"]
+CascadeTier = Literal["tier_h", "tier_f"]
 EffortRoutingMode = Literal[
     "fixed",
     "adaptive_safe",
@@ -40,6 +46,7 @@ EffortRoutingMode = Literal[
     "adaptive_med_w12",
     "adaptive_v2_safe",
     "adaptive_med_escalate",
+    "adaptive_v3_cascade",
 ]
 
 _EFFORT_RANK: Dict[str, int] = {
@@ -289,15 +296,62 @@ class EffortRoutingContext:
     prev_motion_calls: int = 0
     prev_reply_text: str = ""
     prev_stdout: str = ""
+    # Optional Wave-12 BRACE 4-hazard signals (100% task/object-agnostic)
+    prev_stuck: bool = False
+    context_usage_frac: float = 0.0
+    remaining_turns_frac: float = 1.0
+
+
+@dataclass
+class BraceHazardState:
+    """Task-agnostic BRACE 4-hazard EMA state (churn, stall, context, slo)."""
+
+    hazard_churn: float = 0.0
+    hazard_stall: float = 0.0
+    hazard_context: float = 0.0
+    hazard_slo: float = 0.0
+    ema_alpha: float = 0.45
+
+    def reset(self) -> None:
+        self.hazard_churn = 0.0
+        self.hazard_stall = 0.0
+        self.hazard_context = 0.0
+        self.hazard_slo = 0.0
+
+    def update(
+        self,
+        *,
+        churn_obs: float,
+        stall_obs: float,
+        context_frac: float,
+        remaining_turns_frac: float,
+    ) -> Dict[str, float]:
+        a = self.ema_alpha
+        self.hazard_churn = max(0.0, min(1.0, (1.0 - a) * self.hazard_churn + a * max(0.0, min(1.0, churn_obs))))
+        self.hazard_stall = max(0.0, min(1.0, (1.0 - a) * self.hazard_stall + a * max(0.0, min(1.0, stall_obs))))
+        self.hazard_context = max(0.0, min(1.0, float(context_frac)))
+        self.hazard_slo = max(0.0, min(1.0, 1.0 - max(0.0, min(1.0, float(remaining_turns_frac)))))
+        return self.snapshot()
+
+    def snapshot(self) -> Dict[str, float]:
+        return {
+            "hazard_churn": round(self.hazard_churn, 4),
+            "hazard_stall": round(self.hazard_stall, 4),
+            "hazard_context": round(self.hazard_context, 4),
+            "hazard_slo": round(self.hazard_slo, 4),
+        }
 
 
 @dataclass(frozen=True)
 class EffortDecision:
-    """Selected reasoning effort and human-readable routing reason."""
+    """Selected reasoning effort, cascade tier, target model, and routing reason."""
 
     effort: EffortLevel
     reason: str
     escalated: bool = False
+    tier: CascadeTier = "tier_h"
+    target_model: Optional[str] = None
+    hazard_snapshot: Optional[Dict[str, float]] = None
 
 
 class AdaptiveEffortRouter:
@@ -313,6 +367,10 @@ class AdaptiveEffortRouter:
         min_latency_gain_s: float = 2.0,
         k2_overlap_margin_s: float = 0.5,
         k2_max_consecutive_rejects: int = 2,
+        ceiling_model: Optional[str] = None,
+        cascade_fast_model: Optional[str] = None,
+        cascade_fast_effort: str = "low",
+        dev_proxy_only: bool = False,
     ) -> None:
         clean_mode = str(mode or "fixed").strip().lower()
         if clean_mode not in (
@@ -323,19 +381,46 @@ class AdaptiveEffortRouter:
             "adaptive_med_w12",
             "adaptive_v2_safe",
             "adaptive_med_escalate",
+            "adaptive_v3_cascade",
         ):
             raise ValueError(f"Unknown effort_routing_mode={mode!r}")
         self.mode: EffortRoutingMode = clean_mode  # type: ignore[assignment]
         self.base_effort: EffortLevel = normalize_effort(base_effort)
         self.periodic_full_check_interval: int = max(2, int(periodic_full_check_interval))
-        self.lat_win: OnlineLatencyWindow = latency_window or _PROCESS_LATENCY_WINDOW
+        # Per-episode latency window in v3 cascade eliminates cross-episode state drift (#6 audit note)
+        self._owns_lat_win: bool = latency_window is None and self.mode == "adaptive_v3_cascade"
+        self.lat_win: OnlineLatencyWindow = (
+            OnlineLatencyWindow(maxlen=24) if self._owns_lat_win else (latency_window or _PROCESS_LATENCY_WINDOW)
+        )
         self.min_latency_gain_s: float = max(0.0, float(min_latency_gain_s))
         self.k2_overlap_margin_s: float = max(0.0, float(k2_overlap_margin_s))
         self.k2_max_consecutive_rejects: int = max(1, int(k2_max_consecutive_rejects))
+        self.ceiling_model: Optional[str] = str(ceiling_model).strip() if ceiling_model else None
+        self.dev_proxy_only: bool = bool(dev_proxy_only)
+        self.fast_effort: EffortLevel = clamp_effort_downward(cascade_fast_effort, ceiling=self.base_effort)
+        self.cascade_fast_model: Optional[str] = None
+        if self.mode == "adaptive_v3_cascade":
+            chosen_fast = str(cascade_fast_model or DEFAULT_CASCADE_FAST_MODEL).strip()
+            self.cascade_fast_model = validate_downward_cascade_model(
+                ceiling_model=self.ceiling_model or "gpt-6.2-astra",
+                fast_model=chosen_fast,
+                dev_proxy_only=self.dev_proxy_only,
+            )
+        elif cascade_fast_model:
+            self.cascade_fast_model = validate_downward_cascade_model(
+                ceiling_model=self.ceiling_model or "gpt-6.2-astra",
+                fast_model=str(cascade_fast_model).strip(),
+                dev_proxy_only=self.dev_proxy_only,
+            )
+
         self.cruise_effort: EffortLevel = (
             clamp_effort_downward("medium", ceiling=self.base_effort)
             if self.mode in ("adaptive_safe", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate")
-            else clamp_effort_downward("low", ceiling=self.base_effort)
+            else (
+                self.fast_effort
+                if self.mode == "adaptive_v3_cascade"
+                else clamp_effort_downward("low", ceiling=self.base_effort)
+            )
         )
         self._enter_clean_streak: int = 1 if self.base_effort == "xhigh" else 2
 
@@ -347,6 +432,8 @@ class AdaptiveEffortRouter:
         self._short_code_streak: int = 0
         self._cooldown_left: int = 0
         self._backoff_stage: int = 0
+        self._brace_strike: int = 0
+        self._brace_hazard = BraceHazardState()
         self._base_code_len_ema: float = 0.0
         self._last_fg_effort: Optional[EffortLevel] = None
         self._k2_consecutive_rejects: int = 0
@@ -356,6 +443,11 @@ class AdaptiveEffortRouter:
         self._k2_call_counts: Dict[str, int] = {"low": 0, "medium": 0, "high": 0, "xhigh": 0}
         self._latency_sum_s: Dict[str, float] = {"low": 0.0, "medium": 0.0, "high": 0.0, "xhigh": 0.0}
         self._latency_counts: Dict[str, int] = {"low": 0, "medium": 0, "high": 0, "xhigh": 0}
+        self._model_call_counts: Dict[str, int] = {}
+        self._model_latency_sum_s: Dict[str, float] = {}
+        self._model_latency_counts: Dict[str, int] = {}
+        self._token_usage_by_model: Dict[str, Dict[str, int]] = {}
+        self._cascade_fallback_counts: Dict[str, int] = {}
         self._escalations: int = 0
         self._verify_finish_intercepts: int = 0
 
@@ -368,6 +460,15 @@ class AdaptiveEffortRouter:
             self._short_code_streak = 0
             self._cooldown_left = 0
             self._backoff_stage = 0
+            self._brace_strike = 0
+            self._brace_hazard.reset()
+            if self._owns_lat_win:
+                self.lat_win = OnlineLatencyWindow(maxlen=24)
+            self._model_call_counts.clear()
+            self._model_latency_sum_s.clear()
+            self._model_latency_counts.clear()
+            self._token_usage_by_model.clear()
+            self._cascade_fallback_counts.clear()
             self._base_code_len_ema = 0.0
             self._last_fg_effort = None
             self._k2_consecutive_rejects = 0
@@ -465,6 +566,22 @@ class AdaptiveEffortRouter:
             return EffortDecision(effort=self.base_effort, reason="fixed_mode", escalated=False)
 
         if ctx.is_k2_standby:
+            if self.mode == "adaptive_v3_cascade":
+                if self._phase == RouterPhase.LOCKED_BASE:
+                    return EffortDecision(
+                        effort=self.base_effort,
+                        reason="k2_locked_base",
+                        escalated=False,
+                        tier="tier_h",
+                        target_model=self.ceiling_model,
+                    )
+                return EffortDecision(
+                    effort=self.fast_effort,
+                    reason="k2_fast_companion_cascade",
+                    escalated=False,
+                    tier="tier_f",
+                    target_model=self.cascade_fast_model,
+                )
             if self._phase == RouterPhase.LOCKED_BASE:
                 return EffortDecision(effort=self.base_effort, reason="k2_locked_base", escalated=False)
             # ER-10 (#364): cap downward drop at `medium` when ceiling is `xhigh` (no 3-tier `xhigh->low` cliff;
@@ -475,6 +592,8 @@ class AdaptiveEffortRouter:
             eff = clamp_effort_downward("low", ceiling=self.base_effort)
             return EffortDecision(effort=eff, reason="k2_speculative_low", escalated=False)
 
+        if self.mode == "adaptive_v3_cascade":
+            return self._select_v3_cascade(ctx)
         if self.mode == "adaptive_v2_safe":
             return self._select_v2_safe(ctx)
         if self.mode == "adaptive_med_escalate":
@@ -685,6 +804,249 @@ class AdaptiveEffortRouter:
                 )
             return EffortDecision(effort=self.cruise_effort, reason="med_default_clean", escalated=False)
 
+    def _select_v3_cascade(self, ctx: EffortRoutingContext) -> EffortDecision:
+        """Wave-12 BRACE 4-Hazard Router + Two-Tier Downward Cascade (100% task/object-agnostic).
+
+        Key invariants:
+        - Tier-H (top-tier Astra) ALWAYS stays at fixed `self.base_effort` (zero effort ping-pong -> >80% KV cache).
+        - Routine localized middle turns route to strictly weaker/faster Tier-F (`claude-haiku-5-5` /
+          `qwen3.8-omni-flash` / `gpt-6.1-terra`) validated by `validate_downward_cascade_model`.
+        - Bounded exponential recovery replaces permanent 1-strike LOCKED_BASE:
+            Anomaly #1 -> 2 Tier-H turns
+            Anomaly #2 -> 4 Tier-H turns
+            Anomaly #3 / stuck -> LOCKED_BASE
+            2 consecutive clean localized turns -> decay strike by 1 back toward Tier-F cruise.
+        """
+        hard_unloc = (
+            classify_stdout_hard_unlocalized_v2(ctx.prev_stdout)
+            if ctx.prev_stdout
+            else ctx.prev_had_unlocalized_or_rough
+        )
+        self_corr = bool(ctx.prev_reply_text and _SELF_CORR_RE.search(ctx.prev_reply_text))
+        churn_obs = 0.0
+        if ctx.prev_motion_not_clean:
+            churn_obs = max(churn_obs, 0.55)
+        if ctx.prev_grasp_empty:
+            churn_obs = max(churn_obs, 0.85)
+        if self_corr:
+            churn_obs = max(churn_obs, 0.65)
+        stall_obs = 0.0
+        if ctx.prev_stuck:
+            stall_obs = 1.0
+        elif ctx.prev_had_error or ctx.prev_hard_anomaly or ctx.prev_disturbance or ctx.prev_instruction_changed:
+            stall_obs = 0.90
+        elif hard_unloc:
+            stall_obs = 0.80
+
+        with self._lock:
+            haz = self._brace_hazard.update(
+                churn_obs=churn_obs,
+                stall_obs=stall_obs,
+                context_frac=ctx.context_usage_frac,
+                remaining_turns_frac=ctx.remaining_turns_frac,
+            )
+
+            # Turn 0: initial scene exploration always on Tier-H fixed effort (no strike consumed)
+            if ctx.turn_index <= 0:
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason="turn1_initial_explore",
+                    escalated=True,
+                    tier="tier_h",
+                    target_model=self.ceiling_model,
+                    hazard_snapshot=haz,
+                )
+
+            if self._phase == RouterPhase.LOCKED_BASE:
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason="brace_locked_base",
+                    escalated=False,
+                    tier="tier_h",
+                    target_model=self.ceiling_model,
+                    hazard_snapshot=haz,
+                )
+
+            # Stuck immediately locks to Tier-H base effort for the remainder of the episode
+            if ctx.prev_stuck:
+                self._brace_strike = 3
+                self._cooldown_left = 0
+                self._clean_streak = 0
+                self._phase = RouterPhase.LOCKED_BASE
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason="brace_stuck_locked_base",
+                    escalated=True,
+                    tier="tier_h",
+                    target_model=self.ceiling_model,
+                    hazard_snapshot=haz,
+                )
+
+            # Determine hard anomaly vs single mild short-of-target (preserving ef2e2cb fix!)
+            direct_anomaly = (
+                ctx.verify_finish_escalation
+                or ctx.prev_had_error
+                or ctx.prev_hard_anomaly
+                or ctx.prev_grasp_empty
+                or ctx.prev_disturbance
+                or ctx.prev_instruction_changed
+                or ctx.prev_had_contact_zoom
+                or hard_unloc
+                or self_corr
+            )
+
+            mild_short_only = bool(ctx.prev_motion_not_clean) and (not direct_anomaly)
+            if mild_short_only:
+                self._mild_short_streak += 1
+                if self._mild_short_streak < 2:
+                    # Single mild short-of-target: 1-turn gentle Tier-H check without burning a strike
+                    self._clean_streak = 0
+                    return EffortDecision(
+                        effort=self.base_effort,
+                        reason="brace_single_mild_short_check",
+                        escalated=True,
+                        tier="tier_h",
+                        target_model=self.ceiling_model,
+                        hazard_snapshot=haz,
+                    )
+                # 2 consecutive mild shorts count as a full BRACE anomaly strike
+                direct_anomaly = True
+                self._mild_short_streak = 0
+            else:
+                self._mild_short_streak = 0
+
+            if direct_anomaly:
+                self._clean_streak = 0
+                self._brace_strike += 1
+                if self._brace_strike == 1:
+                    self._phase = RouterPhase.BASE_WARM
+                    self._cooldown_left = 1  # current turn + 1 hold = 2 base xhigh turns
+                    return EffortDecision(
+                        effort=self.base_effort,
+                        reason="brace_anomaly_1_recovery_2turns",
+                        escalated=True,
+                        tier="tier_h",
+                        target_model=self.ceiling_model,
+                        hazard_snapshot=haz,
+                    )
+                if self._brace_strike == 2:
+                    self._phase = RouterPhase.BASE_WARM
+                    self._cooldown_left = 3  # current turn + 3 hold = 4 base xhigh turns
+                    return EffortDecision(
+                        effort=self.base_effort,
+                        reason="brace_anomaly_2_recovery_4turns",
+                        escalated=True,
+                        tier="tier_h",
+                        target_model=self.ceiling_model,
+                        hazard_snapshot=haz,
+                    )
+                self._phase = RouterPhase.LOCKED_BASE
+                self._cooldown_left = 0
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason="brace_anomaly_3_locked_base",
+                    escalated=True,
+                    tier="tier_h",
+                    target_model=self.ceiling_model,
+                    hazard_snapshot=haz,
+                )
+
+            # Active bounded recovery hold (stay on fixed Tier-H effort until cooldown hits 0)
+            if self._cooldown_left > 0:
+                self._cooldown_left -= 1
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason=f"brace_recovery_hold({self._cooldown_left})",
+                    escalated=True,
+                    tier="tier_h",
+                    target_model=self.ceiling_model,
+                    hazard_snapshot=haz,
+                )
+
+            # Non-strike Tier-H guards: unmeasured initial scene or single-arm precision carry
+            if ctx.measured_thing_count < 2:
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason="explore_unmeasured_scene",
+                    escalated=True,
+                    tier="tier_h",
+                    target_model=self.ceiling_model,
+                    hazard_snapshot=haz,
+                )
+            if ctx.holding_now and (not ctx.is_bimanual):
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason="holding_precision_base",
+                    escalated=True,
+                    tier="tier_h",
+                    target_model=self.ceiling_model,
+                    hazard_snapshot=haz,
+                )
+            # SLO hazard guard only escalates if combined with non-zero churn/stall (no clean ping-pong!)
+            if ctx.low_budget_urgency and (
+                self._brace_hazard.hazard_churn >= 0.35 or self._brace_hazard.hazard_stall >= 0.35
+            ):
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason="brace_slo_hazard_guard",
+                    escalated=True,
+                    tier="tier_h",
+                    target_model=self.ceiling_model,
+                    hazard_snapshot=haz,
+                )
+
+            # Clean localized cruise on Tier-F; 2 consecutive clean turns decay BRACE strike by 1
+            self._phase = RouterPhase.CRUISE_DOWN
+            self._clean_streak += 1
+            decayed = False
+            if self._clean_streak >= 2 and self._brace_strike > 0:
+                self._brace_strike = max(0, self._brace_strike - 1)
+                self._clean_streak = 0
+                decayed = True
+            return EffortDecision(
+                effort=self.fast_effort,
+                reason=("brace_tier_f_cruise_decayed" if decayed else "brace_tier_f_cruise"),
+                escalated=False,
+                tier="tier_f",
+                target_model=self.cascade_fast_model,
+                hazard_snapshot=haz,
+            )
+
+    def record_model_call(
+        self,
+        model_name: str,
+        *,
+        effort: str,
+        latency_s: Optional[float] = None,
+        usage: Optional[Mapping[str, int]] = None,
+        is_k2_standby: bool = False,
+        escalated: bool = False,
+    ) -> None:
+        """Record per-model call count, latency, and token usage alongside effort telemetry."""
+        self.record_call(
+            effort,
+            is_k2_standby=is_k2_standby,
+            escalated=escalated,
+            latency_s=latency_s,
+        )
+        mkey = str(model_name or "unknown").strip() or "unknown"
+        with self._lock:
+            self._model_call_counts[mkey] = self._model_call_counts.get(mkey, 0) + 1
+            if latency_s is not None and float(latency_s) >= 0.0:
+                self._model_latency_sum_s[mkey] = self._model_latency_sum_s.get(mkey, 0.0) + float(latency_s)
+                self._model_latency_counts[mkey] = self._model_latency_counts.get(mkey, 0) + 1
+            if usage:
+                bucket = self._token_usage_by_model.setdefault(
+                    mkey, {"prompt": 0, "completion": 0, "cached": 0, "reasoning": 0}
+                )
+                for k in ("prompt", "completion", "cached", "reasoning"):
+                    bucket[k] += int(usage.get(k, 0) or 0)
+
+    def record_cascade_fallback(self, reason: str) -> None:
+        rkey = str(reason or "unknown").strip() or "unknown"
+        with self._lock:
+            self._cascade_fallback_counts[rkey] = self._cascade_fallback_counts.get(rkey, 0) + 1
+
     def record_verify_finish_intercept(self) -> None:
         with self._lock:
             self._verify_finish_intercepts += 1
@@ -731,12 +1093,34 @@ class AdaptiveEffortRouter:
                 for k in self._latency_counts
                 if self._latency_counts[k] > 0
             }
+            m_counts = {k: int(v) for k, v in self._model_call_counts.items() if v > 0}
+            m_total = sum(m_counts.values())
+            m_ratios = (
+                {k: round(float(v) / float(m_total), 4) for k, v in m_counts.items()}
+                if m_total > 0
+                else {}
+            )
+            m_lat_means = {
+                k: round(self._model_latency_sum_s[k] / float(self._model_latency_counts[k]), 3)
+                for k in self._model_latency_counts
+                if self._model_latency_counts[k] > 0
+            }
+            tok_by_model = {k: dict(v) for k, v in self._token_usage_by_model.items()}
             return {
                 "effort_routing_mode": self.mode,
                 "base_effort": self.base_effort,
+                "ceiling_model": self.ceiling_model,
+                "cascade_fast_model": self.cascade_fast_model,
                 "effort_call_counts": counts,
                 "effort_ratios": ratios,
                 "effort_latency_mean_s": lat_means,
+                "model_call_counts": m_counts,
+                "model_ratios": m_ratios,
+                "model_latency_mean_s": m_lat_means,
+                "token_usage_by_model": tok_by_model,
+                "cascade_fallback_counts": dict(self._cascade_fallback_counts),
+                "brace_strike": int(self._brace_strike),
+                "brace_hazard": self._brace_hazard.snapshot(),
                 "k2_effort_call_counts": k2_counts,
                 "total_cloud_calls": total,
                 "full_effort_escalations": int(self._escalations),

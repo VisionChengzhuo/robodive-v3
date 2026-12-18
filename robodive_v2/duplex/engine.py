@@ -43,7 +43,11 @@ from .contracts import (
     Sys1VerifierProtocol,
     mono_now,
 )
-from .double_buffer import DoubleBufferCoordinator, StandbyCandidate
+import os
+import subprocess
+
+from .async_compaction import AsyncBackgroundCompactor
+from .double_buffer import DoubleBufferCoordinator, LateBoundContext, LateBoundThing, StandbyCandidate
 from .effort_router import (
     AdaptiveEffortRouter,
     EffortDecision,
@@ -77,7 +81,39 @@ from .stream_ast import (
     PureVarSnapshotTracker,
     extract_cell_motion_ops,
 )
-from .streaming_gateway import StreamingGatewayAdapter, StreamingReply
+from .streaming_gateway import (
+    CascadingStreamingGateway,
+    StreamingGatewayAdapter,
+    StreamingReply,
+    sanitize_messages_for_model_switch,
+)
+from .vision_window import HysteresisVisionWindow
+
+_CACHED_GPU_SKU: Optional[str] = None
+
+
+def detect_gpu_sku() -> str:
+    """Detect physical GPU SKU once per process for `#15/#20` hardware-parity telemetry."""
+    global _CACHED_GPU_SKU
+    env_sku = os.environ.get("ROBODIVE_GPU_SKU", "").strip()
+    if env_sku:
+        return env_sku
+    if _CACHED_GPU_SKU is not None:
+        return _CACHED_GPU_SKU
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        ).decode("utf-8", "replace").strip()
+        first = out.splitlines()[0].strip() if out else ""
+        if first:
+            _CACHED_GPU_SKU = first
+            return first
+    except Exception:
+        pass
+    _CACHED_GPU_SKU = "unknown"
+    return _CACHED_GPU_SKU
 
 # Sentinel marking end of statement stream queue
 _STREAM_EOF = object()
@@ -1615,6 +1651,7 @@ class DuplexEpisodeRunner:
         live_sys0_hook: Optional[Any] = None,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
+        config = config.with_w12_env_overrides()
         self.cfg = config
         self.sys1_perception = sys1_perception
         self.sys1_verifier = sys1_verifier
@@ -1629,6 +1666,13 @@ class DuplexEpisodeRunner:
         self.effort_router: Optional[AdaptiveEffortRouter] = None
         self._stuck_detector: EmbodiedStuckDetector = EmbodiedStuckDetector()
         self._active_model_name: str = ""
+        self._ep_max_turns: Optional[int] = None
+        self._ep_skills: Optional[bool] = None
+        self._ep_use_depth: Optional[bool] = None
+        self._vision_window: Optional[HysteresisVisionWindow] = None
+        self._async_compactor: Optional[AsyncBackgroundCompactor] = None
+        self._cascade_gateway: Optional[CascadingStreamingGateway] = None
+        self._primary_stream_adapter: Optional[StreamingGatewayAdapter] = None
         self.tracker = LatencyBreakdownTracker(
             mode=config.mode,
             clock_mode=config.clock_mode,
@@ -1691,6 +1735,10 @@ class DuplexEpisodeRunner:
             if receipt.action_taken in ("abort_replan", "hot_swap"):
                 # Both abort_replan AND hot_swap alter target/terminal pose -> invalidate stale K=2!
                 self.double_buffer.invalidate_standby(f"preempt:{receipt.action_taken}:{event.kind}")
+                if self._cascade_gateway is not None:
+                    self._cascade_gateway.abort_active_streams()
+                elif self._primary_stream_adapter is not None:
+                    self._primary_stream_adapter.abort_active_streams()
                 if self.live_sys1_hook is not None and hasattr(self.live_sys1_hook, "on_generation_change"):
                     try:
                         self.live_sys1_hook.on_generation_change(self.safety.generation)
@@ -1742,8 +1790,18 @@ class DuplexEpisodeRunner:
             getattr(settings, "reasoning_effort", None) or self.cfg.pinned_reasoning_effort or "high"
         ).strip().lower()
         self._active_model_name = str(getattr(settings, "model", "") or self.cfg.pinned_model or "").strip()
+        self._ep_max_turns = int(getattr(settings, "max_turns", 50))
+        self._ep_skills = bool(getattr(settings, "skills", False))
+        self._ep_use_depth = bool(getattr(settings, "depth", False))
         eff_mode = "fixed" if self.cfg.mode == "sync_baseline" else self.cfg.effort_routing_mode
-        self.effort_router = AdaptiveEffortRouter(mode=eff_mode, base_effort=base_eff_str)
+        self.effort_router = AdaptiveEffortRouter(
+            mode=eff_mode,
+            base_effort=base_eff_str,
+            ceiling_model=self._active_model_name or "gpt-6.2-astra",
+            cascade_fast_model=(self.cfg.cascade_fast_model if self.cfg.mode == "robodive_v2" else None),
+            cascade_fast_effort=self.cfg.cascade_fast_effort,
+            dev_proxy_only=self.cfg.dev_proxy_only,
+        )
 
         if self.cfg.mode == "sync_baseline":
             # 100% verbatim upstream HexaShell baseline path with passive wall-clock wrapper
@@ -1833,12 +1891,23 @@ class DuplexEpisodeRunner:
                         if sync_ttft is None:
                             sync_ttft = getattr(reply, "seconds", None)
                         self.tracker.record_first_turn_ttft(sync_ttft)
+                        self.tracker.record_cloud_turn_timing(
+                            ttft_s=sync_ttft,
+                            total_s=getattr(reply, "seconds", None),
+                        )
+                        self.tracker.record_model_turn(
+                            self._active_model_name or "unknown",
+                            effort=base_eff_str,
+                            usage=getattr(reply, "usage", None),
+                        )
                         if self.effort_router is not None:
-                            self.effort_router.record_call(
-                                base_eff_str,
+                            self.effort_router.record_model_call(
+                                self._active_model_name or "unknown",
+                                effort=base_eff_str,
+                                latency_s=getattr(reply, "seconds", None),
+                                usage=getattr(reply, "usage", None),
                                 is_k2_standby=False,
                                 escalated=False,
-                                latency_s=getattr(reply, "seconds", None),
                             )
                         return reply
                     finally:
@@ -2420,6 +2489,48 @@ class DuplexEpisodeRunner:
             self._maybe_apply_hysteresis_vision_window(ep)
             self._maybe_wrap_responses_gateway(ep)
             adapter.gateway = ep.gateway
+            ep_cache_id = uuid.uuid4().hex[:16]
+            if self.cfg.enable_prompt_cache_key and not adapter._prompt_cache_key:
+                adapter._prompt_cache_key = f"robodive-{ep_cache_id}:tierH"
+            self._primary_stream_adapter = adapter
+            self._cascade_gateway = None
+            if (
+                self.cfg.mode == "robodive_v2"
+                and self.effort_router is not None
+                and self.effort_router.mode == "adaptive_v3_cascade"
+                and self.effort_router.cascade_fast_model
+                and ep.gateway is not None
+                and hasattr(ep.gateway, "_http")
+                and not bool(getattr(ep.s, "script", ""))
+            ):
+                self._cascade_gateway = self._build_cascade_gateway(
+                    ep,
+                    primary_adapter=adapter,
+                    fast_model=self.effort_router.cascade_fast_model,
+                    base_effort=self.effort_router.base_effort,
+                    fast_effort=self.effort_router.fast_effort,
+                    ep_cache_id=ep_cache_id,
+                )
+            if ep.conv is not None:
+                conv_max = int(getattr(ep.conv, "images_max", 90) or 90)
+                conv_low = int(getattr(ep.conv, "images_low", 60) or 60)
+                conv_bmax = int(getattr(ep.conv, "bytes_max", 10_000_000) or 10_000_000)
+                self._vision_window = HysteresisVisionWindow(
+                    images_max=conv_max,
+                    images_low=conv_low,
+                    bytes_max=conv_bmax,
+                    head_messages=int(getattr(ep.conv, "head", 2) or 2),
+                    symmetric_parity=False,
+                )
+            else:
+                self._vision_window = None
+            if self.cfg.enable_async_compaction and int(getattr(ep, "compact_at", 0) or 0) > 0:
+                self._async_compactor = AsyncBackgroundCompactor(
+                    trigger_frac=self.cfg.async_compaction_trigger_frac,
+                    clock=self._clock,
+                )
+            else:
+                self._async_compactor = None
             # Bind live HexaShell dispatch to perception prefetcher once session.open() has run
             if self.sys1_perception is not None and hasattr(self.sys1_perception, "bind_dispatch"):
                 self.sys1_perception.bind_dispatch(orig_dispatch, dispatch_lock)
@@ -2444,11 +2555,14 @@ class DuplexEpisodeRunner:
         finally:
             self.active_session = None
             self._active_frame_hub = None
+            if self._async_compactor is not None:
+                self._async_compactor.close()
             self.double_buffer.close()
             ep._wrap_up()
             session.dispatch = orig_dispatch
             if session.step is not None:
                 self.tracker.set_sim_steps(int(session.step))
+            self._harvest_session_chunk_telemetry(session)
             breakdown = self.tracker.finalize()
             self.last_record_dir = ep.rec.dir
             self._write_breakdown(ep.rec.dir, breakdown)
@@ -2609,6 +2723,104 @@ class DuplexEpisodeRunner:
             old_gw.close()
         except Exception:
             pass
+
+    def _build_cascade_gateway(
+        self,
+        ep: Any,
+        *,
+        primary_adapter: StreamingGatewayAdapter,
+        fast_model: str,
+        base_effort: str,
+        fast_effort: str,
+        ep_cache_id: str,
+    ) -> Optional[CascadingStreamingGateway]:
+        """Instantiate secondary fast companion gateway & wrap in `CascadingStreamingGateway`."""
+        try:
+            from hexashell.runtime.llm import Gateway as HexaGateway
+
+            s = ep.s
+            fast_base = self.cfg.cascade_fast_api_base or getattr(s, "api_base", "")
+            fast_key = self.cfg.cascade_fast_api_key or getattr(ep.gateway, "_api_key", None)
+            if not fast_key and getattr(ep.gateway, "_http", None) is not None:
+                auth_h = str(ep.gateway._http.headers.get("authorization", "") or "")
+                if auth_h.lower().startswith("bearer "):
+                    fast_key = auth_h[7:].strip()
+            fast_key = fast_key or ""
+            fast_gw = HexaGateway(
+                api_base=fast_base,
+                api_key=fast_key,
+                model=fast_model,
+                max_tokens=min(int(getattr(s, "max_tokens", 8192) or 8192), 8192),
+                stream=True,
+                reasoning_effort=fast_effort,
+                ca_file=str(getattr(s, "ca_file", "") or ""),
+                log=ep.rec.event,
+            )
+            fast_adapter = StreamingGatewayAdapter(
+                fast_gw,
+                config=self.cfg,
+                clock=self._clock,
+                prompt_cache_key=(f"robodive-{ep_cache_id}:tierF" if self.cfg.enable_prompt_cache_key else None),
+                bypass_ceiling_pin=True,
+            )
+            return CascadingStreamingGateway(
+                primary=primary_adapter,
+                fast=fast_adapter,
+                ceiling_model=self._active_model_name or str(getattr(s, "model", "gpt-6.2-astra")),
+                fast_model=fast_model,
+                base_effort=base_effort,
+                fast_effort=fast_effort,
+                fast_timeout_s=self.cfg.cascade_fast_timeout_s,
+                dev_proxy_only=self.cfg.dev_proxy_only,
+                clock=self._clock,
+                on_fallback=(
+                    lambda why, _rep: self.effort_router.record_cascade_fallback(why)
+                    if self.effort_router is not None
+                    else None
+                ),
+            )
+        except Exception:
+            return None
+
+    def _harvest_session_chunk_telemetry(self, session: Any) -> None:
+        """Harvest `chunk_k_mean`, `get_obs_calls`, `take_action_calls`, `ipc_poll_s` if exposed by bridge/driver."""
+        objs = [session, getattr(session, "host", None)]
+        host = getattr(session, "host", None)
+        if host is not None:
+            objs.extend([getattr(host, "bridge", None), getattr(host, "driver", None)])
+        for obj in objs:
+            if obj is None:
+                continue
+            stats = None
+            if hasattr(obj, "chunk_telemetry") and callable(obj.chunk_telemetry):
+                try:
+                    stats = obj.chunk_telemetry()
+                except Exception:
+                    stats = None
+            elif hasattr(obj, "telemetry_dict") and callable(obj.telemetry_dict):
+                try:
+                    stats = obj.telemetry_dict()
+                except Exception:
+                    stats = None
+            if isinstance(stats, Mapping):
+                self.tracker.record_action_chunk_stats(
+                    chunk_k_mean=stats.get("chunk_k_mean"),
+                    get_obs_calls=stats.get("get_obs_calls"),
+                    take_action_calls=stats.get("take_action_calls"),
+                )
+                ipc_s = stats.get("ipc_poll_s")
+                if isinstance(ipc_s, (int, float)) and ipc_s > 0:
+                    self.tracker.record_ipc_poll(float(ipc_s))
+            else:
+                ck = getattr(obj, "chunk_k_mean", None)
+                go = getattr(obj, "get_obs_calls", None)
+                ta = getattr(obj, "take_action_calls", None)
+                if ck is not None or go is not None or ta is not None:
+                    self.tracker.record_action_chunk_stats(
+                        chunk_k_mean=ck,
+                        get_obs_calls=go,
+                        take_action_calls=ta,
+                    )
 
     @staticmethod
     def _vec3_safe(v: Any) -> Optional[Tuple[float, float, float]]:
@@ -2916,6 +3128,30 @@ class DuplexEpisodeRunner:
             if ep._agent_seconds() >= s.budget_s or time.monotonic() >= ep.deadline:
                 ep.end = "time_limit"
                 return
+            if self._async_compactor is not None:
+                swap_res = self._async_compactor.try_swap_into_conversation(
+                    ep.conv,
+                    current_turn=ep.turns,
+                    gateway=ep.gateway,
+                )
+                if swap_res.swapped:
+                    ep.compactions += 1
+                    ep._counted = None
+                    self.tracker.record_compaction(swap_res.bg_duration_s, is_async_bg=True)
+                    self.tracker.record_compaction(swap_res.foreground_pause_s, is_async_bg=False)
+                    ep.rec.event(
+                        {
+                            "kind": "async_compaction_swap",
+                            "turn": ep.turns,
+                            "foreground_pause_s": round(swap_res.foreground_pause_s, 6),
+                            "bg_duration_s": round(swap_res.bg_duration_s, 4),
+                            "delta_messages_preserved": swap_res.delta_messages_preserved,
+                            "messages_before": swap_res.messages_before,
+                            "messages_after": swap_res.messages_after,
+                        }
+                    )
+            if self._vision_window is not None:
+                self._vision_window.assert_no_inplace_detail_mutation(ep.conv.messages)
             dropped = ep.conv.trim()
             if dropped:
                 ep.rec.event(
@@ -2927,7 +3163,10 @@ class DuplexEpisodeRunner:
                     }
                 )
             if ep._compaction_due():
-                if not ep._compact("context_limit"):
+                t_cmp0 = mono_now(self._clock)
+                ok_cmp = ep._compact("context_limit")
+                self.tracker.record_compaction(max(0.0, mono_now(self._clock) - t_cmp0), is_async_bg=False)
+                if not ok_cmp:
                     return
                 continue
 
@@ -3262,6 +3501,15 @@ class DuplexEpisodeRunner:
                             prev_motion_calls=prev_motion_calls,
                             prev_reply_text=prev_reply_text,
                             prev_stdout=prev_stdout,
+                            prev_stuck=bool(self._stuck_detector.nudges_emitted > 0),
+                            context_usage_frac=(
+                                min(1.0, float(ep._context_tokens()) / float(ep.compact_at))
+                                if int(getattr(ep, "compact_at", 0) or 0) > 0
+                                else 0.0
+                            ),
+                            remaining_turns_frac=(
+                                max(0.0, float(int(getattr(s, "max_turns", 50)) - int(ep.turns)) / float(max(1, int(getattr(s, "max_turns", 50)))))
+                            ),
                         )
                     )
                 verify_finish_pending = False
@@ -3285,21 +3533,45 @@ class DuplexEpisodeRunner:
 
                 try:
                     with self.tracker.span("cloud_wait"):
-                        reply = adapter.ask_streaming(
-                            wire_msgs,
-                            ep.tools,
-                            deadline=ep.deadline,
-                            stop=lambda: ep.session.over,
-                            on_tool_arg_delta=_on_delta if self.cfg.enable_stream_ast_dispatch else None,
-                            reasoning_effort_override=(eff_dec.effort if eff_dec is not None else None),
-                        )
+                        if self._cascade_gateway is not None and eff_dec is not None:
+                            reply = self._cascade_gateway.ask_streaming(
+                                wire_msgs,
+                                ep.tools,
+                                deadline=ep.deadline,
+                                stop=lambda: ep.session.over,
+                                on_tool_arg_delta=_on_delta if self.cfg.enable_stream_ast_dispatch else None,
+                                tier=eff_dec.tier,
+                                reasoning_effort_override=eff_dec.effort,
+                            )
+                        else:
+                            reply = adapter.ask_streaming(
+                                wire_msgs,
+                                ep.tools,
+                                deadline=ep.deadline,
+                                stop=lambda: ep.session.over,
+                                on_tool_arg_delta=_on_delta if self.cfg.enable_stream_ast_dispatch else None,
+                                reasoning_effort_override=(eff_dec.effort if eff_dec is not None else None),
+                            )
+                    used_model_now = str(getattr(reply, "model", None) or self._active_model_name or "unknown")
+                    used_eff_now = str(
+                        reply.reasoning_effort
+                        or (eff_dec.effort if eff_dec is not None else self.cfg.pinned_reasoning_effort)
+                    )
                     self.tracker.record_first_turn_ttft(reply.ttft_s)
+                    self.tracker.record_cloud_turn_timing(ttft_s=reply.ttft_s, total_s=reply.seconds)
+                    self.tracker.record_model_turn(
+                        used_model_now,
+                        effort=used_eff_now,
+                        usage=reply.usage,
+                    )
                     if self.effort_router is not None and eff_dec is not None:
-                        self.effort_router.record_call(
-                            reply.reasoning_effort or eff_dec.effort,
-                            is_k2_standby=False,
-                            escalated=eff_dec.escalated,
+                        self.effort_router.record_model_call(
+                            used_model_now,
+                            effort=used_eff_now,
                             latency_s=reply.seconds,
+                            usage=reply.usage,
+                            is_k2_standby=False,
+                            escalated=bool(eff_dec.escalated or getattr(reply, "fallback_triggered", False)),
                         )
                 except GatewayError as exc:
                     # Cleanly shut down any partially spawned statement executors on gateway error
@@ -3926,10 +4198,32 @@ class DuplexEpisodeRunner:
                         res["effort_call_counts"] = et["effort_call_counts"]
                         res["effort_ratios"] = et["effort_ratios"]
                         res["effort_latency_mean_s"] = et["effort_latency_mean_s"]
-                        mname = self._active_model_name or str(res.get("model") or "")
-                        if mname:
-                            res["model_call_counts"] = {mname: int(et["total_cloud_calls"])}
-                            res["model_ratios"] = {mname: 1.0}
+                        if et.get("model_call_counts"):
+                            res["model_call_counts"] = dict(et["model_call_counts"])
+                            res["model_ratios"] = dict(et["model_ratios"])
+                            res["model_latency_mean_s"] = dict(et.get("model_latency_mean_s") or {})
+                            res["token_usage_by_model"] = dict(et.get("token_usage_by_model") or {})
+                        else:
+                            mname = self._active_model_name or str(res.get("model") or "")
+                            if mname:
+                                res["model_call_counts"] = {mname: int(et["total_cloud_calls"])}
+                                res["model_ratios"] = {mname: 1.0}
+                # Mandatory #15/#20 hardware & protocol parity fields
+                res["gpu_sku"] = detect_gpu_sku()
+                if self._ep_max_turns is not None:
+                    res["max_turns"] = int(self._ep_max_turns)
+                if self._active_model_name:
+                    res["model"] = self._active_model_name
+                if self._ep_skills is not None:
+                    res["skills"] = bool(self._ep_skills)
+                if self._ep_use_depth is not None:
+                    res["use_depth"] = bool(self._ep_use_depth)
+                if self._vision_window is not None:
+                    res["vision_window_telemetry"] = self._vision_window.telemetry_dict()
+                if self._async_compactor is not None:
+                    res["async_compaction_telemetry"] = self._async_compactor.telemetry_dict()
+                if self._cascade_gateway is not None:
+                    res["cascade_fallback_telemetry"] = self._cascade_gateway.fallback_telemetry()
                 if self.cfg.eval_tier_tag:
                     res["eval_tier_tag"] = self.cfg.eval_tier_tag
                 if self.cfg.dev_proxy_only:
@@ -3941,10 +4235,21 @@ class DuplexEpisodeRunner:
                     "completion_time_s",
                     "sim_motion_s",
                     "cloud_wait_s",
+                    "cloud_ttft_s",
+                    "cloud_decode_s",
                     "render_s",
                     "perception_s",
                     "perception_wait_s",
+                    "ipc_poll_s",
+                    "compaction_s",
+                    "async_compaction_bg_s",
                     "idle_wait_ratio",
+                    "chunk_k_mean",
+                    "get_obs_calls",
+                    "take_action_calls",
+                    "cached_tokens",
+                    "prompt_tokens",
+                    "prompt_cache_hit_ratio",
                     "first_turn_ttft_s",
                     "turns",
                     "overlap_saved_s",
@@ -3953,8 +4258,17 @@ class DuplexEpisodeRunner:
                     "jev_turns_saved",
                     "preempt_count",
                     "preempt_reaction_ms_p50",
+                    "k2_late_bound_launches",
+                    "k2_late_bound_commits",
+                    "k2_late_bound_bind_ms_p50",
                 ):
                     res[k] = bdict[k]
+                if bdict.get("model_call_counts") and "model_call_counts" not in res:
+                    res["model_call_counts"] = dict(bdict["model_call_counts"])
+                if bdict.get("model_ratios") and "model_ratios" not in res:
+                    res["model_ratios"] = dict(bdict["model_ratios"])
+                if bdict.get("token_usage_by_model") and "token_usage_by_model" not in res:
+                    res["token_usage_by_model"] = dict(bdict["token_usage_by_model"])
                 res_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
         except Exception:
             pass
