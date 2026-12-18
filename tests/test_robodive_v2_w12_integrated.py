@@ -656,7 +656,8 @@ def test_w12_chain_lean_prompt_and_auto_insert_default_off(monkeypatch: pytest.M
         enable_compound_cell_prompt=True,
         two_hands=True,
     )
-    assert 300 <= len(ch) <= 500
+    assert 350 <= len(ch) <= 600
+    assert "grid-search" in ch
     assert "robot.both(" in ch
     assert "dry_run=True" in ch
     assert "Coordinated Dual-Arm API" not in ch

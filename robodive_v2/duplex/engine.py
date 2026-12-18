@@ -280,7 +280,7 @@ ROBODIVE_V2_PROMPT_W12_CHAIN_LEAN = """
 
 # Concise Chained Execution
 
-- Chain clear sub-steps in one concise cell (`measure -> approach -> descend -> close -> if holding: lift`) and inline `if goto(..., dry_run=True).ok: goto(...)` (skip probe/look-only turns when clear).
+- Chain clear sub-steps in one concise cell (`measure -> approach -> descend -> close -> if holding: lift`) and inline `if goto(..., dry_run=True).ok: goto(...)` (max 2–3 `dry_run` probes/cell—read the returned reachable hint instead of grid-search loops; skip probe/look-only turns when clear).
 - Use `robot.both(left=dict(...), right=dict(...))` when two arms can act collision-free in parallel.
 - Check `Thing` with `t.found`; keep code compact and stop to `robot.look()` on tight contact, `BLOCKED`, or slip.
 """
