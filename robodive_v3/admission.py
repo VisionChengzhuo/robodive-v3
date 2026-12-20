@@ -108,11 +108,11 @@ class LoadAdmissionController:
             fetcher = self._fetch_fn or self._default_fetch
             text = await fetcher(metrics_url)
             running, waiting = parse_serving_metrics(text)
-            if running is None and waiting is None:
+            if waiting is None:
                 load.ok = False
                 return False
             load.running = running
-            load.waiting = waiting if waiting is not None else 0.0
+            load.waiting = waiting
             load.updated_at = float(self._clock())
             load.ok = True
             return True

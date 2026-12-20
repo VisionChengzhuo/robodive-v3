@@ -159,7 +159,7 @@ def build_selection_payload(
     lines = [
         f"TASK: {str(task_description or 'complete manipulation task')[:360]}",
         f"VIEWS ({len(images)}): {view_names}",
-        "CANDIDATE TRAJECTORIES (color-coded C0=red, C1=blue, C2=green, C3=yellow on overlay):",
+        "CANDIDATE TRAJECTORIES (color-coded C0=green, C1=orange, C2=magenta, C3=yellow on overlay):",
     ]
     criteria: Dict[str, str] = {}
     for idx, c in enumerate(cands):

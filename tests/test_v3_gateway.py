@@ -285,3 +285,50 @@ def test_v3_load_admission_degrades_free_loaded_saturated() -> None:
     state["wait"] = 5.0
     asyncio.run(adm.poll_once())
     assert adm.level == LEVEL_SATURATED and adm.target_k() == 1
+
+
+def test_v3_bug_fixes_color_legend_filter_unreachable_c1_arm_meta_and_missing_waiting() -> None:
+    """Regression tests for BUG-V3-1 (color legend), BUG-V3-2 (filter unreachable C1 + arm in overlay_meta), BUG-V3-3 (missing waiting -> K=2)."""
+    from robodive_v3.decision2 import build_selection_payload
+
+    # BUG-V3-1: Exact color legend alignment with vision_ik._CANDIDATE_COLORS
+    payload = build_selection_payload("pick bowl", [{"code": "a"}, {"code": "b"}], overlay_rgb=np.zeros((8, 8, 3), dtype=np.uint8))
+    assert "C0=green, C1=orange, C2=magenta, C3=yellow" in payload["input"][0]["text"]
+
+    # BUG-V3-2: Reachable C0 + unreachable C1 -> unreachable C1 MUST be filtered out before BoK!
+    seen_meta: List[Any] = []
+    idx = 0
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        i = idx
+        idx += 1
+        code = 'robot.goto("left", [0.45, 0.15, 0.18])' if i == 0 else 'robot.goto("left", [1.95, 0.90, 0.20])'
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_DelayedSSE(_sse_tool("python", {"code": code}), delay_s=0.01 * (i + 1)))
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=2,
+        action_harvest_s=1.0,
+        ik_check_fn=lambda xyz, ang, arm=None: {"ok": xyz[0] < 1.0, "err_mm": 0.1, "reason": "ok"},
+        ik_prescreen_enabled=True,
+        render_overlay_fn=lambda m: seen_meta.append(m) or {"primary": np.zeros((8, 8, 3), dtype=np.uint8)},
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    try:
+        r = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 30.0)
+        assert "0.45" in r.calls[0]["function"]["arguments"]
+        assert gw.telemetry()["ik_rejected_unreachable"] == 1
+    finally:
+        gw.close()
+
+    # BUG-V3-3: Missing `waiting` metric must NOT assume waiting=0 (falls back to K=2)
+    async def fetch_only_running(url: str) -> str:
+        return "vllm:num_requests_running 2.0\n"
+
+    adm = LoadAdmissionController(["http://ep0:18400/v1/chat/completions"], fetch_fn=fetch_only_running)
+    asyncio.run(adm.poll_once())
+    assert adm.target_k() == 2

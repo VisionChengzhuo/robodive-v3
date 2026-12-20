@@ -875,19 +875,20 @@ class AgenticRtcGateway(Gateway):
             except Exception as exc:
                 self._ik_check_error = type(exc).__name__
 
-        c0_res = action_cands[0].ik_result
-        if isinstance(c0_res, Mapping) and c0_res.get("ok") is False:
+        unreachable = [c for c in action_cands if isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False]
+        if unreachable:
             reachable = [c for c in action_cands if isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is True]
-            if reachable:
-                self._ik_rejected_unreachable += sum(
-                    1 for c in action_cands if isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False
-                )
-                self._ik_promoted_reachable += 1
-                unchecked = [c for c in action_cands if not isinstance(c.ik_result, Mapping)]
-                return reachable + unchecked
+            unchecked = [c for c in action_cands if not isinstance(c.ik_result, Mapping)]
+            survivors = reachable + unchecked
+            if survivors:
+                self._ik_rejected_unreachable += len(unreachable)
+                c0_res = action_cands[0].ik_result
+                if isinstance(c0_res, Mapping) and c0_res.get("ok") is False and reachable:
+                    self._ik_promoted_reachable += 1
+                return survivors
         return action_cands
 
-    async def _select_action(self, messages: Sequence[Mapping[str, Any]], action_cands: List[_ClassifiedReply]) -> _ClassifiedReply:
+    async def _select_action(self, messages: Sequence[Mapping[str, Any]], action_cands: List[_ClassifiedReply], *, deadline: Optional[float] = None) -> _ClassifiedReply:
         action_cands = self._run_ik_prescreen(action_cands)
         if len(action_cands) <= 1:
             if self._action_m >= 2:
@@ -909,7 +910,7 @@ class AgenticRtcGateway(Gateway):
                         err_mm = c.ik_result.get("err_mm")
                         ik_tag = f"[IK: UNREACHABLE err={float(err_mm):.1f}mm]" if err_mm is not None else "[IK: UNREACHABLE]"
                 overlay_meta.append(
-                    {"candidate_id": f"cand_{idx}", "index": idx, "code": c.code, "targets_xyz": [list(xyz) for xyz in c.targets_xyz]}
+                    {"candidate_id": f"cand_{idx}", "index": idx, "code": c.code, "targets_xyz": [list(xyz) for xyz in c.targets_xyz], "arm": c.arm}
                 )
                 d2_cands.append(
                     {
@@ -949,7 +950,7 @@ class AgenticRtcGateway(Gateway):
                 _extract_task(messages),
                 d2_cands,
                 overlay_rgb=overlay_rgb,
-                timeout_s=self._bok_timeout_s,
+                timeout_s=(min(self._bok_timeout_s, max(0.5, deadline - time.monotonic())) if deadline is not None else self._bok_timeout_s),
             )
             d2_ms = round(max(0.0, (time.monotonic() - t_d2) * 1000.0), 1)
             timed_out = bool(getattr(verdict, "timed_out", False))
@@ -1012,7 +1013,10 @@ class AgenticRtcGateway(Gateway):
                 ep = task_eps.get(t)
                 if ep:
                     cancelled_eps.append(ep)
-        await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=1.0)
+        except asyncio.TimeoutError:
+            pass
         if self._admission is not None and cancelled_eps:
             for ep in set(cancelled_eps):
                 self._admission.schedule_cancel_confirmation(ep, prev_running=self._admission.running(ep))
@@ -1174,7 +1178,7 @@ class AgenticRtcGateway(Gateway):
                     self._perception_fast_returns += 1
                     winner = _select_fallback(perception_cands, self._fallback_strategy)[1]
                 elif action_cands:
-                    winner = await self._select_action(messages, action_cands)
+                    winner = await self._select_action(messages, action_cands, deadline=deadline)
                 elif finish_cands:
                     winner = finish_cands[0]
                 elif fallback_no_tool:
