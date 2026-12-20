@@ -409,7 +409,10 @@ class PreemptibleSessionProxy:
             )
             prep.start_wave(slot, ctx, action_summary=action_summary or op_name)
         except Exception:
-            pass
+            try:
+                prep.invalidate_wave()
+            except Exception:
+                pass
 
     def _record_contingency_result(self, prep: Any, res: Any, *, early_stopped: bool = False, exc_raised: bool = False) -> bool:
         """Record motion outcome and return True if execution failed/raised/early-stopped (F02)."""
@@ -544,7 +547,17 @@ class PreemptibleSessionProxy:
     ) -> str:
         if op == "goto" and target_xyz is not None:
             tx, ty, tz = target_xyz
-            return f"goto({arm}, [{tx:.3f}, {ty:.3f}, {tz:.3f}])" if arm else f"goto([{tx:.3f}, {ty:.3f}, {tz:.3f}])"
+            parts = ([str(arm)] if arm else []) + [f"[{tx:.3f}, {ty:.3f}, {tz:.3f}]"]
+            if all(kwargs.get(k) is not None for k in ("pitch", "yaw", "roll")):
+                try:
+                    parts.append(
+                        f"pyr=({float(kwargs['pitch']):.0f},{float(kwargs['yaw']):.0f},{float(kwargs['roll']):.0f})"
+                    )
+                except (TypeError, ValueError):
+                    pass
+            if kwargs.get("grip") is not None:
+                parts.append(f"grip={kwargs['grip']!r}")
+            return f"goto({', '.join(parts)})"
         if op == "gripper":
             opening = kwargs.get("opening", kwargs.get("open"))
             if opening is None:
@@ -953,10 +966,13 @@ class PreemptibleSessionProxy:
         finally:
             if prep is not None:
                 failed = self._record_contingency_result(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
-                if failed:
-                    prep.invalidate_wave()
-                else:
-                    prep.stop_wave(keep_ready=True, drain_inflight=True)
+                try:
+                    if failed:
+                        prep.invalidate_wave()
+                    else:
+                        prep.stop_wave(keep_ready=True, drain_inflight=True)
+                except Exception:
+                    pass
             if streamer is not None:
                 keep = (not early_stopped) and (not exc_raised)
                 self._stop_motion_safe(streamer, keep_fresh=keep, drain_inflight=keep)
@@ -1154,10 +1170,13 @@ class PreemptibleSessionProxy:
             finally:
                 if prep is not None:
                     failed = self._record_contingency_result(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
-                    if failed:
-                        prep.invalidate_wave()
-                    else:
-                        prep.stop_wave(keep_ready=True, drain_inflight=True)
+                    try:
+                        if failed:
+                            prep.invalidate_wave()
+                        else:
+                            prep.stop_wave(keep_ready=True, drain_inflight=True)
+                    except Exception:
+                        pass
                 if streamer is not None:
                     keep = (not early_stopped) and (not exc_raised)
                     self._stop_motion_safe(streamer, keep_fresh=keep, drain_inflight=keep)
@@ -1406,10 +1425,13 @@ class PreemptibleSessionProxy:
         finally:
             if prep is not None:
                 failed = self._record_contingency_result(prep, last_move, early_stopped=early_stopped, exc_raised=exc_raised)
-                if failed:
-                    prep.invalidate_wave()
-                else:
-                    prep.stop_wave(keep_ready=True, drain_inflight=True)
+                try:
+                    if failed:
+                        prep.invalidate_wave()
+                    else:
+                        prep.stop_wave(keep_ready=True, drain_inflight=True)
+                except Exception:
+                    pass
             if streamer is not None:
                 keep = (not early_stopped) and (not exc_raised)
                 self._stop_motion_safe(streamer, keep_fresh=keep, drain_inflight=keep)
