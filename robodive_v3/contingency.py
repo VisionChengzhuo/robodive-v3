@@ -753,6 +753,19 @@ _RECOVERY_SCENARIO_LABELS = frozenset(
     }
 )
 
+# #237/#239 v3.6: Scenarios that MUST NEVER release a held object (`holding=True`), regardless of travel distance!
+# Only `nominal_success` or `minor_misalignment` (after moving >= 5cm from grasp pose) may open a held gripper.
+_NO_RELEASE_WHILE_HOLDING_SCENARIOS = frozenset(
+    {
+        "contact_failure_retry",
+        "disturbance_relocalize",
+        "lateral_offset_neg",
+        "lateral_offset_pos",
+        "depth_offset_short",
+        "depth_offset_overshoot",
+    }
+)
+
 
 def _is_stale_replay_option(
     opt: ContingencyOption,
@@ -819,6 +832,38 @@ def _is_stale_replay_option(
             and math.dist(opt_xyz, arm_post_tcp) < 0.025
         ):
             return True
+
+    # 1b. #237/#239 v3.6: Reject duplicate relative `by=` moves pointing in the same direction (e.g. +z lift right after +z lift)!
+    if first.get("fn") == "goto" and isinstance(first.get("by_xyz"), (list, tuple)) and len(first["by_xyz"]) >= 3:
+        try:
+            o_vec = (float(first["by_xyz"][0]), float(first["by_xyz"][1]), float(first["by_xyz"][2]))
+        except (TypeError, ValueError):
+            o_vec = None
+        if o_vec is not None and all(math.isfinite(v) for v in o_vec):
+            o_norm = math.dist((0.0, 0.0, 0.0), o_vec)
+            opt_grip = first.get("grip_cmd")
+            opt_arm = first.get("arm")
+            if o_norm > 1e-4:
+                # Find the most recent same-arm goto in active Turn t-1; if it was also a relative `by=` move in the same direction -> replay!
+                same_arm_act_gotos = [a for a in act_non_look if a.get("fn") == "goto" and a.get("arm") == opt_arm]
+                if same_arm_act_gotos:
+                    last_ag = same_arm_act_gotos[-1]
+                    ag_by = last_ag.get("by_xyz")
+                    if isinstance(ag_by, (list, tuple)) and len(ag_by) >= 3 and opt_grip == last_ag.get("grip_cmd"):
+                        try:
+                            a_vec = (float(ag_by[0]), float(ag_by[1]), float(ag_by[2]))
+                        except (TypeError, ValueError):
+                            a_vec = None
+                        if a_vec is not None and all(math.isfinite(v) for v in a_vec):
+                            a_norm = math.dist((0.0, 0.0, 0.0), a_vec)
+                            if a_norm > 1e-4:
+                                dot = a_vec[0] * o_vec[0] + a_vec[1] * o_vec[1] + a_vec[2] * o_vec[2]
+                                cos_sim = dot / (a_norm * o_norm)
+                                a_dom = max(range(3), key=lambda idx: abs(a_vec[idx]))
+                                o_dom = max(range(3), key=lambda idx: abs(o_vec[idx]))
+                                same_dom_axis_sign = (a_dom == o_dom) and (a_vec[a_dom] * o_vec[o_dom] > 0.0)
+                                if dot > 0.0 and (cos_sim >= 0.70 or same_dom_axis_sign):
+                                    return True
 
     # 2. Repeated gripper('close') / gripper('open') without an intervening same-arm move >= 4cm
     if act_grippers and opt_grippers:
@@ -941,8 +986,13 @@ def _violates_holding_safety(
                 arm_rel_disp[arm_k] = None
                 arm_moved_away[arm_k] = False
         elif fn == "gripper" and a.get("grip_cmd") == "open":
-            if _is_arm_held(arm_raw) and not arm_moved_away.get(arm_k, False):
-                return True
+            if _is_arm_held(arm_raw):
+                # #237/#239 v3.6: Never let retry/offset/disturbance recovery branches open a held gripper,
+                # even after flying >= 5cm away (prevents false-alarm retry drops!).
+                if opt.scenario_label in _NO_RELEASE_WHILE_HOLDING_SCENARIOS:
+                    return True
+                if not arm_moved_away.get(arm_k, False):
+                    return True
     return False
 
 
@@ -1015,8 +1065,8 @@ class ContingencyPreparer:
         self._max_option_age_s = max(
             0.5, float(max_option_age_s if max_option_age_s is not None else _env_float("RTC_MC_MAX_AGE_S", 15.0, minimum=0.5))
         )
-        # #72/#74/#120 calibrated S1 hit gate: 0.48 for medium nominal/recovery, >=0.55 for non-nominal low-effort offset branches!
-        self._min_prob = max(0.0, min(1.0, float(min_prob if min_prob is not None else _env_float("RTC_MC_MIN_PROB", 0.48, minimum=0.0))))
+        # #237/#239 v3.6 high-conviction S1 hit gate: 0.68 min_prob & 0.25 min_margin (non-nominal low-effort >= 0.72)!
+        self._min_prob = max(0.0, min(1.0, float(min_prob if min_prob is not None else _env_float("RTC_MC_MIN_PROB", 0.68, minimum=0.0))))
         self._non_nominal_min_prob = max(
             0.0,
             min(
@@ -1024,11 +1074,11 @@ class ContingencyPreparer:
                 float(
                     non_nominal_min_prob
                     if non_nominal_min_prob is not None
-                    else _env_float("RTC_MC_NON_NOMINAL_MIN_PROB", 0.55, minimum=0.0)
+                    else _env_float("RTC_MC_NON_NOMINAL_MIN_PROB", 0.72, minimum=0.0)
                 ),
             ),
         )
-        self._min_margin = max(0.0, min(1.0, float(min_margin if min_margin is not None else _env_float("RTC_MC_MIN_MARGIN", 0.12, minimum=0.0))))
+        self._min_margin = max(0.0, min(1.0, float(min_margin if min_margin is not None else _env_float("RTC_MC_MIN_MARGIN", 0.25, minimum=0.0))))
         self._replan_veto_prob = max(
             0.0, min(1.0, float(replan_veto_prob if replan_veto_prob is not None else _env_float("RTC_MC_REPLAN_VETO_PROB", 0.45, minimum=0.0)))
         )

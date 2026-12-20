@@ -279,12 +279,14 @@ class PreemptibleSessionProxy:
         self._contingency_getter = contingency_getter
         self._ik_check_fn = ik_check_fn
         self._in_motion_overlay_fn = in_motion_overlay_fn
-        self._chunk_m = max(0.02, float(chunk_m if chunk_m is not None else _env_float("RTC_V32_CHUNK_M", 0.20)))
+        raw_cm = float(chunk_m) if chunk_m is not None else _env_float("RTC_V32_CHUNK_M", 0.0)
+        self._chunk_m = 0.0 if raw_cm <= 0.0 else max(0.02, raw_cm)
         _env_mc = os.environ.get("RTC_V32_MAX_CHUNKS", "").strip()
+        _fallback_mc = 2 if self._chunk_m > 0.0 else 1
         try:
-            _default_mc = int(_env_mc) if _env_mc else 2
+            _default_mc = int(_env_mc) if _env_mc else _fallback_mc
         except ValueError:
-            _default_mc = 2
+            _default_mc = _fallback_mc
         self._max_chunks = max(1, int(max_chunks if max_chunks is not None else _default_mc))
         self._max_switches = max(0, int(max_switches_per_goto))
         self._inflight_sample_period_s = max(
@@ -1054,8 +1056,8 @@ class PreemptibleSessionProxy:
         dist = math.dist(tcp, target_xyz)
         dz = target_xyz[2] - tcp[2]
 
-        if dist <= self._chunk_m:
-            # Wave-v3.3/v3.4: Atomic <=chunk_m goto (ZERO extra settle-step tax!)
+        if self._chunk_m <= 0.0 or self._max_chunks <= 1 or dist <= self._chunk_m:
+            # Wave-v3.3/v3.4/v3.6: Atomic goto (ZERO extra settle-step tax when chunking disabled or dist <= chunk_m!)
             # + zero-tax between-call switch/stop + fixed-freq in-flight S1 monitoring + S2-Serves-S1 contingency wave!
             cur_angles: Optional[Tuple[float, float, float]] = None
             if all(kwargs.get(k) is not None for k in ("pitch", "yaw", "roll")):

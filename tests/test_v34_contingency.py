@@ -1153,9 +1153,10 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
         max_tokens=8192,
         async_rtc_enabled=True,
     )
-    # #105/#117/#120 safe defaults: all-medium K=5, M=4, harvest=3.5s, hetero_race=False, perc_fast_order=2
-    assert gw_c._k == 5 and gw_c._action_m == 4 and gw_c._action_harvest_s == 3.5
-    assert gw_c._hetero_race_enabled is False and gw_c._perc_fast_order == 2
+    # #237/#238/#239 v3.6 safe defaults: K=3, M=3, harvest=8.0s, perc_order=3, deepest_reas anchor, high-conviction BoK (0.30/0.65)
+    assert gw_c._k == 3 and gw_c._action_m == 3 and gw_c._action_harvest_s == 8.0
+    assert gw_c._hetero_race_enabled is False and gw_c._perc_fast_order == 3 and gw_c._perception_order == 3
+    assert gw_c._fallback_strategy == "deepest_reas" and gw_c._idle_margin == 0.30 and gw_c._idle_min_prob == 0.65
 
     orig_super = BaseGateway.ask
     BaseGateway.ask = _fake_super_ask  # type: ignore[method-assign]
@@ -1274,7 +1275,7 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
     try:
         assert prep3._max_b == 4, f"Expected <=3 endpoints default max_b=4, got {prep3._max_b}"
         assert prep4._max_b == 6, f"Expected >=4 endpoints default max_b=6, got {prep4._max_b}"
-        assert prep3._min_prob == 0.48 and prep3._min_margin == 0.12 and prep3._replan_veto_prob == 0.45
+        assert prep3._min_prob == 0.68 and prep3._non_nominal_min_prob == 0.72 and prep3._min_margin == 0.25 and prep3._replan_veto_prob == 0.45
     finally:
         prep3.close()
         prep4.close()
@@ -1308,8 +1309,8 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
         if "select_contingency" in qs:
             m = s1_case["mode"]
             if m == "hit_567":
-                # Exact `#71` A800 sample that previously tripped `s1_replan_veto` (0.35)!
-                return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.5675, "opt_b": 0.0, "none_replan": 0.4325}}}})
+                # High-conviction v3.6 S1 hit (0.72 >= 0.68, margin=0.44 >= 0.25)
+                return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.72, "opt_b": 0.0, "none_replan": 0.28}}}})
             if m == "timeout_429":
                 return httpx.Response(429, json={"error": "rate_limit"})
             if m == "below_thresh":
@@ -1422,8 +1423,8 @@ def test_v351_synthetic_turn_t_minus_1_anti_replay_and_holding_safety_gate() -> 
         txt = str(body["messages"][-1]["content"][0]["text"])
         if scenario_mode["m"] == "filter_bad":
             if "Option A" in txt:
-                # Stale <2.5cm duplicate goto with same grip -> MUST be rejected by anti-replay!
-                code = "robot.goto((0.608, 0.196, 0.036), pitch=90, yaw=0, roll=0)"
+                # Genuine safe next-step nominal transport (>5cm away WITHOUT grip='open', then release) -> MUST survive!
+                code = "robot.goto((0.72, 0.20, 0.12), pitch=90)\nrobot.gripper('open')"
             elif "Option B" in txt:
                 # Repeated gripper('close') without intervening move -> MUST be rejected by anti-replay!
                 code = "robot.gripper('close')"
@@ -1431,8 +1432,8 @@ def test_v351_synthetic_turn_t_minus_1_anti_replay_and_holding_safety_gate() -> 
                 # Catastrophic grasp-drop: goto(..., grip='open') while holding=True -> MUST be vetoed by holding guard!
                 code = "robot.goto((0.72, 0.20, 0.12), pitch=90, grip='open')"
             else:
-                # Genuine safe next-step transport (>5cm away WITHOUT grip='open', then release) -> MUST survive!
-                code = "robot.goto((0.72, 0.20, 0.12), pitch=90)\nrobot.gripper('open')"
+                # Stale <2.5cm duplicate goto with same grip -> MUST be rejected by anti-replay!
+                code = "robot.goto((0.608, 0.196, 0.036), pitch=90, yaw=0, roll=0)"
         else:
             # Premature gripper('open') at grasp point while holding=True -> MUST be vetoed!
             code = "robot.gripper('open')"
@@ -1443,7 +1444,7 @@ def test_v351_synthetic_turn_t_minus_1_anti_replay_and_holding_safety_gate() -> 
         seen_d2_bodies.append(body)
         return httpx.Response(
             200,
-            json={"answers": {"select_contingency": {"probabilities": {"opt_d": 0.84, "none_replan": 0.16}}}},
+            json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.84, "none_replan": 0.16}}}},
         )
 
     d2 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
@@ -1458,6 +1459,9 @@ def test_v351_synthetic_turn_t_minus_1_anti_replay_and_holding_safety_gate() -> 
         decision2_client=d2,
         mc_mode="fixed",
         fixed_b=4,
+        min_prob=0.48,
+        non_nominal_min_prob=0.55,
+        min_margin=0.12,
         drain_s=2.0,
         grace_s=0.3,
         async_transport=httpx.MockTransport(s2_handler),
@@ -1498,11 +1502,11 @@ def test_v351_synthetic_turn_t_minus_1_anti_replay_and_holding_safety_gate() -> 
             tool_contents.add(b["messages"][-2]["content"])
         assert len(tool_contents) == 4, "Each scenario A..D must receive a distinct scenario-conditioned tool outcome!"
 
-        # 2 & 3. Options A & B rejected as replays, Option C vetoed by holding guard, ONLY Option D reaches S1 & hits!
+        # 2 & 3. Options B & D rejected as replays, Option C vetoed by holding guard, ONLY Option A reaches S1 & hits!
         assert res is not None and res.hit is True and res.chosen_option is not None
-        assert res.chosen_option.option_id == "D"
+        assert res.chosen_option.option_id == "A"
         d2_crit = seen_d2_bodies[-1]["questions"]["select_contingency"]["criteria"]
-        assert set(d2_crit.keys()) == {"opt_d", "none_replan"}, f"Replays & grasp-drop must be filtered before S1, got {d2_crit.keys()}"
+        assert set(d2_crit.keys()) == {"opt_a", "none_replan"}, f"Replays & grasp-drop must be filtered before S1, got {d2_crit.keys()}"
         # 4. S1 Decision2 prompt includes LIVE POST-ACTION STATE with holding=True!
         d2_text = seen_d2_bodies[-1]["input"][0]["text"]
         assert "LIVE POST-ACTION STATE:" in d2_text and "holding=True" in d2_text
@@ -1795,6 +1799,9 @@ def test_v352_no_stale_rgb_action_only_by_proj_compaction_thinking_and_400_autos
         decision2_client=d2,
         mc_mode="fixed",
         fixed_b=4,
+        min_prob=0.48,
+        non_nominal_min_prob=0.55,
+        min_margin=0.12,
         drain_s=2.0,
         grace_s=0.3,
         async_transport=httpx.MockTransport(s2_handler),
@@ -2118,4 +2125,218 @@ def test_v353_decision2_429_resilience_and_dual_arm_by_guard(monkeypatch):
             1600,
         ) is None
     finally:
+        loop.close()
+
+
+def test_v36_deepest_anchor_zero_chunk_and_mc_hardening(monkeypatch):
+    """v3.6 (#237/#238/#239): Verify deepest_reas cand_0 anchor + high-conviction BoK overrule (0.30/0.65)
+    + no shallow cancel, CHUNK_M=0 atomic goto (0 split tax), duplicate relative by= replay rejection,
+    unconditional holding=True veto on recovery/retry open, and high-conviction S1 gate (0.68/0.25)."""
+    from types import SimpleNamespace
+    import pytest
+    from hexashell.runtime.llm import Gateway as BaseGateway
+    from robodive_v3.async_rtc import LatestObsSlot
+    from robodive_v3.contingency import (
+        ComplexityContext,
+        ContingencyOption,
+        ContingencyPreparer,
+        _is_stale_replay_option,
+        _violates_holding_safety,
+        extract_structured_actions,
+    )
+    from robodive_v3.runner import PreemptibleSessionProxy
+
+    for env_k in (
+        "RTC_V36_NO_SHALLOW_CANCEL",
+        "RTC_NATIVE_K",
+        "RTC_NATIVE_ACTION_M",
+        "RTC_NATIVE_ACTION_HARVEST_S",
+        "RTC_NATIVE_PERCEPTION_ORDER",
+        "RTC_V33_PERC_ORDER",
+        "RTC_NATIVE_FALLBACK_STRATEGY",
+        "RTC_BEST_OF_K_IDLE_MARGIN",
+        "RTC_BEST_OF_K_IDLE_MIN_PROB",
+        "RTC_V32_CHUNK_M",
+        "RTC_V32_MAX_CHUNKS",
+        "RTC_MC_MIN_PROB",
+        "RTC_MC_MIN_MARGIN",
+    ):
+        monkeypatch.delenv(env_k, raising=False)
+
+    # 1. Deepest-reasoning anchor (`cand_0`) + high-conviction BoK overrule (margin=0.30 / min_prob=0.65) + no shallow cancel!
+    def _sse_reas_code(reasoning: str, code: str) -> List[str]:
+        args = json.dumps({"code": code})
+        return [
+            f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'reasoning_content': reasoning}}]})}\n\n",
+            f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_0', 'type': 'function', 'function': {'name': 'python', 'arguments': args}}]}}]})}\n\n",
+            f"data: {json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}], 'usage': {'prompt_tokens': 100, 'completion_tokens': max(10, len(reasoning) // 4 + 10)}})}\n\n",
+            "data: [DONE]\n\n",
+        ]
+
+    race_idx = {"n": 0}
+    d2_seen_cands: List[List[str]] = []
+    d2_verdict_mode = {"m": "thin_overrule"}
+
+    def s2_depth_handler(req: httpx.Request) -> httpx.Response:
+        i = race_idx["n"] % 3
+        race_idx["n"] += 1
+        if i == 0:
+            # Fastest & SHALLOWEST (arrives at 0.01s, 10 chars reasoning)
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_reas_code("short plan", "robot.goto([0.40, 0.00, 0.20])"), delay_s=0.01))
+        if i == 1:
+            # Medium (arrives at 0.05s, 60 chars reasoning)
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_reas_code("medium 3d geometry reasoning check " * 2, "robot.goto([0.50, 0.00, 0.20])"), delay_s=0.05))
+        # Slowest & DEEPEST (arrives at 0.12s, 360 chars reasoning) -> MUST NOT be cancelled & MUST become cand_0!
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_reas_code("deep 3d geometry trajectory check " * 12, "robot.goto([0.60, 0.00, 0.20])"), delay_s=0.12))
+
+    def d2_bok_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        crit = body["questions"]["select_idle"]["criteria"]
+        d2_seen_cands.append([str(crit[k]) for k in sorted(crit.keys())])
+        if d2_verdict_mode["m"] == "thin_overrule":
+            # Thin margin (0.55 vs 0.40 -> margin=0.15 < 0.30, p=0.55 < 0.65) -> MUST keep deepest cand_0!
+            return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.40, "cand_1": 0.55, "cand_2": 0.05}}}})
+        # High conviction (0.85 vs 0.10 -> margin=0.75 >= 0.30, p=0.85 >= 0.65) -> overrules cand_0 to cand_1!
+        return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.10, "cand_1": 0.85, "cand_2": 0.05}}}})
+
+    d2_bok = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2"), transport=httpx.MockTransport(d2_bok_handler))
+    gw_v36 = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        decision2_client=d2_bok,
+        render_overlay_fn=lambda _c: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+        ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+        async_transport=httpx.MockTransport(s2_depth_handler),
+    )
+    try:
+        # Turn A: thin-margin overrule -> cand_0 MUST be deepest [0.60, ...] and MUST win!
+        d2_verdict_mode["m"] = "thin_overrule"
+        r_keep = gw_v36.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.6" in d2_seen_cands[-1][0], f"cand_0 MUST be deepest-reasoned [0.60], got {d2_seen_cands[-1]}"
+        assert "0.6" in r_keep.calls[0]["function"]["arguments"], "Thin-margin BoK must NOT overrule deepest cand_0!"
+
+        # Turn B: high-conviction overrule (0.85 vs 0.10) -> overrules cand_0 to cand_1 ([0.50, ...])!
+        d2_verdict_mode["m"] = "high_conviction"
+        r_ovr = gw_v36.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.5" in r_ovr.calls[0]["function"]["arguments"], "High-conviction BoK (0.85, margin=0.75) should overrule to cand_1!"
+    finally:
+        gw_v36.close()
+
+    # Perception turn: no shallow cancel -> waits for slowest deepest perception racer!
+    p_idx = {"n": 0}
+
+    def s2_perc_handler(req: httpx.Request) -> httpx.Response:
+        i = p_idx["n"] % 3
+        p_idx["n"] += 1
+        if i == 0:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_reas_code("tiny", "robot.look('primary')"), delay_s=0.01))
+        if i == 1:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_reas_code("med " * 10, "robot.look('wrist')"), delay_s=0.04))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_reas_code("deep perception analysis " * 15, "robot.find('target')"), delay_s=0.10))
+
+    gw_perc = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", async_rtc_enabled=True, async_transport=httpx.MockTransport(s2_perc_handler))
+    try:
+        r_p = gw_perc.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "find('target')" in r_p.calls[0]["function"]["arguments"], "No-shallow-cancel must wait for & return deepest perception racer!"
+    finally:
+        gw_perc.close()
+
+    # 2. Zero spatial-chunking step tax (`RTC_V32_CHUNK_M=0.0, MAX_CHUNKS=1` default)
+    goto_calls: List[Any] = []
+
+    class _AtomicSess:
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return SimpleNamespace(tcp=(0.0, 0.0, 0.2), holding=False)
+            if name == "image":
+                return np.zeros((16, 16, 3), dtype=np.uint8)
+            if name == "goto":
+                goto_calls.append(args)
+            return SimpleNamespace(ok=True, reached=True, steps=10)
+
+    class _NoopStreamer:
+        _current_turn_seq = 1
+        def publish_obs(self, slot: Any) -> None: pass
+        def start_motion(self, *a: Any, **kw: Any) -> None: pass
+        def stop_motion(self, *a: Any, **kw: Any) -> None: pass
+        def evaluate_in_motion(self, *a: Any, **kw: Any) -> Any:
+            return SimpleNamespace(action="continue_active", target_xyz=None, angles=None, candidate=None)
+
+    proxy = PreemptibleSessionProxy(_AtomicSess(), lambda: _NoopStreamer())
+    assert proxy._chunk_m == pytest.approx(0.0) and proxy._max_chunks == 1
+    proxy.dispatch("goto", ([0.60, 0.0, 0.2],), {"speed": 0.1})
+    assert len(goto_calls) == 1, f"Long 0.60m goto must execute atomically in 1 call (zero chunk tax), got {len(goto_calls)}"
+
+    # 3. Duplicate relative `by=` lift rejection in `_is_stale_replay_option`
+    act_lift_code = "robot.goto(by=(0.0, 0.0, 0.12))"
+    act_lift_acts = extract_structured_actions(act_lift_code)
+
+    def _mk_opt(code: str, label: str = "nominal_success") -> ContingencyOption:
+        return ContingencyOption(
+            option_id="A",
+            scenario_label=label,
+            scenario_title=label,
+            color_name="green",
+            reply=Reply(text="", calls=[], finish_reason="tool_calls", usage={}),
+            kind="action",
+            code=code,
+            extracted_actions=tuple(extract_structured_actions(code)),
+        )
+
+    assert _is_stale_replay_option(_mk_opt("robot.goto(by=(0.0, 0.0, 0.10))"), active_code=act_lift_code, active_actions=act_lift_acts, holding=True) is True
+    assert _is_stale_replay_option(_mk_opt("robot.look(); robot.goto(by=(0.01, -0.01, 0.12))"), active_code=act_lift_code, active_actions=act_lift_acts, holding=True) is True
+    assert _is_stale_replay_option(_mk_opt("robot.goto(by=(0.15, 0.0, 0.0))"), active_code=act_lift_code, active_actions=act_lift_acts, holding=True) is False
+    assert _is_stale_replay_option(_mk_opt("robot.goto(by=(0.0, 0.0, -0.10))"), active_code=act_lift_code, active_actions=act_lift_acts, holding=True) is False
+
+    # 4. Unconditional `holding=True` veto on recovery/retry `gripper('open')` even after moving 15cm away!
+    far_release_code = "robot.goto((0.65, 0.0, 0.25)); robot.gripper('open')"
+    for bad_sc in ("contact_failure_retry", "lateral_offset_neg", "lateral_offset_pos", "disturbance_relocalize", "depth_offset_short"):
+        assert _violates_holding_safety(_mk_opt(far_release_code, label=bad_sc), holding=True, post_tcp_xyz=(0.50, 0.0, 0.20)) is True, f"{bad_sc} must NEVER release held object!"
+    # Nominal placement moving 15cm away IS allowed to release!
+    assert _violates_holding_safety(_mk_opt(far_release_code, label="nominal_success"), holding=True, post_tcp_xyz=(0.50, 0.0, 0.20)) is False
+
+    # 5. High-conviction S1 default gate (0.68 / 0.25): 0.62 vs 0.30 rejects; 0.72 vs 0.20 HITS!
+    s1_m = {"mode": "low_62"}
+
+    def s1_gate_d2(req: httpx.Request) -> httpx.Response:
+        if s1_m["mode"] == "low_62":
+            return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.62, "opt_b": 0.08, "none_replan": 0.30}}}})
+        return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.72, "opt_b": 0.08, "none_replan": 0.20}}}})
+
+    def s2_mc_ok(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.65, 0.10, 0.22])"), delay_s=0.01))
+
+    loop = asyncio.new_event_loop()
+    d2_s1 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2"), transport=httpx.MockTransport(s1_gate_d2))
+    base_gw = BaseGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b")
+    prep = ContingencyPreparer(
+        endpoints=["http://ep0:18400/v1/chat/completions"],
+        api_key="dummy",
+        body_builder=base_gw.body,
+        pieces_factory=base_gw.pieces,
+        run_coro_fn=loop.run_until_complete,
+        decision2_client=d2_s1,
+        mc_mode="fixed",
+        fixed_b=1,
+        drain_s=2.0,
+        grace_s=0.2,
+        async_transport=httpx.MockTransport(s2_mc_ok),
+    )
+    slot = LatestObsSlot(obs_ts=time.monotonic(), primary_rgb=np.zeros((24, 24, 3), dtype=np.uint8), tcp_xyz=(0.50, 0.0, 0.20), conv_wire=tuple(_msgs()), tools=tuple(NATIVE_TOOLS))
+    try:
+        prep.update_context(_msgs(), NATIVE_TOOLS, task_description="place object", turn_seq=1, active_reply_code="robot.goto((0.50, 0.0, 0.20))")
+        prep.start_wave(slot, ComplexityContext(op_name="goto"), action_summary="goto")
+        r_low = prep.select_or_fallback(required_turn_seq=1, task_description="place object", ik_check_fn=lambda *a, **k: {"ok": True}, overlay_fn=lambda _m: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)}, post_state_info={"tcp_xyz": (0.50, 0.0, 0.20), "holding": True}, deadline=time.monotonic() + 10.0)
+        assert r_low is not None and not r_low.hit and r_low.reason == "s1_below_threshold"
+
+        s1_m["mode"] = "high_72"
+        prep.update_context(_msgs(), NATIVE_TOOLS, task_description="place object", turn_seq=2, active_reply_code="robot.goto((0.50, 0.0, 0.20))")
+        prep.start_wave(slot, ComplexityContext(op_name="goto"), action_summary="goto")
+        r_hi = prep.select_or_fallback(required_turn_seq=2, task_description="place object", ik_check_fn=lambda *a, **k: {"ok": True}, overlay_fn=lambda _m: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)}, post_state_info={"tcp_xyz": (0.50, 0.0, 0.20), "holding": True}, deadline=time.monotonic() + 10.0)
+        assert r_hi is not None and r_hi.hit is True
+    finally:
+        prep.close()
+        base_gw.close()
+        loop.run_until_complete(d2_s1.close())
         loop.close()

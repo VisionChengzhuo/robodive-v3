@@ -623,16 +623,31 @@ def _select_action_unbiased(
     return None, False
 
 
-def _select_fallback(cands: Sequence[_ClassifiedReply], strategy: str = "median_reas") -> Tuple[int, _ClassifiedReply]:
+def _reasoning_depth_key(c: _ClassifiedReply) -> Tuple[int, int, int, float]:
+    """Monotonic reasoning-depth sort key (tokens -> chars -> completion -> earlier arrival tie-break)."""
+    usage = c.reply.usage or {}
+    try:
+        reas_tok = int(usage.get("reasoning", 0) or 0)
+    except (TypeError, ValueError):
+        reas_tok = 0
+    reas_chars = len(str(c.reply.reasoning or "").strip())
+    try:
+        comp_tok = int(usage.get("completion", 0) or 0)
+    except (TypeError, ValueError):
+        comp_tok = 0
+    return (reas_tok, reas_chars, comp_tok, -c.arrived_at)
+
+
+def _select_fallback(cands: Sequence[_ClassifiedReply], strategy: str = "deepest_reas") -> Tuple[int, _ClassifiedReply]:
     """Select fallback without short-thinking bias; prioritizes IK-verified reachable candidates first."""
     if len(cands) == 1:
         return 0, cands[0]
-    strat = str(strategy or "median_reas").strip().lower()
+    strat = str(strategy or "deepest_reas").strip().lower()
     if strat == "fastest":
         return 0, cands[0]
     reachable = [(i, c) for i, c in enumerate(cands) if isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is True]
     pool = reachable if reachable else list(enumerate(cands))
-    pool.sort(key=lambda iv: (len(str(iv[1].reply.reasoning or "").strip()), int((iv[1].reply.usage or {}).get("completion", 0) or 0), -iv[1].arrived_at))
+    pool.sort(key=lambda iv: _reasoning_depth_key(iv[1]))
     if strat == "deepest_reas":
         return pool[-1]
     return pool[len(pool) // 2]
@@ -733,7 +748,9 @@ class AgenticRtcGateway(Gateway):
         self._endpoints: List[str] = eps or [self.url]
         self._endpoint_cursor: int = 0
 
-        # #105/#117/#120 safe defaults: all-medium K=5, M=4, harvest=3.5s, hetero_race=False, perc_fast_order=2
+        # #237/#238/#239 v3.6 defaults: K=3, M=3, no shallow cancel (harvest=8.0s, perc_order=K, perc_wait=6.0s),
+        # deepest_reas anchor (cand_0), and high-conviction BoK overrule gate (margin=0.30, min_prob=0.65)!
+        self._no_shallow_cancel = _env_bool("RTC_V36_NO_SHALLOW_CANCEL", True)
         self._hetero_race_enabled = (
             bool(hetero_race_enabled)
             if hetero_race_enabled is not None
@@ -747,24 +764,28 @@ class AgenticRtcGateway(Gateway):
             else _env_int("RTC_V35_COMPACTION_MAX_TOKENS", 2048, minimum=256)
         )
         self._max_tokens_cap = _env_int("RTC_V35_MAX_TOKENS_CAP", 4096, minimum=0)
-        default_k = 3 if self._hetero_race_enabled else 5
+        default_k = 3
         self._k = max(1, int(k)) if k is not None else _env_int("RTC_NATIVE_K", default_k, minimum=1)
-        self._action_m = max(1, int(action_m)) if action_m is not None else _env_int("RTC_NATIVE_ACTION_M", 4, minimum=1)
-        self._action_harvest_s = max(0.0, float(action_harvest_s)) if action_harvest_s is not None else _env_float("RTC_NATIVE_ACTION_HARVEST_S", 3.5, minimum=0.0)
-        self._perception_order = max(1, int(perception_order)) if perception_order is not None else _env_int("RTC_NATIVE_PERCEPTION_ORDER", 2, minimum=1)
-        self._perception_wait_s = max(0.0, float(perception_wait_s)) if perception_wait_s is not None else _env_float("RTC_NATIVE_PERCEPTION_WAIT_S", 4.0, minimum=0.0)
+        default_m = 3 if self._no_shallow_cancel else 4
+        self._action_m = max(1, int(action_m)) if action_m is not None else _env_int("RTC_NATIVE_ACTION_M", default_m, minimum=1)
+        default_harvest = 8.0 if self._no_shallow_cancel else 3.5
+        self._action_harvest_s = max(0.0, float(action_harvest_s)) if action_harvest_s is not None else _env_float("RTC_NATIVE_ACTION_HARVEST_S", default_harvest, minimum=0.0)
+        default_perc_order = self._k if self._no_shallow_cancel else 2
+        self._perception_order = max(1, int(perception_order)) if perception_order is not None else _env_int("RTC_NATIVE_PERCEPTION_ORDER", default_perc_order, minimum=1)
+        default_perc_wait = 6.0 if self._no_shallow_cancel else 4.0
+        self._perception_wait_s = max(0.0, float(perception_wait_s)) if perception_wait_s is not None else _env_float("RTC_NATIVE_PERCEPTION_WAIT_S", default_perc_wait, minimum=0.0)
         self._action_priority_after_perc = (
             max(0, int(action_priority_after_perc))
             if action_priority_after_perc is not None
             else _env_int("RTC_V3_ACTION_PRIORITY_AFTER_PERC", 4, minimum=0)
         )
-        raw_fb = fallback_strategy if fallback_strategy is not None else os.environ.get("RTC_NATIVE_FALLBACK_STRATEGY", "median_reas")
-        self._fallback_strategy = str(raw_fb or "median_reas").strip().lower()
+        raw_fb = fallback_strategy if fallback_strategy is not None else os.environ.get("RTC_NATIVE_FALLBACK_STRATEGY", "deepest_reas")
+        self._fallback_strategy = str(raw_fb or "deepest_reas").strip().lower()
         if self._fallback_strategy not in ("fastest", "median_reas", "deepest_reas"):
-            self._fallback_strategy = "median_reas"
+            self._fallback_strategy = "deepest_reas"
         self._terminal_consensus_window_s = max(0.0, float(terminal_consensus_window_s)) if terminal_consensus_window_s is not None else _env_float("RTC_TERMINAL_CONSENSUS_WINDOW_S", 6.0, minimum=0.0)
-        self._idle_margin = max(0.0, float(idle_margin)) if idle_margin is not None else _env_float("RTC_BEST_OF_K_IDLE_MARGIN", 0.10, minimum=0.0)
-        self._idle_min_prob = max(0.0, float(idle_min_prob)) if idle_min_prob is not None else _env_float("RTC_BEST_OF_K_IDLE_MIN_PROB", 0.38, minimum=0.0)
+        self._idle_margin = max(0.0, float(idle_margin)) if idle_margin is not None else _env_float("RTC_BEST_OF_K_IDLE_MARGIN", 0.30, minimum=0.0)
+        self._idle_min_prob = max(0.0, float(idle_min_prob)) if idle_min_prob is not None else _env_float("RTC_BEST_OF_K_IDLE_MIN_PROB", 0.65, minimum=0.0)
         self._bok_timeout_s = max(0.5, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 10.0, minimum=0.5)
 
         self._admission = admission
@@ -827,7 +848,7 @@ class AgenticRtcGateway(Gateway):
         self._inflight_drain_s = max(0.0, float(inflight_drain_s)) if inflight_drain_s is not None else _env_float("RTC_V32_INFLIGHT_DRAIN_S", 4.0, minimum=0.0)
         self._prefetch_min_bok_cands = max(1, int(prefetch_min_bok_cands)) if prefetch_min_bok_cands is not None else _env_int("RTC_V33_PREFETCH_MIN_BOK_CANDS", 2, minimum=1)
         self._prefetch_min_conf = max(0.0, float(prefetch_min_conf)) if prefetch_min_conf is not None else _env_float("RTC_V33_PREFETCH_MIN_CONF", self._idle_min_prob, minimum=0.0)
-        default_perc_fast = 2 if self._async_rtc_enabled else 0
+        default_perc_fast = self._perception_order if self._no_shallow_cancel else (2 if self._async_rtc_enabled else 0)
         self._perc_fast_order = max(0, int(perc_fast_order)) if perc_fast_order is not None else _env_int("RTC_V33_PERC_ORDER", default_perc_fast, minimum=0)
         self._perc_fast_wait_s = _env_float("RTC_V35_PERC_FAST_WAIT_S", 0.0, minimum=0.0)
         self._slow_thinking_effort = str(slow_thinking_effort or os.environ.get("RTC_V33_SLOW_THINKING_EFFORT", "xhigh") or "xhigh").strip().lower()
@@ -2257,7 +2278,7 @@ class AgenticRtcGateway(Gateway):
                     elif act_first_ts is not None:
                         cur_total_act = len(hs_actions) + len(live_action_cands)
                         rem = self._action_harvest_s - (now - act_first_ts)
-                        if cur_total_act >= 3 and self._action_m > 3:
+                        if (not self._no_shallow_cancel) and cur_total_act >= 3 and self._action_m > 3:
                             rem = min(rem, 2.0 - (now - act_first_ts))
                         if rem <= 0.0:
                             break
@@ -2345,7 +2366,7 @@ class AgenticRtcGateway(Gateway):
                             self._action_m <= 1
                             or self._action_harvest_s <= 0.0
                             or total_actions >= self._action_m
-                            or (total_actions >= 3 and act_first_ts is not None and (time.monotonic() - act_first_ts) >= 2.0)
+                            or ((not self._no_shallow_cancel) and total_actions >= 3 and act_first_ts is not None and (time.monotonic() - act_first_ts) >= 2.0)
                             or not tasks
                         ):
                             break
@@ -2375,11 +2396,21 @@ class AgenticRtcGateway(Gateway):
             finally:
                 await self._cancel_losers(tasks, task_eps)
 
-            # Unified Mixed-Pool Arbitration (v3.3/v3.5/#79 P1-2):
-            # 1) Fresh live action candidates ALWAYS come first (`cand_0`, ...).
-            # 2) Pre-screen IK on `live_action_cands`: ONLY merge `hs_actions` if >=1 fresh live action survives IK
+            # Unified Mixed-Pool Arbitration (v3.3/v3.5/v3.6/#79 P1-2/#238):
+            # 1) Pre-screen IK on `live_action_cands`: ONLY merge `hs_actions` if >=1 fresh live action survives IK
             #    (so if all live actions fail IK, speculative `hs_actions` can NEVER execute alone with 0 BoK!).
+            # 2) #238/#239 v3.6 Deepest-Reasoning Anchor: when fallback_strategy=='deepest_reas', sort `live_surv` by
+            #    (IK-ok, reasoning_tokens, reasoning_chars, completion_tokens) descending BEFORE BoK so `cand_0` is ALWAYS
+            #    the deepest-reasoned anchor (>= Baseline depth), and Decision2 only overrules it on high visual conviction!
             live_surv = self._run_ik_prescreen(list(live_action_cands)) if live_action_cands else []
+            if self._fallback_strategy == "deepest_reas" and len(live_surv) > 1:
+                live_surv.sort(
+                    key=lambda c: (
+                        1 if (isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is True) else 0,
+                        _reasoning_depth_key(c),
+                    ),
+                    reverse=True,
+                )
             live_has_reachable = any(
                 not (isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False)
                 for c in live_surv
