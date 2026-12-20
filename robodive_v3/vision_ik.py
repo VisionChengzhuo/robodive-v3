@@ -143,10 +143,13 @@ def render_trajectory_overlay(
 
     def _get_start_uv(arm_name: str) -> Optional[Tuple[float, float]]:
         nonlocal default_start_uv, default_start_resolved
-        if arm_name and isinstance(start_xyz_by_arm, Mapping) and arm_name in start_xyz_by_arm:
-            if arm_name not in arm_start_uvs:
-                arm_start_uvs[arm_name] = _proj_start(start_xyz_by_arm[arm_name])
-            return arm_start_uvs[arm_name]
+        if arm_name and isinstance(start_xyz_by_arm, Mapping):
+            if arm_name in start_xyz_by_arm:
+                if arm_name not in arm_start_uvs:
+                    arm_start_uvs[arm_name] = _proj_start(start_xyz_by_arm[arm_name])
+                return arm_start_uvs[arm_name]
+            if arm_name in ("left", "right"):
+                return None
         if not default_start_resolved:
             default_start_uv = _proj_start(start_xyz)
             default_start_resolved = True
@@ -689,10 +692,13 @@ def render_contingency_overlay(
 
     def _get_start_uv(arm_name: str) -> Optional[Tuple[float, float]]:
         nonlocal default_start_uv, default_start_resolved
-        if arm_name and isinstance(start_xyz_by_arm, Mapping) and arm_name in start_xyz_by_arm:
-            if arm_name not in arm_start_uvs:
-                arm_start_uvs[arm_name] = _proj_start(start_xyz_by_arm[arm_name])
-            return arm_start_uvs[arm_name]
+        if arm_name and isinstance(start_xyz_by_arm, Mapping):
+            if arm_name in start_xyz_by_arm:
+                if arm_name not in arm_start_uvs:
+                    arm_start_uvs[arm_name] = _proj_start(start_xyz_by_arm[arm_name])
+                return arm_start_uvs[arm_name]
+            if arm_name in ("left", "right"):
+                return None
         if not default_start_resolved:
             default_start_uv = _proj_start(start_xyz)
             default_start_resolved = True

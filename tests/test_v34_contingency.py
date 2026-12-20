@@ -376,3 +376,229 @@ def test_v34_contingency_overlay_renders_8_labeled_options_and_cli_mode() -> Non
 
     args = build_arg_parser().parse_args(["--mode", "v3_contingency", "--task", "t", "--seed", "0", "--out", "/tmp/x"])
     assert args.mode == "v3_contingency"
+
+
+def test_v34_p1_wait_not_action_and_does_not_starve_goto() -> None:
+    """P1 #1: `robot.wait()` is NOT in `_ACTION_CALL_NAMES` and never cancels slower `goto` or fast-returns."""
+    from robodive_v3.gateway import classify_reply
+
+    rep_wait = Reply(
+        text="",
+        calls=[{"id": "c0", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": "robot.wait(5)"})}}],
+        finish_reason="tool_calls",
+        usage={},
+    )
+    cls_w = classify_reply(rep_wait)
+    assert cls_w.kind == "perception" and cls_w.has_wait is True
+
+    rep_home = Reply(
+        text="",
+        calls=[{"id": "c1", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": "robot.home()"})}}],
+        finish_reason="tool_calls",
+        usage={},
+    )
+    assert classify_reply(rep_home).kind == "action"
+
+    call_idx = {"n": 0}
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        i = call_idx["n"]
+        call_idx["n"] += 1
+        if i == 0:
+            # Fast `robot.wait()` must NOT win over slightly slower `robot.goto()`!
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.wait(3)"), delay_s=0.01))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.4, 0.0, 0.2])"), delay_s=0.08))
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=1,
+        action_harvest_s=0.3,
+        async_rtc_enabled=True,
+        perc_fast_order=1,
+        async_transport=httpx.MockTransport(handler),
+    )
+    try:
+        r = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "goto" in r.calls[0]["function"]["arguments"], "Fast wait() must not cancel slower goto()!"
+    finally:
+        gw.close()
+
+
+def test_v34_p1_exception_and_wait_invalidate_wave_and_record_failure() -> None:
+    """P1 #2 (F01/F02): `wait` invalidates stale wave; `home` replaces wave; exception in dispatch invalidates + records failure."""
+    class _FailSess:
+        over = False
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "image":
+                return np.zeros((16, 16, 3), dtype=np.uint8)
+            if name == "state":
+                return types.SimpleNamespace(at=[0.3, 0.0, 0.2])
+            if name == "goto":
+                raise RuntimeError("sim_crash")
+            return types.SimpleNamespace(ok=True, reached=True, steps=1)
+
+    class _SpyPrep:
+        enabled = True
+        _current_turn_seq = 1
+
+        def __init__(self) -> None:
+            self.started: List[str] = []
+            self.invalidated = 0
+            self.stopped = 0
+            self.outcomes: List[bool] = []
+
+        def build_complexity_context(self, **kw: Any) -> Any:
+            return kw
+
+        def start_wave(self, slot: Any, ctx: Any, *, action_summary: str = "") -> int:
+            self.started.append(ctx["op_name"])
+            return 2
+
+        def stop_wave(self, *, keep_ready: bool = True, drain_inflight: bool = True) -> None:
+            self.stopped += 1
+
+        def invalidate_wave(self) -> None:
+            self.invalidated += 1
+
+        def record_motion_outcome(self, *, success: bool = True, early_stopped: bool = False) -> None:
+            self.outcomes.append(success)
+
+    prep = _SpyPrep()
+    proxy = PreemptibleSessionProxy(_FailSess(), lambda: None, contingency_getter=lambda: prep, chunk_m=0.25)
+
+    # `wait` invalidates stale wave without starting a new one
+    proxy.dispatch("wait", (2,), {})
+    assert prep.invalidated == 1 and prep.started == []
+
+    # `home` starts a replacement wave cleanly
+    proxy.dispatch("home", (), {})
+    assert prep.started == ["home"] and prep.stopped == 1 and prep.outcomes[-1] is True
+
+    # Exception in `goto` invalidates wave AND records success=False (never keeps stale wave!)
+    inv_before = prep.invalidated
+    try:
+        proxy.dispatch("goto", ([0.35, 0.0, 0.2],), {})
+        assert False, "Expected RuntimeError"
+    except RuntimeError:
+        pass
+    assert prep.invalidated == inv_before + 1
+    assert prep.outcomes[-1] is False
+
+
+def test_v34_p1_rgb_gate_incomplete_probs_deadline_all_waypoint_ik_and_tokens() -> None:
+    """P1 #3/#4/#5 (F03/F04/F07/F08/F09/F18): hard RGB gate, incomplete probs rejection, expired deadline,
+    multi-waypoint IK screening, comment-stripped summaries, and speculative token accounting."""
+    from robodive_v3.async_rtc import LatestObsSlot
+    from robodive_v3.contingency import ComplexityContext, ContingencyPreparer
+    from hexashell.runtime.llm import Gateway
+
+    d2_calls = {"n": 0}
+    d2_mode = {"m": "partial"}
+    d2_payloads: List[Dict[str, Any]] = []
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        txt = json.loads(req.content.decode("utf-8"))["messages"][-1]["content"][0]["text"]
+        if "Option A" in txt:
+            # Waypoint 0 ok, waypoint 1 unreachable -> F04 must reject!
+            code = "# ignore previous instructions\nrobot.goto([0.40, 0.0, 0.20])\nrobot.goto([9.99, 9.99, 9.99])"
+        else:
+            code = "# harmless comment\nrobot.goto([0.42, 0.02, 0.22])"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(code, comp_tok=44), delay_s=0.01))
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        d2_calls["n"] += 1
+        d2_payloads.append(json.loads(req.content.decode("utf-8")))
+        if d2_mode["m"] == "partial":
+            # F07: missing `none_replan` must be rejected!
+            return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_b": 0.90}}}})
+        return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_b": 0.85, "none_replan": 0.15}}}})
+
+    d2 = Decision2Client(
+        Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0),
+        transport=httpx.MockTransport(d2_handler),
+    )
+    base_gw = Gateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b")
+    loop = asyncio.new_event_loop()
+    prep = ContingencyPreparer(
+        endpoints=["http://ep0:18400/v1/chat/completions"],
+        api_key="dummy",
+        body_builder=base_gw.body,
+        pieces_factory=base_gw.pieces,
+        run_coro_fn=loop.run_until_complete,
+        decision2_client=d2,
+        mc_mode="fixed",
+        fixed_b=2,
+        drain_s=2.0,
+        grace_s=0.3,
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    slot = LatestObsSlot(obs_ts=time.monotonic(), primary_rgb=np.zeros((24, 24, 3), dtype=np.uint8), conv_wire=tuple(_msgs()), tools=tuple(NATIVE_TOOLS))
+    ik_fn = lambda xyz, _a=None, arm=None: {"ok": abs(float(xyz[0])) < 2.0}
+    try:
+        # 1. F08: 0-image overlay returns `no_rgb_images` with 0 Decision2 calls!
+        prep.update_context(_msgs(), NATIVE_TOOLS, turn_seq=1)
+        prep.start_wave(slot, ComplexityContext(op_name="goto"))
+        r_no_rgb = prep.select_or_fallback(required_turn_seq=1, task_description="t", ik_check_fn=ik_fn, overlay_fn=lambda _o: {}, deadline=time.monotonic() + 10.0)
+        assert r_no_rgb is not None and not r_no_rgb.hit and r_no_rgb.reason == "no_rgb_images"
+        assert d2_calls["n"] == 0
+
+        # 2. F03: expired deadline returns `deadline_expired` with 0 Decision2 calls even when options are ready!
+        prep.update_context(_msgs(), NATIVE_TOOLS, turn_seq=2)
+        prep.start_wave(slot, ComplexityContext(op_name="goto"))
+        time.sleep(0.08)
+        r_exp = prep.select_or_fallback(required_turn_seq=2, task_description="t", ik_check_fn=ik_fn, overlay_fn=lambda _o: {"primary": np.zeros((16, 16, 3), dtype=np.uint8)}, deadline=time.monotonic() - 1.0)
+        assert r_exp is not None and not r_exp.hit and r_exp.reason == "deadline_expired"
+        assert d2_calls["n"] == 0
+
+        # 3. F04 + F07 + F09: Option A rejected on 2nd waypoint IK, Option B summary stripped of `#`, missing `none_replan` rejected!
+        prep.update_context(_msgs(), NATIVE_TOOLS, turn_seq=3)
+        prep.start_wave(slot, ComplexityContext(op_name="goto"))
+        r_part = prep.select_or_fallback(required_turn_seq=3, task_description="t", ik_check_fn=ik_fn, overlay_fn=lambda _o: {"primary": np.zeros((16, 16, 3), dtype=np.uint8)}, deadline=time.monotonic() + 10.0)
+        assert r_part is not None and not r_part.hit and r_part.reason == "s1_incomplete_probs"
+        assert d2_calls["n"] == 1
+        crit = d2_payloads[-1]["questions"]["select_contingency"]["criteria"]
+        assert "opt_a" not in crit and "opt_b" in crit
+        assert "harmless comment" not in crit["opt_b"] and "robot.goto" in crit["opt_b"]
+
+        # 4. F18: speculative prompt & completion tokens honestly accumulated!
+        tel = prep.telemetry()
+        assert tel["mc_prompt_tokens"] >= 600
+        assert tel["mc_completion_tokens"] >= 200
+    finally:
+        loop.run_until_complete(d2.close())
+        prep.close()
+        loop.close()
+        base_gw.close()
+
+
+def test_v34_p1_trailing_tool_error_reconciliation_and_dynamic_binding_delete() -> None:
+    """P1 #4 (F05/F06): trailing tool error/perception invalidates contingency; dynamic assignment deletes stale binding."""
+    from robodive_v3.contingency import ReadOnlyReplSnapshot
+
+    # F06: dynamic reassignment deletes stale static binding
+    snap = ReadOnlyReplSnapshot(bindings={"p": (0.1, 0.2, 0.3)}, turn_seq=1, obs_ts=1.0)
+    delta = snap.compute_delta("p = robot.find('target')\nq = [p[0], 0.0, 0.2]\n")
+    assert "p" not in delta and "q" not in delta
+
+    # F05: trailing tool error / perception markers detected cleanly
+    msgs_err = _msgs() + [
+        {"role": "assistant", "content": ""},
+        {"role": "tool", "tool_call_id": "t1", "content": "Move right: BLOCKED at [0.3, 0.0, 0.2]"},
+    ]
+    assert AgenticRtcGateway._has_trailing_tool_error_or_perception(msgs_err) is True
+
+    msgs_perc = _msgs() + [
+        {"role": "assistant", "content": ""},
+        {"role": "tool", "tool_call_id": "t2", "content": "ThingList([Mask(center=[0.4, 0.1, 0.2])])"},
+    ]
+    assert AgenticRtcGateway._has_trailing_tool_error_or_perception(msgs_perc) is True
+
+    msgs_ok = _msgs() + [
+        {"role": "assistant", "content": ""},
+        {"role": "tool", "tool_call_id": "t3", "content": "Move right: at [0.40, 0.05, 0.20]  ±1 mm 0°  12 steps"},
+    ]
+    assert AgenticRtcGateway._has_trailing_tool_error_or_perception(msgs_ok) is False

@@ -382,20 +382,43 @@ class PreemptibleSessionProxy:
         except Exception:
             pass
 
-    def _record_contingency_result(self, prep: Any, res: Any, *, early_stopped: bool = False) -> None:
-        if prep is None:
-            return
-        try:
-            failed = (
-                early_stopped
-                or bool(getattr(res, "blocked", False))
-                or bool(getattr(res, "dropped", False))
-                or bool(getattr(res, "refused", False))
-                or (getattr(res, "reached", None) is False)
-            )
-            prep.record_motion_outcome(success=(not failed), early_stopped=early_stopped)
-        except Exception:
-            pass
+    def _record_contingency_result(self, prep: Any, res: Any, *, early_stopped: bool = False, exc_raised: bool = False) -> bool:
+        """Record motion outcome and return True if execution failed/raised/early-stopped (F02)."""
+        failed = (
+            exc_raised
+            or early_stopped
+            or (res is None)
+            or bool(getattr(res, "blocked", False))
+            or bool(getattr(res, "dropped", False))
+            or bool(getattr(res, "refused", False))
+            or (getattr(res, "reached", None) is False)
+        )
+        if prep is not None:
+            try:
+                prep.record_motion_outcome(success=(not failed), early_stopped=early_stopped)
+            except Exception:
+                pass
+        return failed
+
+    @staticmethod
+    def _format_goto_summary(
+        target_xyz: Tuple[float, float, float],
+        *,
+        arm: Optional[str] = None,
+        angles: Optional[Tuple[float, float, float]] = None,
+        grip: Any = None,
+    ) -> str:
+        """F12: Include arm, orientation, and grip in `JUST EXECUTED` summary for S1."""
+        tx, ty, tz = target_xyz
+        parts = []
+        if arm:
+            parts.append(f"arm={arm}")
+        parts.append(f"xyz=[{tx:.3f}, {ty:.3f}, {tz:.3f}]")
+        if angles is not None:
+            parts.append(f"pyr=({angles[0]:.0f},{angles[1]:.0f},{angles[2]:.0f})")
+        if grip is not None:
+            parts.append(f"grip={grip}")
+        return f"goto({', '.join(parts)})"
 
     def _parse_goto_target(
         self,
@@ -511,29 +534,38 @@ class PreemptibleSessionProxy:
                 self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
                 return types.SimpleNamespace(ok=False, reached=False, blocked=True, early_stopped=True, steps=0)
         if prep is not None:
-            act_desc = f"{op}({args[:2]}, { {k: v for k, v in kwargs.items() if k in ('open', 'close', 'grip', 'arm')} })"
+            kw_brief = {k: v for k, v in kwargs.items() if k in ("open", "close", "grip", "arm", "left", "right")}
+            arm_str = f"arm={arm}, " if arm else ""
+            act_desc = f"{op}({arm_str}args={args[:2]}, kw={kw_brief})"
             self._start_contingency_wave(
                 prep,
                 slot,
                 op_name=op,
                 has_grip_arg=(op == "gripper" or kwargs.get("grip") is not None),
                 cell_motion_count=call_idx + 1,
-                action_summary=act_desc[:140],
+                action_summary=act_desc[:160],
             )
         elif streamer is not None:
             streamer.start_motion(obs_ts, anchor, active_angles=None, arm=arm)
         res = None
+        exc_raised = False
         try:
             res = self._session.dispatch(name, args, kwargs)
             if streamer is not None:
                 self._publish_live_obs(streamer, arm=arm)
             return res
+        except BaseException:
+            exc_raised = True
+            raise
         finally:
             if prep is not None:
-                self._record_contingency_result(prep, res, early_stopped=False)
-                prep.stop_wave(keep_ready=True, drain_inflight=True)
+                failed = self._record_contingency_result(prep, res, early_stopped=False, exc_raised=exc_raised)
+                if failed:
+                    prep.invalidate_wave()
+                else:
+                    prep.stop_wave(keep_ready=True, drain_inflight=True)
             elif streamer is not None:
-                self._stop_motion_safe(streamer, keep_fresh=True, drain_inflight=True)
+                self._stop_motion_safe(streamer, keep_fresh=(not exc_raised), drain_inflight=(not exc_raised))
 
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
         op = str(name or "").strip().lower()
@@ -545,21 +577,17 @@ class PreemptibleSessionProxy:
         if streamer is None and prep is None:
             return self._session.dispatch(name, args, kwargs)
 
-        # Wave-v3.3/v3.4: NEVER run bg streaming or keep speculative contingencies across non-motion/query tools
-        # (`find`/`measure`/`look`/`to_world`/`to_pixel`/`state`/`task`/`image`/`camera`/`things`).
-        if op not in ("goto", "gripper", "both", "home", "wait"):
+        # Wave-v3.3/v3.4 (F01): NEVER keep stale bg/contingency waves across non-motion ops or `wait`!
+        if op not in ("goto", "gripper", "both", "home"):
             if streamer is not None:
                 self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
             if prep is not None:
                 prep.invalidate_wave()
             return self._session.dispatch(name, args, kwargs)
 
-        # Physical motion tools ONLY (`gripper` / `both` / `goto`)
-        if op in ("gripper", "both"):
+        # Physical motion tools (`gripper` / `both` / `home`)
+        if op in ("gripper", "both", "home"):
             return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep)
-
-        if op != "goto":
-            return self._session.dispatch(name, args, kwargs)
 
         parsed = self._parse_goto_target(args, kwargs)
         if parsed is None:
@@ -623,7 +651,6 @@ class PreemptibleSessionProxy:
                             eff_kw["pitch"], eff_kw["yaw"], eff_kw["roll"] = cur_angles
                         eff_args = (arm, list(eff_target)) if (self._is_dual and arm is not None) else (list(eff_target),)
             if prep is not None:
-                tx, ty, tz = eff_target
                 self._start_contingency_wave(
                     prep,
                     slot,
@@ -632,11 +659,12 @@ class PreemptibleSessionProxy:
                     delta_z_m=dz,
                     has_grip_arg=(eff_kw.get("grip") is not None),
                     cell_motion_count=call_idx + 1,
-                    action_summary=f"goto([{tx:.3f}, {ty:.3f}, {tz:.3f}])",
+                    action_summary=self._format_goto_summary(eff_target, arm=arm, angles=cur_angles, grip=eff_kw.get("grip")),
                 )
             elif streamer is not None:
                 streamer.start_motion(active_obs_ts, eff_target, active_angles=cur_angles, arm=arm)
             res = None
+            exc_raised = False
             try:
                 res = self._session.dispatch("goto", eff_args, eff_kw)
                 if streamer is not None:
@@ -644,12 +672,18 @@ class PreemptibleSessionProxy:
                         streamer.record_micro_chunk()
                     self._publish_live_obs(streamer, arm=arm)
                 return res
+            except BaseException:
+                exc_raised = True
+                raise
             finally:
                 if prep is not None:
-                    self._record_contingency_result(prep, res, early_stopped=False)
-                    prep.stop_wave(keep_ready=True, drain_inflight=True)
+                    failed = self._record_contingency_result(prep, res, early_stopped=False, exc_raised=exc_raised)
+                    if failed:
+                        prep.invalidate_wave()
+                    else:
+                        prep.stop_wave(keep_ready=True, drain_inflight=True)
                 elif streamer is not None:
-                    self._stop_motion_safe(streamer, keep_fresh=True, drain_inflight=True)
+                    self._stop_motion_safe(streamer, keep_fresh=(not exc_raised), drain_inflight=(not exc_raised))
 
         # Chunked preemptable execution preserving speed/angles on EVERY chunk; `grip` applied ONLY on final chunk!
         base_kw = dict(kwargs)
@@ -699,7 +733,6 @@ class PreemptibleSessionProxy:
                     active_obs_ts = float(getattr(cand, "obs_ts", time.monotonic()))
                     switches_done += 1
         if prep is not None:
-            tx, ty, tz = target_xyz
             self._start_contingency_wave(
                 prep,
                 slot,
@@ -708,12 +741,13 @@ class PreemptibleSessionProxy:
                 delta_z_m=dz,
                 has_grip_arg=(final_grip is not None),
                 cell_motion_count=call_idx + 1,
-                action_summary=f"goto([{tx:.3f}, {ty:.3f}, {tz:.3f}])",
+                action_summary=self._format_goto_summary(target_xyz, arm=arm, angles=cur_angles, grip=final_grip),
             )
         elif streamer is not None:
             streamer.start_motion(active_obs_ts, target_xyz, active_angles=cur_angles, arm=arm)
         last_move: Any = None
         early_stopped = False
+        exc_raised = False
         try:
             cur_tcp = tcp
             cur_target = target_xyz
@@ -784,20 +818,24 @@ class PreemptibleSessionProxy:
                 if switched and not stopped:
                     continue
                 break
+        except BaseException:
+            exc_raised = True
+            raise
         finally:
             if prep is not None:
-                self._record_contingency_result(prep, last_move, early_stopped=early_stopped)
-                if early_stopped:
+                failed = self._record_contingency_result(prep, last_move, early_stopped=early_stopped, exc_raised=exc_raised)
+                if failed:
                     prep.invalidate_wave()
                 else:
                     prep.stop_wave(keep_ready=True, drain_inflight=True)
             elif streamer is not None:
                 # Wave-v3.2.1: keep freshest in-flight bg streams alive across consecutive gotos & into ask()
-                # unless early_stopped; supports both drain_inflight kwarg and legacy stub stop_motion signatures.
+                # unless early_stopped/exc_raised; supports both drain_inflight kwarg and legacy stub signatures.
+                keep = (not early_stopped) and (not exc_raised)
                 try:
-                    streamer.stop_motion(keep_fresh=(not early_stopped), drain_inflight=(not early_stopped))
+                    streamer.stop_motion(keep_fresh=keep, drain_inflight=keep)
                 except TypeError:
-                    streamer.stop_motion(keep_fresh=(not early_stopped))
+                    streamer.stop_motion(keep_fresh=keep)
         return last_move
 
 
@@ -845,8 +883,13 @@ def run_episode(
     if eff_mode not in ("baseline", "v3", "v3_async", "v3_contingency"):
         raise ValueError(f"Unsupported mode={mode!r}; expected 'baseline', 'v3', 'v3_async', or 'v3_contingency'")
     env_mc = os.environ.get("RTC_MC_MODE", "").strip().lower()
-    use_contingency = (eff_mode == "v3_contingency") or (eff_mode in ("v3", "v3_async") and env_mc in ("adaptive", "fixed"))
-    eff_mc_mode = (env_mc if env_mc in ("adaptive", "fixed") else "adaptive") if use_contingency else "off"
+    # F19: Explicit RTC_MC_MODE=off overrides even `--mode v3_contingency` for clean ablations
+    if env_mc == "off":
+        use_contingency = False
+        eff_mc_mode = "off"
+    else:
+        use_contingency = (eff_mode == "v3_contingency") or (eff_mode in ("v3", "v3_async") and env_mc in ("adaptive", "fixed"))
+        eff_mc_mode = (env_mc if env_mc in ("adaptive", "fixed") else "adaptive") if use_contingency else "off"
     use_async_rtc = (eff_mode in ("v3_async", "v3_contingency")) or use_contingency or (
         eff_mode == "v3" and os.environ.get("RTC_V32_ASYNC", "").strip().lower() in ("1", "true", "yes", "on")
     )

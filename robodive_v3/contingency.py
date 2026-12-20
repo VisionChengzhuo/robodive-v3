@@ -42,6 +42,7 @@ from PIL import Image
 from hexashell.runtime.llm import Reply, _whole, read_usage
 from robodive_v3.admission import LEVEL_SATURATED, LoadAdmissionController
 from robodive_v3.async_rtc import LatestObsSlot, _encode_rgb_data_url
+from robodive_v3.decision2 import _collect_overlay_jpegs
 from robodive_v3.gateway import (
     _ACTION_CALL_NAMES,
     _as_finite_float,
@@ -269,18 +270,30 @@ class ReadOnlyReplSnapshot:
             if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
                 tgt = stmt.targets[0]
                 val = _safe_eval_ast(stmt.value, local_env)
-                if isinstance(tgt, ast.Name) and val is not None:
-                    local_env[tgt.id] = val
-                    delta[tgt.id] = val
-                elif (
-                    isinstance(tgt, (ast.Tuple, ast.List))
-                    and isinstance(val, (list, tuple))
-                    and len(tgt.elts) == len(val)
-                ):
-                    for elt, v in zip(tgt.elts, val):
-                        if isinstance(elt, ast.Name) and v is not None:
-                            local_env[elt.id] = v
-                            delta[elt.id] = v
+                if isinstance(tgt, ast.Name):
+                    valid_val = val is not None and not (isinstance(val, (list, tuple)) and any(x is None for x in val))
+                    if valid_val:
+                        local_env[tgt.id] = val
+                        delta[tgt.id] = val
+                    else:
+                        # F06: Dynamic/partial re-assignment invalidates prior static binding
+                        local_env.pop(tgt.id, None)
+                        delta.pop(tgt.id, None)
+                elif isinstance(tgt, (ast.Tuple, ast.List)):
+                    if isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
+                        for elt, v in zip(tgt.elts, val):
+                            if isinstance(elt, ast.Name):
+                                if v is not None:
+                                    local_env[elt.id] = v
+                                    delta[elt.id] = v
+                                else:
+                                    local_env.pop(elt.id, None)
+                                    delta.pop(elt.id, None)
+                    else:
+                        for elt in tgt.elts:
+                            if isinstance(elt, ast.Name):
+                                local_env.pop(elt.id, None)
+                                delta.pop(elt.id, None)
             elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
                 lf = _as_finite_float(local_env.get(stmt.target.id))
                 rf = _as_finite_float(_safe_eval_ast(stmt.value, local_env))
@@ -315,8 +328,23 @@ def extract_structured_actions(
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
             tgt = stmt.targets[0]
             val = _safe_eval_ast(stmt.value, env)
-            if isinstance(tgt, ast.Name) and val is not None:
-                env[tgt.id] = val
+            if isinstance(tgt, ast.Name):
+                if val is not None:
+                    env[tgt.id] = val
+                else:
+                    env.pop(tgt.id, None)
+            elif isinstance(tgt, (ast.Tuple, ast.List)):
+                if isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
+                    for elt, v in zip(tgt.elts, val):
+                        if isinstance(elt, ast.Name):
+                            if v is not None:
+                                env[elt.id] = v
+                            else:
+                                env.pop(elt.id, None)
+                else:
+                    for elt in tgt.elts:
+                        if isinstance(elt, ast.Name):
+                            env.pop(elt.id, None)
         for node in ast.walk(stmt):
             if not isinstance(node, ast.Call):
                 continue
@@ -589,8 +617,27 @@ class ContingencySelectionResult:
 
 
 def _normalize_code_for_dedup(code: str) -> str:
-    lines = [re.sub(r"\s+", " ", ln.strip()) for ln in str(code or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    return "\n".join(lines)
+    """Canonical indentation-preserving AST normalization for deduplication (F16)."""
+    src = str(code or "").strip()
+    if not src:
+        return ""
+    try:
+        return ast.unparse(ast.parse(src))
+    except Exception:
+        lines = [ln.rstrip() for ln in src.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        return "\n".join(lines)
+
+
+def _extract_code_summary(code: str, *, max_len: int = 140) -> str:
+    """Strip comment-only lines so `#` comments cannot mask tool calls or inject instructions (F09)."""
+    exec_lines = [
+        ln.strip()
+        for ln in str(code or "").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    if not exec_lines:
+        return str(code or "").strip().replace("\n", " ")[:max_len]
+    return " ; ".join(exec_lines)[:max_len]
 
 
 class ContingencyPreparer:
@@ -704,6 +751,8 @@ class ContingencyPreparer:
         self._mc_s1_latency_sum_ms: float = 0.0
         self._mc_s1_calls: int = 0
         self._mc_wall_saved_s: float = 0.0
+        self._mc_prompt_tokens: int = 0
+        self._mc_completion_tokens: int = 0
         self._mc_branch_hist: Dict[str, int] = {s.scenario_label: 0 for s in CONTINGENCY_SCENARIOS}
         self._mc_samples: List[Dict[str, Any]] = []
         self._last_overlay_meta: Dict[str, Any] = {}
@@ -757,7 +806,6 @@ class ContingencyPreparer:
         *,
         success: bool = True,
         early_stopped: bool = False,
-        ik_rejected: int = 0,
     ) -> None:
         with self._ctx_lock:
             if not success:
@@ -768,10 +816,15 @@ class ContingencyPreparer:
                 self._recent_early_stops = min(4, self._recent_early_stops + 1)
             else:
                 self._recent_early_stops = max(0, self._recent_early_stops - 1)
-            if ik_rejected > 0:
-                self._recent_ik_rejects = min(4, self._recent_ik_rejects + int(ik_rejected))
-            else:
+            if success and not early_stopped:
                 self._recent_ik_rejects = max(0, self._recent_ik_rejects - 1)
+
+    def record_ik_reject(self, count: int = 1) -> None:
+        """Record IK rejections without altering retry/early-stop counters (F20)."""
+        if count <= 0:
+            return
+        with self._ctx_lock:
+            self._recent_ik_rejects = min(4, self._recent_ik_rejects + int(count))
 
     def build_complexity_context(
         self,
@@ -842,6 +895,8 @@ class ContingencyPreparer:
 
         Returns the chosen branch budget `B` (0 if disabled or missing conversation context).
         """
+        # F15: Always invalidate any prior wave FIRST before any early return!
+        self.invalidate_wave()
         if not self.enabled:
             return 0
         with self._ctx_lock:
@@ -863,9 +918,6 @@ class ContingencyPreparer:
         )
         if budget <= 0:
             return 0
-
-        # Stop any prior wave cleanly before launching the new one
-        self.invalidate_wave()
 
         scenarios = CONTINGENCY_SCENARIOS[:budget]
         ep_urls = self._pick_endpoints(len(scenarios))
@@ -1141,6 +1193,10 @@ class ContingencyPreparer:
             choice = data["choices"][0]
             msg = choice.get("message") or {}
             usage = read_usage(data.get("usage"))
+            # F18: Track ALL speculative branch tokens honestly so compute cost is never underreported
+            with self._tel_lock:
+                self._mc_prompt_tokens += int((usage or {}).get("prompt", 0) or 0)
+                self._mc_completion_tokens += int((usage or {}).get("completion", 0) or 0)
             gen_s = max(0.0, time.monotonic() - t0)
             reply = Reply(
                 text=msg["content"] if isinstance(msg.get("content"), str) else "",
@@ -1250,7 +1306,9 @@ class ContingencyPreparer:
             opts = [
                 wave.options[oid]
                 for oid in order
-                if oid in wave.options and (now_done - wave.options[oid].created_at) <= self._max_option_age_s
+                if oid in wave.options
+                and (now_done - wave.options[oid].created_at) <= self._max_option_age_s
+                and (wave.options[oid].obs_timestamp <= 0.0 or (now_done - wave.options[oid].obs_timestamp) <= self._max_option_age_s)
             ]
             return wave, opts, max(0.0, now_done - t_wait0)
 
@@ -1327,28 +1385,36 @@ class ContingencyPreparer:
         if not ready_opts:
             return _record_replan("no_ready_options")
 
-        # 1. Read-only IK pre-screening on main thread (NEVER from bg threads!)
+        # 1. Read-only IK pre-screening on main thread across ALL waypoints (F04; NEVER from bg threads!)
         valid_opts: List[ContingencyOption] = []
         ik_rej_this_round = 0
         for opt in ready_opts:
             if ik_check_fn is not None and opt.targets_xyz:
-                try:
+                all_ok = True
+                any_checked = False
+                for wp_idx, wp_xyz in enumerate(opt.targets_xyz):
+                    wp_ang = opt.angles_deg if wp_idx == 0 else None
                     try:
-                        res = ik_check_fn(opt.targets_xyz[0], opt.angles_deg, arm=opt.arm)
-                    except TypeError:
-                        res = ik_check_fn(opt.targets_xyz[0], opt.angles_deg)
-                    if isinstance(res, Mapping):
-                        if isinstance(res.get("ok"), bool):
-                            opt.ik_valid = bool(res["ok"])
-                        if res.get("err_mm") is not None:
-                            try:
-                                opt.ik_err_mm = float(res["err_mm"])
-                            except (TypeError, ValueError):
-                                pass
-                        if res.get("reason"):
-                            opt.ik_reason = str(res["reason"])[:120]
-                except Exception:
-                    pass
+                        try:
+                            res = ik_check_fn(wp_xyz, wp_ang, arm=opt.arm)
+                        except TypeError:
+                            res = ik_check_fn(wp_xyz, wp_ang)
+                        if isinstance(res, Mapping) and isinstance(res.get("ok"), bool):
+                            any_checked = True
+                            if res.get("err_mm") is not None:
+                                try:
+                                    opt.ik_err_mm = float(res["err_mm"])
+                                except (TypeError, ValueError):
+                                    pass
+                            if res.get("reason"):
+                                opt.ik_reason = str(res["reason"])[:120]
+                            if not bool(res["ok"]):
+                                all_ok = False
+                                break
+                    except Exception:
+                        continue
+                if any_checked:
+                    opt.ik_valid = all_ok
             if opt.ik_valid is False:
                 ik_rej_this_round += 1
                 continue
@@ -1357,7 +1423,7 @@ class ContingencyPreparer:
         if ik_rej_this_round > 0:
             with self._tel_lock:
                 self._mc_ik_rejected += ik_rej_this_round
-            self.record_motion_outcome(success=True, ik_rejected=ik_rej_this_round)
+            self.record_ik_reject(ik_rej_this_round)
 
         if not valid_opts:
             return _record_replan("all_ik_unreachable")
@@ -1410,7 +1476,7 @@ class ContingencyPreparer:
                     "color_name": opt.color_name,
                     "match_hint": hint,
                     "code": opt.code,
-                    "summary": opt.code.splitlines()[0][:140] if opt.code else "",
+                    "summary": _extract_code_summary(opt.code, max_len=140),
                     "targets_xyz": [list(xyz) for xyz in opt.targets_xyz],
                     "arm": opt.arm,
                     "ik_status": ik_tag,
@@ -1431,8 +1497,19 @@ class ContingencyPreparer:
             overlay_rgb = {k: v for k, v in overlay_rgb.items() if k != "_overlay_meta"}
         self._last_overlay_meta = overlay_meta
 
+        # F08: Hard RGB gate — NEVER call Decision2 or accept a hit with 0 live RGB images!
+        if not _collect_overlay_jpegs(overlay_rgb, quality=85):
+            return _record_replan("no_rgb_images", shown=len(dedup_opts))
+
+        # F03: Check stop() and deadline budget BEFORE calling Decision2 (never clamp expired deadline up!)
+        if stop():
+            return _record_replan("stopped", shown=len(dedup_opts))
+        rem_budget = deadline - time.monotonic() - 0.5
+        if rem_budget <= 0.15:
+            return _record_replan("deadline_expired", shown=len(dedup_opts))
+
         # 4. Call fast S1 Decision2 multiple-choice selector
-        eff_to = min(self._s1_timeout_s, max(0.5, deadline - time.monotonic() - 0.5))
+        eff_to = min(self._s1_timeout_s, rem_budget)
         t_s1 = time.monotonic()
         try:
             verdict = self._run_coro_fn(
@@ -1464,6 +1541,9 @@ class ContingencyPreparer:
                 shown=len(dedup_opts),
             )
 
+        if stop():
+            return _record_replan("stopped_after_s1", s1_ms=s1_ms, shown=len(dedup_opts))
+
         choice = str(getattr(verdict, "choice", "none_replan") or "none_replan").strip().lower()
         raw_probs = getattr(verdict, "probs", None)
         if not isinstance(raw_probs, Mapping) or not raw_probs:
@@ -1475,7 +1555,10 @@ class ContingencyPreparer:
             if fv is not None and 0.0 <= fv <= 1.0:
                 probs[str(k).strip().lower()] = fv
 
-        p_none = probs.get("none_replan", 0.0)
+        # F07: Require complete probability validation (`none_replan` & `choice` both present; missing -> 1.0 veto!)
+        if "none_replan" not in probs or choice not in probs or len(probs) < 2:
+            return _record_replan("s1_incomplete_probs", s1_ms=s1_ms, choice=choice, shown=len(dedup_opts))
+        p_none = probs.get("none_replan", 1.0)
         if choice == "none_replan" or choice not in opt_by_key:
             return _record_replan(
                 "s1_replan",
@@ -1588,6 +1671,8 @@ class ContingencyPreparer:
                 "mc_s1_errors": self._mc_s1_errors,
                 "mc_s1_latency_ms": avg_s1_ms,
                 "mc_wall_saved_s": round(self._mc_wall_saved_s, 3),
+                "mc_prompt_tokens": self._mc_prompt_tokens,
+                "mc_completion_tokens": self._mc_completion_tokens,
                 "mc_branch_hist": dict(self._mc_branch_hist),
                 "mc_samples": list(self._mc_samples[-10:]),
             }

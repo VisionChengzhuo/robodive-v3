@@ -42,7 +42,6 @@ _ACTION_CALL_NAMES = frozenset(
         "eef",
         "home",
         "both",
-        "wait",
     }
 )
 _COMPOUND_STMT_TYPES = (
@@ -244,15 +243,26 @@ def _extract_history_bindings(messages: Sequence[Mapping[str, Any]]) -> Dict[str
                     if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
                         tgt = stmt.targets[0]
                         val = _safe_eval_ast(stmt.value, env)
-                        if isinstance(tgt, ast.Name) and val is not None:
-                            env[tgt.id] = val
-                        elif isinstance(tgt, (ast.Tuple, ast.List)) and isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
-                            for elt, v in zip(tgt.elts, val):
-                                if isinstance(elt, ast.Name) and v is not None:
-                                    env[elt.id] = v
-                        elif isinstance(tgt, ast.Name) and isinstance(stmt.value, ast.Call):
-                            if _call_func_name(stmt.value).lower() in ("measure", "locate", "center"):
-                                pending_measure_var = tgt.id
+                        if isinstance(tgt, ast.Name):
+                            if val is not None:
+                                env[tgt.id] = val
+                            else:
+                                env.pop(tgt.id, None)
+                                if isinstance(stmt.value, ast.Call):
+                                    if _call_func_name(stmt.value).lower() in ("measure", "locate", "center"):
+                                        pending_measure_var = tgt.id
+                        elif isinstance(tgt, (ast.Tuple, ast.List)):
+                            if isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
+                                for elt, v in zip(tgt.elts, val):
+                                    if isinstance(elt, ast.Name):
+                                        if v is not None:
+                                            env[elt.id] = v
+                                        else:
+                                            env.pop(elt.id, None)
+                            else:
+                                for elt in tgt.elts:
+                                    if isinstance(elt, ast.Name):
+                                        env.pop(elt.id, None)
     return env
 
 
@@ -366,12 +376,23 @@ def _analyze_python_code(
             if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
                 tgt = stmt.targets[0]
                 val = _safe_eval_ast(stmt.value, env)
-                if isinstance(tgt, ast.Name) and val is not None:
-                    env[tgt.id] = val
-                elif isinstance(tgt, (ast.Tuple, ast.List)) and isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
-                    for elt, v in zip(tgt.elts, val):
-                        if isinstance(elt, ast.Name) and v is not None:
-                            env[elt.id] = v
+                if isinstance(tgt, ast.Name):
+                    if val is not None:
+                        env[tgt.id] = val
+                    else:
+                        env.pop(tgt.id, None)
+                elif isinstance(tgt, (ast.Tuple, ast.List)):
+                    if isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
+                        for elt, v in zip(tgt.elts, val):
+                            if isinstance(elt, ast.Name):
+                                if v is not None:
+                                    env[elt.id] = v
+                                else:
+                                    env.pop(elt.id, None)
+                    else:
+                        for elt in tgt.elts:
+                            if isinstance(elt, ast.Name):
+                                env.pop(elt.id, None)
             elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
                 lf, rf = _as_finite_float(env.get(stmt.target.id)), _as_finite_float(_safe_eval_ast(stmt.value, env))
                 if lf is not None and rf is not None:
@@ -385,6 +406,17 @@ def _analyze_python_code(
     return True, has_action, targets, first_angles, first_arm
 
 
+def _code_has_wait_call(code: str) -> bool:
+    src = str(code or "").strip()
+    if not src:
+        return False
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, RecursionError, OverflowError):
+        return False
+    return any(isinstance(n, ast.Call) and _call_func_name(n).lower() == "wait" for n in ast.walk(tree))
+
+
 @dataclass
 class _ClassifiedReply:
     racer_idx: int
@@ -395,6 +427,7 @@ class _ClassifiedReply:
     targets_xyz: List[Tuple[float, float, float]] = field(default_factory=list)
     angles_deg: Optional[Tuple[float, float, float]] = None
     arm: Optional[str] = None
+    has_wait: bool = False
     ik_result: Optional[Dict[str, Any]] = None
     arrived_at: float = 0.0
     event: Dict[str, Any] = field(default_factory=dict)
@@ -448,6 +481,7 @@ def classify_reply(
         if syntax_bad:
             return _ClassifiedReply(racer_idx, endpoint_url, reply, "syntax_error", "\n".join(python_codes), arrived_at=arrived_at, event=ev)
         any_action = False
+        any_wait = False
         all_targets: List[Tuple[float, float, float]] = []
         first_seen = False
         first_angles: Optional[Tuple[float, float, float]] = None
@@ -457,6 +491,7 @@ def classify_reply(
             if not ok:
                 return _ClassifiedReply(racer_idx, endpoint_url, reply, "syntax_error", "\n".join(python_codes), arrived_at=arrived_at, event=ev)
             any_action = any_action or has_act
+            any_wait = any_wait or _code_has_wait_call(single)
             if targets and not first_seen:
                 first_seen = True
                 first_angles = ang
@@ -465,7 +500,7 @@ def classify_reply(
         combined = "\n".join(python_codes)
         kind = "finish" if has_finish else ("action" if any_action else "perception")
         return _ClassifiedReply(
-            racer_idx, endpoint_url, reply, kind, combined, all_targets, first_angles, first_arm, arrived_at=arrived_at, event=ev
+            racer_idx, endpoint_url, reply, kind, combined, all_targets, first_angles, first_arm, has_wait=any_wait, arrived_at=arrived_at, event=ev
         )
 
     if has_finish and not syntax_bad:
@@ -702,7 +737,7 @@ class AgenticRtcGateway(Gateway):
         self._prefetch_max_age_s = max(0.1, float(prefetch_max_age_s)) if prefetch_max_age_s is not None else _env_float("RTC_V32_PREFETCH_MAX_AGE_S", 2.0, minimum=0.1)
         self._inflight_drain_s = max(0.0, float(inflight_drain_s)) if inflight_drain_s is not None else _env_float("RTC_V32_INFLIGHT_DRAIN_S", 2.0, minimum=0.0)
         self._prefetch_min_bok_cands = max(1, int(prefetch_min_bok_cands)) if prefetch_min_bok_cands is not None else _env_int("RTC_V33_PREFETCH_MIN_BOK_CANDS", 2, minimum=1)
-        default_perc_fast = 1 if self._async_rtc_enabled else 0
+        default_perc_fast = 2 if self._async_rtc_enabled else 0
         self._perc_fast_order = max(0, int(perc_fast_order)) if perc_fast_order is not None else _env_int("RTC_V33_PERC_ORDER", default_perc_fast, minimum=0)
         self._conv_lock = threading.Lock()
         self._last_messages: Tuple[Dict[str, Any], ...] = ()
@@ -778,8 +813,16 @@ class AgenticRtcGateway(Gateway):
             "finish_deferred": self._finish_deferred,
             "finish_overruled": self._finish_overruled,
             "llm_race_wall_s": round(self._llm_race_wall_s, 4),
-            "total_prompt_tokens": self._total_prompt_tokens,
-            "total_completion_tokens": self._total_completion_tokens,
+            "total_prompt_tokens": self._total_prompt_tokens + (
+                int(self._contingency_preparer.telemetry().get("mc_prompt_tokens", 0))
+                if self._contingency_preparer is not None
+                else 0
+            ),
+            "total_completion_tokens": self._total_completion_tokens + (
+                int(self._contingency_preparer.telemetry().get("mc_completion_tokens", 0))
+                if self._contingency_preparer is not None
+                else 0
+            ),
             "cancels_sent": self._cancels_sent,
             "decision2_init_ok": self._decision2_init_ok,
             "decision2_init_error": self._decision2_init_error,
@@ -844,6 +887,8 @@ class AgenticRtcGateway(Gateway):
                     "mc_s1_errors": 0,
                     "mc_s1_latency_ms": 0.0,
                     "mc_wall_saved_s": 0.0,
+                    "mc_prompt_tokens": 0,
+                    "mc_completion_tokens": 0,
                     "mc_branch_hist": {},
                     "mc_samples": [],
                 }
@@ -1017,6 +1062,46 @@ class AgenticRtcGateway(Gateway):
             self.log(chosen.event)
         return chosen.reply, []
 
+    @staticmethod
+    def _has_trailing_tool_error_or_perception(messages: Sequence[Mapping[str, Any]]) -> bool:
+        """F05: Detect if the just-executed cell raised an error/blocked/dropped or emitted perception stdout."""
+        trailing_tools: List[str] = []
+        for m in reversed(messages):
+            role = str(m.get("role") or "").strip().lower()
+            if role == "tool":
+                trailing_tools.append(str(m.get("content") or ""))
+            elif role == "assistant":
+                break
+        if not trailing_tools:
+            return False
+        err_markers = (
+            "traceback (most recent call last)",
+            "roboterror",
+            "callfailed",
+            "syntaxerror",
+            "attributeerror",
+            "typeerror",
+            "valueerror",
+            "nameerror",
+            "blocked",
+            "dropped",
+            "not reachable",
+            "not closed",
+            "refused",
+        )
+        perc_markers = (
+            "thinglist(",
+            "mask(",
+            "center=",
+            "bbox=",
+            "things[",
+        )
+        for txt in trailing_tools:
+            low = txt.lower()
+            if any(tok in low for tok in err_markers) or any(tok in low for tok in perc_markers):
+                return True
+        return False
+
     def _try_consume_contingency(
         self,
         messages: list[dict],
@@ -1026,6 +1111,10 @@ class AgenticRtcGateway(Gateway):
         """Wave-v3.4 S2-Serves-S1 fast multiple-choice selection over pre-computed contingency options."""
         prep = self._contingency_preparer
         if prep is None or not getattr(prep, "enabled", False):
+            return None, ""
+        # F05: Reconcile real execution stdout before S1 — never commit over unhandled errors or perception outputs!
+        if self._has_trailing_tool_error_or_perception(messages):
+            prep.invalidate_wave()
             return None, ""
         res = prep.select_or_fallback(
             required_turn_seq=self._turn_seq,
@@ -1529,7 +1618,11 @@ class AgenticRtcGateway(Gateway):
                 and self._consec_perception_turns >= self._action_priority_after_perc
             )
             action_priority_counted = False
-            use_fast_perc = (self._perc_fast_order > 0 and not action_priority_active)
+            use_fast_perc = (
+                self._perc_fast_order > 0
+                and not action_priority_active
+                and self._consec_perception_turns < 2
+            )
             eff_perc_order = min(live_k, self._perc_fast_order) if use_fast_perc else min(live_k, self._perception_order)
             eff_perc_wait_s = 0.0 if use_fast_perc else self._perception_wait_s
 
@@ -1599,8 +1692,9 @@ class AgenticRtcGateway(Gateway):
 
                     if b_perc:
                         perception_cands.extend(b_perc)
-                        if perc_first_ts is None:
-                            perc_first_ts = perception_cands[0].arrived_at
+                        non_wait_b = [c for c in b_perc if not c.has_wait]
+                        if non_wait_b and perc_first_ts is None:
+                            perc_first_ts = non_wait_b[0].arrived_at
                     if b_act:
                         has_live_action = True
                         action_cands.extend(b_act)
@@ -1632,9 +1726,10 @@ class AgenticRtcGateway(Gateway):
                         continue
 
                     if perception_cands and not has_live_action:
-                        if use_fast_perc and len(perception_cands) >= eff_perc_order:
+                        non_wait_perc = [c for c in perception_cands if not c.has_wait]
+                        if use_fast_perc and len(non_wait_perc) >= eff_perc_order:
                             break
-                        if eff_perc_order <= 1 or eff_perc_wait_s <= 0.0 or len(perception_cands) >= eff_perc_order or not tasks:
+                        if (eff_perc_order <= 1 or eff_perc_wait_s <= 0.0 or len(non_wait_perc) >= eff_perc_order or not tasks) and (non_wait_perc or not tasks):
                             break
                         continue
 
@@ -1653,16 +1748,18 @@ class AgenticRtcGateway(Gateway):
             finally:
                 await self._cancel_losers(tasks, task_eps)
 
-            # Unified Mixed-Pool Arbitration (v3.1):
-            # Prioritize physical actions over redundant perception when >=2 actions exist or action_priority_active!
+            # Unified Mixed-Pool Arbitration (v3.1/v3.4):
+            # Prioritize physical actions over redundant perception (and ALWAYS over wait()-only cells)!
             if winner is None:
-                if action_cands and (len(action_cands) >= 2 or action_priority_active or not perception_cands):
+                non_wait_perc = [c for c in perception_cands if not c.has_wait]
+                if action_cands and (len(action_cands) >= 2 or action_priority_active or not non_wait_perc):
                     winner = await self._select_action(messages, action_cands, deadline=deadline)
                 elif perception_cands:
                     self._perception_fast_returns += 1
-                    if use_fast_perc:
+                    perc_pool = non_wait_perc if non_wait_perc else perception_cands
+                    if use_fast_perc and non_wait_perc:
                         self._perc_fast_returns += 1
-                    winner = _select_fallback(perception_cands, self._fallback_strategy)[1]
+                    winner = _select_fallback(perc_pool, self._fallback_strategy)[1]
                 elif action_cands:
                     winner = await self._select_action(messages, action_cands, deadline=deadline)
                 elif finish_cands:

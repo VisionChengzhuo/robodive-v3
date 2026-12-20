@@ -611,6 +611,15 @@ class Decision2Client:
                 latency_ms=0.0,
                 reason="no_options",
             )
+        # F08: Hard pure-RGB gate — never run blind 0-image contingency selection!
+        if not _collect_overlay_jpegs(overlay_rgb, quality=self.config.jpeg_quality):
+            return SelectionVerdict(
+                choice="none_replan",
+                probs={"none_replan": 1.0},
+                confidence=1.0,
+                latency_ms=0.0,
+                reason="no_rgb_images",
+            )
 
         if self.config.backend == "mock":
             if self._mock_select_fn is not None:
