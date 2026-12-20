@@ -189,7 +189,7 @@ def build_session_rgb_overlay_renderer(
                 return None
         return None
 
-    def _safe_tcp_xyz() -> Optional[Tuple[float, float, float]]:
+    def _safe_tcp_xyz(arm: Optional[str] = None) -> Optional[Tuple[float, float, float]]:
         if _is_session_over(session):
             return None
         disp = getattr(session, "dispatch", None)
@@ -201,13 +201,15 @@ def build_session_rgb_overlay_renderer(
             return None
         if st is None:
             return None
-        at = getattr(st, "at", None) if not isinstance(st, Mapping) else st.get("at")
+        at = None
+        arms = getattr(st, "arms", None) if not isinstance(st, Mapping) else st.get("arms")
+        if isinstance(arms, Mapping) and arms:
+            arm_key = str(arm or "").strip().lower()
+            arm_st = (arms.get(arm_key) if arm_key in arms else None) or arms.get("right") or next(iter(arms.values()), None)
+            if arm_st is not None:
+                at = getattr(arm_st, "at", None) if not isinstance(arm_st, Mapping) else arm_st.get("at")
         if at is None:
-            arms = getattr(st, "arms", None) if not isinstance(st, Mapping) else st.get("arms")
-            if isinstance(arms, Mapping):
-                arm_st = arms.get("right") or next(iter(arms.values()), None)
-                if arm_st is not None:
-                    at = getattr(arm_st, "at", None) if not isinstance(arm_st, Mapping) else arm_st.get("at")
+            at = getattr(st, "at", None) if not isinstance(st, Mapping) else st.get("at")
         if isinstance(at, (list, tuple)) and len(at) >= 3:
             try:
                 return (float(at[0]), float(at[1]), float(at[2]))
@@ -256,7 +258,8 @@ def build_session_rgb_overlay_renderer(
             if dual
             else [("primary", "agentview"), ("wrist", "wrist")]
         )
-        start_xyz = _safe_tcp_xyz()
+        cand_arm = next((str(c.get('arm')).strip().lower() for c in candidates if isinstance(c, Mapping) and c.get('arm')), None)
+        start_xyz = _safe_tcp_xyz(arm=cand_arm)
         overlays: Dict[str, Any] = {}
         projected_primary = False
         projected_wrist = False
@@ -342,18 +345,18 @@ def build_session_ik_checker(
         reach: Any = None
         if isinstance(move, Mapping):
             reach = move.get("reach")
-            if isinstance(reach, Mapping) and "ok" in reach:
-                ok = bool(reach["ok"])
-            elif "reached" in move:
-                ok = bool(move["reached"])
-            elif "ok" in move:
-                ok = bool(move["ok"])
+            if isinstance(reach, Mapping) and isinstance(reach.get("ok"), bool):
+                ok = reach["ok"]
+            elif isinstance(move.get("reached"), bool):
+                ok = move["reached"]
+            elif isinstance(move.get("ok"), bool):
+                ok = move["ok"]
         else:
             reach = getattr(move, "reach", None)
-            if isinstance(reach, Mapping) and "ok" in reach:
-                ok = bool(reach["ok"])
-            elif hasattr(move, "reached"):
-                ok = bool(getattr(move, "reached"))
+            if isinstance(reach, Mapping) and isinstance(reach.get("ok"), bool):
+                ok = reach["ok"]
+            elif hasattr(move, "reached") and isinstance(getattr(move, "reached"), bool):
+                ok = getattr(move, "reached")
         if ok is None:
             return None
         err_mm: Optional[float] = None

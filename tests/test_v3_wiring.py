@@ -193,3 +193,35 @@ def test_v3_run_episode_e2e_real_episode_and_decision2(tmp_path: Path, monkeypat
     sdata = json.loads(out_json.read_text(encoding="utf-8"))
     assert sdata["runs"][0]["bok_ok"] >= 1
     assert sdata["runs"][0]["overlay_projected_primary"] >= 1
+
+
+def test_v3_bug4_strict_bool_ik_and_dual_arm_left_tcp_start() -> None:
+    # Non-bool reached/ok strings or None MUST return None (never coerce bool("false") -> True!)
+    assert build_session_ik_checker(SimpleNamespace(dispatch=lambda *a: {"reached": "false"}))((0.5, 0.0, 0.2)) is None
+    assert build_session_ik_checker(SimpleNamespace(dispatch=lambda *a: {"reached": None}))((0.5, 0.0, 0.2)) is None
+    assert build_session_ik_checker(SimpleNamespace(dispatch=lambda *a: SimpleNamespace(reached="false")))((0.5, 0.0, 0.2)) is None
+    assert build_session_ik_checker(SimpleNamespace(dispatch=lambda *a: {"reached": False}))((0.5, 0.0, 0.2))["ok"] is False
+
+    # Dual-arm left-arm candidate MUST project start_xyz from arms["left"].at (not right!)
+    seen_pts: List[Tuple[float, float, float]] = []
+
+    class _DualSession:
+        cameras = ["head", "right_wrist", "left_wrist"]
+        over = False
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return SimpleNamespace(arms={"right": SimpleNamespace(at=(0.8, -0.3, 0.4)), "left": SimpleNamespace(at=(0.2, 0.3, 0.4))})
+            if name == "image":
+                return np.full((64, 64, 3), 100, dtype=np.uint8)
+            if name == "to_pixel":
+                xyz, cam = args
+                seen_pts.append(tuple(xyz))
+                return (32.0 + float(xyz[0]) * 10.0, 32.0 + float(xyz[1]) * 10.0)
+            return None
+
+    r = build_session_rgb_overlay_renderer(_DualSession())
+    out = r([{"arm": "left", "targets_xyz": [[0.25, 0.35, 0.2]]}])
+    assert out is not None and out["_overlay_meta"]["projected_primary"] is True
+    assert (0.2, 0.3, 0.4) in seen_pts
+    assert (0.8, -0.3, 0.4) not in seen_pts
