@@ -16,6 +16,7 @@ import contextlib
 import inspect
 import json
 import math
+import numbers
 import os
 import re
 import sys
@@ -349,7 +350,14 @@ class PreemptibleSessionProxy:
                 xyz_raw = args[0]
             else:
                 xyz_raw = kwargs.get("xyz")
-        if isinstance(xyz_raw, (list, tuple)) and len(xyz_raw) == 3 and all(isinstance(v, (int, float)) for v in xyz_raw):
+        # BUG-V3.2-5: Accept 3-element numpy.ndarray as well as list/tuple of numbers (exclude bool)
+        if hasattr(xyz_raw, "tolist") and getattr(xyz_raw, "ndim", None) == 1 and getattr(xyz_raw, "size", None) == 3:
+            xyz_raw = xyz_raw.tolist()
+        if (
+            isinstance(xyz_raw, (list, tuple))
+            and len(xyz_raw) == 3
+            and all(isinstance(v, numbers.Real) and not isinstance(v, bool) for v in xyz_raw)
+        ):
             pt = (float(xyz_raw[0]), float(xyz_raw[1]), float(xyz_raw[2]))
             if all(math.isfinite(v) for v in pt):
                 return (arm, pt)
@@ -394,6 +402,7 @@ class PreemptibleSessionProxy:
         streamer.start_motion(active_obs_ts, target_xyz, active_angles=cur_angles, arm=arm)
         last_move: Any = None
         switches_done = 0
+        early_stopped = False
         try:
             cur_tcp = tcp
             cur_target = target_xyz
@@ -436,6 +445,7 @@ class PreemptibleSessionProxy:
                         act = str(getattr(decision, "action", "continue_active") or "continue_active")
                         if act == "early_stop":
                             stopped = True
+                            early_stopped = True
                             break
                         if act == "switch" and switches_done < self._max_switches:
                             cand = getattr(decision, "candidate", None)
@@ -452,6 +462,8 @@ class PreemptibleSessionProxy:
                                 if c_ang is not None and len(c_ang) >= 3:
                                     cur_angles = (float(c_ang[0]), float(c_ang[1]), float(c_ang[2]))
                                 active_obs_ts = float(getattr(cand, "obs_ts", time.monotonic()))
+                                # BUG-V3.2-5: Never carry superseded trajectory's final_grip onto replacement trajectory!
+                                final_grip = None
                                 new_tcp = self._read_tcp_xyz(arm=arm)
                                 cur_tcp = new_tcp if new_tcp is not None else tuple(wp)  # type: ignore[assignment]
                                 switches_done += 1
@@ -461,7 +473,7 @@ class PreemptibleSessionProxy:
                     continue
                 break
         finally:
-            streamer.stop_motion(keep_fresh=True)
+            streamer.stop_motion(keep_fresh=(not early_stopped))
         return last_move
 
 

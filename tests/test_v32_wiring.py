@@ -123,9 +123,8 @@ def test_v32_preemptible_proxy_chunks_preserves_speed_delays_grip_and_switches()
     assert len(gotos) >= 3
     # Every chunk preserved speed=0.05
     assert all(g[2].get("speed") == 0.05 for g in gotos)
-    # grip=0.0 applied ONLY on the final chunk (never mid-flight!)
-    assert all("grip" not in g[2] for g in gotos[:-1])
-    assert gotos[-1][2].get("grip") == 0.0
+    # BUG-V3.2-5: superseded trajectory's grip=0.0 MUST be cleared on switch (never drops object on replacement!)
+    assert all("grip" not in g[2] for g in gotos)
     # Final TCP arrived at the SWITCHED target (0.24, 0.16, 0.20) with switched pitch=85.0!
     assert abs(sess.tcp[0] - 0.24) < 1e-6 and abs(sess.tcp[1] - 0.16) < 1e-6
     assert gotos[-1][2].get("pitch") == 85.0
@@ -189,3 +188,39 @@ def test_v32_summarize_aggregates_async_metrics(tmp_path: Path) -> None:
     assert row["prefetch_hits"] == 4
     assert row["overlap_saved_s"] == 14.5
     assert row["micro_chunks_executed"] == 22
+
+
+def test_v32_bug5_ndarray_target_chunks_and_unswitched_grip_only_on_final_chunk() -> None:
+    """BUG-V3.2-5: np.ndarray 3D targets are chunked cleanly; unswitched grip is applied ONLY on final chunk."""
+    gotos: List[Tuple[tuple, dict]] = []
+
+    class _Sess:
+        cameras = ["agentview", "wrist"]
+        over = False
+        tcp = (0.0, 0.0, 0.2)
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return SimpleNamespace(at=self.tcp)
+            if name == "image":
+                return np.full((32, 32, 3), 80, dtype=np.uint8)
+            if name == "goto":
+                gotos.append((args, dict(kwargs)))
+                self.tcp = tuple(args[0])
+                return SimpleNamespace(reached=True, dropped=False, blocked=False, at=self.tcp)
+            return None
+
+    class _ContStreamer:
+        def publish_obs(self, slot: Any) -> None: pass
+        def start_motion(self, *a: Any, **kw: Any) -> None: pass
+        def stop_motion(self, keep_fresh: bool = True) -> None: pass
+        def record_micro_chunk(self) -> None: pass
+        def evaluate_in_motion(self, *a: Any, **kw: Any) -> Any:
+            return SimpleNamespace(action="continue_active", target_xyz=None, angles=None, candidate=None)
+
+    proxy = PreemptibleSessionProxy(_Sess(), lambda: _ContStreamer(), chunk_m=0.08)
+    proxy.dispatch("goto", (np.array([0.24, 0.0, 0.2], dtype=np.float64),), {"speed": 0.05, "grip": 0.0})
+    assert len(gotos) == 3
+    assert all(kw.get("speed") == 0.05 for _, kw in gotos)
+    assert all("grip" not in kw for _, kw in gotos[:-1])
+    assert gotos[-1][1].get("grip") == 0.0
