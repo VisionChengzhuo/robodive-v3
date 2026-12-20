@@ -1282,8 +1282,8 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
     try:
         assert prep3._max_b == 3, f"Expected lean v3.6.1 default max_b=3, got {prep3._max_b}"
         assert prep4._max_b == 3, f"Expected lean v3.6.1 default max_b=3, got {prep4._max_b}"
-        assert prep3._min_prob == 0.62 and prep3._min_margin == 0.22 and prep3._replan_veto_prob == 0.45
-        assert prep3._non_nominal_min_prob == 0.72 and prep3._non_nominal_min_margin == 0.30
+        assert prep3._min_prob == 0.60 and prep3._min_margin == 0.22 and prep3._replan_veto_prob == 0.45
+        assert prep3._non_nominal_min_prob == 0.65 and prep3._non_nominal_min_margin == 0.28
     finally:
         prep3.close()
         prep4.close()
@@ -2308,12 +2308,12 @@ def test_v36_deepest_anchor_zero_chunk_and_mc_hardening(monkeypatch):
     # Nominal placement moving 15cm away IS allowed to release!
     assert _violates_holding_safety(_mk_opt(far_release_code, label="nominal_success"), holding=True, post_tcp_xyz=(0.50, 0.0, 0.20)) is False
 
-    # 5. Calibrated S1 default gate (nominal opt_A: 0.62 / 0.22): 0.60 vs 0.30 rejects; 0.72 vs 0.20 HITS!
-    s1_m = {"mode": "low_60"}
+    # 5. Calibrated S1 default gate (nominal opt_A: 0.60 / 0.22): 0.58 vs 0.32 rejects; 0.72 vs 0.20 HITS!
+    s1_m = {"mode": "low_58"}
 
     def s1_gate_d2(req: httpx.Request) -> httpx.Response:
-        if s1_m["mode"] == "low_60":
-            return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.60, "opt_b": 0.10, "none_replan": 0.30}}}})
+        if s1_m["mode"] == "low_58":
+            return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.58, "opt_b": 0.10, "none_replan": 0.32}}}})
         return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.72, "opt_b": 0.08, "none_replan": 0.20}}}})
 
     def s2_mc_ok(req: httpx.Request) -> httpx.Response:
@@ -2739,17 +2739,17 @@ def test_v361_calibrated_s1_nominal_vs_non_nominal_thresholds(monkeypatch) -> No
         )
 
     try:
-        # Nominal opt_A: 0.64 / margin 0.34 -> HIT (>= 0.62, >= 0.22)
-        r1 = _run(1, {"opt_a": 0.64, "opt_b": 0.06, "none_replan": 0.30})
+        # Nominal opt_A: 0.62 / margin 0.30 -> HIT (>= 0.60, >= 0.22)
+        r1 = _run(1, {"opt_a": 0.62, "opt_b": 0.06, "none_replan": 0.32})
         assert r1 is not None and r1.hit is True and r1.chosen_option.option_id == "A"
-        # Nominal opt_A: 0.60 (< 0.62) -> REJECT
-        r2 = _run(2, {"opt_a": 0.60, "opt_b": 0.10, "none_replan": 0.30})
+        # Nominal opt_A: 0.58 (< 0.60) -> REJECT
+        r2 = _run(2, {"opt_a": 0.58, "opt_b": 0.10, "none_replan": 0.32})
         assert r2 is not None and not r2.hit and r2.reason == "s1_below_threshold"
-        # Non-nominal opt_B (medium effort!): 0.68 (< 0.72) -> REJECT
-        r3 = _run(3, {"opt_a": 0.08, "opt_b": 0.68, "none_replan": 0.24})
+        # Non-nominal opt_B (medium effort!): 0.63 (< 0.65) -> REJECT
+        r3 = _run(3, {"opt_a": 0.12, "opt_b": 0.63, "none_replan": 0.25})
         assert r3 is not None and not r3.hit and r3.reason == "s1_below_threshold"
-        # Non-nominal opt_B: 0.76 / margin 0.56 (>= 0.72, >= 0.30) -> HIT!
-        r5 = _run(4, {"opt_a": 0.04, "opt_b": 0.76, "none_replan": 0.20})
+        # Non-nominal opt_B: 0.68 / margin 0.48 (>= 0.65, >= 0.28) -> HIT!
+        r5 = _run(4, {"opt_a": 0.12, "opt_b": 0.68, "none_replan": 0.20})
         assert r5 is not None and r5.hit is True and r5.chosen_option.option_id == "B"
 
         # #262 P2-3: Normalized probabilities summing to 1.0 verify non-nominal margin floor (0.30) independently!
@@ -2791,3 +2791,270 @@ def test_v361_calibrated_s1_nominal_vs_non_nominal_thresholds(monkeypatch) -> No
         base_gw.close()
         loop.run_until_complete(d2.close())
         loop.close()
+
+
+def test_v362_local_vlm_logprobs_parser_edge_cases() -> None:
+    """v3.6.2 (#282): Verify single-token logprob softmax parsing (whitespace strip, max-lp dedupe,
+    finish_reason='length', missing symbol floor, non-finite guard, garbage fail-safe, exact ID bijection)."""
+    import pytest
+    from robodive_v3.decision2 import parse_local_vlm_logprobs
+
+    # 1. Whitespace strip + max-lp dedupe + finish_reason='length' + unseen valid symbol floor + non-finite ignored
+    resp = {
+        "choices": [
+            {
+                "finish_reason": "length",
+                "message": {"content": "A"},
+                "logprobs": {
+                    "content": [
+                        {
+                            "token": " A",
+                            "logprob": -0.35,
+                            "top_logprobs": [
+                                {"token": " A", "logprob": -0.35},
+                                {"token": "A", "logprob": -1.20},  # lower duplicate -> must take max (-0.35)
+                                {"token": "\nB", "logprob": -1.50},
+                                {"token": "N", "logprob": float("nan")},  # non-finite ignored -> falls to floor!
+                                {"token": "Z", "logprob": -0.01},  # invalid symbol ignored
+                            ],
+                        }
+                    ]
+                },
+            }
+        ]
+    }
+    v = parse_local_vlm_logprobs(resp, {"A": "opt_a", "B": "opt_b", "C": "opt_c", "N": "none_replan"}, latency_ms=155.0)
+    assert not v.timed_out and v.reason == "ok_local_vlm"
+    assert v.choice == "opt_a"
+    assert set(v.probs.keys()) == {"opt_a", "opt_b", "opt_c", "none_replan"}
+    assert sum(v.probs.values()) == pytest.approx(1.0, abs=1e-5)
+    assert v.probs["opt_a"] > 0.70 and v.probs["opt_b"] > 0.20
+    # Unseen C & NaN N floored at min_lp - 10.0 (-11.5) -> tiny positive probability < 1e-4
+    assert 0.0 <= v.probs["opt_c"] < 1e-3 and 0.0 <= v.probs["none_replan"] < 1e-3
+
+    # 2. All-garbage top_logprobs raises ValueError cleanly (never hallucinates confidence!)
+    bad_resp = {
+        "choices": [
+            {
+                "finish_reason": "length",
+                "logprobs": {"content": [{"token": "hello", "logprob": -0.1, "top_logprobs": [{"token": "hello", "logprob": -0.1}]}]},
+            }
+        ]
+    }
+    with pytest.raises(ValueError):
+        parse_local_vlm_logprobs(bad_resp, {"A": "cand_0", "B": "cand_1"}, latency_ms=100.0)
+
+
+def test_v362_local_vlm_client_overlays_legend_models_and_rr(monkeypatch) -> None:
+    """v3.6.2 (#282): Verify LocalVLMDecisionClient preserves multi-view RGB overlays + marker legend,
+    sends max_tokens=1/logprobs=20/enable_thinking=False, caches /v1/models lookup, round-robins endpoints, and retries ConnectError."""
+    import pytest
+    from robodive_v3.decision2 import LocalVLMDecisionClient
+
+    monkeypatch.delenv("DECISION2_LOCAL_DISABLE_THINKING", raising=False)
+    seen_posts: List[Tuple[str, Dict[str, Any]]] = []
+    models_hits = {"n": 0}
+    fail_once = {"armed": True}
+
+    def local_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/models"):
+            models_hits["n"] += 1
+            return httpx.Response(200, json={"data": [{"id": "discovered-local-vlm"}]})
+        if fail_once["armed"] and "ep0" in url and len(seen_posts) == 1:
+            fail_once["armed"] = False
+            raise httpx.ConnectError("transient connection reset", request=req)
+        body = json.loads(req.content.decode("utf-8"))
+        seen_posts.append((url, body))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": "B"},
+                        "logprobs": {
+                            "content": [
+                                {
+                                    "token": "B",
+                                    "logprob": -0.20,
+                                    "top_logprobs": [
+                                        {"token": "B", "logprob": -0.20},
+                                        {"token": "A", "logprob": -2.10},
+                                        {"token": "N", "logprob": -3.00},
+                                    ],
+                                }
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+
+    loop = asyncio.new_event_loop()
+    client = LocalVLMDecisionClient(
+        ["http://ep0:18402/v1", "http://ep1:18403/v1"],
+        model="",  # triggers cached /v1/models discovery!
+        transport=httpx.MockTransport(local_handler),
+    )
+    rgb = {
+        "primary": np.full((24, 24, 3), 100, dtype=np.uint8),
+        "wrist": np.full((24, 24, 3), 150, dtype=np.uint8),
+    }
+    cands = [{"summary": "goto([0.5, 0.0, 0.2])", "ik_status": "[IK: ok]"}, {"summary": "goto([0.6, 0.1, 0.2])"}]
+    opts = [
+        {"option_key": "opt_a", "option_id": "A", "scenario_label": "nominal_success", "color_name": "green", "summary": "lift"},
+        {"option_key": "opt_b", "option_id": "B", "scenario_label": "minor_misalignment", "color_name": "orange", "summary": "adjust"},
+    ]
+    try:
+        v_bok = loop.run_until_complete(client.select_best_idle("pick object", cands, overlay_rgb=rgb))
+        assert not v_bok.timed_out and v_bok.choice == "cand_1" and v_bok.reason == "ok_local_vlm"
+        assert models_hits["n"] == 1
+        url0, body0 = seen_posts[0]
+        assert "ep0:18402/v1/chat/completions" in url0
+        assert body0["model"] == "discovered-local-vlm"
+        assert body0["max_tokens"] == 1 and body0["temperature"] == 0.0
+        assert body0["logprobs"] is True and body0["top_logprobs"] == 20
+        assert body0["chat_template_kwargs"] == {"enable_thinking": False}
+        user_parts = body0["messages"][1]["content"]
+        img_parts = [p for p in user_parts if isinstance(p, dict) and p.get("type") == "image_url"]
+        assert len(img_parts) == 2 and all(p["image_url"]["detail"] == "high" for p in img_parts)
+        prompt_txt = str(user_parts[0]["text"])
+        assert "A = cand_0 [marker C0, green]" in prompt_txt and "B = cand_1 [marker C1, orange]" in prompt_txt
+
+        # Second call rotates to ep1; third call hits transient ConnectError on ep0 and retries cleanly onto ep1!
+        v_mc = loop.run_until_complete(client.select_contingency("pick object", "goto", opts, overlay_rgb=rgb, post_state_summary="holding=True"))
+        assert not v_mc.timed_out and v_mc.choice == "opt_b"
+        assert "ep1:18403/v1/chat/completions" in seen_posts[1][0]
+        assert models_hits["n"] == 1, "/v1/models lookup must be cached across calls!"
+
+        v_im = loop.run_until_complete(client.select_in_motion("pick object", "goto", cands, overlay_rgb=rgb))
+        assert not v_im.timed_out and v_im.choice == "switch_c1"
+    finally:
+        loop.run_until_complete(client.close())
+        loop.close()
+
+
+def test_v362_cloud_daily_quota_circuit_breaker_and_auto_failover(monkeypatch) -> None:
+    """v3.6.2 (#276/#282): Cloud 429 with Retry-After > 120s or 'requests per day' trips circuit breaker immediately
+    (0 retries, 0 sleep), fails open in 'decision2' mode, and auto-fails over to LocalVLMDecisionClient in 'auto' mode."""
+    for env_k in ("DECISION2_BACKEND", "DECISION2_LOCAL_API_BASES", "DECISION2_LOCAL_MODEL"):
+        monkeypatch.delenv(env_k, raising=False)
+
+    cloud_calls = {"n": 0}
+    local_calls = {"n": 0}
+
+    def cloud_daily_429(req: httpx.Request) -> httpx.Response:
+        cloud_calls["n"] += 1
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "30761"},
+            json={"error": "Rate limit exceeded for model gemini-decision-2 (limit: 10000 requests per day on Free Tier)."},
+        )
+
+    def local_ok(req: httpx.Request) -> httpx.Response:
+        local_calls["n"] += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "logprobs": {
+                            "content": [
+                                {
+                                    "token": "A",
+                                    "logprob": -0.15,
+                                    "top_logprobs": [
+                                        {"token": "A", "logprob": -0.15},
+                                        {"token": "B", "logprob": -2.50},
+                                        {"token": "N", "logprob": -3.20},
+                                    ],
+                                }
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+
+    loop = asyncio.new_event_loop()
+    rgb = {"primary": np.zeros((24, 24, 3), dtype=np.uint8)}
+    cands = [{"summary": "cand A"}, {"summary": "cand B"}]
+    opts = [{"option_key": "opt_a", "option_id": "A", "scenario_label": "nominal_success", "color_name": "green", "summary": "lift"}]
+
+    try:
+        # 1. Pure cloud mode ('decision2'): 0 retries, <0.25s instant fail-open, sibling sees tripped breaker -> 0 cloud calls!
+        d2_cloud = Decision2Client(
+            Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", api_key="k"),
+            transport=httpx.MockTransport(cloud_daily_429),
+        )
+        t0 = time.monotonic()
+        v1 = loop.run_until_complete(d2_cloud.select_best_idle("task", cands, overlay_rgb=rgb, timeout_s=10.0))
+        dt1 = time.monotonic() - t0
+        assert v1.timed_out and v1.reason == "HTTP_429_DAILY_QUOTA"
+        assert cloud_calls["n"] == 1 and d2_cloud.d2_429_retries == 0 and dt1 < 0.4
+        assert d2_cloud.cloud_quota_exhausted is True
+
+        sib = d2_cloud.fork_for_loop()
+        assert sib.cloud_quota_exhausted is True
+        v2 = loop.run_until_complete(sib.select_best_idle("task", cands, overlay_rgb=rgb, timeout_s=10.0))
+        assert v2.timed_out and v2.reason == "HTTP_429_DAILY_QUOTA"
+        assert cloud_calls["n"] == 1, "Tripped circuit breaker must skip cloud HTTP entirely!"
+        loop.run_until_complete(sib.close())
+        loop.run_until_complete(d2_cloud.close())
+
+        # 2. Auto mode ('auto'): first call hits cloud daily 429 -> trips breaker & instantly fails over to local_vllm!
+        cloud_calls["n"] = 0
+        local_calls["n"] = 0
+        d2_auto = Decision2Client(
+            Decision2Config(
+                url="http://mock-d2/v1beta/decisions",
+                backend="auto",
+                api_key="k",
+                local_api_bases=("http://local-s1:18402/v1",),
+                local_model="local-vlm",
+            ),
+            transport=httpx.MockTransport(cloud_daily_429),
+            local_transport=httpx.MockTransport(local_ok),
+        )
+        t0 = time.monotonic()
+        va1 = loop.run_until_complete(d2_auto.select_contingency("task", "goto", opts, overlay_rgb=rgb, timeout_s=7.0))
+        dt_auto = time.monotonic() - t0
+        assert not va1.timed_out and va1.reason == "ok_local_vlm" and va1.choice == "opt_a"
+        assert cloud_calls["n"] == 1 and local_calls["n"] == 1 and dt_auto < 0.5
+
+        # Second call skips cloud entirely (breaker tripped) and goes straight to local VLM!
+        va2 = loop.run_until_complete(d2_auto.select_best_idle("task", cands, overlay_rgb=rgb, timeout_s=10.0))
+        assert not va2.timed_out and va2.reason == "ok_local_vlm" and va2.choice == "cand_0"
+        assert cloud_calls["n"] == 1 and local_calls["n"] == 2
+        loop.run_until_complete(d2_auto.close())
+    finally:
+        loop.close()
+
+
+def test_v362_runner_cli_backend_plumbing_and_local_fallback_order(monkeypatch) -> None:
+    """v3.6.2 (#282): Verify CLI accepts local_vllm/vllm_logprobs/auto/cloud/mock and local base fallback chain."""
+    from robodive_v3.decision2 import _resolve_effective_backend, _resolve_local_api_bases
+
+    ap = build_arg_parser()
+    for b in ("local_vllm", "vllm_logprobs", "auto", "cloud", "decision2", "mock"):
+        args = ap.parse_args(["--task", "t", "--seed", "0", "--out", "/tmp/o", "--decision2-backend", b])
+        assert args.decision2_backend == b
+    assert ap.parse_args(["--task", "t", "--seed", "0", "--out", "/tmp/o"]).decision2_backend == ""
+
+    # Env DECISION2_BACKEND override on default config
+    monkeypatch.setenv("DECISION2_BACKEND", "vllm_logprobs")
+    assert _resolve_effective_backend(Decision2Config()) == "local_vllm"
+    monkeypatch.setenv("DECISION2_BACKEND", "auto")
+    assert _resolve_effective_backend(Decision2Config()) == "auto"
+
+    # Endpoint fallback order: DECISION2_LOCAL_API_BASES -> V3_MC_API_BASES -> V3_API_BASES -> config fallback
+    for k in ("DECISION2_LOCAL_API_BASES", "V3_MC_API_BASES", "V3_API_BASES"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("V3_API_BASES", "http://v3-ep:18400/v1")
+    assert _resolve_local_api_bases(Decision2Config()) == ["http://v3-ep:18400/v1/chat/completions"]
+    monkeypatch.setenv("V3_MC_API_BASES", "http://mc-ep:18402/v1")
+    assert _resolve_local_api_bases(Decision2Config()) == ["http://mc-ep:18402/v1/chat/completions"]
+    monkeypatch.setenv("DECISION2_LOCAL_API_BASES", "http://d2-ep:18409/v1")
+    assert _resolve_local_api_bases(Decision2Config()) == ["http://d2-ep:18409/v1/chat/completions"]

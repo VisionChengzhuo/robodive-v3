@@ -1596,7 +1596,7 @@ def run_episode(
     api_bases: str = "",
     decision2_url: str = "",
     decision2_model: str = "gemini-decision-2",
-    decision2_backend: str = "decision2",
+    decision2_backend: str = "",
     decision2_timeout_s: Optional[float] = None,
     async_transport: Any = None,
     decision2_transport: Any = None,
@@ -1679,10 +1679,11 @@ def run_episode(
     ).strip()
     d2_backend = str(
         decision2_backend
+        or os.environ.get("DECISION2_BACKEND")
         or os.environ.get("V3_DECISION2_BACKEND")
         or os.environ.get("ROBODIVE_RTC_DECISION2_BACKEND")
         or "decision2"
-    ).strip()
+    ).strip().lower()
     d2_model = str(
         decision2_model
         or os.environ.get("V3_DECISION2_MODEL")
@@ -1693,13 +1694,15 @@ def run_episode(
     d2_client: Optional[Decision2Client] = None
     d2_init_ok = False
     d2_init_error = ""
-    if d2_url or d2_backend == "mock":
+    if d2_url or d2_backend in ("mock", "local_vllm", "vllm_logprobs", "auto"):
         try:
             d2_cfg = Decision2Config(
                 url=d2_url,
                 model=d2_model,
                 backend=d2_backend,
                 timeout_s=eff_d2_timeout,
+                local_fallback_bases=tuple(endpoint_urls),
+                local_fallback_model=str(getattr(settings, "model", "") or ""),
             )
             d2_client = Decision2Client(d2_cfg, transport=decision2_transport)
             d2_init_ok = True
@@ -1848,7 +1851,12 @@ def play_robodojo(bridge: Any, info: Dict[str, Any], cfg: Dict[str, Any], result
         endpoints_file=str(cfg.get("endpoints_file") or os.environ.get("V3_ENDPOINTS_FILE") or ""),
         decision2_url=str(cfg.get("decision2_url") or os.environ.get("V3_DECISION2_URL") or ""),
         decision2_model=str(cfg.get("decision2_model") or os.environ.get("V3_DECISION2_MODEL") or "gemini-decision-2"),
-        decision2_backend=str(cfg.get("decision2_backend") or os.environ.get("V3_DECISION2_BACKEND") or "decision2"),
+        decision2_backend=str(
+            cfg.get("decision2_backend")
+            or os.environ.get("DECISION2_BACKEND")
+            or os.environ.get("V3_DECISION2_BACKEND")
+            or "decision2"
+        ),
     )
 
 
@@ -1888,7 +1896,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sim-socket", default="")
     ap.add_argument("--egl", default="")
     ap.add_argument("--endpoints-file", default="")
-    ap.add_argument("--decision2-backend", default="decision2", choices=("decision2", "mock"))
+    ap.add_argument(
+        "--decision2-backend",
+        default="",
+        choices=("", "decision2", "cloud", "local_vllm", "vllm_logprobs", "auto", "mock"),
+    )
     ap.add_argument("--decision2-url", default="https://generativelanguage.googleapis.com/v1beta/decisions")
     ap.add_argument("--decision2-model", default="gemini-decision-2")
     ap.add_argument("--decision2-timeout-s", type=float, default=10.0)

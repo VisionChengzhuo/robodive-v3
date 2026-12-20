@@ -1131,8 +1131,8 @@ class ContingencyPreparer:
         self._max_option_age_s = max(
             0.5, float(max_option_age_s if max_option_age_s is not None else _env_float("RTC_MC_MAX_AGE_S", 15.0, minimum=0.5))
         )
-        # #255/#259 v3.6.1 calibrated S1 hit gate: nominal opt_A (0.62/0.22) vs stricter non-nominal opt_B/C/D (0.72/0.30)!
-        self._min_prob = max(0.0, min(1.0, float(min_prob if min_prob is not None else _env_float("RTC_MC_MIN_PROB", 0.62, minimum=0.0))))
+        # #281/#282 v3.6.2 calibrated S1 hit gate: nominal opt_A (0.60/0.22) vs non-nominal opt_B/C/D (0.65/0.28)!
+        self._min_prob = max(0.0, min(1.0, float(min_prob if min_prob is not None else _env_float("RTC_MC_MIN_PROB", 0.60, minimum=0.0))))
         self._non_nominal_min_prob = max(
             0.0,
             min(
@@ -1140,7 +1140,7 @@ class ContingencyPreparer:
                 float(
                     non_nominal_min_prob
                     if non_nominal_min_prob is not None
-                    else _env_float("RTC_MC_NON_NOMINAL_MIN_PROB", 0.72, minimum=0.0)
+                    else _env_float("RTC_MC_NON_NOMINAL_MIN_PROB", 0.65, minimum=0.0)
                 ),
             ),
         )
@@ -1152,7 +1152,7 @@ class ContingencyPreparer:
                 float(
                     non_nominal_min_margin
                     if non_nominal_min_margin is not None
-                    else _env_float("RTC_MC_NON_NOMINAL_MIN_MARGIN", 0.30, minimum=0.0)
+                    else _env_float("RTC_MC_NON_NOMINAL_MIN_MARGIN", 0.28, minimum=0.0)
                 ),
             ),
         )
