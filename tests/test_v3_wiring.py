@@ -225,3 +225,23 @@ def test_v3_bug4_strict_bool_ik_and_dual_arm_left_tcp_start() -> None:
     assert out is not None and out["_overlay_meta"]["projected_primary"] is True
     assert (0.2, 0.3, 0.4) in seen_pts
     assert (0.8, -0.3, 0.4) not in seen_pts
+
+
+def test_v3_ops_defaults_and_zero_legacy_references(monkeypatch) -> None:
+    """Regression for BUG-V3-OPS-1/2/3: CLI defaults (history_reasoning=True, sam3_url), dummy key, zero legacy v2 refs."""
+    from robodive_v3.runner import build_arg_parser
+
+    args = build_arg_parser().parse_args(["--task", "libero_spatial_t0_BASE", "--seed", "152", "--out", "/tmp/v3t", "--sam3-url", "http://127.0.0.1:18300"])
+    assert args.history_reasoning is True
+    assert args.sam3_url == "http://127.0.0.1:18300"
+
+    ops_v3 = Path("/ytech_m2v8_hdd/tcz/agentic-rtc/ops/v3")
+    if ops_v3.is_dir():
+        for f in ops_v3.glob("*.py"):
+            txt = f.read_text(encoding="utf-8")
+            assert "run_robodojo_episode_5kpro.sh" not in txt, f"Legacy v2 script ref in {f.name}"
+            assert "robodive_v2" not in txt, f"Legacy robodive_v2 import in {f.name}"
+        sh = ops_v3 / "run_robodojo_episode.sh"
+        assert sh.is_file()
+        sh_txt = sh.read_text(encoding="utf-8")
+        assert "launch_xpl_v3.py" in sh_txt and "OPENAI_API_KEY" in sh_txt and "HEXASHELL_SAM3_URL" in sh_txt

@@ -209,6 +209,28 @@ def resolve_endpoints(
     return urls
 
 
+def _read_result_status(ep_dir: Optional[Path]) -> tuple[str, str]:
+    if ep_dir is None:
+        return ("", "")
+    res_p = ep_dir / "result.json"
+    if not res_p.is_file():
+        return ("", "")
+    try:
+        d = json.loads(res_p.read_text(encoding="utf-8"))
+        end = str(d.get("end") or "")
+        err = str(d.get("error") or "")
+        if not err and end == "error":
+            ev_p = ep_dir / "events.jsonl"
+            if ev_p.is_file():
+                for line in reversed(ev_p.read_text(encoding="utf-8", errors="ignore").splitlines()):
+                    if '"kind": "error"' in line:
+                        err = line[:300]
+                        break
+        return (end, err)
+    except Exception:
+        return ("", "")
+
+
 def run_episode(
     session: Any,
     settings: Any,
@@ -234,6 +256,11 @@ def run_episode(
         raise RuntimeError("Pure-RGB compliance violation: settings.depth must be False")
     if bool(getattr(settings, "skills", False)):
         raise RuntimeError("Zero-skills compliance violation: settings.skills must be False")
+    if is_local_vllm_model(
+        model=str(getattr(settings, "model", "") or ""),
+        api_base=str(getattr(settings, "api_base", "") or ""),
+    ):
+        os.environ.setdefault("OPENAI_API_KEY", "dummy")
 
     t0 = time.monotonic()
     ep: Any = None
@@ -245,10 +272,13 @@ def run_episode(
             ep.run()
         rec = getattr(ep, "rec", None)
         ep_dir = Path(rec.dir) if getattr(rec, "dir", None) is not None else None
+        res_end, res_err = _read_result_status(ep_dir)
         return {
             "mode": "baseline",
             "wall_s": round(max(0.0, time.monotonic() - t0), 3),
             "turns": int(getattr(ep, "turns", 0) or 0),
+            "end": res_end,
+            "error": res_err,
             "record_dir": str(ep_dir) if ep_dir is not None else "",
         }
 
@@ -384,10 +414,13 @@ def run_episode(
     turns_done = int(getattr(ep, "turns", 0) or 0)
     if created_gateways:
         turns_done = max(turns_done, int(getattr(created_gateways[-1], "_native_rtc_turns", 0) or 0))
+    res_end, res_err = _read_result_status(ep_dir)
     return {
         "mode": "v3",
         "wall_s": round(max(0.0, time.monotonic() - t0), 3),
         "turns": turns_done,
+        "end": res_end,
+        "error": res_err,
         "record_dir": str(ep_dir) if ep_dir is not None else "",
     }
 
@@ -400,6 +433,10 @@ def play_robodojo(bridge: Any, info: Dict[str, Any], cfg: Dict[str, Any], result
     settings = Settings.from_config(cfg)
     settings.depth = False
     settings.skills = False
+    if os.environ.get("HEXASHELL_HISTORY_REASONING", "1").strip().lower() in ("1", "true", "yes", "on"):
+        settings.history_reasoning = True
+    if not getattr(settings, "sam3_url", "") and os.environ.get("HEXASHELL_SAM3_URL"):
+        settings.sam3_url = os.environ["HEXASHELL_SAM3_URL"]
     mode = str(cfg.get("mode") or os.environ.get("V3_MODE") or "v3").strip().lower()
     if mode not in ("baseline", "v3"):
         mode = "baseline" if mode == "sync_baseline" else "v3"
@@ -415,6 +452,23 @@ def play_robodojo(bridge: Any, info: Dict[str, Any], cfg: Dict[str, Any], result
     )
 
 
+def make_robodojo_policy_host(cfg: Dict[str, Any]) -> Any:
+    """Create a clean XPolicyLab `PolicyHost` routing directly to `robodive_v3.runner.play_robodojo`."""
+    import traceback
+    from hexashell.xpl.host import PolicyHost  # type: ignore[import]
+
+    class _RoboDiveV3PolicyHost(PolicyHost):
+        def _episode(self, bridge: Any, info: Dict[str, Any]) -> None:
+            try:
+                play_robodojo(bridge, info, self.cfg, Path(self.result_dir))
+            except Exception:
+                print("[RoboDiveV3] episode failed:\n" + traceback.format_exc(), flush=True)
+            finally:
+                bridge.finish()
+
+    return _RoboDiveV3PolicyHost(cfg)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m robodive_v3.runner", description="RoboDive v3 unified runner (baseline | v3)")
     ap.add_argument("--bench", default="liberopro2", choices=("liberopro2",))
@@ -427,6 +481,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--reasoning-effort", default="medium")
     ap.add_argument("--max-turns", type=int, default=40)
     ap.add_argument("--budget-s", type=float, default=600.0)
+    ap.add_argument("--sam3-url", default="")
+    ap.add_argument("--history-reasoning", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--sim-python", default="")
     ap.add_argument("--sim-env-file", default="")
     ap.add_argument("--sim-socket", default="")
@@ -452,6 +508,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         reasoning_effort=args.reasoning_effort,
         max_turns=int(args.max_turns),
         budget_s=float(args.budget_s),
+        sam3_url=args.sam3_url or os.environ.get("HEXASHELL_SAM3_URL", ""),
+        history_reasoning=bool(args.history_reasoning),
         depth=False,
         skills=False,
     )
@@ -495,6 +553,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         decision2_timeout_s=args.decision2_timeout_s,
     )
     print(json.dumps(summary, ensure_ascii=False))
+    if summary.get("end") == "error" or int(summary.get("turns", 0) or 0) == 0:
+        if summary.get("error"):
+            print(f"[RoboDiveV3] Episode failed (end={summary.get('end')} turns={summary.get('turns')}): {summary['error']}", file=sys.stderr, flush=True)
+        return 1
     return 0
 
 
