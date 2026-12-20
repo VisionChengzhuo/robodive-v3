@@ -1,0 +1,356 @@
+"""Lean async Decision2 visual Best-of-K client for RoboDive v3.
+
+Only implements `select_best_idle` over pure-RGB multi-view trajectory overlays.
+Zero 10Hz probing / zero legacy JEV dead code / zero API-key logging.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import math
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import httpx
+import numpy as np
+from PIL import Image
+
+
+def _clamp01(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return max(0.0, min(1.0, f))
+
+
+def _encode_rgb_jpeg_b64(img: Any, *, quality: int = 90) -> Optional[str]:
+    """Encode a pure-RGB `PIL.Image` or `np.ndarray` to base64 JPEG (zero depth/GT)."""
+    if img is None:
+        return None
+    pil_img: Optional[Image.Image] = None
+    if isinstance(img, Image.Image):
+        pil_img = img.convert("RGB")
+    elif isinstance(img, np.ndarray):
+        arr = img
+        if arr.ndim == 3 and arr.shape[2] == 4:
+            arr = arr[:, :, :3]
+        if arr.ndim == 3 and arr.shape[2] == 3:
+            if np.issubdtype(arr.dtype, np.floating):
+                scale = 255.0 if float(np.nanmax(arr)) <= 1.0 + 1e-6 else 1.0
+                arr = np.clip(arr * scale, 0, 255).astype(np.uint8)
+            elif arr.dtype != np.uint8:
+                arr = np.clip(arr, 0, 255).astype(np.uint8)
+            pil_img = Image.fromarray(arr).convert("RGB")
+    if pil_img is None:
+        return None
+    buf = io.BytesIO()
+    pil_img.save(buf, format="JPEG", quality=int(quality))
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _collect_overlay_jpegs(overlay_rgb: Any, *, quality: int = 90) -> List[Tuple[str, str]]:
+    """Extract `(view_label, b64_jpeg)` pairs from `overlay_rgb` (`PIL.Image`, `ndarray`, or `dict`)."""
+    out: List[Tuple[str, str]] = []
+    if overlay_rgb is None:
+        return out
+    if isinstance(overlay_rgb, Mapping):
+        for k in ("primary", "wrist", "left_wrist"):
+            if k in overlay_rgb and overlay_rgb[k] is not None:
+                b64 = _encode_rgb_jpeg_b64(overlay_rgb[k], quality=quality)
+                if b64:
+                    out.append((k, b64))
+        for k, v in overlay_rgb.items():
+            if k in ("primary", "wrist", "left_wrist") or str(k).startswith("_") or v is None:
+                continue
+            b64 = _encode_rgb_jpeg_b64(v, quality=quality)
+            if b64:
+                out.append((str(k), b64))
+    else:
+        b64 = _encode_rgb_jpeg_b64(overlay_rgb, quality=quality)
+        if b64:
+            out.append(("primary", b64))
+    return out
+
+
+@dataclass
+class Decision2Config:
+    url: str = "https://generativelanguage.googleapis.com/v1beta/decisions"
+    model: str = "gemini-decision-2"
+    backend: str = "decision2"  # "decision2" | "mock"
+    timeout_s: float = 5.0
+    api_key: str = ""
+    api_key_file: str = ""
+    proxy: str = ""
+    jpeg_quality: int = 90
+
+
+@dataclass(frozen=True)
+class SelectionVerdict:
+    choice: str  # "cand_0".."cand_k" | "none_replan"
+    probs: Dict[str, float] = field(default_factory=dict)
+    confidence: float = 0.0
+    latency_ms: float = 0.0
+    timed_out: bool = False
+    reason: str = ""
+
+
+def _resolve_proxy(explicit_proxy: str) -> Optional[str]:
+    if explicit_proxy and explicit_proxy.strip():
+        return explicit_proxy.strip()
+    for env_k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        v = os.environ.get(env_k, "").strip()
+        if v:
+            return v
+    return None
+
+
+def _resolve_api_key(config: Decision2Config) -> str:
+    if config.api_key and config.api_key.strip():
+        return config.api_key.strip()
+    for env_k in ("DECISION2_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        v = os.environ.get(env_k, "").strip()
+        if v:
+            return v
+    cand_files: List[str] = []
+    if config.api_key_file:
+        cand_files.append(config.api_key_file)
+    env_file = os.environ.get("DECISION2_API_KEY_FILE", "").strip()
+    if env_file:
+        cand_files.append(env_file)
+    cand_files.extend(
+        [
+            "/ytech_m2v8_hdd/tcz/agentic-rtc/ops/secrets/decision2_api_key.txt",
+            str(Path.home() / ".config/decision2/api_key"),
+        ]
+    )
+    for fp in cand_files:
+        try:
+            p = Path(fp).expanduser()
+            if p.is_file():
+                txt = p.read_text(encoding="utf-8").strip()
+                if txt:
+                    return txt
+        except OSError:
+            continue
+    return ""
+
+
+def build_selection_payload(
+    task_description: str,
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    overlay_rgb: Any,
+    model: str = "gemini-decision-2",
+    jpeg_quality: int = 90,
+) -> Dict[str, Any]:
+    """Construct `POST /v1beta/decisions` multi-candidate visual Best-of-K payload."""
+    cands = list(candidates)[:4]
+    images = _collect_overlay_jpegs(overlay_rgb, quality=jpeg_quality)
+    view_names = ", ".join(lbl for lbl, _ in images) or "none"
+
+    lines = [
+        f"TASK: {str(task_description or 'complete manipulation task')[:360]}",
+        f"VIEWS ({len(images)}): {view_names}",
+        "CANDIDATE TRAJECTORIES (color-coded C0=red, C1=blue, C2=green, C3=yellow on overlay):",
+    ]
+    criteria: Dict[str, str] = {}
+    for idx, c in enumerate(cands):
+        summary = str(c.get("summary") or c.get("code") or "")[:140].replace("\n", " ")
+        ik_status = str(c.get("ik_status") or "").strip()
+        xyzs = c.get("targets_xyz") or []
+        xyz_str = f" targets={xyzs[:2]}" if xyzs else ""
+        ik_str = f" {ik_status}" if ik_status else ""
+        lines.append(f"  - C{idx}: {summary}{xyz_str}{ik_str}")
+        criteria[f"cand_{idx}"] = (
+            f"Execute C{idx} ({summary[:80]}): most accurate visual target alignment, safest approach/grasp/placement."
+        )
+    criteria["none_replan"] = (
+        "ALL candidates are clearly misaligned, targeting the wrong location, or unsafe; reject all and replan."
+    )
+
+    input_parts: List[Dict[str, Any]] = [{"type": "text", "text": "\n".join(lines)}]
+    for _lbl, b64 in images:
+        input_parts.append(
+            {
+                "type": "image",
+                "mime_type": "image/jpeg",
+                "data": b64,
+                "resolution": "MEDIUM",
+            }
+        )
+
+    return {
+        "model": model,
+        "input": input_parts,
+        "questions": {
+            "select_idle": {
+                "type": "choice",
+                "instructions": (
+                    "Compare candidate trajectories C0..Ck on the live RGB views (with projected TCP->target arrows "
+                    "when present). Select the single highest-quality candidate to execute, or none_replan if all are bad."
+                ),
+                "criteria": criteria,
+            }
+        },
+    }
+
+
+def parse_selection_response(data: Mapping[str, Any], n_cands: int, *, latency_ms: float) -> SelectionVerdict:
+    answers = data.get("answers")
+    if not isinstance(answers, Mapping):
+        raise ValueError("Decision2 response missing 'answers'")
+    ans = answers.get("select_idle") or next(iter(answers.values()), {}) or {}
+    raw_probs = ans.get("probabilities") or {}
+    if not isinstance(raw_probs, Mapping) or not raw_probs:
+        raise ValueError("Decision2 response missing 'probabilities'")
+    probs: Dict[str, float] = {}
+    for k, v in raw_probs.items():
+        ks = str(k).strip().lower()
+        probs[ks] = _clamp01(v)
+    best_key, best_p = max(probs.items(), key=lambda kv: kv[1])
+    return SelectionVerdict(
+        choice=best_key,
+        probs=probs,
+        confidence=best_p,
+        latency_ms=latency_ms,
+        timed_out=False,
+        reason="ok",
+    )
+
+
+class Decision2Client:
+    """Minimal loop-aware async Decision2 visual BoK client (zero 10Hz polling, zero secret leaks)."""
+
+    def __init__(
+        self,
+        config: Decision2Config,
+        *,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+        mock_select_fn: Optional[Callable[[str, Sequence[Mapping[str, Any]], Any], Any]] = None,
+    ) -> None:
+        self.config = config
+        self._transport = transport
+        self._mock_select_fn = mock_select_fn
+        self._client: Optional[httpx.AsyncClient] = None
+        self._client_loop_id: Optional[int] = None
+        self._proxy: Optional[str] = _resolve_proxy(config.proxy)
+
+    def _ensure_http_client(self) -> httpx.AsyncClient:
+        try:
+            cur_loop_id: Optional[int] = id(asyncio.get_running_loop())
+        except RuntimeError:
+            cur_loop_id = None
+        if (
+            self._client is not None
+            and cur_loop_id is not None
+            and self._client_loop_id is not None
+            and self._client_loop_id != cur_loop_id
+        ):
+            # Running event loop changed; drop stale pooled client cleanly.
+            self._client = None
+            self._client_loop_id = None
+        if self._client is None:
+            self._client_loop_id = cur_loop_id
+            to_s = max(0.5, float(self.config.timeout_s))
+            kwargs: Dict[str, Any] = {
+                "timeout": httpx.Timeout(to_s, connect=min(to_s, 2.0)),
+                "trust_env": False,
+            }
+            if self._transport is not None:
+                kwargs["transport"] = self._transport
+            if self._proxy and self._transport is None:
+                try:
+                    self._client = httpx.AsyncClient(proxy=self._proxy, **kwargs)
+                    return self._client
+                except TypeError:
+                    self._client = httpx.AsyncClient(proxies=self._proxy, **kwargs)
+                    return self._client
+            self._client = httpx.AsyncClient(**kwargs)
+        return self._client
+
+    async def close(self) -> None:
+        if self._client is not None:
+            try:
+                await self._client.aclose()
+            except Exception:
+                pass
+            self._client = None
+            self._client_loop_id = None
+
+    async def select_best_idle(
+        self,
+        task_description: str,
+        candidates: Sequence[Mapping[str, Any]],
+        *,
+        overlay_rgb: Any = None,
+        timeout_s: Optional[float] = None,
+    ) -> SelectionVerdict:
+        t0 = time.perf_counter()
+        cands = list(candidates)[:4]
+        if len(cands) <= 1:
+            return SelectionVerdict(choice="cand_0", probs={"cand_0": 1.0}, confidence=1.0, latency_ms=0.0, reason="single")
+
+        if self.config.backend == "mock":
+            if self._mock_select_fn is not None:
+                res = self._mock_select_fn(task_description, cands, overlay_rgb)
+                if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
+                    return await res
+                return res
+            ms = (time.perf_counter() - t0) * 1000.0
+            probs = {f"cand_{i}": (0.75 if i == 0 else 0.10) for i in range(len(cands))}
+            return SelectionVerdict(choice="cand_0", probs=probs, confidence=0.75, latency_ms=ms, reason="mock_default")
+
+        eff_to = max(0.5, float(timeout_s if timeout_s is not None else self.config.timeout_s))
+        payload = build_selection_payload(
+            task_description,
+            cands,
+            overlay_rgb=overlay_rgb,
+            model=self.config.model,
+            jpeg_quality=self.config.jpeg_quality,
+        )
+        headers = {"Content-Type": "application/json"}
+        api_key = _resolve_api_key(self.config)
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+
+        try:
+            client = self._ensure_http_client()
+            resp = await asyncio.wait_for(
+                client.post(
+                    self.config.url,
+                    json=payload,
+                    headers=headers,
+                    timeout=httpx.Timeout(eff_to, connect=min(eff_to, 2.0)),
+                ),
+                timeout=eff_to,
+            )
+            resp.raise_for_status()
+            ms = (time.perf_counter() - t0) * 1000.0
+            return parse_selection_response(resp.json(), len(cands), latency_ms=ms)
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            ms = (time.perf_counter() - t0) * 1000.0
+            return SelectionVerdict(choice="cand_0", probs={"cand_0": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason="TimeoutError")
+        except httpx.HTTPStatusError as exc:
+            ms = (time.perf_counter() - t0) * 1000.0
+            code = exc.response.status_code if exc.response is not None else 0
+            return SelectionVerdict(choice="cand_0", probs={"cand_0": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason=f"HTTP_{code}")
+        except Exception as exc:
+            ms = (time.perf_counter() - t0) * 1000.0
+            return SelectionVerdict(choice="cand_0", probs={"cand_0": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason=type(exc).__name__)
+
+
+__all__ = [
+    "Decision2Client",
+    "Decision2Config",
+    "SelectionVerdict",
+    "build_selection_payload",
+    "parse_selection_response",
+]

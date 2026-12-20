@@ -1,0 +1,1198 @@
+"""RoboDive v3 Native-HexaShell AgenticRtcGateway(Gateway).
+
+Subclasses `hexashell.runtime.llm.Gateway` directly with 0-line diff on `hexashell/`.
+Zero dependencies on legacy `robodive_v2/rtc/` or `robodive_v2/duplex/`.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import math
+import os
+import re
+import ssl
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import httpx
+
+from hexashell.runtime.llm import Gateway, GatewayError, Reply, _whole, read_usage
+from robodive_v3.admission import LoadAdmissionController
+
+_ACTION_CALL_NAMES = frozenset(
+    {
+        "goto",
+        "gripper",
+        "move",
+        "move_to",
+        "move_arm",
+        "grasp",
+        "release",
+        "open_gripper",
+        "close_gripper",
+        "set_gripper",
+        "pick",
+        "place",
+        "eef",
+    }
+)
+_COMPOUND_STMT_TYPES = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+)
+_NUM_RE = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+_NAMED_XYZ_RE = re.compile(
+    rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*[\(\[]\s*({_NUM_RE})\s*,\s*({_NUM_RE})\s*,\s*({_NUM_RE})\s*[\)\]]"
+)
+_CENTER_XYZ_RE = re.compile(
+    rf"\b(?:center|pos|xyz|point|target)\s*[:=]\s*[\(\[]\s*({_NUM_RE})\s*,\s*({_NUM_RE})\s*,\s*({_NUM_RE})\s*[\)\]]",
+    re.IGNORECASE,
+)
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return max(minimum, int(default))
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return max(minimum, int(default))
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return max(minimum, float(default))
+    try:
+        val = float(raw)
+        return max(minimum, val) if math.isfinite(val) else max(minimum, float(default))
+    except ValueError:
+        return max(minimum, float(default))
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+def _normalize_chat_url(base_url: str) -> str:
+    u = str(base_url or "").strip().rstrip("/")
+    if not u or u.endswith("/chat/completions"):
+        return u
+    return u + "/chat/completions"
+
+
+def _as_finite_float(v: Any) -> Optional[float]:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    fv = float(v)
+    return fv if math.isfinite(fv) else None
+
+
+def _as_xyz_tuple(v: Any) -> Optional[Tuple[float, float, float]]:
+    if not isinstance(v, (list, tuple)) or len(v) != 3:
+        return None
+    nums = [_as_finite_float(x) for x in v]
+    if any(x is None for x in nums):
+        return None
+    return (float(nums[0]), float(nums[1]), float(nums[2]))  # type: ignore[arg-type]
+
+
+def _call_func_name(call: ast.Call) -> str:
+    fn = call.func
+    if isinstance(fn, ast.Name):
+        return fn.id
+    if isinstance(fn, ast.Attribute):
+        return fn.attr
+    return ""
+
+
+def _safe_eval_ast(node: ast.AST, env: Mapping[str, Any], *, depth: int = 0) -> Any:
+    """Strictly read-only static AST evaluator (zero eval(), zero side effects, bounded depth)."""
+    if depth > 12:
+        return None
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return None
+        if isinstance(node.value, (int, float)):
+            fv = float(node.value)
+            return fv if math.isfinite(fv) else None
+        return None
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.UnaryOp):
+        fv = _as_finite_float(_safe_eval_ast(node.operand, env, depth=depth + 1))
+        if fv is None:
+            return None
+        if isinstance(node.op, ast.UAdd):
+            return fv
+        if isinstance(node.op, ast.USub):
+            return -fv
+        return None
+    if isinstance(node, ast.BinOp):
+        lv = _safe_eval_ast(node.left, env, depth=depth + 1)
+        rv = _safe_eval_ast(node.right, env, depth=depth + 1)
+        lf, rf = _as_finite_float(lv), _as_finite_float(rv)
+        if lf is not None and rf is not None:
+            if isinstance(node.op, ast.Add):
+                res = lf + rf
+            elif isinstance(node.op, ast.Sub):
+                res = lf - rf
+            elif isinstance(node.op, ast.Mult):
+                res = lf * rf
+            elif isinstance(node.op, ast.Div) and abs(rf) > 1e-12:
+                res = lf / rf
+            else:
+                return None
+            return res if math.isfinite(res) else None
+        lxyz, rxyz = _as_xyz_tuple(lv), _as_xyz_tuple(rv)
+        if lxyz is not None and rxyz is not None:
+            if isinstance(node.op, ast.Add):
+                return (lxyz[0] + rxyz[0], lxyz[1] + rxyz[1], lxyz[2] + rxyz[2])
+            if isinstance(node.op, ast.Sub):
+                return (lxyz[0] - rxyz[0], lxyz[1] - rxyz[1], lxyz[2] - rxyz[2])
+        return None
+    if isinstance(node, (ast.List, ast.Tuple)):
+        if len(node.elts) > 6:
+            return None
+        return tuple(_safe_eval_ast(e, env, depth=depth + 1) for e in node.elts)
+    if isinstance(node, ast.Subscript):
+        base = _safe_eval_ast(node.value, env, depth=depth + 1)
+        idx_val = _safe_eval_ast(node.slice, env, depth=depth + 1)
+        if isinstance(base, (list, tuple)) and idx_val is not None:
+            try:
+                ii = int(idx_val)
+                if -len(base) <= ii < len(base):
+                    return base[ii]
+            except Exception:
+                return None
+        return None
+    if isinstance(node, ast.Attribute) and node.attr in ("center", "xyz", "pos", "position"):
+        base = _safe_eval_ast(node.value, env, depth=depth + 1)
+        return base if _as_xyz_tuple(base) is not None else None
+    if isinstance(node, ast.Call):
+        if _call_func_name(node).lower() in ("array", "asarray", "list", "tuple") and len(node.args) == 1:
+            return _safe_eval_ast(node.args[0], env, depth=depth + 1)
+        return None
+    return None
+
+
+def _extract_history_bindings(messages: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Read-only scan of prior tool stdout & assistant code in `messages` for pure-RGB self-measured 3D coords."""
+    env: Dict[str, Any] = {}
+    pending_measure_var: Optional[str] = None
+
+    for m in messages:
+        role = str(m.get("role") or "")
+        if role == "tool":
+            txt = str(m.get("content") or "")
+            for match in _NAMED_XYZ_RE.finditer(txt):
+                xyz = _as_xyz_tuple((float(match.group(2)), float(match.group(3)), float(match.group(4))))
+                if xyz is not None:
+                    env[match.group(1)] = xyz
+            tool_center: Optional[Tuple[float, float, float]] = None
+            for match in _CENTER_XYZ_RE.finditer(txt):
+                xyz = _as_xyz_tuple((float(match.group(1)), float(match.group(2)), float(match.group(3))))
+                if xyz is not None:
+                    tool_center = xyz
+            if pending_measure_var is not None and tool_center is not None:
+                env[pending_measure_var] = tool_center
+            pending_measure_var = None
+        elif role == "assistant":
+            pending_measure_var = None
+            for tc in m.get("tool_calls") or []:
+                if not isinstance(tc, Mapping):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+                if str(fn.get("name") or "").strip().lower() != "python":
+                    continue
+                raw_args = fn.get("arguments")
+                code_str = ""
+                if isinstance(raw_args, Mapping):
+                    code_str = str(raw_args.get("code") or "")
+                elif isinstance(raw_args, str) and raw_args.strip():
+                    try:
+                        code_str = str((json.loads(raw_args) or {}).get("code") or "")
+                    except Exception:
+                        code_str = ""
+                if not code_str.strip():
+                    continue
+                try:
+                    tree = ast.parse(code_str)
+                except (SyntaxError, RecursionError, OverflowError):
+                    continue
+                for stmt in tree.body:
+                    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                        tgt = stmt.targets[0]
+                        val = _safe_eval_ast(stmt.value, env)
+                        if isinstance(tgt, ast.Name) and val is not None:
+                            env[tgt.id] = val
+                        elif isinstance(tgt, (ast.Tuple, ast.List)) and isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
+                            for elt, v in zip(tgt.elts, val):
+                                if isinstance(elt, ast.Name) and v is not None:
+                                    env[elt.id] = v
+                        elif isinstance(tgt, ast.Name) and isinstance(stmt.value, ast.Call):
+                            if _call_func_name(stmt.value).lower() in ("measure", "locate", "center"):
+                                pending_measure_var = tgt.id
+    return env
+
+
+def _extract_arm_name(node: ast.Call, kw_map: Mapping[str, ast.AST]) -> Optional[str]:
+    if "arm" in kw_map and isinstance(kw_map["arm"], ast.Constant) and isinstance(kw_map["arm"].value, str):
+        a = kw_map["arm"].value.strip().lower()
+        if a in ("left", "right"):
+            return a
+    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+        a = node.args[0].value.strip().lower()
+        if a in ("left", "right"):
+            return a
+    if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+        base = node.func.value.id.strip().lower()
+        if "left" in base:
+            return "left"
+        if "right" in base:
+            return "right"
+    return None
+
+
+def _analyze_python_code(
+    code: str,
+    history_env: Optional[Mapping[str, Any]] = None,
+) -> Tuple[bool, bool, List[Tuple[float, float, float]], Optional[Tuple[float, float, float]], Optional[str]]:
+    """Return `(syntax_ok, has_action, targets_xyz, first_angles_pyr, first_arm)` via static AST only."""
+    src = str(code or "").strip()
+    if not src:
+        return False, False, [], None, None
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, RecursionError, OverflowError):
+        return False, False, [], None, None
+
+    env: Dict[str, Any] = dict(history_env) if history_env else {}
+    has_action = False
+    targets: List[Tuple[float, float, float]] = []
+    first_captured = False
+    first_angles: Optional[Tuple[float, float, float]] = None
+    first_arm: Optional[str] = None
+
+    def _inspect_calls(expr: ast.AST) -> None:
+        nonlocal has_action, first_captured, first_angles, first_arm
+        for node in ast.walk(expr):
+            if not isinstance(node, ast.Call):
+                continue
+            if _call_func_name(node).lower() not in _ACTION_CALL_NAMES:
+                continue
+            has_action = True
+            found_xyz: Optional[Tuple[float, float, float]] = None
+            for arg in node.args[:2]:
+                cand = _as_xyz_tuple(_safe_eval_ast(arg, env))
+                if cand is not None:
+                    found_xyz = cand
+                    break
+            if found_xyz is None and len(node.args) >= 3:
+                off = 1 if (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)) else 0
+                if len(node.args) >= off + 3:
+                    sx = _as_finite_float(_safe_eval_ast(node.args[off], env))
+                    sy = _as_finite_float(_safe_eval_ast(node.args[off + 1], env))
+                    sz = _as_finite_float(_safe_eval_ast(node.args[off + 2], env))
+                    if sx is not None and sy is not None and sz is not None:
+                        found_xyz = (sx, sy, sz)
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            if found_xyz is None:
+                for key in ("pos", "target", "xyz", "to", "point"):
+                    if key in kw_map:
+                        cand = _as_xyz_tuple(_safe_eval_ast(kw_map[key], env))
+                        if cand is not None:
+                            found_xyz = cand
+                            break
+            if found_xyz is None and all(k in kw_map for k in ("x", "y", "z")):
+                sx = _as_finite_float(_safe_eval_ast(kw_map["x"], env))
+                sy = _as_finite_float(_safe_eval_ast(kw_map["y"], env))
+                sz = _as_finite_float(_safe_eval_ast(kw_map["z"], env))
+                if sx is not None and sy is not None and sz is not None:
+                    found_xyz = (sx, sy, sz)
+            if found_xyz is not None:
+                targets.append(found_xyz)
+                if not first_captured:
+                    first_captured = True
+                    first_arm = _extract_arm_name(node, kw_map)
+                    if "angles" in kw_map:
+                        ang = _as_xyz_tuple(_safe_eval_ast(kw_map["angles"], env))
+                        if ang is not None:
+                            first_angles = ang
+                    elif any(k in kw_map for k in ("pitch", "yaw", "roll")):
+                        pv = _as_finite_float(_safe_eval_ast(kw_map["pitch"], env)) if "pitch" in kw_map else 90.0
+                        yv = _as_finite_float(_safe_eval_ast(kw_map["yaw"], env)) if "yaw" in kw_map else 0.0
+                        rv = _as_finite_float(_safe_eval_ast(kw_map["roll"], env)) if "roll" in kw_map else 0.0
+                        if pv is not None and yv is not None and rv is not None:
+                            first_angles = (pv, yv, rv)
+
+    def _visit(stmts: Sequence[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, _COMPOUND_STMT_TYPES):
+                for attr in ("body", "orelse", "finalbody"):
+                    sub = getattr(stmt, attr, None)
+                    if isinstance(sub, list) and sub and all(isinstance(x, ast.stmt) for x in sub):
+                        _visit(sub)
+                if isinstance(stmt, ast.Try):
+                    for h in stmt.handlers:
+                        if h.body:
+                            _visit(h.body)
+                continue
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                tgt = stmt.targets[0]
+                val = _safe_eval_ast(stmt.value, env)
+                if isinstance(tgt, ast.Name) and val is not None:
+                    env[tgt.id] = val
+                elif isinstance(tgt, (ast.Tuple, ast.List)) and isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
+                    for elt, v in zip(tgt.elts, val):
+                        if isinstance(elt, ast.Name) and v is not None:
+                            env[elt.id] = v
+            elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+                lf, rf = _as_finite_float(env.get(stmt.target.id)), _as_finite_float(_safe_eval_ast(stmt.value, env))
+                if lf is not None and rf is not None:
+                    if isinstance(stmt.op, ast.Add):
+                        env[stmt.target.id] = lf + rf
+                    elif isinstance(stmt.op, ast.Sub):
+                        env[stmt.target.id] = lf - rf
+            _inspect_calls(stmt)
+
+    _visit(tree.body)
+    return True, has_action, targets, first_angles, first_arm
+
+
+@dataclass
+class _ClassifiedReply:
+    racer_idx: int
+    endpoint_url: str
+    reply: Reply
+    kind: str  # "perception" | "action" | "finish" | "syntax_error" | "no_tool"
+    code: str = ""
+    targets_xyz: List[Tuple[float, float, float]] = field(default_factory=list)
+    angles_deg: Optional[Tuple[float, float, float]] = None
+    arm: Optional[str] = None
+    ik_result: Optional[Dict[str, Any]] = None
+    arrived_at: float = 0.0
+    event: Dict[str, Any] = field(default_factory=dict)
+
+
+def classify_reply(
+    reply: Reply,
+    *,
+    racer_idx: int = 0,
+    endpoint_url: str = "",
+    history_env: Optional[Mapping[str, Any]] = None,
+    arrived_at: float = 0.0,
+    event: Optional[Dict[str, Any]] = None,
+) -> _ClassifiedReply:
+    ev = dict(event or {})
+    calls = list(reply.calls or [])
+    if not calls:
+        return _ClassifiedReply(racer_idx, endpoint_url, reply, "no_tool", arrived_at=arrived_at, event=ev)
+
+    python_codes: List[str] = []
+    has_finish = False
+    syntax_bad = False
+    for tc in calls:
+        if not isinstance(tc, Mapping):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+        name = str(fn.get("name") or "").strip().lower()
+        raw_args = fn.get("arguments")
+        parsed: Dict[str, Any] = {}
+        if isinstance(raw_args, Mapping):
+            parsed = dict(raw_args)
+        elif isinstance(raw_args, str) and raw_args.strip():
+            try:
+                loaded = json.loads(raw_args)
+                if isinstance(loaded, Mapping):
+                    parsed = dict(loaded)
+                else:
+                    syntax_bad = True
+            except Exception:
+                syntax_bad = True
+        if name == "python":
+            code = str(parsed.get("code") or "")
+            if not code.strip():
+                syntax_bad = True
+            else:
+                python_codes.append(code)
+        elif name == "finish":
+            has_finish = True
+
+    if python_codes:
+        if syntax_bad:
+            return _ClassifiedReply(racer_idx, endpoint_url, reply, "syntax_error", "\n".join(python_codes), arrived_at=arrived_at, event=ev)
+        any_action = False
+        all_targets: List[Tuple[float, float, float]] = []
+        first_seen = False
+        first_angles: Optional[Tuple[float, float, float]] = None
+        first_arm: Optional[str] = None
+        for single in python_codes:
+            ok, has_act, targets, ang, arm_name = _analyze_python_code(single, history_env=history_env)
+            if not ok:
+                return _ClassifiedReply(racer_idx, endpoint_url, reply, "syntax_error", "\n".join(python_codes), arrived_at=arrived_at, event=ev)
+            any_action = any_action or has_act
+            if targets and not first_seen:
+                first_seen = True
+                first_angles = ang
+                first_arm = arm_name
+            all_targets.extend(targets)
+        combined = "\n".join(python_codes)
+        kind = "finish" if has_finish else ("action" if any_action else "perception")
+        return _ClassifiedReply(
+            racer_idx, endpoint_url, reply, kind, combined, all_targets, first_angles, first_arm, arrived_at=arrived_at, event=ev
+        )
+
+    if has_finish and not syntax_bad:
+        return _ClassifiedReply(racer_idx, endpoint_url, reply, "finish", arrived_at=arrived_at, event=ev)
+    if syntax_bad:
+        return _ClassifiedReply(racer_idx, endpoint_url, reply, "syntax_error", arrived_at=arrived_at, event=ev)
+    return _ClassifiedReply(racer_idx, endpoint_url, reply, "no_tool", arrived_at=arrived_at, event=ev)
+
+
+def _select_action_unbiased(
+    verdict: Any,
+    n_cands: int,
+    *,
+    idle_margin: float,
+    idle_min_prob: float,
+) -> Tuple[Optional[int], bool]:
+    """Unbiased margin-gated argmax over `cand_0..cand_{n-1}` (returns `(None, False)` on tie/timeout/invalid)."""
+    if n_cands <= 1 or verdict is None or bool(getattr(verdict, "timed_out", False)):
+        return None, False
+    choice = str(getattr(verdict, "choice", "") or "").strip().lower()
+    if not choice.startswith("cand_"):
+        return None, False
+    try:
+        idx = int(choice.split("_", 1)[1])
+    except (ValueError, IndexError):
+        return None, False
+    if idx < 0 or idx >= n_cands:
+        return None, False
+    probs = getattr(verdict, "probs", None)
+    if not isinstance(probs, Mapping) or choice not in probs:
+        return None, False
+    cand_probs: Dict[int, float] = {}
+    for k, v in probs.items():
+        ks = str(k).strip().lower()
+        if ks.startswith("cand_"):
+            try:
+                ci = int(ks.split("_", 1)[1])
+                fv = float(v)
+            except (TypeError, ValueError, IndexError):
+                return None, False
+            if not (math.isfinite(fv) and 0.0 <= fv <= 1.0):
+                return None, False
+            if 0 <= ci < n_cands:
+                cand_probs[ci] = fv
+    if idx not in cand_probs or len(cand_probs) < 2:
+        return None, False
+    ranked = sorted(cand_probs.items(), key=lambda kv: kv[1], reverse=True)
+    best_idx, p_best = ranked[0]
+    p_second = ranked[1][1]
+    if best_idx != idx:
+        return None, False
+    if p_best >= float(idle_min_prob) and (p_best - p_second) >= float(idle_margin) - 1e-9:
+        return best_idx, (best_idx != 0)
+    return None, False
+
+
+def _select_fallback(cands: Sequence[_ClassifiedReply], strategy: str = "median_reas") -> Tuple[int, _ClassifiedReply]:
+    """Select fallback without short-thinking bias; prioritizes IK-verified reachable candidates first."""
+    if len(cands) == 1:
+        return 0, cands[0]
+    strat = str(strategy or "median_reas").strip().lower()
+    if strat == "fastest":
+        return 0, cands[0]
+    reachable = [(i, c) for i, c in enumerate(cands) if isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is True]
+    pool = reachable if reachable else list(enumerate(cands))
+    pool.sort(key=lambda iv: (len(str(iv[1].reply.reasoning or "").strip()), int((iv[1].reply.usage or {}).get("completion", 0) or 0), -iv[1].arrived_at))
+    if strat == "deepest_reas":
+        return pool[-1]
+    return pool[len(pool) // 2]
+
+
+def _extract_task(messages: Sequence[Mapping[str, Any]]) -> str:
+    for m in messages[1:3]:
+        if m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, str):
+                return c[:360]
+            if isinstance(c, list):
+                for part in c:
+                    if isinstance(part, Mapping) and part.get("type") == "text":
+                        return str(part.get("text") or "")[:360]
+    return ""
+
+
+class AgenticRtcGateway(Gateway):
+    """RoboDive v3 Native-HexaShell parallel racing + pure-RGB visual BoK gateway."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        *,
+        endpoints: Optional[Sequence[str]] = None,
+        reasoning_effort: str | None = "medium",
+        max_tokens: int | None = 8192,
+        request_timeout_s: float = 900.0,
+        retries: int = 40,
+        stream: bool = True,
+        log: Callable[[dict], None] | None = None,
+        ca_file: str | None = None,
+        k: Optional[int] = None,
+        action_m: Optional[int] = None,
+        action_harvest_s: Optional[float] = None,
+        perception_order: Optional[int] = None,
+        perception_wait_s: Optional[float] = None,
+        fallback_strategy: Optional[str] = None,
+        terminal_consensus_window_s: Optional[float] = None,
+        idle_margin: Optional[float] = None,
+        idle_min_prob: Optional[float] = None,
+        bok_timeout_s: Optional[float] = None,
+        admission: Optional[LoadAdmissionController] = None,
+        decision2_client: Any = None,
+        decision2_init_ok: Optional[bool] = None,
+        decision2_init_error: str = "",
+        render_overlay_fn: Optional[Callable[[Sequence[Dict[str, Any]]], Any]] = None,
+        ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+        ik_prescreen_enabled: Optional[bool] = None,
+        result_dir: Optional[str | Path] = None,
+        async_transport: Optional[httpx.AsyncBaseTransport] = None,
+    ) -> None:
+        super().__init__(
+            base_url,
+            api_key,
+            model,
+            reasoning_effort=reasoning_effort,
+            max_tokens=max_tokens,
+            request_timeout_s=request_timeout_s,
+            retries=retries,
+            stream=stream,
+            log=log,
+            ca_file=ca_file,
+        )
+        self._api_key = api_key
+        self._ca_file = ca_file
+        self._async_transport = async_transport
+
+        eps: List[str] = []
+        for ep in (list(endpoints) if endpoints else [base_url]):
+            u = _normalize_chat_url(ep)
+            if u and u not in eps:
+                eps.append(u)
+        self._endpoints: List[str] = eps or [self.url]
+        self._endpoint_cursor: int = 0
+
+        self._k = max(1, int(k)) if k is not None else _env_int("RTC_NATIVE_K", 5, minimum=1)
+        self._action_m = max(1, int(action_m)) if action_m is not None else _env_int("RTC_NATIVE_ACTION_M", 3, minimum=1)
+        self._action_harvest_s = max(0.0, float(action_harvest_s)) if action_harvest_s is not None else _env_float("RTC_NATIVE_ACTION_HARVEST_S", 2.5, minimum=0.0)
+        self._perception_order = max(1, int(perception_order)) if perception_order is not None else _env_int("RTC_NATIVE_PERCEPTION_ORDER", 2, minimum=1)
+        self._perception_wait_s = max(0.0, float(perception_wait_s)) if perception_wait_s is not None else _env_float("RTC_NATIVE_PERCEPTION_WAIT_S", 4.0, minimum=0.0)
+        raw_fb = fallback_strategy if fallback_strategy is not None else os.environ.get("RTC_NATIVE_FALLBACK_STRATEGY", "median_reas")
+        self._fallback_strategy = str(raw_fb or "median_reas").strip().lower()
+        if self._fallback_strategy not in ("fastest", "median_reas", "deepest_reas"):
+            self._fallback_strategy = "median_reas"
+        self._terminal_consensus_window_s = max(0.0, float(terminal_consensus_window_s)) if terminal_consensus_window_s is not None else _env_float("RTC_TERMINAL_CONSENSUS_WINDOW_S", 6.0, minimum=0.0)
+        self._idle_margin = max(0.0, float(idle_margin)) if idle_margin is not None else _env_float("RTC_BEST_OF_K_IDLE_MARGIN", 0.10, minimum=0.0)
+        self._idle_min_prob = max(0.0, float(idle_min_prob)) if idle_min_prob is not None else _env_float("RTC_BEST_OF_K_IDLE_MIN_PROB", 0.38, minimum=0.0)
+        self._bok_timeout_s = max(0.5, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 5.0, minimum=0.5)
+
+        self._admission = admission
+        self._decision2_client = decision2_client
+        self._decision2_init_ok = bool(decision2_client is not None) if decision2_init_ok is None else bool(decision2_init_ok)
+        self._decision2_init_error = str(decision2_init_error or "")
+        self._render_overlay_fn = render_overlay_fn
+        self._ik_check_fn = ik_check_fn
+        self._ik_prescreen_enabled = bool(ik_prescreen_enabled) if ik_prescreen_enabled is not None else _env_bool("RTC_NATIVE_IK_PRESCREEN", True)
+        self._result_dir: Optional[Path] = Path(result_dir) if result_dir is not None else None
+
+        self._loop_lock = threading.Lock()
+        self._event_loop: Optional[asyncio.AbstractEventLoop] = None
+
+        # Telemetry counters (non-silent, zero secrets)
+        self._native_rtc_turns = 0
+        self._perception_fast_returns = 0
+        self._action_bok_calls = 0
+        self._action_bok_ok = 0
+        self._action_bok_errors = 0
+        self._action_bok_last_error_type = ""
+        self._action_bok_c0_chosen = 0
+        self._action_bok_below_margin = 0
+        self._action_bok_overruled_fastest = 0
+        self._action_bok_samples: List[Dict[str, Any]] = []
+        self._syntax_rejected = 0
+        self._no_tool_rejected = 0
+        self._finish_deferred = 0
+        self._finish_overruled = 0
+        self._llm_race_wall_s = 0.0
+        self._total_prompt_tokens = 0
+        self._total_completion_tokens = 0
+        self._cancels_sent = 0
+        self._overlay_render_ok_count = 0
+        self._overlay_render_none_count = 0
+        self._overlay_projected_primary_count = 0
+        self._overlay_projected_wrist_count = 0
+        self._overlay_raw_only_count = 0
+        self._bok_skipped_insufficient_cands = 0
+        self._bok_skipped_no_overlay = 0
+        self._bok_skipped_no_client = 0
+        self._ik_check_calls = 0
+        self._ik_check_error = ""
+        self._ik_rejected_unreachable = 0
+        self._ik_promoted_reachable = 0
+
+    def telemetry(self) -> Dict[str, Any]:
+        return {
+            "native_rtc_turns": self._native_rtc_turns,
+            "perception_fast_returns": self._perception_fast_returns,
+            "action_bok_calls": self._action_bok_calls,
+            "action_bok_ok": self._action_bok_ok,
+            "action_bok_errors": self._action_bok_errors,
+            "action_bok_last_error_type": self._action_bok_last_error_type,
+            "action_bok_c0_chosen": self._action_bok_c0_chosen,
+            "action_bok_below_margin": self._action_bok_below_margin,
+            "action_bok_overruled_fastest": self._action_bok_overruled_fastest,
+            "action_bok_samples": list(self._action_bok_samples[-10:]),
+            "syntax_rejected": self._syntax_rejected,
+            "no_tool_rejected": self._no_tool_rejected,
+            "finish_deferred": self._finish_deferred,
+            "finish_overruled": self._finish_overruled,
+            "llm_race_wall_s": round(self._llm_race_wall_s, 4),
+            "total_prompt_tokens": self._total_prompt_tokens,
+            "total_completion_tokens": self._total_completion_tokens,
+            "cancels_sent": self._cancels_sent,
+            "decision2_init_ok": self._decision2_init_ok,
+            "decision2_init_error": self._decision2_init_error,
+            "overlay_render_ok_count": self._overlay_render_ok_count,
+            "overlay_render_none_count": self._overlay_render_none_count,
+            "overlay_projected_primary_count": self._overlay_projected_primary_count,
+            "overlay_projected_wrist_count": self._overlay_projected_wrist_count,
+            "overlay_raw_only_count": self._overlay_raw_only_count,
+            "bok_skipped_insufficient_cands": self._bok_skipped_insufficient_cands,
+            "bok_skipped_no_overlay": self._bok_skipped_no_overlay,
+            "bok_skipped_no_client": self._bok_skipped_no_client,
+            "ik_check_calls": self._ik_check_calls,
+            "ik_check_error": self._ik_check_error,
+            "ik_rejected_unreachable": self._ik_rejected_unreachable,
+            "ik_promoted_reachable": self._ik_promoted_reachable,
+        }
+
+    def write_telemetry(self, result_dir: Optional[str | Path] = None) -> Optional[Path]:
+        target_dir = Path(result_dir) if result_dir is not None else self._result_dir
+        if target_dir is None:
+            return None
+        target_dir.mkdir(parents=True, exist_ok=True)
+        out = target_dir / "native_rtc_telemetry.json"
+        tmp = target_dir / ".native_rtc_telemetry.json.tmp"
+        tmp.write_text(json.dumps(self.telemetry(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(out)
+        return out
+
+    def _run_on_persistent_loop(self, coro: Any) -> Any:
+        with self._loop_lock:
+            if self._event_loop is None or self._event_loop.is_closed():
+                self._event_loop = asyncio.new_event_loop()
+            return self._event_loop.run_until_complete(coro)
+
+    def close(self) -> None:
+        try:
+            self.write_telemetry()
+        except Exception:
+            pass
+        with self._loop_lock:
+            loop = self._event_loop
+            self._event_loop = None
+            if loop is not None and not loop.is_closed():
+                if self._decision2_client is not None and hasattr(self._decision2_client, "close"):
+                    try:
+                        res = self._decision2_client.close()
+                        if asyncio.iscoroutine(res):
+                            loop.run_until_complete(res)
+                    except Exception:
+                        pass
+                try:
+                    loop.close()
+                except Exception:
+                    pass
+        super().close()
+
+    def _pick_race_endpoints(self, count: int) -> List[str]:
+        eps = list(self._endpoints)
+        if self._admission is not None and len(eps) > 1:
+            eps.sort(key=lambda u: (self._admission.waiting(u), self._admission.running(u) or 0.0))
+            return [eps[i % len(eps)] for i in range(count)]
+        start = self._endpoint_cursor % len(eps)
+        self._endpoint_cursor = (self._endpoint_cursor + 1) % len(eps)
+        return [eps[(start + i) % len(eps)] for i in range(count)]
+
+    def ask(
+        self,
+        messages: list[dict],
+        tools: list[dict],
+        *,
+        deadline: float,
+        stop: Callable[[], bool] = lambda: False,
+        tool_choice: str = "auto",
+    ) -> Reply:
+        if self._k <= 1 or not tools or tool_choice == "none":
+            t0 = time.monotonic()
+            reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+            self._native_rtc_turns += 1
+            self._llm_race_wall_s += max(0.0, time.monotonic() - t0)
+            self._total_prompt_tokens += int((reply.usage or {}).get("prompt", 0) or 0)
+            self._total_completion_tokens += int((reply.usage or {}).get("completion", 0) or 0)
+            return reply
+
+        t0 = time.monotonic()
+        payload = json.dumps(self.body(messages, tools, tool_choice), ensure_ascii=False).encode("utf-8", "replace")
+        try:
+            return self._run_on_persistent_loop(
+                self._ask_parallel_async(messages, tools, payload, deadline, stop, tool_choice)
+            )
+        finally:
+            self._llm_race_wall_s += max(0.0, time.monotonic() - t0)
+
+    async def _stream_one(
+        self,
+        client: httpx.AsyncClient,
+        racer_idx: int,
+        endpoint_url: str,
+        payload: bytes,
+        timeout_s: float,
+        stop: Callable[[], bool],
+        history_env: Mapping[str, Any],
+    ) -> Tuple[int, Optional[_ClassifiedReply], Optional[str]]:
+        t0 = time.monotonic()
+        parts = self.pieces()
+        done = False
+        try:
+            if not self.stream:
+                resp = await client.post(endpoint_url, content=payload, timeout=timeout_s)
+                status, data, problem = _whole(resp)
+            else:
+                async with client.stream("POST", endpoint_url, content=payload, timeout=timeout_s) as response:
+                    if response.status_code != 200 or "event-stream" not in response.headers.get("content-type", ""):
+                        await response.aread()
+                        status, data, problem = _whole(response)
+                    else:
+                        buf = b""
+                        async for chunk in response.aiter_bytes():
+                            if stop():
+                                return 0, None, "stopped"
+                            if not chunk:
+                                continue
+                            buf += chunk
+                            while b"\n" in buf:
+                                raw_line, buf = buf.split(b"\n", 1)
+                                line = raw_line.rstrip(b"\r").decode("utf-8", "replace")
+                                if not line.startswith("data:"):
+                                    continue
+                                data_str = line[5:].strip()
+                                if data_str == "[DONE]":
+                                    done = True
+                                    break
+                                if parts.first_s is None:
+                                    parts.first_s = time.monotonic() - t0
+                                failed = parts.add(data_str)
+                                if failed:
+                                    return failed[0], None, failed[2]
+                                if time.monotonic() - t0 > timeout_s:
+                                    return 0, None, f"timeout({timeout_s:.0f}s)"
+                            if done:
+                                break
+                        status, data, problem = parts.answer()
+        except asyncio.CancelledError:
+            raise
+        except httpx.HTTPError as exc:
+            if not done:
+                return 0, None, f"{type(exc).__name__}: {exc}"
+            status, data, problem = parts.answer()
+        except Exception as exc:
+            return 0, None, f"{type(exc).__name__}: {exc}"
+
+        took = max(0.0, time.monotonic() - t0)
+        if status == 200 and isinstance(data, dict) and data.get("choices"):
+            choice = data["choices"][0]
+            msg = choice.get("message") or {}
+            usage = read_usage(data.get("usage"))
+            reply = Reply(
+                text=msg["content"] if isinstance(msg.get("content"), str) else "",
+                calls=list(msg.get("tool_calls") or []),
+                finish_reason=choice.get("finish_reason"),
+                usage=usage,
+                reasoning=msg.get("reasoning_content") or msg.get("reasoning"),
+                attempts=1,
+                seconds=took,
+                raw_message=msg,
+            )
+            ev: Dict[str, Any] = {
+                "kind": "request",
+                "attempt": 1,
+                "status": 200,
+                "seconds": round(took, 2),
+                "bytes": len(payload),
+                "usage": usage,
+                "finish_reason": choice.get("finish_reason"),
+                "racer_idx": racer_idx,
+                "native_rtc": True,
+            }
+            if data.get("first_s") is not None:
+                ev["first_s"] = data["first_s"]
+            return 200, classify_reply(reply, racer_idx=racer_idx, endpoint_url=endpoint_url, history_env=history_env, arrived_at=time.monotonic(), event=ev), None
+        return status, None, (problem or f"http_{status}")
+
+    def _run_ik_prescreen(self, action_cands: List[_ClassifiedReply]) -> List[_ClassifiedReply]:
+        if not action_cands or not self._ik_prescreen_enabled or self._ik_check_fn is None:
+            return action_cands
+        for c in action_cands:
+            if not c.targets_xyz:
+                continue
+            self._ik_check_calls += 1
+            try:
+                try:
+                    res = self._ik_check_fn(c.targets_xyz[0], c.angles_deg, arm=c.arm)
+                except TypeError:
+                    res = self._ik_check_fn(c.targets_xyz[0], c.angles_deg)
+                if isinstance(res, Mapping):
+                    c.ik_result = dict(res)
+            except Exception as exc:
+                self._ik_check_error = type(exc).__name__
+
+        c0_res = action_cands[0].ik_result
+        if isinstance(c0_res, Mapping) and c0_res.get("ok") is False:
+            reachable = [c for c in action_cands if isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is True]
+            if reachable:
+                self._ik_rejected_unreachable += sum(
+                    1 for c in action_cands if isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False
+                )
+                self._ik_promoted_reachable += 1
+                unchecked = [c for c in action_cands if not isinstance(c.ik_result, Mapping)]
+                return reachable + unchecked
+        return action_cands
+
+    async def _select_action(self, messages: Sequence[Mapping[str, Any]], action_cands: List[_ClassifiedReply]) -> _ClassifiedReply:
+        action_cands = self._run_ik_prescreen(action_cands)
+        if len(action_cands) <= 1:
+            if self._action_m >= 2:
+                self._bok_skipped_insufficient_cands += 1
+            return action_cands[0]
+        if self._decision2_client is None:
+            self._bok_skipped_no_client += 1
+            return _select_fallback(action_cands, self._fallback_strategy)[1]
+
+        try:
+            overlay_meta: List[Dict[str, Any]] = []
+            d2_cands: List[Dict[str, Any]] = []
+            for idx, c in enumerate(action_cands):
+                ik_tag = ""
+                if isinstance(c.ik_result, Mapping):
+                    if c.ik_result.get("ok") is True:
+                        ik_tag = "[IK: ok]"
+                    elif c.ik_result.get("ok") is False:
+                        err_mm = c.ik_result.get("err_mm")
+                        ik_tag = f"[IK: UNREACHABLE err={float(err_mm):.1f}mm]" if err_mm is not None else "[IK: UNREACHABLE]"
+                overlay_meta.append(
+                    {"candidate_id": f"cand_{idx}", "index": idx, "code": c.code, "targets_xyz": [list(xyz) for xyz in c.targets_xyz]}
+                )
+                d2_cands.append(
+                    {
+                        "candidate_id": f"cand_{idx}",
+                        "code": c.code,
+                        "summary": c.code.splitlines()[0][:120] if c.code else "",
+                        "targets_xyz": [list(xyz) for xyz in c.targets_xyz],
+                        "ik_status": ik_tag,
+                    }
+                )
+
+            overlay_rgb = None
+            if self._render_overlay_fn is not None:
+                try:
+                    overlay_rgb = self._render_overlay_fn(overlay_meta)
+                except Exception:
+                    overlay_rgb = None
+            if overlay_rgb is None:
+                self._overlay_render_none_count += 1
+                self._bok_skipped_no_overlay += 1
+                return _select_fallback(action_cands, self._fallback_strategy)[1]
+
+            self._overlay_render_ok_count += 1
+            if isinstance(overlay_rgb, dict) and "_overlay_meta" in overlay_rgb:
+                om = overlay_rgb.pop("_overlay_meta")
+                if isinstance(om, Mapping):
+                    if om.get("projected_primary"):
+                        self._overlay_projected_primary_count += 1
+                    if om.get("projected_wrist"):
+                        self._overlay_projected_wrist_count += 1
+                    if om.get("raw_only"):
+                        self._overlay_raw_only_count += 1
+
+            self._action_bok_calls += 1
+            t_d2 = time.monotonic()
+            verdict = await self._decision2_client.select_best_idle(
+                _extract_task(messages),
+                d2_cands,
+                overlay_rgb=overlay_rgb,
+                timeout_s=self._bok_timeout_s,
+            )
+            d2_ms = round(max(0.0, (time.monotonic() - t_d2) * 1000.0), 1)
+            timed_out = bool(getattr(verdict, "timed_out", False))
+            sel_opt, overruled = _select_action_unbiased(
+                verdict, len(action_cands), idle_margin=self._idle_margin, idle_min_prob=self._idle_min_prob
+            )
+            probs = getattr(verdict, "probs", None)
+            choice_str = str(getattr(verdict, "choice", "cand_0") or "cand_0").strip().lower()
+            p_c0 = _as_finite_float(probs.get("cand_0")) if isinstance(probs, Mapping) else None
+            p_ch = _as_finite_float(probs.get(choice_str)) if isinstance(probs, Mapping) else None
+            margin_v = round(p_ch - p_c0, 4) if (p_ch is not None and p_c0 is not None) else None
+
+            if timed_out:
+                self._action_bok_errors += 1
+                self._action_bok_last_error_type = str(getattr(verdict, "reason", "") or "TimeoutError")[:40]
+                sel_idx, chosen = _select_fallback(action_cands, self._fallback_strategy)
+            elif sel_opt is not None:
+                self._action_bok_ok += 1
+                sel_idx, chosen = sel_opt, action_cands[sel_opt]
+                if overruled:
+                    self._action_bok_overruled_fastest += 1
+                else:
+                    self._action_bok_c0_chosen += 1
+            else:
+                self._action_bok_ok += 1
+                if choice_str == "cand_0" or not choice_str.startswith("cand_"):
+                    self._action_bok_c0_chosen += 1
+                else:
+                    self._action_bok_below_margin += 1
+                sel_idx, chosen = _select_fallback(action_cands, self._fallback_strategy)
+
+            self._action_bok_samples.append(
+                {
+                    "chosen_idx": sel_idx,
+                    "raw_choice": choice_str[:16],
+                    "p_c0": round(p_c0, 4) if p_c0 is not None else None,
+                    "p_choice": round(p_ch, 4) if p_ch is not None else None,
+                    "margin": margin_v,
+                    "overruled": bool(overruled),
+                    "timed_out": timed_out,
+                    "latency_ms": d2_ms,
+                }
+            )
+            if len(self._action_bok_samples) > 10:
+                self._action_bok_samples = self._action_bok_samples[-10:]
+            return chosen
+        except Exception as exc:
+            self._action_bok_errors += 1
+            self._action_bok_last_error_type = type(exc).__name__
+            return _select_fallback(action_cands, self._fallback_strategy)[1]
+
+    async def _cancel_losers(self, pending: set["asyncio.Task[Any]"], task_eps: Mapping["asyncio.Task[Any]", str]) -> None:
+        if not pending:
+            return
+        cancelled_eps: List[str] = []
+        for t in list(pending):
+            if not t.done():
+                t.cancel()
+                self._cancels_sent += 1
+                ep = task_eps.get(t)
+                if ep:
+                    cancelled_eps.append(ep)
+        await asyncio.gather(*pending, return_exceptions=True)
+        if self._admission is not None and cancelled_eps:
+            for ep in set(cancelled_eps):
+                self._admission.schedule_cancel_confirmation(ep, prev_running=self._admission.running(ep))
+
+    async def _ask_parallel_async(
+        self,
+        messages: list[dict],
+        tools: list[dict],
+        payload: bytes,
+        deadline: float,
+        stop: Callable[[], bool],
+        tool_choice: str,
+    ) -> Reply:
+        if stop():
+            raise GatewayError("stopped while waiting for the model", "stopped")
+        left = deadline - time.monotonic()
+        if left <= 1.0:
+            raise GatewayError("out of time before the model answered", "time")
+
+        eff_k = self._k
+        if self._admission is not None:
+            try:
+                await asyncio.wait_for(self._admission.poll_once(), timeout=0.35)
+            except Exception:
+                pass
+            eff_k = max(1, min(self._k, int(self._admission.target_k())))
+
+        race_eps = self._pick_race_endpoints(eff_k)
+        timeout_s = min(self.request_timeout_s, max(1.0, left - 0.5))
+        history_env = _extract_history_bindings(messages)
+
+        client_kwargs: Dict[str, Any] = {
+            "headers": {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
+            "timeout": None,
+            "trust_env": False,
+        }
+        if self._async_transport is not None:
+            client_kwargs["transport"] = self._async_transport
+        else:
+            client_kwargs["verify"] = (
+                ssl.create_default_context(cafile=str(Path(self._ca_file).expanduser())) if self._ca_file else True
+            )
+
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            tasks: set[asyncio.Task[Tuple[int, Optional[_ClassifiedReply], Optional[str]]]] = set()
+            task_eps: Dict[asyncio.Task[Any], str] = {}
+            for i, ep_url in enumerate(race_eps):
+                t = asyncio.create_task(self._stream_one(client, i, ep_url, payload, timeout_s, stop, history_env))
+                tasks.add(t)
+                task_eps[t] = ep_url
+
+            perception_cands: List[_ClassifiedReply] = []
+            action_cands: List[_ClassifiedReply] = []
+            finish_cands: List[_ClassifiedReply] = []
+            fallback_no_tool: List[_ClassifiedReply] = []
+            fallback_syntax: List[_ClassifiedReply] = []
+            perc_first_ts: Optional[float] = None
+            act_first_ts: Optional[float] = None
+            fin_first_ts: Optional[float] = None
+            winner: Optional[_ClassifiedReply] = None
+            eff_perc_order = min(eff_k, self._perception_order)
+
+            try:
+                while tasks and winner is None:
+                    now = time.monotonic()
+                    if stop():
+                        raise GatewayError("stopped while waiting for the model", "stopped")
+                    if deadline - now <= 0.5:
+                        break
+                    wait_to = max(0.05, deadline - now - 0.5)
+                    if perc_first_ts is not None:
+                        rem = self._perception_wait_s - (now - perc_first_ts)
+                        if rem <= 0.0:
+                            break
+                        wait_to = min(wait_to, max(0.01, rem))
+                    elif act_first_ts is not None:
+                        rem = self._action_harvest_s - (now - act_first_ts)
+                        if rem <= 0.0:
+                            break
+                        wait_to = min(wait_to, max(0.01, rem))
+                    elif fin_first_ts is not None:
+                        rem = self._terminal_consensus_window_s - (now - fin_first_ts)
+                        if rem <= 0.0:
+                            break
+                        wait_to = min(wait_to, max(0.01, rem))
+
+                    done_set, tasks = await asyncio.wait(tasks, timeout=wait_to, return_when=asyncio.FIRST_COMPLETED)
+                    if not done_set:
+                        break
+
+                    batch: List[_ClassifiedReply] = []
+                    for dt in done_set:
+                        try:
+                            _st, cls, _err = dt.result()
+                        except (asyncio.CancelledError, Exception):
+                            continue
+                        if cls is None:
+                            continue
+                        usage = cls.reply.usage or {}
+                        self._total_prompt_tokens += int(usage.get("prompt", 0) or 0)
+                        self._total_completion_tokens += int(usage.get("completion", 0) or 0)
+                        batch.append(cls)
+
+                    batch.sort(key=lambda c: (c.arrived_at, c.racer_idx))
+                    had_act, had_fin = bool(action_cands), bool(finish_cands)
+                    b_perc, b_fin = [], []
+                    for c in batch:
+                        if c.kind == "syntax_error":
+                            self._syntax_rejected += 1
+                            fallback_syntax.append(c)
+                        elif c.kind == "no_tool":
+                            self._no_tool_rejected += 1
+                            fallback_no_tool.append(c)
+                        elif c.kind == "perception":
+                            b_perc.append(c)
+                        elif c.kind == "action":
+                            action_cands.append(c)
+                        elif c.kind == "finish":
+                            b_fin.append(c)
+
+                    if b_perc:
+                        if (had_fin and not perception_cands) or b_fin:
+                            self._finish_overruled += 1
+                        perception_cands.extend(b_perc)
+                        if perc_first_ts is None:
+                            perc_first_ts = perception_cands[0].arrived_at
+                        if eff_perc_order <= 1 or self._perception_wait_s <= 0.0 or len(perception_cands) >= eff_perc_order or not tasks:
+                            self._perception_fast_returns += 1
+                            winner = _select_fallback(perception_cands, self._fallback_strategy)[1]
+                            break
+                        continue
+
+                    if action_cands:
+                        if (had_fin and not had_act) or b_fin:
+                            self._finish_overruled += 1
+                        if act_first_ts is None:
+                            act_first_ts = action_cands[0].arrived_at
+                        if self._action_m <= 1 or self._action_harvest_s <= 0.0 or len(action_cands) >= self._action_m or not tasks:
+                            break
+                        continue
+
+                    if b_fin:
+                        finish_cands.extend(b_fin)
+                        if len(finish_cands) >= 2:
+                            winner = finish_cands[0]
+                            break
+                        if fin_first_ts is None:
+                            if tasks and self._terminal_consensus_window_s > 0.0:
+                                fin_first_ts = finish_cands[0].arrived_at
+                                self._finish_deferred += 1
+                            else:
+                                winner = finish_cands[0]
+                                break
+            finally:
+                await self._cancel_losers(tasks, task_eps)
+
+            if winner is None:
+                if perception_cands:
+                    self._perception_fast_returns += 1
+                    winner = _select_fallback(perception_cands, self._fallback_strategy)[1]
+                elif action_cands:
+                    winner = await self._select_action(messages, action_cands)
+                elif finish_cands:
+                    winner = finish_cands[0]
+                elif fallback_no_tool:
+                    winner = fallback_no_tool[0]
+                elif fallback_syntax:
+                    winner = fallback_syntax[0]
+
+        if winner is None:
+            reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+            self._native_rtc_turns += 1
+            self._total_prompt_tokens += int((reply.usage or {}).get("prompt", 0) or 0)
+            self._total_completion_tokens += int((reply.usage or {}).get("completion", 0) or 0)
+            return reply
+
+        self._native_rtc_turns += 1
+        if winner.event:
+            self.log(winner.event)
+        return winner.reply
+
+
+__all__ = ["AgenticRtcGateway", "classify_reply"]

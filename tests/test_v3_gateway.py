@@ -1,0 +1,287 @@
+"""RoboDive v3 unit tests: AgenticRtcGateway, Decision2Client, LoadAdmissionController."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any, AsyncIterator, Dict, List, Optional
+
+import httpx
+import numpy as np
+
+from hexashell.runtime.episode import TOOLS as NATIVE_TOOLS
+from hexashell.runtime.llm import Gateway, Reply
+from robodive_v3.admission import LEVEL_FREE, LEVEL_LOADED, LEVEL_SATURATED, LoadAdmissionController
+from robodive_v3.decision2 import Decision2Client, Decision2Config, SelectionVerdict
+from robodive_v3.gateway import (
+    AgenticRtcGateway,
+    _analyze_python_code,
+    _extract_history_bindings,
+    classify_reply,
+)
+
+
+class _DelayedSSE(httpx.AsyncByteStream):
+    def __init__(self, chunks: List[str], *, delay_s: float = 0.0) -> None:
+        self._chunks = [c.encode("utf-8") for c in chunks]
+        self._delay_s = delay_s
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._delay_s > 0:
+            await asyncio.sleep(self._delay_s)
+        for c in self._chunks:
+            yield c
+            await asyncio.sleep(0)
+
+
+def _sse_tool(name: str, args: Dict[str, Any], *, reasoning: str = "", comp_tok: int = 30) -> List[str]:
+    out: List[str] = []
+    if reasoning:
+        out.append(f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'reasoning_content': reasoning}}]})}\n\n")
+    out.append(
+        f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_1', 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(args)}}]}}]})}\n\n"
+    )
+    out.append(
+        f"data: {json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}], 'usage': {'prompt_tokens': 120, 'completion_tokens': comp_tok}})}\n\n"
+    )
+    out.append("data: [DONE]\n\n")
+    return out
+
+
+def _sse_text(text: str) -> List[str]:
+    return [
+        f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': text}}]})}\n\n",
+        f"data: {json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 100, 'completion_tokens': 12}})}\n\n",
+        "data: [DONE]\n\n",
+    ]
+
+
+def _msgs() -> List[Dict[str, Any]]:
+    return [
+        {"role": "system", "content": "You are a robot controller."},
+        {"role": "user", "content": "# Task card\n\npick the bowl and place it on the plate"},
+    ]
+
+
+def test_v3_k1_exact_baseline_body_parity(monkeypatch) -> None:
+    base_gw = Gateway("http://mock:18400/v1", "sk-secret", "sensenova-roborosi-27b", reasoning_effort="medium")
+    v3_gw = AgenticRtcGateway("http://mock:18400/v1", "sk-secret", "sensenova-roborosi-27b", reasoning_effort="medium", k=1)
+    try:
+        assert v3_gw.body(_msgs(), NATIVE_TOOLS) == base_gw.body(_msgs(), NATIVE_TOOLS)
+        fake = Reply("", [{"id": "c1", "type": "function", "function": {"name": "python", "arguments": '{"code":"x=1"}'}}], "tool_calls", {"prompt": 100, "completion": 20})
+        monkeypatch.setattr(Gateway, "ask", lambda self, m, t, *, deadline, stop=lambda: False, tool_choice="auto": fake)
+        assert v3_gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 30.0) is fake
+        assert v3_gw.telemetry()["native_rtc_turns"] == 1
+    finally:
+        base_gw.close()
+        v3_gw.close()
+
+
+def test_v3_perception_order_stat_trims_slow_tail_and_writes_clean_telemetry(tmp_path: Path) -> None:
+    secret = "sk-DO-NOT-LEAK-V3-SECRET"
+    idx = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        i = idx
+        idx += 1
+        if i == 0:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_DelayedSSE(_sse_tool("python", {"code": "find('shallow')"}, reasoning="short", comp_tok=15), delay_s=0.01))
+        if i == 1:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_DelayedSSE(_sse_tool("python", {"code": "find('verified_bowl')"}, reasoning="Carefully verified target location across both RGB views.", comp_tok=110), delay_s=0.04))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_DelayedSSE(_sse_tool("python", {"code": "find('slow_tail')"}), delay_s=3.0))
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        secret,
+        "sensenova-roborosi-27b",
+        k=4,
+        perception_order=2,
+        perception_wait_s=4.0,
+        fallback_strategy="median_reas",
+        result_dir=tmp_path,
+        async_transport=httpx.MockTransport(handler),
+    )
+    t0 = time.monotonic()
+    r = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 30.0)
+    elapsed = time.monotonic() - t0
+    gw.close()
+
+    assert elapsed < 0.8
+    assert "verified_bowl" in r.calls[0]["function"]["arguments"]
+    raw = (tmp_path / "native_rtc_telemetry.json").read_text(encoding="utf-8")
+    assert secret not in raw
+    tel = json.loads(raw)
+    assert tel["perception_fast_returns"] == 1
+    assert tel["cancels_sent"] == 2
+
+
+def test_v3_syntax_no_tool_and_finish_consensus_guard() -> None:
+    # Mixed [python, finish] -> "finish"
+    mixed = Reply("", [{"id": "1", "type": "function", "function": {"name": "python", "arguments": '{"code":"x=1"}'}}, {"id": "2", "type": "function", "function": {"name": "finish", "arguments": '{"status":"done","summary":"ok"}'}}], "tool_calls", {})
+    assert classify_reply(mixed).kind == "finish"
+
+    idx = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        i = idx
+        idx += 1
+        if i == 0:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_DelayedSSE(_sse_tool("finish", {"status": "done", "summary": "premature"}), delay_s=0.01))
+        if i == 1:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_DelayedSSE(_sse_tool("python", {"code": "def broken(:"}), delay_s=0.02))
+        if i == 2:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_DelayedSSE(_sse_text("no tool here"), delay_s=0.03))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_DelayedSSE(_sse_tool("python", {"code": "s = robot.state()"}), delay_s=0.06))
+
+    gw = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", k=4, perception_order=1, terminal_consensus_window_s=2.0, async_transport=httpx.MockTransport(handler))
+    try:
+        r = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 30.0)
+        assert r.calls[0]["function"]["name"] == "python"
+        tel = gw.telemetry()
+        assert tel["syntax_rejected"] == 1
+        assert tel["no_tool_rejected"] == 1
+        assert tel["finish_deferred"] == 1
+        assert tel["finish_overruled"] == 1
+    finally:
+        gw.close()
+
+
+def test_v3_ast_history_3d_coords_angles_dual_arm_and_ik_prescreen() -> None:
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "# Task card"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": "t1 = measure(a)"})}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "center: [0.11, 0.22, 0.33]"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": "t2 = measure(b)"})}}]},
+        {"role": "tool", "tool_call_id": "c2", "content": "center: [0.44, 0.55, 0.66]"},
+    ]
+    env = _extract_history_bindings(msgs)
+    assert env["t1"] == (0.11, 0.22, 0.33) and env["t2"] == (0.44, 0.55, 0.66)
+
+    code = 'if True:\n    above = [t2[0], t2[1], t2[2] + 0.10]\n    robot.goto("left", above, pitch=80, yaw=20, roll=5)\n'
+    ok, has_act, targets, ang, arm = _analyze_python_code(code, history_env=env)
+    assert ok and has_act and len(targets) == 1
+    assert np.allclose(targets[0], (0.44, 0.55, 0.76))
+    assert ang == (80.0, 20.0, 5.0) and arm == "left"
+
+    # IK pre-screen: unreachable C0 rejected, reachable C2 promoted ahead of unchecked C1
+    idx = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        i = idx
+        idx += 1
+        c = (
+            _sse_tool("python", {"code": "robot.goto([1.9, 0.8, 0.2])"})
+            if i == 0
+            else (_sse_tool("python", {"code": "robot.gripper(0.0)"}) if i == 1 else _sse_tool("python", {"code": 'robot.goto("left", [0.45, 0.15, 0.18], pitch=85, yaw=15, roll=0)'}))
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_DelayedSSE(c, delay_s=0.01 * (i + 1)))
+
+    seen_arms: List[Optional[str]] = []
+
+    def ik_check(xyz, angles, arm=None):
+        seen_arms.append(arm)
+        return {"ok": xyz[0] < 1.0, "err_mm": 0.2 if xyz[0] < 1.0 else 90.0, "reason": "ok"}
+
+    gw = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", k=3, action_m=3, action_harvest_s=1.0, ik_check_fn=ik_check, ik_prescreen_enabled=True, async_transport=httpx.MockTransport(handler))
+    try:
+        r = gw.ask(msgs, NATIVE_TOOLS, deadline=time.monotonic() + 30.0)
+        assert "0.45" in r.calls[0]["function"]["arguments"]
+        assert "left" in seen_arms
+        assert gw.telemetry()["ik_rejected_unreachable"] == 1
+        assert gw.telemetry()["ik_promoted_reachable"] == 1
+    finally:
+        gw.close()
+
+
+def test_v3_4_consecutive_real_decision2_turns_all_ok_and_loop_change_safe() -> None:
+    """4 consecutive ask() turns against real Decision2Client(MockTransport) -> 4/4 OK, 0 errors, plus loop-change safety."""
+    d2_calls = 0
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal d2_calls
+        d2_calls += 1
+        return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.18, "cand_1": 0.82}}}})
+
+    d2 = Decision2Client(
+        Decision2Config(url="http://mock-d2/v1/decisions", backend="decision2", timeout_s=5.0),
+        transport=httpx.MockTransport(d2_handler),
+    )
+
+    s2_idx = 0
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal s2_idx
+        i = s2_idx % 2
+        s2_idx += 1
+        code = "robot.goto([0.50, 0.10, 0.20])" if i == 0 else "robot.goto([0.62, 0.22, 0.18])"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_DelayedSSE(_sse_tool("python", {"code": code}), delay_s=0.01 * (i + 1)))
+
+    def overlay_fn(_meta):
+        return {
+            "primary": np.zeros((16, 16, 3), dtype=np.uint8),
+            "wrist": np.zeros((16, 16, 3), dtype=np.uint8),
+            "_overlay_meta": {"projected_primary": True, "projected_wrist": True, "raw_only": False},
+        }
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=2,
+        action_harvest_s=2.0,
+        idle_margin=0.10,
+        idle_min_prob=0.38,
+        bok_timeout_s=5.0,
+        decision2_client=d2,
+        render_overlay_fn=overlay_fn,
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    try:
+        for _ in range(4):
+            r = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 30.0)
+            assert "0.62" in r.calls[0]["function"]["arguments"]
+        tel = gw.telemetry()
+        assert d2_calls == 4
+        assert tel["action_bok_calls"] == 4
+        assert tel["action_bok_ok"] == 4
+        assert tel["action_bok_errors"] == 0
+        assert tel["action_bok_overruled_fastest"] == 4
+        assert tel["overlay_projected_primary_count"] == 4
+        assert tel["overlay_projected_wrist_count"] == 4
+        assert tel["overlay_raw_only_count"] == 0
+    finally:
+        gw.close()
+
+    # Also verify Decision2Client survives two separate asyncio.run() loops cleanly!
+    d2_loop = Decision2Client(
+        Decision2Config(url="http://mock-d2/v1/decisions", backend="decision2", timeout_s=5.0),
+        transport=httpx.MockTransport(d2_handler),
+    )
+    v1 = asyncio.run(d2_loop.select_best_idle("task", [{"code": "a"}, {"code": "b"}], overlay_rgb=np.zeros((8, 8, 3), dtype=np.uint8)))
+    v2 = asyncio.run(d2_loop.select_best_idle("task", [{"code": "a"}, {"code": "b"}], overlay_rgb=np.zeros((8, 8, 3), dtype=np.uint8)))
+    assert not v1.timed_out and not v2.timed_out
+    asyncio.run(d2_loop.close())
+
+
+def test_v3_load_admission_degrades_free_loaded_saturated() -> None:
+    state = {"wait": 0.0}
+
+    async def fake_fetch(url: str) -> str:
+        return f"vllm:num_requests_running 3.0\nvllm:num_requests_waiting {state['wait']}\n"
+
+    adm = LoadAdmissionController(["http://ep0:18400/v1/chat/completions"], fetch_fn=fake_fetch)
+    asyncio.run(adm.poll_once())
+    assert adm.level == LEVEL_FREE and adm.target_k() == 5
+    state["wait"] = 2.0
+    asyncio.run(adm.poll_once())
+    assert adm.level == LEVEL_LOADED and adm.target_k() == 2
+    state["wait"] = 5.0
+    asyncio.run(adm.poll_once())
+    assert adm.level == LEVEL_SATURATED and adm.target_k() == 1
