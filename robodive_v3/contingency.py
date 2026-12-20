@@ -614,6 +614,7 @@ class ContingencySelectionResult:
     wall_saved_s: float = 0.0
     n_candidates_shown: int = 0
     branch_budget: int = 0
+    fallback_action_options: Tuple[ContingencyOption, ...] = ()
 
 
 def _normalize_code_for_dedup(code: str) -> str:
@@ -705,17 +706,20 @@ class ContingencyPreparer:
         max_scenarios = len(CONTINGENCY_SCENARIOS)
         self._fixed_b = max(1, min(max_scenarios, int(fixed_b if fixed_b is not None else _env_int("RTC_MC_FIXED_B", 4, minimum=1))))
         self._min_b = max(1, min(max_scenarios, int(min_b if min_b is not None else _env_int("RTC_MC_MIN_B", 2, minimum=1))))
-        self._max_b = max(self._min_b, min(max_scenarios, int(max_b if max_b is not None else _env_int("RTC_MC_MAX_B", 6, minimum=1))))
-        self._drain_s = max(0.0, float(drain_s if drain_s is not None else _env_float("RTC_MC_DRAIN_S", 5.0, minimum=0.0)))
+        # #73: Avoid vLLM pileup on <=3-endpoint pools (default max_b=4) while allowing 6 on 4+-endpoint pools (env overrides cleanly).
+        default_max_b = 4 if (0 < len(self._endpoints) <= 3) else 6
+        self._max_b = max(self._min_b, min(max_scenarios, int(max_b if max_b is not None else _env_int("RTC_MC_MAX_B", default_max_b, minimum=1))))
+        self._drain_s = max(0.0, float(drain_s if drain_s is not None else _env_float("RTC_MC_DRAIN_S", 3.5, minimum=0.0)))
         self._grace_s = max(0.0, float(grace_s if grace_s is not None else _env_float("RTC_MC_GRACE_S", 0.50, minimum=0.0)))
         self._min_ready = max(1, int(min_ready if min_ready is not None else _env_int("RTC_MC_MIN_READY", 2, minimum=1)))
         self._max_option_age_s = max(
             0.5, float(max_option_age_s if max_option_age_s is not None else _env_float("RTC_MC_MAX_AGE_S", 15.0, minimum=0.5))
         )
-        self._min_prob = max(0.0, min(1.0, float(min_prob if min_prob is not None else _env_float("RTC_MC_MIN_PROB", 0.45, minimum=0.0))))
-        self._min_margin = max(0.0, min(1.0, float(min_margin if min_margin is not None else _env_float("RTC_MC_MIN_MARGIN", 0.10, minimum=0.0))))
+        # #72/#74 calibrated S1 hit gate: recovers valid 0.567 (margin=0.135) hits while strictly rejecting ambiguous/replan outcomes!
+        self._min_prob = max(0.0, min(1.0, float(min_prob if min_prob is not None else _env_float("RTC_MC_MIN_PROB", 0.48, minimum=0.0))))
+        self._min_margin = max(0.0, min(1.0, float(min_margin if min_margin is not None else _env_float("RTC_MC_MIN_MARGIN", 0.12, minimum=0.0))))
         self._replan_veto_prob = max(
-            0.0, min(1.0, float(replan_veto_prob if replan_veto_prob is not None else _env_float("RTC_MC_REPLAN_VETO_PROB", 0.35, minimum=0.0)))
+            0.0, min(1.0, float(replan_veto_prob if replan_veto_prob is not None else _env_float("RTC_MC_REPLAN_VETO_PROB", 0.45, minimum=0.0)))
         )
         self._s1_timeout_s = max(0.5, float(s1_timeout_s if s1_timeout_s is not None else _env_float("RTC_MC_S1_TIMEOUT_S", 5.0, minimum=0.5)))
         # Multi-Effort Swarm (#38): default "mixed" uses low on fast nominal/offset branches (A/B/E/F)
@@ -1394,7 +1398,16 @@ class ContingencyPreparer:
         # Always stop stragglers and consume this wave once we begin S1 arbitration
         self.invalidate_wave()
 
-        def _record_replan(reason: str, *, s1_ms: float = 0.0, choice: str = "none_replan", conf: float = 0.0, margin: float = 0.0, shown: int = 0) -> ContingencySelectionResult:
+        def _record_replan(
+            reason: str,
+            *,
+            s1_ms: float = 0.0,
+            choice: str = "none_replan",
+            conf: float = 0.0,
+            margin: float = 0.0,
+            shown: int = 0,
+            reusable_actions: Sequence[ContingencyOption] = (),
+        ) -> ContingencySelectionResult:
             with self._ctx_lock:
                 self._recent_mc_replans = min(4, self._recent_mc_replans + 1)
             with self._tel_lock:
@@ -1429,6 +1442,7 @@ class ContingencyPreparer:
                 wait_drain_s=wait_drain_s,
                 n_candidates_shown=shown,
                 branch_budget=wave.branch_budget,
+                fallback_action_options=tuple(reusable_actions),
             )
 
         if not ready_opts:
@@ -1561,6 +1575,20 @@ class ContingencyPreparer:
         if rem_budget <= 0.15:
             return _record_replan("deadline_expired", shown=len(dedup_opts))
 
+        # #72/#74 Zero-Waste MC->BoK Reuse helper: ONLY IK-valid action options, and ONLY on
+        # S1 timeout / HTTP_429 / exception / s1_below_threshold (NEVER on explicit s1_replan or s1_replan_veto!).
+        def _collect_reusable_actions(preferred_key: str = "") -> List[ContingencyOption]:
+            acts: List[ContingencyOption] = []
+            pref = opt_by_key.get(preferred_key) if preferred_key else None
+            if pref is not None and pref.kind == "action" and pref.ik_valid is not False:
+                acts.append(pref)
+            for o in dedup_opts:
+                if o is pref:
+                    continue
+                if o.kind == "action" and o.ik_valid is not False:
+                    acts.append(o)
+            return acts[:2]
+
         # 4. Call fast S1 Decision2 multiple-choice selector
         eff_to = min(self._s1_timeout_s, rem_budget)
         t_s1 = time.monotonic()
@@ -1578,7 +1606,12 @@ class ContingencyPreparer:
             s1_ms = max(0.0, (time.monotonic() - t_s1) * 1000.0)
             with self._tel_lock:
                 self._mc_s1_errors += 1
-            return _record_replan(f"s1_exception:{type(exc).__name__}", s1_ms=s1_ms, shown=len(dedup_opts))
+            return _record_replan(
+                f"s1_exception:{type(exc).__name__}",
+                s1_ms=s1_ms,
+                shown=len(dedup_opts),
+                reusable_actions=_collect_reusable_actions(),
+            )
 
         s1_ms = float(getattr(verdict, "latency_ms", 0.0) or max(0.0, (time.monotonic() - t_s1) * 1000.0))
         with self._tel_lock:
@@ -1592,6 +1625,7 @@ class ContingencyPreparer:
                 f"s1_timeout:{getattr(verdict, 'reason', 'timeout')}",
                 s1_ms=s1_ms,
                 shown=len(dedup_opts),
+                reusable_actions=_collect_reusable_actions(),
             )
 
         if stop():
@@ -1643,6 +1677,7 @@ class ContingencyPreparer:
                 conf=p_best,
                 margin=margin,
                 shown=len(dedup_opts),
+                reusable_actions=_collect_reusable_actions(preferred_key=choice),
             )
 
         # HIT! Zero-wait atomic commit of S1-selected pre-computed contingency option!

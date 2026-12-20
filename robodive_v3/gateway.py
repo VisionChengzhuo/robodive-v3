@@ -655,6 +655,9 @@ class AgenticRtcGateway(Gateway):
         mc_max_b: Optional[int] = None,
         contingency_preparer: Any = None,
         render_contingency_overlay_fn: Optional[Callable[[Sequence[Mapping[str, Any]]], Any]] = None,
+        hetero_race_enabled: Optional[bool] = None,
+        compaction_effort: Optional[str] = None,
+        compaction_max_tokens: Optional[int] = None,
     ) -> None:
         super().__init__(
             base_url,
@@ -680,9 +683,22 @@ class AgenticRtcGateway(Gateway):
         self._endpoints: List[str] = eps or [self.url]
         self._endpoint_cursor: int = 0
 
-        self._k = max(1, int(k)) if k is not None else _env_int("RTC_NATIVE_K", 5, minimum=1)
+        self._hetero_race_enabled = (
+            bool(hetero_race_enabled)
+            if hetero_race_enabled is not None
+            else _env_bool("RTC_V35_HETERO_RACE", True)
+        )
+        raw_comp_eff = compaction_effort if compaction_effort is not None else os.environ.get("RTC_V35_COMPACTION_EFFORT", "low")
+        self._compaction_effort = str(raw_comp_eff or "low").strip().lower()
+        self._compaction_max_tokens = (
+            max(256, int(compaction_max_tokens))
+            if compaction_max_tokens is not None
+            else _env_int("RTC_V35_COMPACTION_MAX_TOKENS", 2048, minimum=256)
+        )
+        default_k = 3 if self._hetero_race_enabled else 5
+        self._k = max(1, int(k)) if k is not None else _env_int("RTC_NATIVE_K", default_k, minimum=1)
         self._action_m = max(1, int(action_m)) if action_m is not None else _env_int("RTC_NATIVE_ACTION_M", 3, minimum=1)
-        self._action_harvest_s = max(0.0, float(action_harvest_s)) if action_harvest_s is not None else _env_float("RTC_NATIVE_ACTION_HARVEST_S", 2.5, minimum=0.0)
+        self._action_harvest_s = max(0.0, float(action_harvest_s)) if action_harvest_s is not None else _env_float("RTC_NATIVE_ACTION_HARVEST_S", 4.0, minimum=0.0)
         self._perception_order = max(1, int(perception_order)) if perception_order is not None else _env_int("RTC_NATIVE_PERCEPTION_ORDER", 2, minimum=1)
         self._perception_wait_s = max(0.0, float(perception_wait_s)) if perception_wait_s is not None else _env_float("RTC_NATIVE_PERCEPTION_WAIT_S", 4.0, minimum=0.0)
         self._action_priority_after_perc = (
@@ -758,12 +774,15 @@ class AgenticRtcGateway(Gateway):
         self._inflight_drain_s = max(0.0, float(inflight_drain_s)) if inflight_drain_s is not None else _env_float("RTC_V32_INFLIGHT_DRAIN_S", 4.0, minimum=0.0)
         self._prefetch_min_bok_cands = max(1, int(prefetch_min_bok_cands)) if prefetch_min_bok_cands is not None else _env_int("RTC_V33_PREFETCH_MIN_BOK_CANDS", 2, minimum=1)
         self._prefetch_min_conf = max(0.0, float(prefetch_min_conf)) if prefetch_min_conf is not None else _env_float("RTC_V33_PREFETCH_MIN_CONF", self._idle_min_prob, minimum=0.0)
-        default_perc_fast = 2 if self._async_rtc_enabled else 0
+        default_perc_fast = 1 if self._async_rtc_enabled else 0
         self._perc_fast_order = max(0, int(perc_fast_order)) if perc_fast_order is not None else _env_int("RTC_V33_PERC_ORDER", default_perc_fast, minimum=0)
+        self._perc_fast_wait_s = _env_float("RTC_V35_PERC_FAST_WAIT_S", 0.0, minimum=0.0)
         self._slow_thinking_effort = str(slow_thinking_effort or os.environ.get("RTC_V33_SLOW_THINKING_EFFORT", "xhigh") or "xhigh").strip().lower()
         self._prefetch_selector_fn = prefetch_selector_fn
         self._slow_thinking_turns = 0
         self._prefetch_low_conf_rejects = 0
+        self._compaction_guard_applied = 0
+        self._mc_bok_reuse_merges = 0
         self._conv_lock = threading.Lock()
         self._last_messages: Tuple[Dict[str, Any], ...] = ()
         self._last_tools: Tuple[Dict[str, Any], ...] = ()
@@ -898,6 +917,9 @@ class AgenticRtcGateway(Gateway):
             "d2_429_retries": int(getattr(self._decision2_client, "d2_429_retries", 0) or 0),
             "slow_thinking_turns": self._slow_thinking_turns,
             "prefetch_low_conf_rejects": self._prefetch_low_conf_rejects,
+            "compaction_guard_applied": self._compaction_guard_applied,
+            "hetero_race_enabled": self._hetero_race_enabled,
+            "mc_bok_reuse_merges": self._mc_bok_reuse_merges,
             "overlap_saved_s": round(self._overlap_saved_s, 3),
             "wall_saved_s": round(
                 self._overlap_saved_s
@@ -1205,14 +1227,14 @@ class AgenticRtcGateway(Gateway):
         messages: list[dict],
         deadline: float,
         stop: Callable[[], bool] = lambda: False,
-    ) -> Tuple[Optional[Reply], str]:
-        """Wave-v3.4 S2-Serves-S1 fast multiple-choice selection over pre-computed contingency options."""
+    ) -> Tuple[Optional[Reply], str, List[_ClassifiedReply]]:
+        """Wave-v3.4/v3.5 S2-Serves-S1 fast multiple-choice selection over pre-computed contingency options."""
         prep = self._contingency_preparer
         if prep is None or not getattr(prep, "enabled", False):
-            return None, ""
+            return None, "", []
         if self._has_trailing_tool_error_or_perception(messages):
             prep.invalidate_wave()
-            return None, ""
+            return None, "", []
         res = prep.select_or_fallback(
             required_turn_seq=self._turn_seq,
             task_description=_extract_task(messages),
@@ -1231,8 +1253,48 @@ class AgenticRtcGateway(Gateway):
             if om.get("raw_only"):
                 self._overlay_raw_only_count += 1
             prep._last_overlay_meta = {}
-        if res is None or not res.hit or res.chosen_option is None:
-            return None, ""
+        if res is None:
+            return None, "", []
+        if not res.hit or res.chosen_option is None:
+            # #72/#74 Zero-Waste MC->BoK Reuse: ONLY reuse IK-valid action options on S1 timeout / HTTP_429 /
+            # below-threshold (already filtered by ContingencyPreparer; NEVER on explicit s1_replan/s1_replan_veto!).
+            # Cap so at least 2 fresh live racers (e.g. 1x low + 1x medium) ALWAYS run alongside reused MC option(s).
+            reusable = list(getattr(res, "fallback_action_options", ()) or ())
+            if reusable and self._k >= 2:
+                max_reuse = 1 if self._k <= 3 else 2
+                reused_wrapped: List[_ClassifiedReply] = []
+                for idx, opt in enumerate(reusable[:max_reuse]):
+                    if opt.kind != "action" or opt.ik_valid is False:
+                        continue
+                    ik_res = {"ok": True, "err_mm": opt.ik_err_mm, "reason": opt.ik_reason or "ok"} if opt.ik_valid is True else None
+                    reused_wrapped.append(
+                        _ClassifiedReply(
+                            racer_idx=-(idx + 1),
+                            endpoint_url=opt.endpoint_url,
+                            reply=opt.reply,
+                            kind="action",
+                            code=opt.code,
+                            targets_xyz=list(opt.targets_xyz),
+                            angles_deg=opt.angles_deg,
+                            arm=opt.arm,
+                            ik_result=ik_res,
+                            arrived_at=opt.created_at,
+                            event={
+                                "kind": "request",
+                                "attempt": 1,
+                                "status": 200,
+                                "seconds": round(opt.gen_latency_s, 3),
+                                "usage": opt.reply.usage or {},
+                                "native_rtc": True,
+                                "mc_bok_reused": True,
+                                "mc_option_id": opt.option_id,
+                            },
+                        )
+                    )
+                if reused_wrapped:
+                    self._mc_bok_reuse_merges += 1
+                    return None, "", reused_wrapped
+            return None, "", []
         opt = res.chosen_option
         self._overlap_saved_s += max(0.0, float(res.wall_saved_s))
         self._native_rtc_turns += 1
@@ -1259,7 +1321,7 @@ class AgenticRtcGateway(Gateway):
                 "mc_saved_s": round(res.wall_saved_s, 3),
             }
         )
-        return opt.reply, opt.code
+        return opt.reply, opt.code, []
 
     def ask(
         self,
@@ -1343,6 +1405,7 @@ class AgenticRtcGateway(Gateway):
                 self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
             return reply
 
+        mc_head_start: List[_ClassifiedReply] = []
         if (
             self._contingency_preparer is not None
             and getattr(self._contingency_preparer, "enabled", False)
@@ -1350,7 +1413,7 @@ class AgenticRtcGateway(Gateway):
             and tool_choice != "none"
             and not stop()
         ):
-            mc_reply, mc_code = self._try_consume_contingency(messages, deadline, stop=stop)
+            mc_reply, mc_code, mc_head_start = self._try_consume_contingency(messages, deadline, stop=stop)
             if mc_reply is not None:
                 self._turn_seq += 1
                 self._contingency_preparer.update_context(
@@ -1371,9 +1434,9 @@ class AgenticRtcGateway(Gateway):
                     )
                 return mc_reply
 
-        head_start_actions: List[_ClassifiedReply] = []
+        head_start_actions: List[_ClassifiedReply] = list(mc_head_start)
         if (self._streamer is not None or self._prefetch_selector_fn is not None) and tools and tool_choice != "none" and not stop():
-            prefetched, head_start_actions = self._try_consume_prefetch(messages, deadline, stop=stop)
+            prefetched, pf_head_start = self._try_consume_prefetch(messages, deadline, stop=stop)
             if prefetched is not None:
                 self._turn_seq += 1
                 if self._streamer is not None:
@@ -1392,6 +1455,8 @@ class AgenticRtcGateway(Gateway):
                         active_reply_code=classify_reply(prefetched).code,
                     )
                 return prefetched
+            if pf_head_start:
+                head_start_actions.extend(pf_head_start)
 
         self._turn_seq += 1
         if self._contingency_preparer is not None:
@@ -1414,8 +1479,22 @@ class AgenticRtcGateway(Gateway):
             )
 
         if self._k <= 1 or not tools or tool_choice == "none":
+            is_compaction = (not tools) or (tool_choice == "none")
             t0 = time.monotonic()
-            reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+            prev_effort = self.reasoning_effort
+            prev_max_tokens = self.max_tokens
+            try:
+                if is_compaction:
+                    # #71/#72/#74 Compaction Guard: prevent 8192-tok medium-reasoning hangs & empty-text HTTP 400 crashes!
+                    self._compaction_guard_applied += 1
+                    if self._compaction_effort in ("low", "medium", "xhigh"):
+                        self.reasoning_effort = self._compaction_effort
+                    cur_mt = int(prev_max_tokens) if (prev_max_tokens is not None and int(prev_max_tokens) > 0) else 0
+                    self.max_tokens = min(cur_mt, self._compaction_max_tokens) if cur_mt > 0 else self._compaction_max_tokens
+                reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+            finally:
+                self.reasoning_effort = prev_effort
+                self.max_tokens = prev_max_tokens
             el_s = max(0.0, time.monotonic() - t0)
             self._native_rtc_turns += 1
             self._llm_race_wall_s += el_s
@@ -1433,13 +1512,13 @@ class AgenticRtcGateway(Gateway):
             return reply
 
         t0 = time.monotonic()
-        payload = json.dumps(self.body(messages, tools, tool_choice), ensure_ascii=False).encode("utf-8", "replace")
+        base_body = dict(self.body(messages, tools, tool_choice))
         try:
             reply = self._run_on_persistent_loop(
                 self._ask_parallel_async(
                     messages,
                     tools,
-                    payload,
+                    base_body,
                     deadline,
                     stop,
                     tool_choice,
@@ -1460,6 +1539,32 @@ class AgenticRtcGateway(Gateway):
         finally:
             self._llm_race_wall_s += max(0.0, time.monotonic() - t0)
 
+    def _build_racer_payload(
+        self,
+        base_body: Mapping[str, Any],
+        racer_idx: int,
+        live_k: int,
+    ) -> Tuple[bytes, str]:
+        """Build per-racer JSON payload; when hetero_race is enabled and live_k >= 2, racer_0 uses `low` effort
+        (with >= 2048 max_tokens anti-truncation floor) while remaining racers use base effort (`medium`)."""
+        body_i = dict(base_body)
+        base_eff = str(body_i.get("reasoning_effort") or getattr(self, "reasoning_effort", None) or "").strip().lower()
+        racer_eff = base_eff
+        if self._hetero_race_enabled and live_k >= 2 and racer_idx == 0 and base_eff != "low":
+            racer_eff = "low"
+            body_i["reasoning_effort"] = "low"
+            ctk = dict(body_i.get("chat_template_kwargs") or {})
+            ctk["reasoning_effort"] = "low"
+            body_i["chat_template_kwargs"] = ctk
+            cur_mt = body_i.get("max_tokens")
+            if cur_mt is not None:
+                try:
+                    if int(cur_mt) > 0:
+                        body_i["max_tokens"] = max(2048, int(cur_mt))
+                except (TypeError, ValueError):
+                    pass
+        return json.dumps(body_i, ensure_ascii=False).encode("utf-8", "replace"), racer_eff
+
     async def _stream_one(
         self,
         client: httpx.AsyncClient,
@@ -1469,6 +1574,7 @@ class AgenticRtcGateway(Gateway):
         timeout_s: float,
         stop: Callable[[], bool],
         history_env: Mapping[str, Any],
+        racer_effort: str = "",
     ) -> Tuple[int, Optional[_ClassifiedReply], Optional[str]]:
         t0 = time.monotonic()
         parts = self.pieces()
@@ -1542,6 +1648,7 @@ class AgenticRtcGateway(Gateway):
                 "usage": usage,
                 "finish_reason": choice.get("finish_reason"),
                 "racer_idx": racer_idx,
+                "reasoning_effort": racer_effort,
                 "native_rtc": True,
             }
             if data.get("first_s") is not None:
@@ -1752,7 +1859,7 @@ class AgenticRtcGateway(Gateway):
         self,
         messages: list[dict],
         tools: list[dict],
-        payload: bytes,
+        base_body: Mapping[str, Any],
         deadline: float,
         stop: Callable[[], bool],
         tool_choice: str,
@@ -1795,7 +1902,10 @@ class AgenticRtcGateway(Gateway):
             tasks: set[asyncio.Task[Tuple[int, Optional[_ClassifiedReply], Optional[str]]]] = set()
             task_eps: Dict[asyncio.Task[Any], str] = {}
             for i, ep_url in enumerate(race_eps):
-                t = asyncio.create_task(self._stream_one(client, i, ep_url, payload, timeout_s, stop, history_env))
+                racer_payload, racer_eff = self._build_racer_payload(base_body, i, live_k)
+                t = asyncio.create_task(
+                    self._stream_one(client, i, ep_url, racer_payload, timeout_s, stop, history_env, racer_effort=racer_eff)
+                )
                 tasks.add(t)
                 task_eps[t] = ep_url
 
@@ -1822,7 +1932,7 @@ class AgenticRtcGateway(Gateway):
                 and self._consec_perception_turns < 2
             )
             eff_perc_order = min(live_k, self._perc_fast_order) if use_fast_perc else min(live_k, self._perception_order)
-            eff_perc_wait_s = 0.0 if (use_fast_perc and eff_perc_order <= 1) else self._perception_wait_s
+            eff_perc_wait_s = self._perc_fast_wait_s if (use_fast_perc and eff_perc_order <= 1) else self._perception_wait_s
 
             try:
                 while tasks and winner is None:
@@ -1926,8 +2036,10 @@ class AgenticRtcGateway(Gateway):
                         continue
 
                     if perception_cands and not live_action_cands:
-                        if use_fast_perc and len(perception_cands) >= eff_perc_order:
-                            break
+                        if use_fast_perc and eff_perc_order <= 1 and eff_perc_wait_s > 0.0:
+                            if not tasks:
+                                break
+                            continue
                         if eff_perc_order <= 1 or eff_perc_wait_s <= 0.0 or len(perception_cands) >= eff_perc_order or not tasks:
                             break
                         continue
@@ -1947,20 +2059,19 @@ class AgenticRtcGateway(Gateway):
             finally:
                 await self._cancel_losers(tasks, task_eps)
 
-            # Unified Mixed-Pool Arbitration (v3.3):
-            # Merge head-start actions with live actions ONLY when live racers confirm actions (or action_priority_active or no perc)!
+            # Unified Mixed-Pool Arbitration (v3.3/v3.5):
+            # Merge head-start actions with live actions ONLY when live racers confirm >=1 action (never blind-execute
+            # an unconfirmed head-start/MC option alone without a fresh live S2 candidate in BoK!).
             merged_actions = list(hs_actions) + list(live_action_cands)
             if winner is None:
                 if live_action_cands and (len(merged_actions) >= 2 or action_priority_active or not perception_cands):
-                    winner = await self._select_action(messages, merged_actions, deadline=deadline)
-                elif action_priority_active and merged_actions:
                     winner = await self._select_action(messages, merged_actions, deadline=deadline)
                 elif perception_cands:
                     self._perception_fast_returns += 1
                     if use_fast_perc:
                         self._perc_fast_returns += 1
                     winner = _select_fallback(perception_cands, self._fallback_strategy)[1]
-                elif merged_actions:
+                elif live_action_cands:
                     winner = await self._select_action(messages, merged_actions, deadline=deadline)
                 elif wait_cands:
                     winner = wait_cands[0]

@@ -12,7 +12,7 @@ import asyncio
 import json
 import time
 import types
-from typing import Any, AsyncIterator, Dict, List
+from typing import Any, AsyncIterator, Dict, List, Tuple
 
 import httpx
 import numpy as np
@@ -1110,3 +1110,247 @@ def test_v34_post_motion_look_preservation_real_cells_audit_and_52_defaults(monk
         assert proxy._cell_motion_idx == 0
     finally:
         gw.close()
+
+
+def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> None:
+    """#71/#72/#73/#74 v3.5 breakthrough regression tests:
+    1) Compaction guard (`not tools` / `tool_choice='none'`) enforces effort='low', max_tokens=2048, and restores on exit/error.
+    2) Heterogeneous live race (`K=3`, `M=3`, `action_harvest_s=4.0`) dispatches `1x low (>=2048 max_tokens) + 2x medium`;
+       safe fast perception (`perc_fast_order=1`) speeds turns <2 and auto-disables at `_consec_perception_turns >= 2`.
+    3) Calibrated S1 gate (`min_prob=0.48, min_margin=0.12, replan_veto_prob=0.45`) accepts real `#71` `0.5675 / 0.4325` hit
+       while rejecting `p_none >= 0.45` or weak margin; endpoint-aware default `max_b` (`<=3 -> 4`, `>=4 -> 6`).
+    4) Zero-waste MC->BoK reuse merges IK-valid MC action ONLY on `s1_timeout`/`s1_below_threshold` (NEVER on `s1_replan`/`s1_replan_veto`)."""
+    from hexashell.runtime.llm import Gateway as BaseGateway
+    from robodive_v3.async_rtc import LatestObsSlot
+    from robodive_v3.contingency import ComplexityContext, ContingencyPreparer
+
+    # --- 1. Compaction Guard ---
+    seen_comp: List[Tuple[str, Any]] = []
+    comp_fail = {"raise": False}
+
+    def _fake_super_ask(self_gw: Any, messages: Any, tools: Any, **kw: Any) -> Reply:
+        seen_comp.append((str(self_gw.reasoning_effort), self_gw.max_tokens))
+        if comp_fail["raise"]:
+            raise RuntimeError("transient_err")
+        return Reply(text="compact summary", calls=[], finish_reason="stop", usage={"prompt": 20, "completion": 10})
+
+    gw_c = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        reasoning_effort="medium",
+        max_tokens=8192,
+        async_rtc_enabled=True,
+    )
+    assert gw_c._k == 3 and gw_c._action_m == 3 and gw_c._action_harvest_s == 4.0
+    assert gw_c._hetero_race_enabled is True and gw_c._perc_fast_order == 1
+
+    orig_super = BaseGateway.ask
+    BaseGateway.ask = _fake_super_ask  # type: ignore[method-assign]
+    try:
+        gw_c.ask(_msgs(), [], deadline=time.monotonic() + 5.0)
+        assert seen_comp[-1] == ("low", 2048)
+        assert gw_c.reasoning_effort == "medium" and gw_c.max_tokens == 8192
+
+        gw_c.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 5.0, tool_choice="none")
+        assert seen_comp[-1] == ("low", 2048)
+        assert gw_c.reasoning_effort == "medium" and gw_c.max_tokens == 8192
+
+        comp_fail["raise"] = True
+        try:
+            gw_c.ask(_msgs(), [], deadline=time.monotonic() + 5.0)
+            assert False, "Expected RuntimeError"
+        except RuntimeError:
+            pass
+        assert gw_c.reasoning_effort == "medium" and gw_c.max_tokens == 8192
+        assert gw_c.telemetry()["compaction_guard_applied"] == 3
+    finally:
+        BaseGateway.ask = orig_super  # type: ignore[method-assign]
+        gw_c.close()
+
+    # --- 2. Heterogeneous 1x low + 2x medium Live Race + Safe Fast Perception ---
+    race_bodies: List[Dict[str, Any]] = []
+    race_mode = {"turn": "perc_fast"}
+
+    def hetero_s2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        race_bodies.append(body)
+        eff = str(body.get("reasoning_effort") or "medium")
+        if race_mode["turn"] == "perc_fast":
+            # low returns look() fast, medium would take 0.5s with goto()
+            if eff == "low":
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.look()"), delay_s=0.01))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.5, 0.0, 0.2])"), delay_s=0.40))
+        # When consec_perc >= 2, use_fast_perc auto-disables so slower medium goto beats fast low look!
+        if eff == "low":
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.look()"), delay_s=0.01))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.55, 0.0, 0.22])"), delay_s=0.08))
+
+    gw_h = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        reasoning_effort="medium",
+        max_tokens=4096,
+        async_rtc_enabled=True,
+        action_harvest_s=0.25,
+        perception_wait_s=0.5,
+        async_transport=httpx.MockTransport(hetero_s2_handler),
+    )
+    try:
+        # Turn 1 (consec_perc=0 < 2): low racer returns perception fast; verify 1x low + 2x medium dispatched!
+        t0 = time.monotonic()
+        r_p1 = gw_h.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "look()" in r_p1.calls[0]["function"]["arguments"]
+        assert (time.monotonic() - t0) < 0.30
+        assert len(race_bodies) == 3
+        effs = [str(b.get("reasoning_effort") or "medium") for b in race_bodies]
+        assert effs.count("low") == 1 and effs.count("medium") == 2, f"Expected 1x low + 2x medium, got {effs}"
+        for b in race_bodies:
+            if b.get("reasoning_effort") == "low":
+                assert int(b.get("max_tokens", 0)) >= 2048
+                assert b.get("chat_template_kwargs", {}).get("reasoning_effort") == "low"
+
+        # Simulate consec_perc == 2 -> use_fast_perc MUST auto-disable so medium goto wins over fast low look!
+        gw_h._consec_perception_turns = 2
+        race_mode["turn"] = "anti_starve"
+        r_act = gw_h.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "goto" in r_act.calls[0]["function"]["arguments"], "consec_perc >= 2 must disable fast perc to prevent starvation!"
+    finally:
+        gw_h.close()
+
+    # --- 3. Endpoint-aware max_b & Calibrated S1 Gate (0.48 / 0.12 / 0.45) + Zero-Waste MC->BoK Reuse ---
+    loop = asyncio.new_event_loop()
+    base_gw = BaseGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b")
+    prep3 = ContingencyPreparer(
+        endpoints=["http://ep0/v1", "http://ep1/v1", "http://ep2/v1"],
+        api_key="dummy",
+        body_builder=base_gw.body,
+        pieces_factory=base_gw.pieces,
+        run_coro_fn=loop.run_until_complete,
+        mc_mode="adaptive",
+    )
+    prep4 = ContingencyPreparer(
+        endpoints=["http://ep0/v1", "http://ep1/v1", "http://ep2/v1", "http://ep3/v1"],
+        api_key="dummy",
+        body_builder=base_gw.body,
+        pieces_factory=base_gw.pieces,
+        run_coro_fn=loop.run_until_complete,
+        mc_mode="adaptive",
+    )
+    try:
+        assert prep3._max_b == 4, f"Expected <=3 endpoints default max_b=4, got {prep3._max_b}"
+        assert prep4._max_b == 6, f"Expected >=4 endpoints default max_b=6, got {prep4._max_b}"
+        assert prep3._min_prob == 0.48 and prep3._min_margin == 0.12 and prep3._replan_veto_prob == 0.45
+    finally:
+        prep3.close()
+        prep4.close()
+        loop.close()
+        base_gw.close()
+
+    # End-to-end calibrated S1 hit (0.5675 vs 0.4325) + Zero-Waste MC->BoK reuse vs explicit replan no-reuse
+    s1_case = {"mode": "hit_567"}
+    live_counts = {"n": 0}
+    bok_cand_counts: List[int] = []
+
+    def mc_s2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        last_c = body["messages"][-1]["content"]
+        is_mc = isinstance(last_c, list) and any(
+            isinstance(p, dict) and "Speculative Contingency Preparation" in str(p.get("text", ""))
+            for p in last_c
+        )
+        if is_mc:
+            txt = str(last_c[0].get("text", ""))
+            if "Option A" in txt:
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.52, 0.02, 0.24])"), delay_s=0.01))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.54, 0.04, 0.22])"), delay_s=0.01))
+        live_counts["n"] += 1
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.48, 0.0, 0.20])"), delay_s=0.01))
+
+    def mc_d2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        qs = body.get("questions", {})
+        if "select_contingency" in qs:
+            m = s1_case["mode"]
+            if m == "hit_567":
+                # Exact `#71` A800 sample that previously tripped `s1_replan_veto` (0.35)!
+                return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.5675, "opt_b": 0.0, "none_replan": 0.4325}}}})
+            if m == "timeout_429":
+                return httpx.Response(500, json={"error": "rate_limit"})
+            if m == "below_thresh":
+                return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.44, "opt_b": 0.34, "none_replan": 0.22}}}})
+            if m == "explicit_replan":
+                return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.20, "opt_b": 0.15, "none_replan": 0.65}}}})
+            if m == "replan_veto":
+                return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.50, "opt_b": 0.04, "none_replan": 0.46}}}})
+        if "select_idle" in qs:
+            crit = qs["select_idle"]["criteria"]
+            bok_cand_counts.append(len(crit))
+            probs = {k: (0.70 if k == "cand_0" else 0.30 / max(1, len(crit) - 1)) for k in crit}
+            return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": probs}}})
+        return httpx.Response(200, json={"answers": {"select_in_motion": {"probabilities": {"continue_active": 0.9, "early_stop": 0.1}}}})
+
+    d2_mc = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(mc_d2_handler))
+    gw_mc = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=3,
+        action_m=3,
+        action_harvest_s=0.3,
+        async_rtc_enabled=True,
+        mc_mode="fixed",
+        mc_fixed_b=2,
+        decision2_client=d2_mc,
+        render_overlay_fn=lambda _c: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+        ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+        async_transport=httpx.MockTransport(mc_s2_handler),
+    )
+    slot_mc = LatestObsSlot(obs_ts=time.monotonic(), primary_rgb=np.zeros((24, 24, 3), dtype=np.uint8), conv_wire=tuple(_msgs()), tools=tuple(NATIVE_TOOLS))
+    try:
+        # Initial turn to sync context
+        gw_mc.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+
+        # Case A: Calibrated 0.5675 / 0.4325 -> HIT (0 live S2 calls!)
+        s1_case["mode"] = "hit_567"
+        live_before = live_counts["n"]
+        gw_mc.contingency_preparer.start_wave(slot_mc, ComplexityContext(op_name="goto"), action_summary="goto")
+        r_hit = gw_mc.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert live_counts["n"] == live_before, "Calibrated 0.5675/0.4325 (margin=0.135) must HIT with 0 live S2 calls!"
+        assert "0.52" in r_hit.calls[0]["function"]["arguments"]
+
+        # Case B: S1 error/429 -> Zero-Waste MC->BoK reuse! Only 2 fresh live racers spawned + 1 reused MC = 3 BoK cands!
+        s1_case["mode"] = "timeout_429"
+        live_before = live_counts["n"]
+        gw_mc.contingency_preparer.start_wave(slot_mc, ComplexityContext(op_name="goto"), action_summary="goto")
+        gw_mc.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert (live_counts["n"] - live_before) == 2, f"Expected 2 fresh live racers alongside 1 reused MC, got {live_counts['n'] - live_before}"
+        assert gw_mc.telemetry()["mc_bok_reuse_merges"] == 1
+        assert bok_cand_counts[-1] == 3
+
+        # Case C: S1 below_threshold -> Zero-Waste MC->BoK reuse!
+        s1_case["mode"] = "below_thresh"
+        live_before = live_counts["n"]
+        gw_mc.contingency_preparer.start_wave(slot_mc, ComplexityContext(op_name="goto"), action_summary="goto")
+        gw_mc.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert (live_counts["n"] - live_before) == 2
+        assert gw_mc.telemetry()["mc_bok_reuse_merges"] == 2
+
+        # Case D: Explicit `s1_replan` -> NEVER reuse rejected MC options! Full 3 fresh live racers run!
+        s1_case["mode"] = "explicit_replan"
+        live_before = live_counts["n"]
+        gw_mc.contingency_preparer.start_wave(slot_mc, ComplexityContext(op_name="goto"), action_summary="goto")
+        gw_mc.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert (live_counts["n"] - live_before) == 3, "Explicit s1_replan must NEVER reuse rejected MC options!"
+        assert gw_mc.telemetry()["mc_bok_reuse_merges"] == 2
+
+        # Case E: `s1_replan_veto` (p_none=0.46 >= 0.45) -> NEVER reuse rejected MC options! Full 3 fresh live racers run!
+        s1_case["mode"] = "replan_veto"
+        live_before = live_counts["n"]
+        gw_mc.contingency_preparer.start_wave(slot_mc, ComplexityContext(op_name="goto"), action_summary="goto")
+        gw_mc.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert (live_counts["n"] - live_before) == 3, "s1_replan_veto must NEVER reuse rejected MC options!"
+        assert gw_mc.telemetry()["mc_bok_reuse_merges"] == 2
+    finally:
+        gw_mc.close()
