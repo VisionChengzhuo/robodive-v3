@@ -561,6 +561,7 @@ class AgenticRtcGateway(Gateway):
         action_harvest_s: Optional[float] = None,
         perception_order: Optional[int] = None,
         perception_wait_s: Optional[float] = None,
+        action_priority_after_perc: Optional[int] = None,
         fallback_strategy: Optional[str] = None,
         terminal_consensus_window_s: Optional[float] = None,
         idle_margin: Optional[float] = None,
@@ -605,6 +606,11 @@ class AgenticRtcGateway(Gateway):
         self._action_harvest_s = max(0.0, float(action_harvest_s)) if action_harvest_s is not None else _env_float("RTC_NATIVE_ACTION_HARVEST_S", 2.5, minimum=0.0)
         self._perception_order = max(1, int(perception_order)) if perception_order is not None else _env_int("RTC_NATIVE_PERCEPTION_ORDER", 2, minimum=1)
         self._perception_wait_s = max(0.0, float(perception_wait_s)) if perception_wait_s is not None else _env_float("RTC_NATIVE_PERCEPTION_WAIT_S", 4.0, minimum=0.0)
+        self._action_priority_after_perc = (
+            max(0, int(action_priority_after_perc))
+            if action_priority_after_perc is not None
+            else _env_int("RTC_V3_ACTION_PRIORITY_AFTER_PERC", 2, minimum=0)
+        )
         raw_fb = fallback_strategy if fallback_strategy is not None else os.environ.get("RTC_NATIVE_FALLBACK_STRATEGY", "median_reas")
         self._fallback_strategy = str(raw_fb or "median_reas").strip().lower()
         if self._fallback_strategy not in ("fastest", "median_reas", "deepest_reas"):
@@ -657,6 +663,11 @@ class AgenticRtcGateway(Gateway):
         self._ik_check_error = ""
         self._ik_rejected_unreachable = 0
         self._ik_promoted_reachable = 0
+        self._consec_perception_turns = 0
+        self._consec_perc_max = 0
+        self._action_priority_triggered = 0
+        self._perception_turns = 0
+        self._action_turns = 0
 
     def telemetry(self) -> Dict[str, Any]:
         return {
@@ -692,6 +703,10 @@ class AgenticRtcGateway(Gateway):
             "ik_check_error": self._ik_check_error,
             "ik_rejected_unreachable": self._ik_rejected_unreachable,
             "ik_promoted_reachable": self._ik_promoted_reachable,
+            "action_priority_triggered": self._action_priority_triggered,
+            "consec_perc_max": self._consec_perc_max,
+            "perception_turns": self._perception_turns,
+            "action_turns": self._action_turns,
         }
 
     def write_telemetry(self, result_dir: Optional[str | Path] = None) -> Optional[Path]:
@@ -1075,9 +1090,15 @@ class AgenticRtcGateway(Gateway):
             fallback_syntax: List[_ClassifiedReply] = []
             perc_first_ts: Optional[float] = None
             act_first_ts: Optional[float] = None
+            first_valid_ts: Optional[float] = None
             fin_first_ts: Optional[float] = None
             winner: Optional[_ClassifiedReply] = None
             eff_perc_order = min(eff_k, self._perception_order)
+            action_priority_active = (
+                self._action_priority_after_perc > 0
+                and self._consec_perception_turns >= self._action_priority_after_perc
+            )
+            action_priority_counted = False
 
             try:
                 while tasks and winner is None:
@@ -1087,13 +1108,18 @@ class AgenticRtcGateway(Gateway):
                     if deadline - now <= 0.5:
                         break
                     wait_to = max(0.05, deadline - now - 0.5)
-                    if perc_first_ts is not None:
-                        rem = self._perception_wait_s - (now - perc_first_ts)
+                    if action_priority_active and first_valid_ts is not None:
+                        rem = self._action_harvest_s - (now - first_valid_ts)
                         if rem <= 0.0:
                             break
                         wait_to = min(wait_to, max(0.01, rem))
                     elif act_first_ts is not None:
                         rem = self._action_harvest_s - (now - act_first_ts)
+                        if rem <= 0.0:
+                            break
+                        wait_to = min(wait_to, max(0.01, rem))
+                    elif perc_first_ts is not None:
+                        rem = self._perception_wait_s - (now - perc_first_ts)
                         if rem <= 0.0:
                             break
                         wait_to = min(wait_to, max(0.01, rem))
@@ -1121,8 +1147,9 @@ class AgenticRtcGateway(Gateway):
                         batch.append(cls)
 
                     batch.sort(key=lambda c: (c.arrived_at, c.racer_idx))
-                    had_act, had_fin = bool(action_cands), bool(finish_cands)
-                    b_perc, b_fin = [], []
+                    had_valid_before = bool(perception_cands or action_cands)
+                    had_fin = bool(finish_cands)
+                    b_perc, b_act, b_fin = [], [], []
                     for c in batch:
                         if c.kind == "syntax_error":
                             self._syntax_rejected += 1
@@ -1133,28 +1160,44 @@ class AgenticRtcGateway(Gateway):
                         elif c.kind == "perception":
                             b_perc.append(c)
                         elif c.kind == "action":
-                            action_cands.append(c)
+                            b_act.append(c)
                         elif c.kind == "finish":
                             b_fin.append(c)
 
                     if b_perc:
-                        if (had_fin and not perception_cands) or b_fin:
-                            self._finish_overruled += 1
                         perception_cands.extend(b_perc)
                         if perc_first_ts is None:
                             perc_first_ts = perception_cands[0].arrived_at
-                        if eff_perc_order <= 1 or self._perception_wait_s <= 0.0 or len(perception_cands) >= eff_perc_order or not tasks:
-                            self._perception_fast_returns += 1
-                            winner = _select_fallback(perception_cands, self._fallback_strategy)[1]
+                        if first_valid_ts is None:
+                            first_valid_ts = b_perc[0].arrived_at
+                    if b_act:
+                        action_cands.extend(b_act)
+                        if act_first_ts is None:
+                            act_first_ts = action_cands[0].arrived_at
+                        if first_valid_ts is None:
+                            first_valid_ts = b_act[0].arrived_at
+                    if (b_perc or b_act) and ((had_fin and not had_valid_before) or b_fin):
+                        self._finish_overruled += 1
+
+                    # Unified Harvest Pool exit logic (v3.1):
+                    if action_priority_active and (perception_cands or action_cands):
+                        if not action_priority_counted and len(perception_cands) >= eff_perc_order and tasks:
+                            self._action_priority_triggered += 1
+                            action_priority_counted = True
+                        # Never let fast perception cells prematurely cancel slower in-flight action cells!
+                        if not tasks or len(action_cands) >= self._action_m:
+                            break
+                        if self._action_harvest_s <= 0.0 and (len(perception_cands) + len(action_cands)) >= self._action_m:
                             break
                         continue
 
                     if action_cands:
-                        if (had_fin and not had_act) or b_fin:
-                            self._finish_overruled += 1
-                        if act_first_ts is None:
-                            act_first_ts = action_cands[0].arrived_at
                         if self._action_m <= 1 or self._action_harvest_s <= 0.0 or len(action_cands) >= self._action_m or not tasks:
+                            break
+                        continue
+
+                    if b_perc:
+                        if eff_perc_order <= 1 or self._perception_wait_s <= 0.0 or len(perception_cands) >= eff_perc_order or not tasks:
                             break
                         continue
 
@@ -1173,8 +1216,12 @@ class AgenticRtcGateway(Gateway):
             finally:
                 await self._cancel_losers(tasks, task_eps)
 
+            # Unified Mixed-Pool Arbitration (v3.1):
+            # Prioritize physical actions over redundant perception when >=2 actions exist or action_priority_active!
             if winner is None:
-                if perception_cands:
+                if action_cands and (len(action_cands) >= 2 or action_priority_active or not perception_cands):
+                    winner = await self._select_action(messages, action_cands, deadline=deadline)
+                elif perception_cands:
                     self._perception_fast_returns += 1
                     winner = _select_fallback(perception_cands, self._fallback_strategy)[1]
                 elif action_cands:
@@ -1194,6 +1241,15 @@ class AgenticRtcGateway(Gateway):
             return reply
 
         self._native_rtc_turns += 1
+        if winner.kind == "action":
+            self._action_turns += 1
+            self._consec_perception_turns = 0
+        else:
+            if winner.kind == "perception":
+                self._perception_turns += 1
+            self._consec_perception_turns += 1
+            if self._consec_perception_turns > self._consec_perc_max:
+                self._consec_perc_max = self._consec_perception_turns
         if winner.event:
             self.log(winner.event)
         return winner.reply

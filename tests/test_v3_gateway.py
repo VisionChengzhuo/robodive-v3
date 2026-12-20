@@ -337,3 +337,87 @@ def test_v3_bug_fixes_color_legend_filter_unreachable_c1_arm_meta_and_missing_wa
     adm = LoadAdmissionController(["http://ep0:18400/v1/chat/completions"], fetch_fn=fetch_only_running)
     asyncio.run(adm.poll_once())
     assert adm.target_k() == 2
+
+
+def test_v3_1_unified_harvest_prevents_fast_look_from_starving_slow_goto_after_consec_perc() -> None:
+    """v3.1 (#824): After 2 consecutive perception turns, 3 fast look() must NOT cancel 2 slower goto(); IK + BoK picks best goto()."""
+    d2 = Decision2Client(
+        Decision2Config(url="http://mock-d2/v1/decisions", backend="decision2", timeout_s=5.0),
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.20, "cand_1": 0.80}}}})
+        ),
+    )
+
+    turn_num = 0
+    racer_in_turn = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal racer_in_turn
+        i = racer_in_turn
+        racer_in_turn += 1
+        if turn_num < 2:
+            # Turns 1 & 2: pure perception turns (fast-return at perception_order=2)
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_DelayedSSE(_sse_tool("python", {"code": "robot.look()"}), delay_s=0.01 * (i + 1)),
+            )
+        # Turn 3 (consec_perception_turns == 2 -> action_priority_active!):
+        # 3 fast look() at 0.01–0.03s vs 2 slightly slower goto() at 0.08–0.10s
+        if i < 3:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_DelayedSSE(_sse_tool("python", {"code": "robot.look()"}), delay_s=0.01 * (i + 1)),
+            )
+        code = "robot.goto([0.50, 0.10, 0.20])" if i == 3 else "robot.goto([0.62, 0.22, 0.18])"
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_DelayedSSE(_sse_tool("python", {"code": code}), delay_s=0.08 + 0.02 * (i - 3)),
+        )
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=5,
+        action_m=3,
+        action_harvest_s=2.0,
+        perception_order=2,
+        action_priority_after_perc=2,
+        idle_margin=0.10,
+        idle_min_prob=0.38,
+        ik_check_fn=lambda xyz, ang, arm=None: {"ok": True, "err_mm": 0.2, "reason": "ok"},
+        ik_prescreen_enabled=True,
+        decision2_client=d2,
+        render_overlay_fn=lambda _m: {
+            "primary": np.zeros((16, 16, 3), dtype=np.uint8),
+            "_overlay_meta": {"projected_primary": True, "projected_wrist": False, "raw_only": False},
+        },
+        async_transport=httpx.MockTransport(handler),
+    )
+    try:
+        # Turns 1 & 2: perception
+        for t in range(2):
+            turn_num = t
+            racer_in_turn = 0
+            r_p = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 30.0)
+            assert "look()" in r_p.calls[0]["function"]["arguments"]
+
+        # Turn 3: fast look() MUST NOT starve slower goto(); Decision2 BoK selects cand_1 (0.62)!
+        turn_num = 2
+        racer_in_turn = 0
+        r_a = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 30.0)
+        assert "0.62" in r_a.calls[0]["function"]["arguments"]
+
+        tel = gw.telemetry()
+        assert tel["perception_turns"] == 2
+        assert tel["action_turns"] == 1
+        assert tel["consec_perc_max"] == 2
+        assert tel["action_priority_triggered"] == 1
+        assert tel["action_bok_ok"] == 1
+        assert tel["action_bok_overruled_fastest"] == 1
+        assert tel["ik_check_calls"] == 2
+    finally:
+        gw.close()
