@@ -36,6 +36,7 @@ from .vision_ik import (
     build_session_ik_checker,
     build_session_in_motion_overlay_renderer,
     build_session_rgb_overlay_renderer,
+    capture_session_camera_projectors,
 )
 
 OFFICIAL_ROBORSI_MAX_TOKENS: int = 8192
@@ -230,13 +231,27 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-class PreemptibleSessionProxy:
-    """Zero-intrusion main-thread proxy wrapping upstream HexaShell `session` for Wave-v3.2 in-motion preemption.
+_MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "arc", "push_arc"})
 
-    - Intercepts ONLY `dispatch("goto", args, kwargs)` when `dry_run=False` and move distance > `chunk_m` (default 0.08m).
-    - All other calls (and `dry_run=True` IK checks) pass straight through to the underlying `session`.
+
+class _InFlightPreempt(Exception):
+    """Internal control-flow signal raised cleanly after `Driver.transmit()` when fixed-frequency S1 preempts a move."""
+
+    def __init__(self, decision: Any, *, steps_taken: int = 0) -> None:
+        super().__init__(str(getattr(decision, "action", "preempt")))
+        self.decision = decision
+        self.steps_taken = int(steps_taken)
+
+
+class PreemptibleSessionProxy:
+    """Zero-intrusion main-thread proxy wrapping upstream HexaShell `session` for Wave-v3.3 in-flight visual preemption.
+
     - Strictly main-thread only: background `AsyncTrajectoryStreamer` NEVER touches `session` directly.
-    - Preserves original `pitch`/`yaw`/`roll`/`speed` on every micro-chunk; applies `grip` ONLY on the final chunk.
+    - Flushes stale background candidates on ANY non-motion op (outside `_MOTION_OPS`) so perception/query stdout is never bypassed.
+    - Preserves zero settle-step tax (`chunk_m=0.20m`, `max_chunks=2`) while enabling:
+      1. True mid-motion live RGB sampling + O(1) preemption at step granularity on `RoboDojoSession` (`Driver.transmit` hook).
+      2. Fixed-frequency background visual discrimination + zero-tax between-call switching/early-stopping on LIBERO-Pro 2.0 & RoboDojo.
+      3. Full dual-arm (`left`/`right`) fidelity for `goto` & `gripper`, returning genuine `Move`/`Grip`-compatible results on early stop.
     """
 
     def __init__(
@@ -250,6 +265,7 @@ class PreemptibleSessionProxy:
         chunk_m: Optional[float] = None,
         max_chunks: Optional[int] = None,
         max_switches_per_goto: int = 3,
+        inflight_sample_period_s: Optional[float] = None,
     ) -> None:
         self._session = session
         self._streamer_getter = streamer_getter
@@ -264,6 +280,14 @@ class PreemptibleSessionProxy:
             _default_mc = 2
         self._max_chunks = max(1, int(max_chunks if max_chunks is not None else _default_mc))
         self._max_switches = max(0, int(max_switches_per_goto))
+        self._inflight_sample_period_s = max(
+            0.05,
+            float(
+                inflight_sample_period_s
+                if inflight_sample_period_s is not None
+                else _env_float("RTC_V33_INFLIGHT_SAMPLE_PERIOD_S", 0.4)
+            ),
+        )
         self._is_dual = _is_dual_arm_session(session)
         self._cell_motion_idx = 0
         self._cell_turn_seq = -1
@@ -271,13 +295,16 @@ class PreemptibleSessionProxy:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._session, name)
 
-    def _read_tcp_xyz(self, arm: Optional[str] = None) -> Optional[Tuple[float, float, float]]:
+    def _read_state_obj(self) -> Any:
         if _is_session_over(self._session):
             return None
         try:
-            st = self._session.dispatch("state", (), {})
+            return self._session.dispatch("state", (), {})
         except Exception:
             return None
+
+    def _read_tcp_xyz(self, arm: Optional[str] = None) -> Optional[Tuple[float, float, float]]:
+        st = self._read_state_obj()
         if st is None:
             return None
         at = None
@@ -297,7 +324,7 @@ class PreemptibleSessionProxy:
         return None
 
     def _sample_live_slot(self, streamer: Any, arm: Optional[str] = None) -> Tuple[float, Any]:
-        """Sample live pure-RGB frames + TCP on main thread and return `(ts, LatestObsSlot)`."""
+        """Sample live pure-RGB frames + TCP + stateless pinhole projectors on main thread and return `(ts, slot)`."""
         ts = time.monotonic()
         from .async_rtc import LatestObsSlot
 
@@ -320,6 +347,7 @@ class PreemptibleSessionProxy:
             except Exception:
                 pass
         tcp = self._read_tcp_xyz(arm=arm)
+        projectors = capture_session_camera_projectors(self._session)
         prev = None
         if streamer is not None:
             prev = streamer.latest_obs() if hasattr(streamer, "latest_obs") and callable(streamer.latest_obs) else getattr(streamer, "_latest_obs", None)
@@ -332,6 +360,7 @@ class PreemptibleSessionProxy:
             task_description=str(getattr(prev, "task_description", "") or ""),
             conv_wire=tuple(getattr(prev, "conv_wire", ()) or ()),
             tools=tuple(getattr(prev, "tools", ()) or ()),
+            projectors=projectors if projectors else None,
         )
         if streamer is not None:
             try:
@@ -341,7 +370,7 @@ class PreemptibleSessionProxy:
         return ts, slot
 
     def _publish_live_obs(self, streamer: Any, arm: Optional[str] = None) -> float:
-        """Sample live pure-RGB frames + TCP on main thread and publish immutable `LatestObsSlot`."""
+        """Sample live pure-RGB frames + TCP + stateless pinhole projectors on main thread and publish `LatestObsSlot`."""
         ts, _slot = self._sample_live_slot(streamer, arm=arm)
         return ts
 
@@ -402,25 +431,275 @@ class PreemptibleSessionProxy:
                 pass
         return failed
 
-    @staticmethod
-    def _format_goto_summary(
+    def _publish_in_step_robodojo_obs(self, streamer: Any, host: Any, driver: Any, arm: Optional[str]) -> float:
+        """Zero-step-tax live RGB + FK + Camera snapshot directly from RoboDojo `host.snap` during `Driver.transmit`."""
+        ts = time.monotonic()
+        try:
+            from .async_rtc import LatestObsSlot
+
+            snap = getattr(host, "snap", None)
+            imgs = getattr(snap, "images", None) if snap is not None else None
+            p_rgb = imgs.get("head") if isinstance(imgs, Mapping) else None
+            w_rgb = imgs.get("right_wrist") if isinstance(imgs, Mapping) else None
+            lw_rgb = imgs.get("left_wrist") if isinstance(imgs, Mapping) else None
+            tcp: Optional[Tuple[float, float, float]] = None
+            eff_arm = arm if arm in ("left", "right") else "right"
+            try:
+                pose = driver.grasp_pose(eff_arm)
+                tcp = (float(pose[0, 3]), float(pose[1, 3]), float(pose[2, 3]))
+            except Exception:
+                tcp = None
+            projectors = capture_session_camera_projectors(self._session)
+            prev = streamer.latest_obs() if hasattr(streamer, "latest_obs") and callable(streamer.latest_obs) else None
+            slot = LatestObsSlot(
+                obs_ts=ts,
+                primary_rgb=p_rgb.copy() if hasattr(p_rgb, "copy") else p_rgb,
+                wrist_rgb=w_rgb.copy() if hasattr(w_rgb, "copy") else w_rgb,
+                left_wrist_rgb=lw_rgb.copy() if hasattr(lw_rgb, "copy") else lw_rgb,
+                tcp_xyz=tcp,
+                task_description=str(getattr(prev, "task_description", "") or ""),
+                conv_wire=tuple(getattr(prev, "conv_wire", ()) or ()),
+                tools=tuple(getattr(prev, "tools", ()) or ()),
+                projectors=projectors if projectors else None,
+            )
+            streamer.publish_obs(slot)
+        except Exception:
+            pass
+        return ts
+
+    @contextlib.contextmanager
+    def _mid_motion_step_hook(
+        self,
+        streamer: Any,
+        arm: Optional[str],
+        *,
+        can_switch_fn: Optional[Callable[[], bool]] = None,
+    ) -> Iterator[None]:
+        """Hook `RoboDojoSession.host.driver.transmit` (0-line `hexashell/` diff) for true mid-motion RGB sampling + O(1) preemption."""
+        host = getattr(self._session, "host", None)
+        driver = getattr(host, "driver", None) if host is not None else None
+        orig_transmit = getattr(driver, "transmit", None) if driver is not None else None
+        if not callable(orig_transmit) or getattr(driver, "pair", None) is not None:
+            yield
+            return
+
+        last_sample_ts = time.monotonic()
+        steps_taken = 0
+        eff_arm = arm if arm in ("left", "right") else None
+
+        def _wrapped_transmit(joints: Any = None) -> Any:
+            nonlocal last_sample_ts, steps_taken
+            snap = orig_transmit(joints)
+            steps_taken += 1
+            now = time.monotonic()
+            if (now - last_sample_ts) >= self._inflight_sample_period_s:
+                last_sample_ts = self._publish_in_step_robodojo_obs(streamer, host, driver, eff_arm)
+            if hasattr(streamer, "poll_preemption"):
+                preempt = streamer.poll_preemption(clear=True)
+                p_act = str(getattr(preempt, "action", "continue_active")) if preempt is not None else "continue_active"
+                if preempt is not None and p_act in ("early_stop", "slow_thinking", "switch"):
+                    # P1 #3: Never interrupt a valid move for a rejected switch (budget exhausted or IK unreachable)!
+                    if p_act == "switch":
+                        if can_switch_fn is not None and not can_switch_fn():
+                            return snap
+                        new_pt, new_ang, _new_ts = self._extract_switch_pose(preempt)
+                        if new_pt is None or not self._validate_switch_ik(new_pt, new_ang, eff_arm):
+                            return snap
+                    # Lock command to current live joint angles so the arm holds pose cleanly instead of pushing on
+                    try:
+                        if eff_arm is not None and eff_arm in driver.now.arms:
+                            driver.command[eff_arm] = driver.now.arms[eff_arm].joints.copy()
+                        else:
+                            for ak in driver.rig.arms:
+                                if ak in driver.now.arms:
+                                    driver.command[ak] = driver.now.arms[ak].joints.copy()
+                    except Exception:
+                        pass
+                    raise _InFlightPreempt(preempt, steps_taken=steps_taken)
+            return snap
+
+        driver.transmit = _wrapped_transmit
+        try:
+            yield
+        finally:
+            driver.transmit = orig_transmit
+
+    def _extract_op_arm(self, op: str, args: tuple, kwargs: Mapping[str, Any]) -> Optional[str]:
+        if not self._is_dual:
+            return None
+        kw_arm = kwargs.get("arm")
+        if isinstance(kw_arm, str) and kw_arm.strip().lower() in ("left", "right"):
+            return kw_arm.strip().lower()
+        if args and isinstance(args[0], str) and args[0].strip().lower() in ("left", "right"):
+            return args[0].strip().lower()
+        return None
+
+    def _build_op_summary(
+        self,
+        op: str,
+        args: tuple,
+        kwargs: Mapping[str, Any],
+        arm: Optional[str],
+        target_xyz: Optional[Tuple[float, float, float]] = None,
+    ) -> str:
+        if op == "goto" and target_xyz is not None:
+            tx, ty, tz = target_xyz
+            return f"goto({arm}, [{tx:.3f}, {ty:.3f}, {tz:.3f}])" if arm else f"goto([{tx:.3f}, {ty:.3f}, {tz:.3f}])"
+        if op == "gripper":
+            opening = kwargs.get("opening", kwargs.get("open"))
+            if opening is None:
+                if self._is_dual and len(args) >= 2:
+                    opening = args[1]
+                elif not self._is_dual and len(args) >= 1:
+                    opening = args[0]
+            return f"gripper({arm}, {opening!r})" if arm else f"gripper({opening!r})"
+        return f"{op}({arm})" if arm else f"{op}()"
+
+    def _make_early_stop_grip(self, arm: Optional[str], args: tuple, kwargs: Mapping[str, Any]) -> Any:
+        """Build a genuine `Grip`-compatible result on early stop so REPL code never hits `AttributeError`."""
+        st = self._read_state_obj()
+        opening = 1.0
+        width_m = 0.08
+        holding: Optional[bool] = False
+        goal = 1.0
+        steps_left = None
+        if st is not None:
+            steps_left = getattr(st, "steps_left", None)
+            arms = getattr(st, "arms", None) if not isinstance(st, Mapping) else st.get("arms")
+            if isinstance(arms, Mapping) and arms:
+                arm_key = str(arm or "right").strip().lower()
+                ast_obj = arms.get(arm_key)
+                if ast_obj is not None:
+                    opening = float(getattr(ast_obj, "gripper", 1.0) or 0.0)
+                    goal = float(getattr(ast_obj, "goal", opening) or 0.0)
+                    holding = getattr(ast_obj, "holding", False)
+                    raw_w = getattr(ast_obj, "width_m", None)
+                    width_m = float(raw_w) if raw_w is not None else round(max(0.0, min(1.0, opening)) * 0.08, 4)
+            else:
+                opening = float(getattr(st, "gripper", 1.0) or 0.0)
+                width_m = float(getattr(st, "width_m", 0.08) or 0.0)
+                goal = float(getattr(st, "goal", opening) or 0.0)
+                holding = getattr(st, "holding", False)
+        if self._is_dual:
+            try:
+                from hexashell.robot.results import Grip as DualGrip  # type: ignore[import]
+
+                return DualGrip(
+                    arm=str(arm or "right"),
+                    opening=opening,
+                    width_m=width_m,
+                    holding=holding,
+                    steps=0,
+                    goal=goal,
+                    steps_left=steps_left,
+                    notes=["early_stopped by in-flight visual arbitration"],
+                    halt="Blocked",
+                    refused=True,
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                from hexashell.benches.results import Grip as SingleGrip  # type: ignore[import]
+
+                return SingleGrip(
+                    opening=opening,
+                    width_m=width_m,
+                    holding=holding,
+                    goal=goal,
+                    steps=0,
+                    steps_left=steps_left,
+                    notes=["early_stopped by in-flight visual arbitration"],
+                )
+            except Exception:
+                pass
+        return types.SimpleNamespace(
+            arm=str(arm or "right"),
+            opening=opening,
+            width_m=width_m,
+            holding=holding,
+            goal=goal,
+            steps=0,
+            steps_left=steps_left,
+            notes=["early_stopped by in-flight visual arbitration"],
+            halt="Blocked",
+            refused=True,
+            ok=False,
+            reached=False,
+            blocked=True,
+            early_stopped=True,
+        )
+
+    def _make_early_stop_move(
+        self,
+        arm: Optional[str],
+        tcp: Tuple[float, float, float],
+        cur_angles: Optional[Tuple[float, float, float]],
         target_xyz: Tuple[float, float, float],
         *,
-        arm: Optional[str] = None,
-        angles: Optional[Tuple[float, float, float]] = None,
-        grip: Any = None,
-    ) -> str:
-        """F12: Include arm, orientation, and grip in `JUST EXECUTED` summary for S1."""
-        tx, ty, tz = target_xyz
-        parts = []
-        if arm:
-            parts.append(f"arm={arm}")
-        parts.append(f"xyz=[{tx:.3f}, {ty:.3f}, {tz:.3f}]")
-        if angles is not None:
-            parts.append(f"pyr=({angles[0]:.0f},{angles[1]:.0f},{angles[2]:.0f})")
-        if grip is not None:
-            parts.append(f"grip={grip}")
-        return f"goto({', '.join(parts)})"
+        steps: int = 0,
+        allow_dry_run: bool = False,
+    ) -> Any:
+        """Build a genuine upstream `Move` with `reached=False, blocked=True, ok=False` so caller REPL
+        code never mistakes an early-stopped move for a completed motion."""
+        ang = cur_angles if cur_angles is not None else (0.0, 0.0, 0.0)
+        err_mm = round(math.dist(tcp, target_xyz) * 1000.0, 1)
+        if self._is_dual:
+            try:
+                from hexashell.robot.results import Move as DualMove  # type: ignore[import]
+
+                return DualMove(
+                    arm=str(arm or "right"),
+                    reached=False,
+                    at=tcp,
+                    angles=ang,
+                    target=target_xyz,
+                    target_angles=ang,
+                    err_mm=err_mm,
+                    err_deg=0.0,
+                    steps=int(steps),
+                    path="direct",
+                    moved=(steps > 0),
+                    blocked=True,
+                    dropped=False,
+                    skipped=max(1, int(steps == 0)),
+                    notes=["early_stopped by in-flight visual arbitration"],
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                from hexashell.benches.results import Move as SingleMove  # type: ignore[import]
+
+                return SingleMove(
+                    reached=False,
+                    moved=(steps > 0),
+                    target=target_xyz,
+                    target_angles=ang,
+                    at=tcp,
+                    angles=ang,
+                    err_mm=err_mm,
+                    err_deg=0.0,
+                    steps=int(steps),
+                    blocked=True,
+                    dry_run=False,
+                    notes=["early_stopped by in-flight visual arbitration"],
+                )
+            except Exception:
+                pass
+        return types.SimpleNamespace(
+            ok=False,
+            reached=False,
+            moved=(steps > 0),
+            blocked=True,
+            dropped=False,
+            at=tcp,
+            angles=ang,
+            target=target_xyz,
+            steps=int(steps),
+            early_stopped=True,
+            notes=["early_stopped by in-flight visual arbitration"],
+        )
 
     def _parse_goto_target(
         self,
@@ -436,11 +715,16 @@ class PreemptibleSessionProxy:
             if len(args) >= 2 and isinstance(args[0], str):
                 if args[0] == "both":
                     return None
-                arm = args[0]
+                arm = args[0].strip().lower()
                 xyz_raw = args[1]
             elif len(args) == 1 and isinstance(args[0], str):
-                arm = args[0]
+                arm = args[0].strip().lower()
                 xyz_raw = kwargs.get("xyz")
+            elif isinstance(kwargs.get("arm"), str):
+                if kwargs["arm"] == "both":
+                    return None
+                arm = kwargs["arm"].strip().lower()
+                xyz_raw = args[0] if len(args) >= 1 else kwargs.get("xyz")
             else:
                 return None
         else:
@@ -448,7 +732,6 @@ class PreemptibleSessionProxy:
                 xyz_raw = args[0]
             else:
                 xyz_raw = kwargs.get("xyz")
-        # BUG-V3.2-5: Accept 3-element numpy.ndarray as well as list/tuple of numbers (exclude bool)
         if hasattr(xyz_raw, "tolist") and getattr(xyz_raw, "ndim", None) == 1 and getattr(xyz_raw, "size", None) == 3:
             xyz_raw = xyz_raw.tolist()
         if (
@@ -461,11 +744,61 @@ class PreemptibleSessionProxy:
                 return (arm, pt)
         return None
 
+    def _confirm_preempt_safe(self, streamer: Any, decision: Any) -> None:
+        if decision is not None and hasattr(streamer, "confirm_preemption"):
+            try:
+                streamer.confirm_preemption(decision)
+            except Exception:
+                pass
+
+    def _update_active_motion_safe(
+        self,
+        streamer: Any,
+        target_xyz: Tuple[float, float, float],
+        angles: Optional[Tuple[float, float, float]],
+        *,
+        active_obs_ts: float,
+        active_summary: str,
+        arm: Optional[str],
+    ) -> None:
+        if hasattr(streamer, "update_active_motion"):
+            try:
+                streamer.update_active_motion(
+                    target_xyz,
+                    angles,
+                    active_obs_ts=active_obs_ts,
+                    active_summary=active_summary,
+                    arm=arm,
+                )
+            except Exception:
+                pass
+
     def _stop_motion_safe(self, streamer: Any, *, keep_fresh: bool, drain_inflight: bool) -> None:
         try:
             streamer.stop_motion(keep_fresh=keep_fresh, drain_inflight=drain_inflight)
         except TypeError:
             streamer.stop_motion(keep_fresh=keep_fresh)
+
+    def _start_motion_safe(
+        self,
+        streamer: Any,
+        active_obs_ts: float,
+        target_xyz: Tuple[float, float, float],
+        *,
+        active_angles: Optional[Tuple[float, float, float]],
+        arm: Optional[str],
+        active_summary: str,
+    ) -> None:
+        try:
+            streamer.start_motion(
+                active_obs_ts,
+                target_xyz,
+                active_angles=active_angles,
+                arm=arm,
+                active_summary=active_summary,
+            )
+        except TypeError:
+            streamer.start_motion(active_obs_ts, target_xyz, active_angles=active_angles, arm=arm)
 
     def _advance_cell_motion_idx(self, streamer: Any) -> int:
         cur_tseq = int(getattr(streamer, "_current_turn_seq", 0))
@@ -485,6 +818,7 @@ class PreemptibleSessionProxy:
         active_obs_ts: float,
         arm: Optional[str],
         between_call: bool,
+        active_summary: str = "",
     ) -> Any:
         try:
             return streamer.evaluate_in_motion(
@@ -494,36 +828,81 @@ class PreemptibleSessionProxy:
                 overlay_fn=self._in_motion_overlay_fn,
                 ik_check_fn=self._ik_check_fn,
                 arm=arm,
+                active_summary=active_summary,
                 between_call=between_call,
             )
         except TypeError:
-            return streamer.evaluate_in_motion(
-                target_xyz,
-                cur_angles,
-                active_obs_ts=active_obs_ts,
-                overlay_fn=self._in_motion_overlay_fn,
-                ik_check_fn=self._ik_check_fn,
-                arm=arm,
-            )
+            try:
+                return streamer.evaluate_in_motion(
+                    target_xyz,
+                    cur_angles,
+                    active_obs_ts=active_obs_ts,
+                    overlay_fn=self._in_motion_overlay_fn,
+                    ik_check_fn=self._ik_check_fn,
+                    arm=arm,
+                    between_call=between_call,
+                )
+            except TypeError:
+                return streamer.evaluate_in_motion(
+                    target_xyz,
+                    cur_angles,
+                    active_obs_ts=active_obs_ts,
+                    overlay_fn=self._in_motion_overlay_fn,
+                    ik_check_fn=self._ik_check_fn,
+                    arm=arm,
+                )
 
-    def _parse_gripper_arm(self, args: tuple, kwargs: Mapping[str, Any]) -> Optional[str]:
-        if isinstance(kwargs.get("arm"), str) and kwargs["arm"].strip():
-            return kwargs["arm"].strip().lower()
-        if self._is_dual and args and isinstance(args[0], str):
-            a = args[0].strip().lower()
-            if a in ("left", "right"):
-                return a
-        return None
+    def _validate_switch_ik(
+        self,
+        new_xyz: Tuple[float, float, float],
+        new_angles: Optional[Tuple[float, float, float]],
+        arm: Optional[str],
+    ) -> bool:
+        if self._ik_check_fn is None:
+            return True
+        try:
+            try:
+                res = self._ik_check_fn(new_xyz, new_angles, arm=arm)
+            except TypeError:
+                res = self._ik_check_fn(new_xyz, new_angles)
+            if isinstance(res, Mapping) and res.get("ok") is False:
+                return False
+        except Exception:
+            pass
+        return True
+
+    def _extract_switch_pose(
+        self,
+        decision: Any,
+    ) -> Tuple[Optional[Tuple[float, float, float]], Optional[Tuple[float, float, float]], float]:
+        cand = getattr(decision, "candidate", None)
+        new_xyz = getattr(decision, "target_xyz", None)
+        if new_xyz is None and cand is not None:
+            c_targets = getattr(cand, "targets_xyz", None)
+            if c_targets and len(c_targets) >= 1:
+                new_xyz = c_targets[0]
+        pt: Optional[Tuple[float, float, float]] = None
+        if new_xyz is not None and len(new_xyz) >= 3:
+            pt = (float(new_xyz[0]), float(new_xyz[1]), float(new_xyz[2]))
+        c_ang = getattr(decision, "angles", None)
+        if c_ang is None and cand is not None:
+            c_ang = getattr(cand, "angles_deg", None)
+        ang: Optional[Tuple[float, float, float]] = None
+        if c_ang is not None and len(c_ang) >= 3:
+            ang = (float(c_ang[0]), float(c_ang[1]), float(c_ang[2]))
+        cand_ts = float(getattr(cand, "obs_ts", 0.0) or getattr(decision, "obs_ts", 0.0) or time.monotonic())
+        return pt, ang, cand_ts
 
     def _run_tool_with_async_overlap(self, name: str, args: tuple, kwargs: dict, streamer: Any, prep: Any = None) -> Any:
-        """Execute a non-chunked physical motion tool (`gripper`/`both`/unparsed `goto`) with zero-step-tax bg overlap."""
+        """Execute a non-chunked physical motion tool (`gripper`/`home`/`both`/unparsed `goto`) with async + contingency overlap."""
         op = str(name or "").strip().lower()
-        arm = self._parse_gripper_arm(args, kwargs) if op == "gripper" else None
+        arm = self._extract_op_arm(op, args, kwargs)
         call_idx = self._advance_cell_motion_idx(streamer if streamer is not None else prep)
         tcp = self._read_tcp_xyz(arm=arm)
         anchor = tcp if tcp is not None else (0.0, 0.0, 0.0)
+        summary = self._build_op_summary(op, args, kwargs, arm, anchor if op == "goto" else None)
         obs_ts, slot = self._sample_live_slot(streamer, arm=arm)
-        if streamer is not None and prep is None and call_idx >= 1 and op != "gripper":
+        if streamer is not None and call_idx >= 1:
             decision = self._eval_in_motion_safe(
                 streamer,
                 anchor,
@@ -531,43 +910,56 @@ class PreemptibleSessionProxy:
                 active_obs_ts=obs_ts,
                 arm=arm,
                 between_call=True,
+                active_summary=summary,
             )
-            if str(getattr(decision, "action", "continue_active") or "continue_active") == "early_stop":
+            act = str(getattr(decision, "action", "continue_active") or "continue_active")
+            if act in ("early_stop", "slow_thinking"):
                 self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
-                return types.SimpleNamespace(ok=False, reached=False, blocked=True, early_stopped=True, steps=0)
+                if prep is not None:
+                    prep.record_motion_outcome(success=False, early_stopped=True)
+                    prep.invalidate_wave()
+                if op == "gripper":
+                    return self._make_early_stop_grip(arm, args, kwargs)
+                return self._make_early_stop_move(arm, anchor, None, anchor, steps=0)
         if prep is not None:
-            kw_brief = {k: v for k, v in kwargs.items() if k in ("open", "close", "grip", "arm", "left", "right")}
-            arm_str = f"arm={arm}, " if arm else ""
-            act_desc = f"{op}({arm_str}args={args[:2]}, kw={kw_brief})"
             self._start_contingency_wave(
                 prep,
                 slot,
                 op_name=op,
                 has_grip_arg=(op == "gripper" or kwargs.get("grip") is not None),
                 cell_motion_count=call_idx + 1,
-                action_summary=act_desc[:160],
+                action_summary=summary,
             )
-        elif streamer is not None:
-            streamer.start_motion(obs_ts, anchor, active_angles=None, arm=arm)
-        res = None
+        if streamer is not None:
+            self._start_motion_safe(streamer, obs_ts, anchor, active_angles=None, arm=arm, active_summary=summary)
+        early_stopped = False
         exc_raised = False
+        res = None
         try:
             res = self._session.dispatch(name, args, kwargs)
             if streamer is not None:
                 self._publish_live_obs(streamer, arm=arm)
+                if hasattr(streamer, "poll_preemption"):
+                    post_p = streamer.poll_preemption(clear=True)
+                    if post_p is not None and str(getattr(post_p, "action", "")) in ("early_stop", "slow_thinking"):
+                        self._confirm_preempt_safe(streamer, post_p)
+                        early_stopped = True
+                if not early_stopped and hasattr(streamer, "reset_early_stop_streak"):
+                    streamer.reset_early_stop_streak()
             return res
         except BaseException:
             exc_raised = True
             raise
         finally:
             if prep is not None:
-                failed = self._record_contingency_result(prep, res, early_stopped=False, exc_raised=exc_raised)
+                failed = self._record_contingency_result(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
                 if failed:
                     prep.invalidate_wave()
                 else:
                     prep.stop_wave(keep_ready=True, drain_inflight=True)
-            elif streamer is not None:
-                self._stop_motion_safe(streamer, keep_fresh=(not exc_raised), drain_inflight=(not exc_raised))
+            if streamer is not None:
+                keep = (not early_stopped) and (not exc_raised)
+                self._stop_motion_safe(streamer, keep_fresh=keep, drain_inflight=keep)
 
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
         op = str(name or "").strip().lower()
@@ -579,16 +971,16 @@ class PreemptibleSessionProxy:
         if streamer is None and prep is None:
             return self._session.dispatch(name, args, kwargs)
 
-        # Wave-v3.3/v3.4 (F01): NEVER keep stale bg/contingency waves across non-motion ops or `wait`!
-        if op not in ("goto", "gripper", "both", "home"):
+        # Wave-v3.3/v3.4: NEVER run bg streaming or keep speculative waves on ANY non-motion op (`find`/`measure`/`look`/`wait`/etc.).
+        # Hard-clear stale bg candidates so `gateway.ask()` ALWAYS sees their stdout!
+        if op not in _MOTION_OPS:
             if streamer is not None:
                 self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
             if prep is not None:
                 prep.invalidate_wave()
             return self._session.dispatch(name, args, kwargs)
 
-        # Physical motion tools (`gripper` / `both` / `home`)
-        if op in ("gripper", "both", "home"):
+        if op != "goto":
             return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep)
 
         parsed = self._parse_goto_target(args, kwargs)
@@ -602,10 +994,13 @@ class PreemptibleSessionProxy:
 
         call_idx = self._advance_cell_motion_idx(streamer if streamer is not None else prep)
         is_between_call = call_idx >= 1
+        switches_done = 0
         dist = math.dist(tcp, target_xyz)
         dz = target_xyz[2] - tcp[2]
+
         if dist <= self._chunk_m:
-            # Wave-v3.3/v3.4: Atomic <=chunk_m goto (ZERO extra step tax!) + between-call switch or contingency wave!
+            # Wave-v3.3/v3.4: Atomic <=chunk_m goto (ZERO extra settle-step tax!)
+            # + zero-tax between-call switch/stop + fixed-freq in-flight S1 monitoring + S2-Serves-S1 contingency wave!
             cur_angles: Optional[Tuple[float, float, float]] = None
             if all(kwargs.get(k) is not None for k in ("pitch", "yaw", "roll")):
                 try:
@@ -616,82 +1011,163 @@ class PreemptibleSessionProxy:
             eff_target = target_xyz
             eff_kw = dict(kwargs)
             eff_args = args
-            # Check FreshCandidatePool before call execution (zero-tax between-call visual switching)
-            if streamer is not None and prep is None:
+
+            if streamer is not None and is_between_call:
                 decision = self._eval_in_motion_safe(
                     streamer,
                     eff_target,
                     cur_angles,
                     active_obs_ts=active_obs_ts,
                     arm=arm,
-                    between_call=is_between_call,
+                    between_call=True,
+                    active_summary=self._build_op_summary("goto", eff_args, eff_kw, arm, eff_target),
                 )
                 act = str(getattr(decision, "action", "continue_active") or "continue_active")
-                if act == "early_stop":
+                if act in ("early_stop", "slow_thinking"):
                     self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
-                    dry_args = (arm, list(tcp)) if (self._is_dual and arm is not None) else (list(tcp),)
-                    try:
-                        return self._session.dispatch("goto", dry_args, {"dry_run": True})
-                    except Exception:
-                        return types.SimpleNamespace(ok=False, reached=False, blocked=True, at=tcp, angles=cur_angles, steps=0)
-                if act == "switch" and self._max_switches > 0:
-                    cand = getattr(decision, "candidate", None)
-                    new_xyz = getattr(decision, "target_xyz", None)
-                    if new_xyz is None and cand is not None:
-                        c_targets = getattr(cand, "targets_xyz", None)
-                        if c_targets and len(c_targets) >= 1:
-                            new_xyz = c_targets[0]
-                    if new_xyz is not None and len(new_xyz) >= 3:
-                        eff_target = (float(new_xyz[0]), float(new_xyz[1]), float(new_xyz[2]))
+                    if prep is not None:
+                        prep.record_motion_outcome(success=False, early_stopped=True)
+                        prep.invalidate_wave()
+                    return self._make_early_stop_move(arm, tcp, cur_angles, eff_target, steps=0)
+                if act == "switch" and switches_done < self._max_switches:
+                    new_pt, new_ang, new_ts = self._extract_switch_pose(decision)
+                    if new_pt is not None and self._validate_switch_ik(new_pt, new_ang, arm):
+                        eff_target = new_pt
                         eff_kw.pop("grip", None)
                         eff_kw.pop("xyz", None)
-                        c_ang = getattr(decision, "angles", None)
-                        if c_ang is None and cand is not None:
-                            c_ang = getattr(cand, "angles_deg", None)
-                        if c_ang is not None and len(c_ang) >= 3:
-                            cur_angles = (float(c_ang[0]), float(c_ang[1]), float(c_ang[2]))
+                        eff_kw.pop("arm", None)
+                        if new_ang is not None:
+                            cur_angles = new_ang
                             eff_kw["pitch"], eff_kw["yaw"], eff_kw["roll"] = cur_angles
+                        active_obs_ts = new_ts
                         eff_args = (arm, list(eff_target)) if (self._is_dual and arm is not None) else (list(eff_target),)
+                        switches_done += 1
+
+            early_stopped = False
+            exc_raised = False
+            res = None
+            act_summary = self._build_op_summary("goto", eff_args, eff_kw, arm, eff_target)
             if prep is not None:
                 self._start_contingency_wave(
                     prep,
                     slot,
                     op_name="goto",
-                    move_dist_m=dist,
-                    delta_z_m=dz,
+                    move_dist_m=math.dist(tcp, eff_target),
+                    delta_z_m=(eff_target[2] - tcp[2]),
                     has_grip_arg=(eff_kw.get("grip") is not None),
                     cell_motion_count=call_idx + 1,
-                    action_summary=self._format_goto_summary(eff_target, arm=arm, angles=cur_angles, grip=eff_kw.get("grip")),
+                    action_summary=act_summary,
                 )
-            elif streamer is not None:
-                streamer.start_motion(active_obs_ts, eff_target, active_angles=cur_angles, arm=arm)
-            res = None
-            exc_raised = False
+            if streamer is not None:
+                self._start_motion_safe(
+                    streamer,
+                    active_obs_ts,
+                    eff_target,
+                    active_angles=cur_angles,
+                    arm=arm,
+                    active_summary=act_summary,
+                )
             try:
-                res = self._session.dispatch("goto", eff_args, eff_kw)
-                if streamer is not None:
-                    if hasattr(streamer, "record_micro_chunk"):
-                        streamer.record_micro_chunk()
-                    self._publish_live_obs(streamer, arm=arm)
+                while not _is_session_over(self._session):
+                    try:
+                        if streamer is not None:
+                            with self._mid_motion_step_hook(
+                                streamer,
+                                arm,
+                                can_switch_fn=lambda: switches_done < self._max_switches,
+                            ):
+                                res = self._session.dispatch("goto", eff_args, eff_kw)
+                        else:
+                            res = self._session.dispatch("goto", eff_args, eff_kw)
+                        if streamer is not None:
+                            if hasattr(streamer, "record_micro_chunk"):
+                                streamer.record_micro_chunk()
+                            self._publish_live_obs(streamer, arm=arm)
+                            if hasattr(streamer, "poll_preemption"):
+                                post_p = streamer.poll_preemption(clear=True)
+                                if post_p is not None and str(getattr(post_p, "action", "")) in ("early_stop", "slow_thinking"):
+                                    self._confirm_preempt_safe(streamer, post_p)
+                                    early_stopped = True
+                            if not early_stopped and hasattr(streamer, "reset_early_stop_streak"):
+                                streamer.reset_early_stop_streak()
+                        return res
+                    except _InFlightPreempt as pre:
+                        p_act = str(getattr(pre.decision, "action", "early_stop"))
+                        cur_tcp_now = self._read_tcp_xyz(arm=arm) or tcp
+                        if p_act == "switch":
+                            if switches_done < self._max_switches:
+                                new_pt, new_ang, new_ts = self._extract_switch_pose(pre.decision)
+                                if new_pt is not None and self._validate_switch_ik(new_pt, new_ang, arm):
+                                    self._confirm_preempt_safe(streamer, pre.decision)
+                                    eff_target = new_pt
+                                    eff_kw.pop("grip", None)
+                                    eff_kw.pop("xyz", None)
+                                    eff_kw.pop("arm", None)
+                                    if new_ang is not None:
+                                        cur_angles = new_ang
+                                        eff_kw["pitch"], eff_kw["yaw"], eff_kw["roll"] = cur_angles
+                                    active_obs_ts = new_ts
+                                    eff_args = (arm, list(eff_target)) if (self._is_dual and arm is not None) else (list(eff_target),)
+                                    switches_done += 1
+                                    sw_sum = self._build_op_summary("goto", eff_args, eff_kw, arm, eff_target)
+                                    self._update_active_motion_safe(
+                                        streamer,
+                                        eff_target,
+                                        cur_angles,
+                                        active_obs_ts=active_obs_ts,
+                                        active_summary=sw_sum,
+                                        arm=arm,
+                                    )
+                                    _ts_sw, slot_sw = self._sample_live_slot(streamer, arm=arm)
+                                    if prep is not None:
+                                        self._start_contingency_wave(
+                                            prep,
+                                            slot_sw,
+                                            op_name="goto",
+                                            move_dist_m=math.dist(cur_tcp_now, eff_target),
+                                            delta_z_m=(eff_target[2] - cur_tcp_now[2]),
+                                            has_grip_arg=False,
+                                            cell_motion_count=call_idx + 1,
+                                            action_summary=sw_sum,
+                                        )
+                                    continue
+                            continue
+                        self._confirm_preempt_safe(streamer, pre.decision)
+                        early_stopped = True
+                        rem_m = math.dist(cur_tcp_now, eff_target)
+                        if rem_m > 0.005 and hasattr(streamer, "record_early_stop_saved"):
+                            est_steps_saved = max(1, int(round(rem_m / 0.01)))
+                            streamer.record_early_stop_saved(steps_saved=est_steps_saved, wall_saved_s=min(5.0, rem_m * 10.0))
+                        res = self._make_early_stop_move(
+                            arm,
+                            cur_tcp_now,
+                            cur_angles,
+                            eff_target,
+                            steps=pre.steps_taken,
+                        )
+                        return res
+                res = self._make_early_stop_move(arm, tcp, cur_angles, eff_target, steps=0)
                 return res
             except BaseException:
                 exc_raised = True
                 raise
             finally:
                 if prep is not None:
-                    failed = self._record_contingency_result(prep, res, early_stopped=False, exc_raised=exc_raised)
+                    failed = self._record_contingency_result(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
                     if failed:
                         prep.invalidate_wave()
                     else:
                         prep.stop_wave(keep_ready=True, drain_inflight=True)
-                elif streamer is not None:
-                    self._stop_motion_safe(streamer, keep_fresh=(not exc_raised), drain_inflight=(not exc_raised))
+                if streamer is not None:
+                    keep = (not early_stopped) and (not exc_raised)
+                    self._stop_motion_safe(streamer, keep_fresh=keep, drain_inflight=keep)
 
-        # Chunked preemptable execution preserving speed/angles on EVERY chunk; `grip` applied ONLY on final chunk!
+        # Chunked preemptable execution for long moves (> chunk_m, capped at max_chunks=2); `grip` applied ONLY on final chunk!
         base_kw = dict(kwargs)
         final_grip = base_kw.pop("grip", None)
         base_kw.pop("xyz", None)
-        cur_angles: Optional[Tuple[float, float, float]] = None
+        base_kw.pop("arm", None)
+        cur_angles = None
         if all(base_kw.get(k) is not None for k in ("pitch", "yaw", "roll")):
             try:
                 cur_angles = (float(base_kw["pitch"]), float(base_kw["yaw"]), float(base_kw["roll"]))
@@ -699,8 +1175,7 @@ class PreemptibleSessionProxy:
                 cur_angles = None
 
         active_obs_ts, slot = self._sample_live_slot(streamer, arm=arm)
-        switches_done = 0
-        if streamer is not None and prep is None and is_between_call:
+        if streamer is not None and is_between_call:
             pre_dec = self._eval_in_motion_safe(
                 streamer,
                 target_xyz,
@@ -708,45 +1183,46 @@ class PreemptibleSessionProxy:
                 active_obs_ts=active_obs_ts,
                 arm=arm,
                 between_call=True,
+                active_summary=self._build_op_summary("goto", args, kwargs, arm, target_xyz),
             )
             pre_act = str(getattr(pre_dec, "action", "continue_active") or "continue_active")
-            if pre_act == "early_stop":
+            if pre_act in ("early_stop", "slow_thinking"):
                 self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
-                dry_args = (arm, list(tcp)) if (self._is_dual and arm is not None) else (list(tcp),)
-                try:
-                    return self._session.dispatch("goto", dry_args, {"dry_run": True})
-                except Exception:
-                    return types.SimpleNamespace(ok=False, reached=False, blocked=True, at=tcp, angles=cur_angles, steps=0)
-            if pre_act == "switch" and self._max_switches > 0:
-                cand = getattr(pre_dec, "candidate", None)
-                new_xyz = getattr(pre_dec, "target_xyz", None)
-                if new_xyz is None and cand is not None:
-                    c_targets = getattr(cand, "targets_xyz", None)
-                    if c_targets and len(c_targets) >= 1:
-                        new_xyz = c_targets[0]
-                if new_xyz is not None and len(new_xyz) >= 3:
-                    target_xyz = (float(new_xyz[0]), float(new_xyz[1]), float(new_xyz[2]))
+                if prep is not None:
+                    prep.record_motion_outcome(success=False, early_stopped=True)
+                    prep.invalidate_wave()
+                return self._make_early_stop_move(arm, tcp, cur_angles, target_xyz, steps=0)
+            if pre_act == "switch" and switches_done < self._max_switches:
+                new_pt, new_ang, new_ts = self._extract_switch_pose(pre_dec)
+                if new_pt is not None and self._validate_switch_ik(new_pt, new_ang, arm):
+                    target_xyz = new_pt
                     final_grip = None
-                    c_ang = getattr(pre_dec, "angles", None)
-                    if c_ang is None and cand is not None:
-                        c_ang = getattr(cand, "angles_deg", None)
-                    if c_ang is not None and len(c_ang) >= 3:
-                        cur_angles = (float(c_ang[0]), float(c_ang[1]), float(c_ang[2]))
-                    active_obs_ts = float(getattr(cand, "obs_ts", time.monotonic()))
+                    if new_ang is not None:
+                        cur_angles = new_ang
+                    active_obs_ts = new_ts
                     switches_done += 1
+
+        chunk_summary = self._build_op_summary("goto", args, kwargs, arm, target_xyz)
         if prep is not None:
             self._start_contingency_wave(
                 prep,
                 slot,
                 op_name="goto",
-                move_dist_m=dist,
-                delta_z_m=dz,
+                move_dist_m=math.dist(tcp, target_xyz),
+                delta_z_m=(target_xyz[2] - tcp[2]),
                 has_grip_arg=(final_grip is not None),
                 cell_motion_count=call_idx + 1,
-                action_summary=self._format_goto_summary(target_xyz, arm=arm, angles=cur_angles, grip=final_grip),
+                action_summary=chunk_summary,
             )
-        elif streamer is not None:
-            streamer.start_motion(active_obs_ts, target_xyz, active_angles=cur_angles, arm=arm)
+        if streamer is not None:
+            self._start_motion_safe(
+                streamer,
+                active_obs_ts,
+                target_xyz,
+                active_angles=cur_angles,
+                arm=arm,
+                active_summary=chunk_summary,
+            )
         last_move: Any = None
         early_stopped = False
         exc_raised = False
@@ -771,55 +1247,159 @@ class PreemptibleSessionProxy:
                     if step_i == n_chunks and final_grip is not None:
                         chunk_kw["grip"] = final_grip
                     chunk_args: tuple = (arm, wp) if (self._is_dual and arm is not None) else (wp,)
-                    last_move = self._session.dispatch("goto", chunk_args, chunk_kw)
+                    try:
+                        if streamer is not None:
+                            with self._mid_motion_step_hook(
+                                streamer,
+                                arm,
+                                can_switch_fn=lambda: switches_done < self._max_switches,
+                            ):
+                                last_move = self._session.dispatch("goto", chunk_args, chunk_kw)
+                        else:
+                            last_move = self._session.dispatch("goto", chunk_args, chunk_kw)
+                    except _InFlightPreempt as pre:
+                        p_act = str(getattr(pre.decision, "action", "early_stop"))
+                        cur_tcp_now = self._read_tcp_xyz(arm=arm) or cur_tcp
+                        if p_act == "switch":
+                            if switches_done < self._max_switches:
+                                new_pt, new_ang, new_ts = self._extract_switch_pose(pre.decision)
+                                if new_pt is not None and self._validate_switch_ik(new_pt, new_ang, arm):
+                                    self._confirm_preempt_safe(streamer, pre.decision)
+                                    cur_target = new_pt
+                                    if new_ang is not None:
+                                        cur_angles = new_ang
+                                    active_obs_ts = new_ts
+                                    final_grip = None
+                                    cur_tcp = cur_tcp_now
+                                    switches_done += 1
+                                    switched = True
+                                    sw_sum = self._build_op_summary("goto", chunk_args, chunk_kw, arm, cur_target)
+                                    self._update_active_motion_safe(
+                                        streamer,
+                                        cur_target,
+                                        cur_angles,
+                                        active_obs_ts=active_obs_ts,
+                                        active_summary=sw_sum,
+                                        arm=arm,
+                                    )
+                                    _ts_sw, slot_sw = self._sample_live_slot(streamer, arm=arm)
+                                    if prep is not None:
+                                        self._start_contingency_wave(
+                                            prep,
+                                            slot_sw,
+                                            op_name="goto",
+                                            move_dist_m=math.dist(cur_tcp_now, cur_target),
+                                            delta_z_m=(cur_target[2] - cur_tcp_now[2]),
+                                            has_grip_arg=False,
+                                            cell_motion_count=call_idx + 1,
+                                            action_summary=sw_sum,
+                                        )
+                                    break
+                            cur_tcp = cur_tcp_now
+                            switched = True
+                            break
+                        self._confirm_preempt_safe(streamer, pre.decision)
+                        stopped = True
+                        early_stopped = True
+                        rem_m = math.dist(cur_tcp_now, cur_target)
+                        if rem_m > 0.005 and hasattr(streamer, "record_early_stop_saved"):
+                            streamer.record_early_stop_saved(
+                                steps_saved=max(1, int(round(rem_m / 0.01))),
+                                wall_saved_s=min(5.0, rem_m * 10.0),
+                            )
+                        last_move = self._make_early_stop_move(
+                            arm,
+                            cur_tcp_now,
+                            cur_angles,
+                            cur_target,
+                            steps=pre.steps_taken,
+                        )
+                        break
+
                     if streamer is not None and hasattr(streamer, "record_micro_chunk"):
                         streamer.record_micro_chunk()
-                    # Stop immediately if sim ended, blocked, or dropped
                     if _is_session_over(self._session) or bool(getattr(last_move, "dropped", False)) or bool(getattr(last_move, "blocked", False)):
                         stopped = True
                         break
-                    # Refresh live obs on main thread after each micro-chunk
                     if streamer is not None:
                         self._publish_live_obs(streamer, arm=arm)
-                    if step_i < n_chunks and streamer is not None and prep is None:
-                        decision = streamer.evaluate_in_motion(
-                            cur_target,
-                            cur_angles,
-                            active_obs_ts=active_obs_ts,
-                            overlay_fn=self._in_motion_overlay_fn,
-                            ik_check_fn=self._ik_check_fn,
-                            arm=arm,
-                        )
+                    if step_i < n_chunks and streamer is not None:
+                        decision = streamer.poll_preemption(clear=True) if hasattr(streamer, "poll_preemption") else None
+                        if decision is None:
+                            decision = self._eval_in_motion_safe(
+                                streamer,
+                                cur_target,
+                                cur_angles,
+                                active_obs_ts=active_obs_ts,
+                                arm=arm,
+                                between_call=False,
+                                active_summary=self._build_op_summary("goto", chunk_args, chunk_kw, arm, cur_target),
+                            )
                         act = str(getattr(decision, "action", "continue_active") or "continue_active")
-                        if act == "early_stop":
+                        if act in ("early_stop", "slow_thinking"):
+                            self._confirm_preempt_safe(streamer, decision)
                             stopped = True
                             early_stopped = True
+                            cur_tcp_now = self._read_tcp_xyz(arm=arm) or tuple(wp)  # type: ignore[assignment]
+                            rem_m = math.dist(cur_tcp_now, cur_target)
+                            if rem_m > 0.005 and hasattr(streamer, "record_early_stop_saved"):
+                                streamer.record_early_stop_saved(
+                                    steps_saved=max(1, int(round(rem_m / 0.01))),
+                                    wall_saved_s=min(5.0, rem_m * 10.0),
+                                )
+                            last_move = self._make_early_stop_move(
+                                arm,
+                                cur_tcp_now,
+                                cur_angles,
+                                cur_target,
+                                steps=int(getattr(last_move, "steps", 0) or 0),
+                            )
                             break
                         if act == "switch" and switches_done < self._max_switches:
-                            cand = getattr(decision, "candidate", None)
-                            new_xyz = getattr(decision, "target_xyz", None)
-                            if new_xyz is None and cand is not None:
-                                c_targets = getattr(cand, "targets_xyz", None)
-                                if c_targets and len(c_targets) >= 1:
-                                    new_xyz = c_targets[0]
-                            if new_xyz is not None and len(new_xyz) >= 3:
-                                cur_target = (float(new_xyz[0]), float(new_xyz[1]), float(new_xyz[2]))
-                                c_ang = getattr(decision, "angles", None)
-                                if c_ang is None and cand is not None:
-                                    c_ang = getattr(cand, "angles_deg", None)
-                                if c_ang is not None and len(c_ang) >= 3:
-                                    cur_angles = (float(c_ang[0]), float(c_ang[1]), float(c_ang[2]))
-                                active_obs_ts = float(getattr(cand, "obs_ts", time.monotonic()))
-                                # BUG-V3.2-5: Never carry superseded trajectory's final_grip onto replacement trajectory!
+                            new_pt, new_ang, new_ts = self._extract_switch_pose(decision)
+                            if new_pt is not None and self._validate_switch_ik(new_pt, new_ang, arm):
+                                self._confirm_preempt_safe(streamer, decision)
+                                cur_target = new_pt
+                                if new_ang is not None:
+                                    cur_angles = new_ang
+                                active_obs_ts = new_ts
                                 final_grip = None
                                 new_tcp = self._read_tcp_xyz(arm=arm)
                                 cur_tcp = new_tcp if new_tcp is not None else tuple(wp)  # type: ignore[assignment]
                                 switches_done += 1
                                 switched = True
+                                sw_sum = self._build_op_summary("goto", chunk_args, chunk_kw, arm, cur_target)
+                                self._update_active_motion_safe(
+                                    streamer,
+                                    cur_target,
+                                    cur_angles,
+                                    active_obs_ts=active_obs_ts,
+                                    active_summary=sw_sum,
+                                    arm=arm,
+                                )
+                                if prep is not None:
+                                    _ts_sw, slot_sw = self._sample_live_slot(streamer, arm=arm)
+                                    self._start_contingency_wave(
+                                        prep,
+                                        slot_sw,
+                                        op_name="goto",
+                                        move_dist_m=math.dist(cur_tcp, cur_target),
+                                        delta_z_m=(cur_target[2] - cur_tcp[2]),
+                                        has_grip_arg=False,
+                                        cell_motion_count=call_idx + 1,
+                                        action_summary=sw_sum,
+                                    )
                                 break
                 if switched and not stopped:
                     continue
                 break
+            if streamer is not None and not early_stopped and hasattr(streamer, "poll_preemption"):
+                post_p = streamer.poll_preemption(clear=True)
+                if post_p is not None and str(getattr(post_p, "action", "")) in ("early_stop", "slow_thinking"):
+                    self._confirm_preempt_safe(streamer, post_p)
+                    early_stopped = True
+            if streamer is not None and not early_stopped and hasattr(streamer, "reset_early_stop_streak"):
+                streamer.reset_early_stop_streak()
         except BaseException:
             exc_raised = True
             raise
@@ -830,16 +1410,10 @@ class PreemptibleSessionProxy:
                     prep.invalidate_wave()
                 else:
                     prep.stop_wave(keep_ready=True, drain_inflight=True)
-            elif streamer is not None:
-                # Wave-v3.2.1: keep freshest in-flight bg streams alive across consecutive gotos & into ask()
-                # unless early_stopped/exc_raised; supports both drain_inflight kwarg and legacy stub signatures.
+            if streamer is not None:
                 keep = (not early_stopped) and (not exc_raised)
-                try:
-                    streamer.stop_motion(keep_fresh=keep, drain_inflight=keep)
-                except TypeError:
-                    streamer.stop_motion(keep_fresh=keep)
+                self._stop_motion_safe(streamer, keep_fresh=keep, drain_inflight=keep)
         return last_move
-
 
 def _read_result_status(ep_dir: Optional[Path]) -> tuple[str, str]:
     if ep_dir is None:
@@ -1057,7 +1631,19 @@ def run_episode(
     finally:
         rec = getattr(ep, "rec", None)
         ep_dir = Path(rec.dir) if getattr(rec, "dir", None) is not None else None
+        ep_success = False
+        if ep_dir is not None and (ep_dir / "result.json").is_file():
+            try:
+                ep_success = bool(json.loads((ep_dir / "result.json").read_text(encoding="utf-8")).get("success", False))
+            except Exception:
+                ep_success = False
         for gw in created_gateways:
+            st_obj = getattr(gw, "streamer", None)
+            if st_obj is not None and hasattr(st_obj, "set_episode_success_for_early_stop_saved"):
+                try:
+                    st_obj.set_episode_success_for_early_stop_saved(ep_success)
+                except Exception:
+                    pass
             if ep_dir is not None and hasattr(gw, "write_telemetry"):
                 try:
                     gw.write_telemetry(ep_dir)

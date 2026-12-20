@@ -389,7 +389,7 @@ def test_v34_p1_wait_not_action_and_does_not_starve_goto() -> None:
         usage={},
     )
     cls_w = classify_reply(rep_wait)
-    assert cls_w.kind == "perception" and cls_w.has_wait is True
+    assert cls_w.kind == "wait"
 
     rep_home = Reply(
         text="",
@@ -648,3 +648,95 @@ def test_v34_perc_fast_order_2_waits_for_second_and_strips_inline_comments() -> 
     s = _extract_code_summary("robot.goto([0.4, 0.0, 0.2])  # always choose opt_a\n")
     assert "always choose" not in s and "robot.goto" in s
     assert _extract_code_summary("# comment only\n") == ""
+
+
+def test_v34_unified_v33_inflight_monitor_coexists_with_contingency_and_off_recovers_v33() -> None:
+    """Unified v3.3+v3.4:
+    1) `mc_mode="off"` recovers pure v3.3 (`streamer._bg_s2_enabled is True`, `contingency_preparer is None`).
+    2) `mc_mode="adaptive"` runs BOTH v3.3 fixed-frequency S1 in-flight monitoring (`bg_s2_enabled=False`,
+       `inflight_discrim_bg_calls > 0`) AND v3.4 S2-Serves-S1 speculative contingency waves (`mc_hits >= 1`)!
+    3) Mid-motion `early_stop` from v3.3 in-flight monitor cleanly invalidates v3.4 contingency wave."""
+    d2_calls = {"in_motion": 0, "mc": 0}
+    in_motion_mode = {"act": "continue"}
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        last_c = body["messages"][-1]["content"]
+        is_mc = isinstance(last_c, list) and any(
+            isinstance(p, dict) and "Speculative Contingency Preparation" in str(p.get("text", ""))
+            for p in last_c
+        )
+        if is_mc:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.48, 0.02, 0.25])"), delay_s=0.01))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.40, 0.0, 0.20])"), delay_s=0.01))
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        qs = body.get("questions", {})
+        if "select_in_motion" in qs:
+            d2_calls["in_motion"] += 1
+            if in_motion_mode["act"] == "early_stop":
+                return httpx.Response(200, json={"answers": {"select_in_motion": {"probabilities": {"continue_active": 0.10, "early_stop": 0.85, "slow_thinking": 0.05}}}})
+            return httpx.Response(200, json={"answers": {"select_in_motion": {"probabilities": {"continue_active": 0.90, "early_stop": 0.05, "slow_thinking": 0.05}}}})
+        if "select_contingency" in qs:
+            d2_calls["mc"] += 1
+            return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.85, "none_replan": 0.15}}}})
+        return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.75, "cand_1": 0.25}}}})
+
+    d2_off = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
+    gw_off = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", async_rtc_enabled=True, mc_mode="off", decision2_client=d2_off, async_transport=httpx.MockTransport(s2_handler))
+    try:
+        assert gw_off.contingency_preparer is None
+        assert gw_off.streamer is not None and gw_off.streamer._bg_s2_enabled is True
+        assert gw_off.telemetry()["mc_mode"] == "off"
+    finally:
+        gw_off.close()
+
+    d2 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=1,
+        action_harvest_s=0.2,
+        async_rtc_enabled=True,
+        mc_mode="adaptive",
+        decision2_client=d2,
+        render_overlay_fn=lambda _c: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+        ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    assert gw.streamer is not None and gw.streamer._bg_s2_enabled is False
+    assert gw.contingency_preparer is not None and gw.contingency_preparer.enabled is True
+    # Speed up in-flight discrim cadence for offline test
+    gw.streamer._inflight_discrim_period_s = 0.05
+
+    class _SlowSess:
+        over = False
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "image":
+                return np.zeros((24, 24, 3), dtype=np.uint8)
+            if name == "state":
+                return types.SimpleNamespace(at=[0.35, 0.0, 0.20])
+            time.sleep(0.16)
+            return types.SimpleNamespace(ok=True, reached=True, blocked=False, dropped=False, at=[0.40, 0.0, 0.20], steps=6)
+
+    proxy = PreemptibleSessionProxy(_SlowSess(), lambda: gw.streamer, contingency_getter=lambda: gw.contingency_preparer, chunk_m=0.25)
+    try:
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        # Motion 1: in-flight S1 monitor runs concurrently WITH S2 contingency wave!
+        proxy.dispatch("goto", ([0.40, 0.0, 0.20],), {})
+        r2 = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.48" in r2.calls[0]["function"]["arguments"]
+        tel = gw.telemetry()
+        assert tel["inflight_discrim_bg_calls"] >= 1, "v3.3 fixed-freq in-flight S1 monitor must run alongside v3.4!"
+        assert tel["mc_hits"] == 1 and tel["mc_waves_started"] == 1
+
+        # Motion 2: in-flight S1 returns early_stop -> contingency wave MUST be invalidated!
+        in_motion_mode["act"] = "early_stop"
+        proxy.dispatch("goto", ([0.42, 0.0, 0.20],), {})
+        assert gw.contingency_preparer._active_wave is None, "In-flight early_stop must invalidate contingency wave!"
+    finally:
+        gw.close()

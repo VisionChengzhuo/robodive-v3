@@ -284,7 +284,7 @@ def test_v33_between_call_in_motion_switch_and_early_stop_zero_extra_chunks() ->
     res_es = p2.dispatch("goto", ([0.12, 0.0, 0.0],), {})
     assert st2.between_checks == 1
     assert len(sess2.goto_targets) == 1, "Call 2 must be preempted before real goto!"
-    assert sess2.dry_runs == 1 and getattr(res_es, "steps", None) == 0
+    assert getattr(res_es, "reached", None) is False and getattr(res_es, "blocked", None) is True and getattr(res_es, "steps", None) == 0
 
 
 def test_v33_decoupled_fast_perception_and_action_priority_guard() -> None:

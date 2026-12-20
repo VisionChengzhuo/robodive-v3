@@ -12,6 +12,7 @@ import io
 import math
 import os
 import random
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -152,6 +153,7 @@ def build_selection_payload(
     overlay_rgb: Any,
     model: str = "gemini-decision-2",
     jpeg_quality: int = 90,
+    include_none_replan: bool = True,
 ) -> Dict[str, Any]:
     """Construct `POST /v1beta/decisions` multi-candidate visual Best-of-K payload."""
     cands = list(candidates)[:4]
@@ -168,17 +170,18 @@ def build_selection_payload(
         summary = str(c.get("summary") or c.get("code") or "")[:140].replace("\n", " ")
         ik_status = str(c.get("ik_status") or "").strip()
         xyzs = c.get("targets_xyz") or []
+        arm_name = str(c.get("arm") or "").strip().lower()
+        arm_str = f" [arm={arm_name}]" if arm_name in ("left", "right") else ""
         xyz_str = f" targets={xyzs[:2]}" if xyzs else ""
-        arm_v = str(c.get("arm") or "").strip().lower()
-        arm_str = f" [arm={arm_v}]" if arm_v in ("left", "right") else ""
         ik_str = f" {ik_status}" if ik_status else ""
-        lines.append(f"  - C{idx}: {summary}{arm_str}{xyz_str}{ik_str}")
+        lines.append(f"  - C{idx}:{arm_str} {summary}{xyz_str}{ik_str}")
         criteria[f"cand_{idx}"] = (
             f"Execute C{idx} ({summary[:80]}): most accurate visual target alignment, safest approach/grasp/placement."
         )
-    criteria["none_replan"] = (
-        "ALL candidates are clearly misaligned, targeting the wrong location, or unsafe; reject all and replan."
-    )
+    if include_none_replan:
+        criteria["none_replan"] = (
+            "ALL candidates are clearly misaligned, targeting the wrong location, or unsafe; reject all and replan."
+        )
 
     input_parts: List[Dict[str, Any]] = [{"type": "text", "text": "\n".join(lines)}]
     for _lbl, b64 in images:
@@ -217,11 +220,14 @@ def build_in_motion_payload(
     overlay_rgb: Any,
     model: str = "gemini-decision-2",
     jpeg_quality: int = 90,
+    include_slow_thinking: bool = True,
 ) -> Dict[str, Any]:
     """Construct `POST /v1beta/decisions` online in-motion arbitration payload.
 
     Exact color legend aligned with `vision_ik.render_in_motion_overlay`:
     `A=cyan` (active remaining trajectory), `C0=green, C1=orange, C2=magenta` (fresh candidates).
+    Supports 4-action arbitration (`continue_active` / `switch_c{i}` / `early_stop` / `slow_thinking`)
+    and works even with `candidates=[]` for fixed-frequency visual drift/safety monitoring.
     """
     cands = list(candidates)[:3]
     images = _collect_overlay_jpegs(overlay_rgb, quality=jpeg_quality)
@@ -231,8 +237,12 @@ def build_in_motion_payload(
         f"TASK: {str(task_description or 'complete manipulation task')[:360]}",
         f"VIEWS ({len(images)}): {view_names}",
         f"ACTIVE TRAJECTORY A (color=cyan on overlay): {str(active_summary or '')[:140]}",
-        "FRESH CANDIDATES FROM NEWER FRAMES (color-coded C0=green, C1=orange, C2=magenta on overlay):",
     ]
+    if cands:
+        lines.append("FRESH CANDIDATES FROM NEWER FRAMES (color-coded C0=green, C1=orange, C2=magenta on overlay):")
+    else:
+        lines.append("FRESH CANDIDATES: none ready yet (monitor active trajectory A on live RGB views).")
+
     criteria: Dict[str, str] = {
         "continue_active": (
             f"Keep executing active trajectory A ({str(active_summary or '')[:80]}): still accurately aligned and safe."
@@ -241,15 +251,20 @@ def build_in_motion_payload(
             "Abort active trajectory A immediately: imminent collision, wrong target, slip, or severely off-course."
         ),
     }
+    if include_slow_thinking:
+        criteria["slow_thinking"] = (
+            "Pause high-frequency switching and escalate to deep single-path reasoning: ambiguous contact, "
+            "persistent drift, or complex recovery needed."
+        )
     for idx, c in enumerate(cands):
         summary = str(c.get("summary") or c.get("code") or "")[:140].replace("\n", " ")
         ik_status = str(c.get("ik_status") or "").strip()
         xyzs = c.get("targets_xyz") or []
+        arm_name = str(c.get("arm") or "").strip().lower()
+        arm_str = f" [arm={arm_name}]" if arm_name in ("left", "right") else ""
         xyz_str = f" targets={xyzs[:2]}" if xyzs else ""
-        arm_v = str(c.get("arm") or "").strip().lower()
-        arm_str = f" [arm={arm_v}]" if arm_v in ("left", "right") else ""
         ik_str = f" {ik_status}" if ik_status else ""
-        lines.append(f"  - C{idx}: {summary}{arm_str}{xyz_str}{ik_str}")
+        lines.append(f"  - C{idx}:{arm_str} {summary}{xyz_str}{ik_str}")
         criteria[f"switch_c{idx}"] = (
             f"Hot-swap to fresher candidate C{idx} ({summary[:80]}): clearly better visual alignment with the target than A."
         )
@@ -265,17 +280,27 @@ def build_in_motion_payload(
             }
         )
 
+    if cands:
+        instr = (
+            "Compare active remaining trajectory A (cyan) against fresher candidates C0..Ck (green/orange/magenta) "
+            "on the live RGB views. Choose continue_active if A is still accurate, switch_c{i} if a fresher candidate "
+            "corrects drift/offset, early_stop if A is unsafe or off-course"
+            + (", or slow_thinking if deep recovery reasoning is needed." if include_slow_thinking else ".")
+        )
+    else:
+        instr = (
+            "Monitor active remaining trajectory A (cyan) on the live RGB views. Choose continue_active if A is still "
+            "accurately aligned and safe, early_stop if A is unsafe/slipped/off-course"
+            + (", or slow_thinking if deep recovery reasoning is needed." if include_slow_thinking else ".")
+        )
+
     return {
         "model": model,
         "input": input_parts,
         "questions": {
             "select_in_motion": {
                 "type": "choice",
-                "instructions": (
-                    "Compare active remaining trajectory A (cyan) against fresher candidates C0..Ck (green/orange/magenta) "
-                    "on the live RGB views. Choose continue_active if A is still accurate, switch_c{i} if a fresher candidate "
-                    "corrects drift/offset, or early_stop if A is unsafe or off-course."
-                ),
+                "instructions": instr,
                 "criteria": criteria,
             }
         },
@@ -397,6 +422,7 @@ class Decision2Client:
         *,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         mock_select_fn: Optional[Callable[[str, Sequence[Mapping[str, Any]], Any], Any]] = None,
+        _shared_retry_state: Optional[Tuple[threading.Lock, List[int]]] = None,
     ) -> None:
         self.config = config
         self._transport = transport
@@ -404,17 +430,29 @@ class Decision2Client:
         self._client: Optional[httpx.AsyncClient] = None
         self._client_loop_id: Optional[int] = None
         self._proxy: Optional[str] = _resolve_proxy(config.proxy)
-        self._d2_429_retries: int = 0
+        self._retry_lock, self._retry_box = (
+            _shared_retry_state if _shared_retry_state is not None else (threading.Lock(), [0])
+        )
+
+    def fork_for_loop(self) -> "Decision2Client":
+        """Create a loop-isolated sibling client sharing config/transport/retry counters (thread-safe across event loops)."""
+        return Decision2Client(
+            self.config,
+            transport=self._transport,
+            mock_select_fn=self._mock_select_fn,
+            _shared_retry_state=(self._retry_lock, self._retry_box),
+        )
 
     @property
     def d2_429_retries(self) -> int:
-        return self._d2_429_retries
+        with self._retry_lock:
+            return int(self._retry_box[0])
 
     async def _post_with_retry(self, payload: Dict[str, Any], headers: Dict[str, str], eff_to: float) -> httpx.Response:
         """POST to Decision2 with a single jittered retry (0.35-0.65s) on HTTP 429/503 inside `eff_to` budget."""
         deadline = time.monotonic() + float(eff_to)
         client = self._ensure_http_client()
-        rem = max(0.1, deadline - time.monotonic())
+        rem = max(0.05, deadline - time.monotonic())
         resp = await asyncio.wait_for(
             client.post(
                 self.config.url,
@@ -428,9 +466,10 @@ class Decision2Client:
             delay = random.uniform(0.35, 0.65)
             rem_after = deadline - time.monotonic() - delay
             if rem_after >= 0.25:
-                self._d2_429_retries += 1
+                with self._retry_lock:
+                    self._retry_box[0] += 1
                 await asyncio.sleep(delay)
-                rem2 = max(0.1, deadline - time.monotonic())
+                rem2 = max(0.05, deadline - time.monotonic())
                 resp = await asyncio.wait_for(
                     client.post(
                         self.config.url,
@@ -492,6 +531,7 @@ class Decision2Client:
         *,
         overlay_rgb: Any = None,
         timeout_s: Optional[float] = None,
+        include_none_replan: bool = True,
     ) -> SelectionVerdict:
         t0 = time.perf_counter()
         cands = list(candidates)[:4]
@@ -515,6 +555,7 @@ class Decision2Client:
             overlay_rgb=overlay_rgb,
             model=self.config.model,
             jpeg_quality=self.config.jpeg_quality,
+            include_none_replan=include_none_replan,
         )
         headers = {"Content-Type": "application/json"}
         api_key = _resolve_api_key(self.config)
@@ -545,23 +586,31 @@ class Decision2Client:
         *,
         overlay_rgb: Any = None,
         timeout_s: Optional[float] = None,
+        allow_empty_cands: bool = False,
+        include_slow_thinking: bool = True,
     ) -> SelectionVerdict:
-        """Online in-motion visual arbitration: `continue_active` / `early_stop` / `switch_c0..c2`."""
+        """Online in-motion visual arbitration: `continue_active` / `switch_c0..c2` / `early_stop` / `slow_thinking`."""
         t0 = time.perf_counter()
         cands = list(candidates)[:3]
-        if not cands:
+        if not cands and not allow_empty_cands:
             return SelectionVerdict(choice="continue_active", probs={"continue_active": 1.0}, confidence=1.0, latency_ms=0.0, reason="no_cands")
 
         if self.config.backend == "mock":
             if self._mock_select_fn is not None:
-                res = self._mock_select_fn(task_description, cands, overlay_rgb)
-                if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
-                    return await res
-                return res
+                eff_mock_to = max(0.05, float(timeout_s if timeout_s is not None else self.config.timeout_s))
+                try:
+                    res = self._mock_select_fn(task_description, cands, overlay_rgb)
+                    if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
+                        return await asyncio.wait_for(res, timeout=eff_mock_to)
+                    return res
+                except (asyncio.TimeoutError, httpx.TimeoutException):
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    return SelectionVerdict(choice="continue_active", probs={"continue_active": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason="TimeoutError")
             ms = (time.perf_counter() - t0) * 1000.0
             return SelectionVerdict(choice="continue_active", probs={"continue_active": 0.85, "early_stop": 0.05}, confidence=0.85, latency_ms=ms, reason="mock_default")
 
-        eff_to = max(0.5, float(timeout_s if timeout_s is not None else self.config.timeout_s))
+        # Honor sub-500ms hard timeouts (e.g. 0.25s) cleanly for fixed-frequency in-flight discrimination
+        eff_to = max(0.05, float(timeout_s if timeout_s is not None else self.config.timeout_s))
         payload = build_in_motion_payload(
             task_description,
             active_summary,
@@ -569,6 +618,7 @@ class Decision2Client:
             overlay_rgb=overlay_rgb,
             model=self.config.model,
             jpeg_quality=self.config.jpeg_quality,
+            include_slow_thinking=include_slow_thinking,
         )
         headers = {"Content-Type": "application/json"}
         api_key = _resolve_api_key(self.config)
