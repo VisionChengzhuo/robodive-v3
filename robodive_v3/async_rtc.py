@@ -126,13 +126,17 @@ class FreshCandidatePool:
         self._max_size = max(2, int(max_size))
         self._lock = threading.Lock()
         self._items: List[FreshCandidate] = []
+        self._min_accepted_obs_ts: float = 0.0
 
-    def put(self, cand: FreshCandidate) -> None:
+    def put(self, cand: FreshCandidate) -> bool:
         with self._lock:
+            if cand.obs_ts <= self._min_accepted_obs_ts:
+                return False
             self._items.append(cand)
             self._items.sort(key=lambda c: (c.obs_ts, c.created_at), reverse=True)
             if len(self._items) > self._max_size:
                 self._items = self._items[: self._max_size]
+            return True
 
     def get_fresh(
         self,
@@ -162,9 +166,10 @@ class FreshCandidatePool:
             return out
 
     def evict_up_to(self, obs_ts: float) -> None:
-        """Evict all candidates with `c.obs_ts <= obs_ts` (e.g. after consuming/switching to a candidate)."""
+        """Advance monotonic watermark and evict all candidates with `c.obs_ts <= obs_ts`."""
         with self._lock:
-            self._items = [c for c in self._items if c.obs_ts > obs_ts]
+            self._min_accepted_obs_ts = max(self._min_accepted_obs_ts, float(obs_ts))
+            self._items = [c for c in self._items if c.obs_ts > self._min_accepted_obs_ts]
 
     def clear(self) -> None:
         with self._lock:
@@ -336,6 +341,7 @@ class AsyncTrajectoryStreamer:
     ) -> None:
         """Start background staggered trajectory streaming while the robot executes micro-chunks."""
         self.stop_motion(keep_fresh=False)
+        self._pool.evict_up_to(float(active_obs_ts))
         with self._obs_lock:
             self._active_motion_info = {
                 "active_obs_ts": float(active_obs_ts),
@@ -576,9 +582,9 @@ class AsyncTrajectoryStreamer:
             turn_seq=turn_seq,
             motion_seq=motion_seq,
         )
-        self._pool.put(cand)
-        with self._tel_lock:
-            self._bg_fresh_candidates += 1
+        if self._pool.put(cand):
+            with self._tel_lock:
+                self._bg_fresh_candidates += 1
 
     def evaluate_in_motion(
         self,

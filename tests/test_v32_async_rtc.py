@@ -259,3 +259,17 @@ def test_v32_bug_fixes_context_push_no_replay_after_switch_and_cross_arm_filter(
         assert len(gw.streamer.get_fresh_candidates(max_age_s=10.0)) == 0
     finally:
         gw.close()
+
+
+def test_v32_pool_monotonic_watermark_rejects_late_stale_inflight_put() -> None:
+    from hexashell.runtime.llm import Reply
+    from robodive_v3.async_rtc import FreshCandidate, FreshCandidatePool
+
+    pool = FreshCandidatePool()
+    pool.evict_up_to(10.0)
+    stale = FreshCandidate(obs_ts=9.0, created_at=10.5, reply=Reply("", [], "tool_calls", {}), kind="action", code="robot.goto([0.5,0.1,0.2])")
+    assert pool.put(stale) is False
+    assert len(pool) == 0
+    fresh = FreshCandidate(obs_ts=10.5, created_at=10.6, reply=Reply("", [], "tool_calls", {}), kind="action", code="robot.goto([0.5,0.1,0.2])")
+    assert pool.put(fresh) is True
+    assert len(pool) == 1
