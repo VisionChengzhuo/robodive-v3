@@ -1200,7 +1200,8 @@ class ContingencyPreparer:
                     cur_mt_int = int(cur_mt) if cur_mt is not None else self._branch_max_tokens
                 except (TypeError, ValueError):
                     cur_mt_int = self._branch_max_tokens
-                body["max_tokens"] = min(cur_mt_int, self._branch_max_tokens) if cur_mt_int > 0 else self._branch_max_tokens
+                eff_mt = min(cur_mt_int, self._branch_max_tokens) if cur_mt_int > 0 else self._branch_max_tokens
+                body["max_tokens"] = max(2048, eff_mt)
             payload = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
             parts = self._pieces_factory()
             done = False

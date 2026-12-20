@@ -1222,7 +1222,7 @@ class AsyncTrajectoryStreamer:
                 self._in_motion_d2_errors += 1
             return
 
-        if spawn_stop_evt.is_set() or hard_stop_evt.is_set():
+        if hard_stop_evt.is_set():
             return
 
         if bool(getattr(verdict, "timed_out", False)):
