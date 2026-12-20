@@ -108,7 +108,7 @@ def test_v32_preemptible_proxy_chunks_preserves_speed_delays_grip_and_switches()
 
     sess = _MovingSession()
     streamer = _FakeStreamer()
-    proxy = PreemptibleSessionProxy(sess, lambda: streamer, chunk_m=0.08)
+    proxy = PreemptibleSessionProxy(sess, lambda: streamer, chunk_m=0.08, max_chunks=4)
 
     # dry_run=True MUST bypass chunking completely!
     proxy.dispatch("goto", ([0.5, 0.0, 0.2],), {"dry_run": True, "speed": 0.05})
@@ -158,7 +158,7 @@ def test_v32_preemptible_proxy_early_stop_aborts_immediately() -> None:
         def evaluate_in_motion(self, *a: Any, **kw: Any) -> Any:
             return SimpleNamespace(action="early_stop", target_xyz=None, angles=None, candidate=None)
 
-    proxy = PreemptibleSessionProxy(_Sess(), lambda: _StopStreamer(), chunk_m=0.08)
+    proxy = PreemptibleSessionProxy(_Sess(), lambda: _StopStreamer(), chunk_m=0.08, max_chunks=4)
     proxy.dispatch("goto", ([0.32, 0.0, 0.2],), {"speed": 0.10, "grip": 0.0})
     # Aborted right after micro-chunk 1 (did NOT execute chunks 2..4!)
     assert len(gotos) == 1
@@ -218,7 +218,7 @@ def test_v32_bug5_ndarray_target_chunks_and_unswitched_grip_only_on_final_chunk(
         def evaluate_in_motion(self, *a: Any, **kw: Any) -> Any:
             return SimpleNamespace(action="continue_active", target_xyz=None, angles=None, candidate=None)
 
-    proxy = PreemptibleSessionProxy(_Sess(), lambda: _ContStreamer(), chunk_m=0.08)
+    proxy = PreemptibleSessionProxy(_Sess(), lambda: _ContStreamer(), chunk_m=0.08, max_chunks=4)
     proxy.dispatch("goto", (np.array([0.24, 0.0, 0.2], dtype=np.float64),), {"speed": 0.05, "grip": 0.0})
     assert len(gotos) == 3
     assert all(kw.get("speed") == 0.05 for _, kw in gotos)
@@ -264,3 +264,69 @@ def test_v321_proxy_passes_drain_inflight_true_on_normal_and_false_on_early_stop
     p2.dispatch("goto", ([0.24, 0.0, 0.2],), {"speed": 0.1})
 
     assert stop_calls == [(True, True), (False, False)]
+
+
+def test_v322_zero_step_tax_atomic_goto_and_all_tool_async_overlap(monkeypatch) -> None:
+    """Wave-v3.2.2: <0.22m goto runs in 1 atomic call (zero step tax) AND triggers bg async overlap; >0.22m caps at 2 chunks; gripper/measure/find trigger overlap."""
+    monkeypatch.delenv("RTC_V32_CHUNK_M", raising=False)
+    monkeypatch.delenv("RTC_V32_MAX_CHUNKS", raising=False)
+    monkeypatch.delenv("RTC_V3_ACTION_PRIORITY_AFTER_PERC", raising=False)
+
+    from robodive_v3.gateway import AgenticRtcGateway
+
+    gw = AgenticRtcGateway("http://127.0.0.1:18400/v1", "dummy", "sensenova-roborosi-27b")
+    assert gw._action_priority_after_perc == 4
+    gw.close()
+
+    tool_calls: List[str] = []
+    events: List[Tuple[str, Any]] = []
+
+    class _Sess:
+        cameras = ["agentview", "wrist"]
+        over = False
+        tcp = (0.0, 0.0, 0.2)
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return SimpleNamespace(at=self.tcp)
+            if name == "image":
+                return np.full((32, 32, 3), 80, dtype=np.uint8)
+            tool_calls.append(name)
+            if name == "goto":
+                self.tcp = tuple(args[0])
+                return SimpleNamespace(reached=True, dropped=False, blocked=False, at=self.tcp)
+            return SimpleNamespace(ok=True)
+
+    class _SpyStreamer:
+        def publish_obs(self, slot: Any) -> None:
+            events.append(("publish", None))
+        def start_motion(self, *a: Any, **kw: Any) -> None:
+            events.append(("start", None))
+        def stop_motion(self, keep_fresh: bool = True, drain_inflight: bool = False) -> None:
+            events.append(("stop", (keep_fresh, drain_inflight)))
+        def record_micro_chunk(self) -> None:
+            events.append(("chunk", None))
+        def evaluate_in_motion(self, *a: Any, **kw: Any) -> Any:
+            return SimpleNamespace(action="continue_active", target_xyz=None, angles=None, candidate=None)
+
+    sess = _Sess()
+    proxy = PreemptibleSessionProxy(sess, lambda: _SpyStreamer())
+    assert proxy._chunk_m == 0.22 and proxy._max_chunks == 2
+
+    # 1. Normal 0.18m (<0.22m) goto -> 1 single atomic goto call (ZERO extra step tax!) + start/stop(drain_inflight=True)
+    proxy.dispatch("goto", ([0.18, 0.0, 0.2],), {"speed": 0.05})
+    assert tool_calls == ["goto"]
+    assert ("start", None) in events and ("stop", (True, True)) in events
+
+    # 2. Long 0.50m (>0.22m) goto -> capped at max_chunks=2 (only 1 midpoint check!)
+    tool_calls.clear()
+    events.clear()
+    proxy.dispatch("goto", ([0.68, 0.0, 0.2],), {"speed": 0.05})
+    assert tool_calls == ["goto", "goto"]
+
+    # 3. gripper / measure / find ALL trigger start_motion + stop_motion(keep_fresh=True, drain_inflight=True)!
+    for op_name in ("gripper", "measure", "find"):
+        events.clear()
+        proxy.dispatch(op_name, (), {})
+        assert ("start", None) in events, f"{op_name} did not start bg streamer"
+        assert ("stop", (True, True)) in events, f"{op_name} did not drain_inflight=True"

@@ -245,13 +245,20 @@ class PreemptibleSessionProxy:
         ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
         in_motion_overlay_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
         chunk_m: Optional[float] = None,
+        max_chunks: Optional[int] = None,
         max_switches_per_goto: int = 3,
     ) -> None:
         self._session = session
         self._streamer_getter = streamer_getter
         self._ik_check_fn = ik_check_fn
         self._in_motion_overlay_fn = in_motion_overlay_fn
-        self._chunk_m = max(0.02, float(chunk_m if chunk_m is not None else _env_float("RTC_V32_CHUNK_M", 0.08)))
+        self._chunk_m = max(0.02, float(chunk_m if chunk_m is not None else _env_float("RTC_V32_CHUNK_M", 0.22)))
+        _env_mc = os.environ.get("RTC_V32_MAX_CHUNKS", "").strip()
+        try:
+            _default_mc = int(_env_mc) if _env_mc else 2
+        except ValueError:
+            _default_mc = 2
+        self._max_chunks = max(1, int(max_chunks if max_chunks is not None else _default_mc))
         self._max_switches = max(0, int(max_switches_per_goto))
         self._is_dual = _is_dual_arm_session(session)
 
@@ -363,29 +370,102 @@ class PreemptibleSessionProxy:
                 return (arm, pt)
         return None
 
+    def _stop_motion_safe(self, streamer: Any, *, keep_fresh: bool, drain_inflight: bool) -> None:
+        try:
+            streamer.stop_motion(keep_fresh=keep_fresh, drain_inflight=drain_inflight)
+        except TypeError:
+            streamer.stop_motion(keep_fresh=keep_fresh)
+
+    def _run_tool_with_async_overlap(self, name: str, args: tuple, kwargs: dict, streamer: Any) -> Any:
+        """Execute a non-chunked tool (`gripper`/`measure`/`find`/short `goto`) with zero-step-tax bg streaming."""
+        tcp = self._read_tcp_xyz(arm=None)
+        anchor = tcp if tcp is not None else (0.0, 0.0, 0.0)
+        obs_ts = self._publish_live_obs(streamer, arm=None)
+        streamer.start_motion(obs_ts, anchor, active_angles=None, arm=None)
+        try:
+            res = self._session.dispatch(name, args, kwargs)
+            self._publish_live_obs(streamer, arm=None)
+            return res
+        finally:
+            self._stop_motion_safe(streamer, keep_fresh=True, drain_inflight=True)
+
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
-        if str(name or "").strip().lower() != "goto" or bool(kwargs.get("dry_run", False)):
+        op = str(name or "").strip().lower()
+        if bool(kwargs.get("dry_run", False)):
             return self._session.dispatch(name, args, kwargs)
 
         streamer = self._streamer_getter()
         if streamer is None:
             return self._session.dispatch(name, args, kwargs)
 
+        # Wave-v3.2.2: All-tool zero-step-tax async overlap for gripper / measure / find (SAM3 1-3s!)
+        if op in ("gripper", "measure", "find"):
+            return self._run_tool_with_async_overlap(name, args, kwargs, streamer)
+
+        if op != "goto":
+            return self._session.dispatch(name, args, kwargs)
+
         parsed = self._parse_goto_target(args, kwargs)
         if parsed is None:
-            return self._session.dispatch(name, args, kwargs)
+            return self._run_tool_with_async_overlap(name, args, kwargs, streamer)
         arm, target_xyz = parsed
 
         tcp = self._read_tcp_xyz(arm=arm)
         if tcp is None:
-            return self._session.dispatch(name, args, kwargs)
+            return self._run_tool_with_async_overlap(name, args, kwargs, streamer)
 
         dist = math.dist(tcp, target_xyz)
         if dist <= self._chunk_m:
-            # Short move: execute directly in 1 call, then refresh live obs
-            res = self._session.dispatch(name, args, kwargs)
-            self._publish_live_obs(streamer, arm=arm)
-            return res
+            # Wave-v3.2.2: Atomic <0.22m goto (ZERO extra step tax!) + full bg streaming & pre-move switch/stop check!
+            cur_angles: Optional[Tuple[float, float, float]] = None
+            if all(kwargs.get(k) is not None for k in ("pitch", "yaw", "roll")):
+                try:
+                    cur_angles = (float(kwargs["pitch"]), float(kwargs["yaw"]), float(kwargs["roll"]))
+                except (TypeError, ValueError):
+                    cur_angles = None
+            active_obs_ts = self._publish_live_obs(streamer, arm=arm)
+            eff_target = target_xyz
+            eff_kw = dict(kwargs)
+            eff_args = args
+            # Check if FreshCandidatePool already has a fresher IK-reachable candidate from prior tool overlap
+            decision = streamer.evaluate_in_motion(
+                eff_target,
+                cur_angles,
+                active_obs_ts=active_obs_ts,
+                overlay_fn=self._in_motion_overlay_fn,
+                ik_check_fn=self._ik_check_fn,
+                arm=arm,
+            )
+            act = str(getattr(decision, "action", "continue_active") or "continue_active")
+            if act == "early_stop":
+                self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
+                return self._session.dispatch("state", (), {})
+            if act == "switch" and self._max_switches > 0:
+                cand = getattr(decision, "candidate", None)
+                new_xyz = getattr(decision, "target_xyz", None)
+                if new_xyz is None and cand is not None:
+                    c_targets = getattr(cand, "targets_xyz", None)
+                    if c_targets and len(c_targets) >= 1:
+                        new_xyz = c_targets[0]
+                if new_xyz is not None and len(new_xyz) >= 3:
+                    eff_target = (float(new_xyz[0]), float(new_xyz[1]), float(new_xyz[2]))
+                    eff_kw.pop("grip", None)
+                    eff_kw.pop("xyz", None)
+                    c_ang = getattr(decision, "angles", None)
+                    if c_ang is None and cand is not None:
+                        c_ang = getattr(cand, "angles_deg", None)
+                    if c_ang is not None and len(c_ang) >= 3:
+                        eff_kw["pitch"], eff_kw["yaw"], eff_kw["roll"] = (float(c_ang[0]), float(c_ang[1]), float(c_ang[2]))
+                    eff_args = (arm, list(eff_target)) if (self._is_dual and arm is not None) else (list(eff_target),)
+            streamer.start_motion(active_obs_ts, eff_target, active_angles=cur_angles, arm=arm)
+            try:
+                res = self._session.dispatch("goto", eff_args, eff_kw)
+                if hasattr(streamer, "record_micro_chunk"):
+                    streamer.record_micro_chunk()
+                self._publish_live_obs(streamer, arm=arm)
+                return res
+            finally:
+                self._stop_motion_safe(streamer, keep_fresh=True, drain_inflight=True)
 
         # Chunked preemptable execution preserving speed/angles on EVERY chunk; `grip` applied ONLY on final chunk!
         base_kw = dict(kwargs)
@@ -408,7 +488,7 @@ class PreemptibleSessionProxy:
             cur_target = target_xyz
             while not _is_session_over(self._session):
                 rem_dist = math.dist(cur_tcp, cur_target)
-                n_chunks = max(1, int(math.ceil(rem_dist / self._chunk_m)))
+                n_chunks = min(self._max_chunks, max(1, int(math.ceil(rem_dist / self._chunk_m))))
                 switched = False
                 stopped = False
                 for step_i in range(1, n_chunks + 1):

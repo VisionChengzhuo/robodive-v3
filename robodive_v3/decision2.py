@@ -127,6 +127,7 @@ def _resolve_api_key(config: Decision2Config) -> str:
         cand_files.append(env_file)
     cand_files.extend(
         [
+            "/ytech_m2v8_hdd/tcz/agentic-rtc/.secrets/decision2_api_key",
             "/ytech_m2v8_hdd/tcz/agentic-rtc/ops/secrets/decision2_api_key.txt",
             str(Path.home() / ".config/decision2/api_key"),
         ]

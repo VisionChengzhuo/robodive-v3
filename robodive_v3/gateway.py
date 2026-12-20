@@ -615,7 +615,7 @@ class AgenticRtcGateway(Gateway):
         self._action_priority_after_perc = (
             max(0, int(action_priority_after_perc))
             if action_priority_after_perc is not None
-            else _env_int("RTC_V3_ACTION_PRIORITY_AFTER_PERC", 2, minimum=0)
+            else _env_int("RTC_V3_ACTION_PRIORITY_AFTER_PERC", 4, minimum=0)
         )
         raw_fb = fallback_strategy if fallback_strategy is not None else os.environ.get("RTC_NATIVE_FALLBACK_STRATEGY", "median_reas")
         self._fallback_strategy = str(raw_fb or "median_reas").strip().lower()
