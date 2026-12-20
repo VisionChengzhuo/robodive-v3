@@ -2852,20 +2852,25 @@ def test_v362_local_vlm_client_overlays_legend_models_and_rr(monkeypatch) -> Non
     from robodive_v3.decision2 import LocalVLMDecisionClient
 
     monkeypatch.delenv("DECISION2_LOCAL_DISABLE_THINKING", raising=False)
-    seen_posts: List[Tuple[str, Dict[str, Any]]] = []
-    models_hits = {"n": 0}
+    monkeypatch.delenv("DECISION2_LOCAL_API_KEY", raising=False)
+    # #285 P1-1: External OPENAI_API_KEY must NEVER leak to local vLLM Authorization header!
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-external-secret-must-not-leak")
+    seen_posts: List[Tuple[str, Dict[str, Any], str]] = []
+    models_hits: Dict[str, int] = {}
     fail_once = {"armed": True}
 
     def local_handler(req: httpx.Request) -> httpx.Response:
         url = str(req.url)
+        auth = str(req.headers.get("authorization") or "")
         if url.endswith("/models"):
-            models_hits["n"] += 1
-            return httpx.Response(200, json={"data": [{"id": "discovered-local-vlm"}]})
-        if fail_once["armed"] and "ep0" in url and len(seen_posts) == 1:
+            models_hits[url] = models_hits.get(url, 0) + 1
+            mid = "discovered-ep0" if "ep0" in url else "discovered-ep1"
+            return httpx.Response(200, json={"data": [{"id": mid}]})
+        if fail_once["armed"] and "ep0" in url and len(seen_posts) == 2:
             fail_once["armed"] = False
             raise httpx.ConnectError("transient connection reset", request=req)
         body = json.loads(req.content.decode("utf-8"))
-        seen_posts.append((url, body))
+        seen_posts.append((url, body, auth))
         return httpx.Response(
             200,
             json={
@@ -2909,10 +2914,11 @@ def test_v362_local_vlm_client_overlays_legend_models_and_rr(monkeypatch) -> Non
     try:
         v_bok = loop.run_until_complete(client.select_best_idle("pick object", cands, overlay_rgb=rgb))
         assert not v_bok.timed_out and v_bok.choice == "cand_1" and v_bok.reason == "ok_local_vlm"
-        assert models_hits["n"] == 1
-        url0, body0 = seen_posts[0]
+        assert models_hits.get("http://ep0:18402/v1/models") == 1
+        url0, body0, auth0 = seen_posts[0]
         assert "ep0:18402/v1/chat/completions" in url0
-        assert body0["model"] == "discovered-local-vlm"
+        assert body0["model"] == "discovered-ep0"
+        assert auth0 == "Bearer EMPTY" and "sk-external" not in auth0
         assert body0["max_tokens"] == 1 and body0["temperature"] == 0.0
         assert body0["logprobs"] is True and body0["top_logprobs"] == 20
         assert body0["chat_template_kwargs"] == {"enable_thinking": False}
@@ -2922,14 +2928,18 @@ def test_v362_local_vlm_client_overlays_legend_models_and_rr(monkeypatch) -> Non
         prompt_txt = str(user_parts[0]["text"])
         assert "A = cand_0 [marker C0, green]" in prompt_txt and "B = cand_1 [marker C1, orange]" in prompt_txt
 
-        # Second call rotates to ep1; third call hits transient ConnectError on ep0 and retries cleanly onto ep1!
+        # Second call rotates to ep1 (per-endpoint /v1/models cache -> discovered-ep1)
         v_mc = loop.run_until_complete(client.select_contingency("pick object", "goto", opts, overlay_rgb=rgb, post_state_summary="holding=True"))
         assert not v_mc.timed_out and v_mc.choice == "opt_b"
-        assert "ep1:18403/v1/chat/completions" in seen_posts[1][0]
-        assert models_hits["n"] == 1, "/v1/models lookup must be cached across calls!"
+        assert "ep1:18403/v1/chat/completions" in seen_posts[1][0] and seen_posts[1][1]["model"] == "discovered-ep1"
+        assert models_hits.get("http://ep1:18403/v1/models") == 1
 
+        # Third call hits transient ConnectError on ep0 and retries cleanly onto ep1 (both caches warm!)
         v_im = loop.run_until_complete(client.select_in_motion("pick object", "goto", cands, overlay_rgb=rgb))
         assert not v_im.timed_out and v_im.choice == "switch_c1"
+        assert not fail_once["armed"], "ConnectError retry path must actually execute!"
+        assert "ep1:18403/v1/chat/completions" in seen_posts[2][0]
+        assert sum(models_hits.values()) == 2, "Per-endpoint /v1/models cache must avoid redundant /v1/models queries!"
     finally:
         loop.run_until_complete(client.close())
         loop.close()
@@ -3029,6 +3039,28 @@ def test_v362_cloud_daily_quota_circuit_breaker_and_auto_failover(monkeypatch) -
         assert not va2.timed_out and va2.reason == "ok_local_vlm" and va2.choice == "cand_0"
         assert cloud_calls["n"] == 1 and local_calls["n"] == 2
         loop.run_until_complete(d2_auto.close())
+
+        # 3. #285 P1-2: Single end-to-end deadline on auto failover (when cloud consumes budget leaving <= 0.05s -> TimeoutError, 0 local calls!)
+        local_calls["n"] = 0
+
+        async def slow_cloud_daily_429(req: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.47)
+            return httpx.Response(429, headers={"Retry-After": "30761"}, json={"error": "requests per day"})
+
+        d2_bud = Decision2Client(
+            Decision2Config(
+                url="http://mock-d2/v1beta/decisions",
+                backend="auto",
+                api_key="k",
+                local_api_bases=("http://local-s1:18402/v1",),
+                local_model="local-vlm",
+            ),
+            transport=httpx.MockTransport(slow_cloud_daily_429),
+            local_transport=httpx.MockTransport(local_ok),
+        )
+        v_bud = loop.run_until_complete(d2_bud.select_best_idle("task", cands, overlay_rgb=rgb, timeout_s=0.5))
+        assert v_bud.timed_out and v_bud.reason == "TimeoutError" and local_calls["n"] == 0
+        loop.run_until_complete(d2_bud.close())
     finally:
         loop.close()
 
@@ -3043,11 +3075,22 @@ def test_v362_runner_cli_backend_plumbing_and_local_fallback_order(monkeypatch) 
         assert args.decision2_backend == b
     assert ap.parse_args(["--task", "t", "--seed", "0", "--out", "/tmp/o"]).decision2_backend == ""
 
-    # Env DECISION2_BACKEND override on default config
+    # #285 P1-3: Default Decision2Config() (backend='') honors DECISION2_BACKEND env, while explicit backend='decision2'/'cloud' is NEVER silently overridden!
     monkeypatch.setenv("DECISION2_BACKEND", "vllm_logprobs")
     assert _resolve_effective_backend(Decision2Config()) == "local_vllm"
     monkeypatch.setenv("DECISION2_BACKEND", "auto")
     assert _resolve_effective_backend(Decision2Config()) == "auto"
+    monkeypatch.setenv("DECISION2_BACKEND", "mock")
+    assert _resolve_effective_backend(Decision2Config(backend="decision2")) == "cloud"
+    assert _resolve_effective_backend(Decision2Config(backend="cloud")) == "cloud"
+    assert _resolve_effective_backend(Decision2Config()) == "mock"
+    monkeypatch.delenv("DECISION2_BACKEND", raising=False)
+    assert _resolve_effective_backend(Decision2Config()) == "cloud"
+    # #285 P1-1: Verify _resolve_local_api_key never reads OPENAI_API_KEY
+    from robodive_v3.decision2 import _resolve_local_api_key
+    monkeypatch.delenv("DECISION2_LOCAL_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-leak")
+    assert _resolve_local_api_key(Decision2Config()) == "EMPTY"
 
     # Endpoint fallback order: DECISION2_LOCAL_API_BASES -> V3_MC_API_BASES -> V3_API_BASES -> config fallback
     for k in ("DECISION2_LOCAL_API_BASES", "V3_MC_API_BASES", "V3_API_BASES"):

@@ -1851,12 +1851,7 @@ def play_robodojo(bridge: Any, info: Dict[str, Any], cfg: Dict[str, Any], result
         endpoints_file=str(cfg.get("endpoints_file") or os.environ.get("V3_ENDPOINTS_FILE") or ""),
         decision2_url=str(cfg.get("decision2_url") or os.environ.get("V3_DECISION2_URL") or ""),
         decision2_model=str(cfg.get("decision2_model") or os.environ.get("V3_DECISION2_MODEL") or "gemini-decision-2"),
-        decision2_backend=str(
-            cfg.get("decision2_backend")
-            or os.environ.get("DECISION2_BACKEND")
-            or os.environ.get("V3_DECISION2_BACKEND")
-            or "decision2"
-        ),
+        decision2_backend=str(cfg.get("decision2_backend") or ""),
     )
 
 

@@ -201,7 +201,7 @@ def _collect_overlay_jpegs(overlay_rgb: Any, *, quality: int = 90) -> List[Tuple
 class Decision2Config:
     url: str = "https://generativelanguage.googleapis.com/v1beta/decisions"
     model: str = "gemini-decision-2"
-    backend: str = "decision2"  # "decision2" | "cloud" | "local_vllm" | "vllm_logprobs" | "auto" | "mock"
+    backend: str = ""  # "" (use DECISION2_BACKEND env -> "cloud") | "decision2" | "cloud" | "local_vllm" | "vllm_logprobs" | "auto" | "mock"
     timeout_s: float = 10.0
     api_key: str = ""
     api_key_file: str = ""
@@ -580,21 +580,23 @@ def _resolve_local_model_hint(config: Decision2Config) -> str:
 
 
 def _resolve_local_api_key(config: Decision2Config) -> str:
+    """Resolve local VLM bearer key strictly from local config/env (NEVER fall back to external OPENAI_API_KEY!)."""
     if config.local_api_key and config.local_api_key.strip():
         return config.local_api_key.strip()
-    for env_k in ("DECISION2_LOCAL_API_KEY", "OPENAI_API_KEY"):
-        v = os.environ.get(env_k, "").strip()
-        if v:
-            return v
+    v = os.environ.get("DECISION2_LOCAL_API_KEY", "").strip()
+    if v:
+        return v
     return "EMPTY"
 
 
 def _resolve_effective_backend(config: Decision2Config) -> str:
-    """Normalize backend to one of: 'mock', 'local_vllm', 'auto', 'cloud'."""
+    """Normalize backend to one of: 'mock', 'local_vllm', 'auto', 'cloud'.
+
+    Explicit `config.backend` ALWAYS takes precedence over `DECISION2_BACKEND` env var (#285 P1-3).
+    """
     raw = str(config.backend or "").strip().lower()
-    env_b = os.environ.get("DECISION2_BACKEND", "").strip().lower()
-    if raw in ("", "decision2") and env_b:
-        raw = env_b
+    if not raw:
+        raw = os.environ.get("DECISION2_BACKEND", "").strip().lower()
     if raw == "mock":
         return "mock"
     if raw in ("local_vllm", "vllm_logprobs"):
@@ -725,9 +727,9 @@ class LocalVLMDecisionClient:
         self._model_hint: str = str(model or "").strip()
         self._api_key: str = str(api_key or "EMPTY").strip() or "EMPTY"
         self._timeout_s: float = (
-            max(0.2, float(timeout_s))
+            max(0.05, float(timeout_s))
             if timeout_s is not None
-            else _env_float("DECISION2_LOCAL_TIMEOUT_S", 3.0, minimum=0.2)
+            else _env_float("DECISION2_LOCAL_TIMEOUT_S", 3.0, minimum=0.05)
         )
         self._jpeg_quality: int = int(jpeg_quality)
         self._disable_thinking: bool = (
@@ -738,9 +740,13 @@ class LocalVLMDecisionClient:
         self._transport = transport
         self._client: Optional[httpx.AsyncClient] = None
         self._client_loop_id: Optional[int] = None
+        # _state_box = [rr_cursor_int, per_endpoint_model_cache_dict]
         self._state_lock, self._state_box = (
-            _shared_state if _shared_state is not None else (threading.Lock(), [0, self._model_hint])
+            _shared_state if _shared_state is not None else (threading.Lock(), [0, {}])
         )
+        with self._state_lock:
+            if len(self._state_box) < 2 or not isinstance(self._state_box[1], dict):
+                self._state_box[1:] = [{}]
 
     @property
     def endpoints(self) -> Tuple[str, ...]:
@@ -803,13 +809,16 @@ class LocalVLMDecisionClient:
             return self._endpoints[idx]
 
     async def _resolve_model_for_endpoint(self, client: httpx.AsyncClient, chat_url: str, rem_s: float) -> str:
+        if self._model_hint:
+            return self._model_hint
         with self._state_lock:
-            cached = str(self._state_box[1] or "").strip()
+            model_cache = self._state_box[1]
+            cached = str(model_cache.get(chat_url, "") or "").strip() if isinstance(model_cache, dict) else ""
         if cached:
             return cached
         models_url = _models_url_from_chat_url(chat_url)
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
-        to_s = max(0.2, min(rem_s, 1.5))
+        to_s = max(0.05, min(rem_s, 1.5))
         resp = await asyncio.wait_for(
             client.get(models_url, headers=headers, timeout=httpx.Timeout(to_s, connect=min(to_s, 1.0))),
             timeout=to_s,
@@ -820,7 +829,8 @@ class LocalVLMDecisionClient:
         if isinstance(items, list) and items and isinstance(items[0], Mapping) and items[0].get("id"):
             found = str(items[0]["id"]).strip()
             with self._state_lock:
-                self._state_box[1] = found
+                if isinstance(self._state_box[1], dict):
+                    self._state_box[1][chat_url] = found
             return found
         raise ValueError("Local VLM /v1/models returned no model id")
 
@@ -835,7 +845,7 @@ class LocalVLMDecisionClient:
         if not self._endpoints:
             raise RuntimeError("No local VLM endpoints configured")
         t0 = time.perf_counter()
-        eff_to = max(0.2, float(timeout_s if timeout_s is not None else self._timeout_s))
+        eff_to = max(0.05, float(timeout_s if timeout_s is not None else self._timeout_s))
         deadline = time.monotonic() + eff_to
         client = self._ensure_http_client()
         messages = build_local_vlm_messages(prompt_text, images)
@@ -1143,7 +1153,13 @@ class Decision2Client:
 
         resp: Optional[httpx.Response] = None
         for attempt in range(max_retries + 1):
-            rem = deadline - time.monotonic()
+            # #285 P2-5: Re-check shared daily-quota breaker before each attempt so sleeping siblings abort immediately.
+            with self._retry_lock:
+                daily_now = float(self._retry_box[2]) if len(self._retry_box) > 2 else 0.0
+            cur_t = time.monotonic()
+            if daily_now > cur_t:
+                raise _DailyQuotaExhaustedError(daily_now - cur_t)
+            rem = deadline - cur_t
             if rem <= 0.05:
                 if resp is not None:
                     break
@@ -1265,14 +1281,18 @@ class Decision2Client:
             return SelectionVerdict(choice="cand_0", probs=probs, confidence=0.75, latency_ms=ms, reason="mock_default")
 
         eff_to = max(0.5, float(timeout_s if timeout_s is not None else self.config.timeout_s))
+        deadline = time.monotonic() + eff_to
 
-        async def _try_local() -> SelectionVerdict:
+        async def _try_local(rem_to: Optional[float] = None) -> SelectionVerdict:
             assert self._local_client is not None
+            rem_budget = (deadline - time.monotonic()) if rem_to is None else float(rem_to)
+            if rem_budget <= 0.05:
+                raise asyncio.TimeoutError("Decision2 failover deadline exhausted")
             return await self._local_client.select_best_idle(
                 task_description,
                 cands,
                 overlay_rgb=overlay_rgb,
-                timeout_s=eff_to,
+                timeout_s=rem_budget,
                 include_none_replan=include_none_replan,
             )
 
@@ -1298,6 +1318,9 @@ class Decision2Client:
             if self.cloud_quota_exhausted or (not api_key and self._transport is None):
                 try:
                     return await _try_local()
+                except (asyncio.TimeoutError, httpx.TimeoutException):
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    return SelectionVerdict(choice="cand_0", probs={"cand_0": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason="TimeoutError")
                 except Exception as exc:
                     ms = (time.perf_counter() - t0) * 1000.0
                     return SelectionVerdict(choice="cand_0", probs={"cand_0": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason=type(exc).__name__)
@@ -1315,13 +1338,16 @@ class Decision2Client:
             headers["x-goog-api-key"] = api_key
 
         try:
-            resp = await self._post_with_retry(payload, headers, eff_to)
+            resp = await self._post_with_retry(payload, headers, max(0.05, deadline - time.monotonic()))
             ms = (time.perf_counter() - t0) * 1000.0
             return parse_selection_response(resp.json(), len(cands), latency_ms=ms)
         except _DailyQuotaExhaustedError:
             if eff_backend == "auto" and self._local_client is not None and self._local_client.available:
                 try:
                     return await _try_local()
+                except (asyncio.TimeoutError, httpx.TimeoutException):
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    return SelectionVerdict(choice="cand_0", probs={"cand_0": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason="TimeoutError")
                 except Exception as exc:
                     ms = (time.perf_counter() - t0) * 1000.0
                     return SelectionVerdict(choice="cand_0", probs={"cand_0": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason=type(exc).__name__)
@@ -1373,15 +1399,19 @@ class Decision2Client:
 
         # Honor sub-500ms hard timeouts (e.g. 0.25s) cleanly for fixed-frequency in-flight discrimination
         eff_to = max(0.05, float(timeout_s if timeout_s is not None else self.config.timeout_s))
+        deadline = time.monotonic() + eff_to
 
-        async def _try_local_im() -> SelectionVerdict:
+        async def _try_local_im(rem_to: Optional[float] = None) -> SelectionVerdict:
             assert self._local_client is not None
+            rem_budget = (deadline - time.monotonic()) if rem_to is None else float(rem_to)
+            if rem_budget <= 0.05:
+                raise asyncio.TimeoutError("Decision2 in-motion failover deadline exhausted")
             return await self._local_client.select_in_motion(
                 task_description,
                 active_summary,
                 cands,
                 overlay_rgb=overlay_rgb,
-                timeout_s=eff_to,
+                timeout_s=rem_budget,
                 allow_empty_cands=allow_empty_cands,
                 include_slow_thinking=include_slow_thinking,
             )
@@ -1408,6 +1438,9 @@ class Decision2Client:
             if self.cloud_quota_exhausted or (not api_key and self._transport is None):
                 try:
                     return await _try_local_im()
+                except (asyncio.TimeoutError, httpx.TimeoutException):
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    return SelectionVerdict(choice="continue_active", probs={"continue_active": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason="TimeoutError")
                 except Exception as exc:
                     ms = (time.perf_counter() - t0) * 1000.0
                     return SelectionVerdict(choice="continue_active", probs={"continue_active": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason=type(exc).__name__)
@@ -1426,13 +1459,16 @@ class Decision2Client:
             headers["x-goog-api-key"] = api_key
 
         try:
-            resp = await self._post_with_retry(payload, headers, eff_to)
+            resp = await self._post_with_retry(payload, headers, max(0.05, deadline - time.monotonic()))
             ms = (time.perf_counter() - t0) * 1000.0
             return parse_selection_response(resp.json(), len(cands), latency_ms=ms)
         except _DailyQuotaExhaustedError:
             if eff_backend == "auto" and self._local_client is not None and self._local_client.available:
                 try:
                     return await _try_local_im()
+                except (asyncio.TimeoutError, httpx.TimeoutException):
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    return SelectionVerdict(choice="continue_active", probs={"continue_active": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason="TimeoutError")
                 except Exception as exc:
                     ms = (time.perf_counter() - t0) * 1000.0
                     return SelectionVerdict(choice="continue_active", probs={"continue_active": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason=type(exc).__name__)
@@ -1496,16 +1532,20 @@ class Decision2Client:
             return SelectionVerdict(choice=first_key, probs=probs, confidence=0.78, latency_ms=ms, reason="mock_default")
 
         eff_to = max(0.5, float(timeout_s if timeout_s is not None else self.config.timeout_s))
+        deadline = time.monotonic() + eff_to
 
-        async def _try_local_mc() -> SelectionVerdict:
+        async def _try_local_mc(rem_to: Optional[float] = None) -> SelectionVerdict:
             assert self._local_client is not None
+            rem_budget = (deadline - time.monotonic()) if rem_to is None else float(rem_to)
+            if rem_budget <= 0.05:
+                raise asyncio.TimeoutError("Decision2 contingency failover deadline exhausted")
             return await self._local_client.select_contingency(
                 task_description,
                 executed_action_summary,
                 opts,
                 overlay_rgb=overlay_rgb,
                 post_state_summary=post_state_summary,
-                timeout_s=eff_to,
+                timeout_s=rem_budget,
             )
 
         if eff_backend == "local_vllm":
@@ -1530,6 +1570,9 @@ class Decision2Client:
             if self.cloud_quota_exhausted or (not api_key and self._transport is None):
                 try:
                     return await _try_local_mc()
+                except (asyncio.TimeoutError, httpx.TimeoutException):
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    return SelectionVerdict(choice="none_replan", probs={"none_replan": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason="TimeoutError")
                 except Exception as exc:
                     ms = (time.perf_counter() - t0) * 1000.0
                     return SelectionVerdict(choice="none_replan", probs={"none_replan": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason=type(exc).__name__)
@@ -1548,13 +1591,16 @@ class Decision2Client:
             headers["x-goog-api-key"] = api_key
 
         try:
-            resp = await self._post_with_retry(payload, headers, eff_to)
+            resp = await self._post_with_retry(payload, headers, max(0.05, deadline - time.monotonic()))
             ms = (time.perf_counter() - t0) * 1000.0
             return parse_selection_response(resp.json(), len(opts), latency_ms=ms)
         except _DailyQuotaExhaustedError:
             if eff_backend == "auto" and self._local_client is not None and self._local_client.available:
                 try:
                     return await _try_local_mc()
+                except (asyncio.TimeoutError, httpx.TimeoutException):
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    return SelectionVerdict(choice="none_replan", probs={"none_replan": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason="TimeoutError")
                 except Exception as exc:
                     ms = (time.perf_counter() - t0) * 1000.0
                     return SelectionVerdict(choice="none_replan", probs={"none_replan": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason=type(exc).__name__)
