@@ -1130,18 +1130,38 @@ class AgenticRtcGateway(Gateway):
 
     @staticmethod
     def _has_trailing_tool_error_or_perception(messages: Sequence[Mapping[str, Any]]) -> bool:
-        """F05: Detect if the just-executed cell raised an error/blocked/dropped or emitted perception stdout."""
+        """F05/#53: Detect if the just-executed cell raised an error/blocked/dropped or emitted perception stdout.
+
+        Audited against real HexaShell LIBERO-Pro 2.0 `cells.jsonl`:
+        - Plain post-motion `Move: at ...`, `Grip: ...`, `[picture attached: agentview, wrist, side by side]`,
+          `state()`, and `camera()` outputs pass cleanly so S1 can select from the warm contingency wave.
+        - Real HexaShell exceptions (`Traceback (cell lines):`), errors (`BLOCKED`/`dropped`/`refused`),
+          3D perception outputs (`Thing#`, `Mask#`, `Spot (`), and cropped/annotated looks (`(crop)`/`(grid)`/`(marks)`)
+          strictly reject so live S2 always reads the new stdout.
+        """
         trailing_tools: List[str] = []
         for m in reversed(messages):
             role = str(m.get("role") or "").strip().lower()
             if role == "tool":
-                trailing_tools.append(str(m.get("content") or ""))
+                content = m.get("content")
+                if isinstance(content, str):
+                    trailing_tools.append(content)
+                elif isinstance(content, list):
+                    parts = [
+                        str(p.get("text") or "")
+                        for p in content
+                        if isinstance(p, Mapping) and str(p.get("type") or "") == "text"
+                    ]
+                    trailing_tools.append("\n".join(parts))
+                elif content is not None:
+                    trailing_tools.append(str(content))
             elif role == "assistant":
                 break
         if not trailing_tools:
             return False
         err_markers = (
             "traceback (most recent call last)",
+            "traceback (cell lines)",
             "roboterror",
             "callfailed",
             "runtimeerror",
@@ -1167,6 +1187,12 @@ class AgenticRtcGateway(Gateway):
             "center=",
             "bbox=",
             "things[",
+            "thing#",
+            "mask#",
+            "spot (",
+            "(crop)",
+            "(grid)",
+            "(marks)",
         )
         for txt in trailing_tools:
             low = txt.lower()

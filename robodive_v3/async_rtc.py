@@ -269,7 +269,12 @@ class AsyncTrajectoryStreamer:
         self._bg_max_inflight = max(1, int(bg_max_inflight)) if bg_max_inflight is not None else _env_int("RTC_V32_BG_MAX_INFLIGHT", 3, minimum=1)
         self._switch_min_prob = max(0.0, float(switch_min_prob)) if switch_min_prob is not None else _env_float("RTC_V32_SWITCH_MIN_PROB", 0.45, minimum=0.0)
         self._switch_margin = max(0.0, float(switch_margin)) if switch_margin is not None else _env_float("RTC_V32_SWITCH_MARGIN", 0.12, minimum=0.0)
-        self._stop_min_prob = max(0.0, float(stop_min_prob)) if stop_min_prob is not None else _env_float("RTC_V32_STOP_MIN_PROB", 0.60, minimum=0.0)
+        if stop_min_prob is not None:
+            self._stop_min_prob = max(0.0, float(stop_min_prob))
+        elif os.environ.get("RTC_V33_STOP_MIN_PROB", "").strip():
+            self._stop_min_prob = _env_float("RTC_V33_STOP_MIN_PROB", 0.80, minimum=0.0)
+        else:
+            self._stop_min_prob = _env_float("RTC_V32_STOP_MIN_PROB", 0.80, minimum=0.0)
         self._slow_thinking_min_prob = (
             max(0.0, float(slow_thinking_min_prob))
             if slow_thinking_min_prob is not None
@@ -289,7 +294,7 @@ class AsyncTrajectoryStreamer:
         self._inflight_discrim_period_s = (
             max(0.05, float(inflight_discrim_period_s))
             if inflight_discrim_period_s is not None
-            else _env_float("RTC_V33_INFLIGHT_DISCRIM_PERIOD_S", 0.5, minimum=0.05)
+            else _env_float("RTC_V33_INFLIGHT_DISCRIM_PERIOD_S", 1.0, minimum=0.05)
         )
         # Default 2.0s works over KML/Yinhe Decision2 proxy RTT (~700-1500ms) while honoring sub-500ms (e.g. 0.25s) cleanly!
         self._inflight_d2_timeout_s = (
@@ -300,12 +305,12 @@ class AsyncTrajectoryStreamer:
         self._inflight_d2_max_inflight = (
             max(1, int(inflight_d2_max_inflight))
             if inflight_d2_max_inflight is not None
-            else _env_int("RTC_V33_INFLIGHT_D2_MAX_INFLIGHT", 3, minimum=1)
+            else _env_int("RTC_V33_INFLIGHT_D2_MAX_INFLIGHT", 2, minimum=1)
         )
         self._inflight_allow_no_cand_monitor = (
             bool(inflight_allow_no_cand_monitor)
             if inflight_allow_no_cand_monitor is not None
-            else _env_bool("RTC_V33_INFLIGHT_NO_CAND_MONITOR", True)
+            else _env_bool("RTC_V33_INFLIGHT_NO_CAND_MONITOR", False)
         )
         self._inflight_drain_s = max(0.0, float(inflight_drain_s)) if inflight_drain_s is not None else _env_float("RTC_V32_INFLIGHT_DRAIN_S", 4.0, minimum=0.0)
         self._drain_keep_n = max(1, int(drain_keep_n)) if drain_keep_n is not None else _env_int("RTC_V32_DRAIN_KEEP_N", 2, minimum=1)

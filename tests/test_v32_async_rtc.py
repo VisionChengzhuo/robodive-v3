@@ -77,7 +77,7 @@ def test_v32_staggered_background_streamer_in_motion_switch_early_stop_and_zero_
         if d2_mode["mode"] == "switch":
             return httpx.Response(200, json={"answers": {"select_in_motion": {"probabilities": {"continue_active": 0.20, "early_stop": 0.05, "switch_c0": 0.75}}}})
         if d2_mode["mode"] == "early_stop":
-            return httpx.Response(200, json={"answers": {"select_in_motion": {"probabilities": {"continue_active": 0.20, "early_stop": 0.75, "switch_c0": 0.05}}}})
+            return httpx.Response(200, json={"answers": {"select_in_motion": {"probabilities": {"continue_active": 0.10, "early_stop": 0.85, "switch_c0": 0.05}}}})
         return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.80, "cand_1": 0.20}}}})
 
     d2 = Decision2Client(
@@ -150,7 +150,7 @@ def test_v32_staggered_background_streamer_in_motion_switch_early_stop_and_zero_
         while time.monotonic() < dl_e and gw.streamer.telemetry()["bg_fresh_candidates"] <= prev_f:
             time.sleep(0.02)
 
-        # 2. Online Decision2 EARLY_STOP decision (p_stop=0.75 >= 0.60)
+        # 2. Online Decision2 EARLY_STOP decision (p_stop=0.85 >= 0.80)
         d2_mode["mode"] = "early_stop"
         dec_stop = gw.streamer.evaluate_in_motion(
             active_target_xyz=(0.50, 0.10, 0.20),

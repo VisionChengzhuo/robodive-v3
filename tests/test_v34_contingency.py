@@ -714,7 +714,13 @@ def test_v34_unified_v33_inflight_monitor_coexists_with_contingency_and_off_reco
     )
     assert gw.streamer is not None and gw.streamer._bg_s2_enabled is False
     assert gw.contingency_preparer is not None and gw.contingency_preparer.enabled is True
-    # Speed up in-flight discrim cadence for offline test
+    # #52/#53 empirical defaults: no-cand monitor OFF by default (prevents 429 storm & false mid-air aborts),
+    # stop_min_prob=0.80, period=1.0s, max_inflight=2; explicitly opt-in here to test coexistence!
+    assert gw.streamer._inflight_allow_no_cand_monitor is False
+    assert gw.streamer._stop_min_prob == 0.80
+    assert gw.streamer._inflight_discrim_period_s == 1.0
+    assert gw.streamer._inflight_d2_max_inflight == 2
+    gw.streamer._inflight_allow_no_cand_monitor = True
     gw.streamer._inflight_discrim_period_s = 0.05
 
     class _SlowSess:
@@ -914,3 +920,193 @@ def test_v34_cell_level_wave_reuse_multi_effort_swarm_and_base_url_resolve(tmp_p
         assert tel33["wall_saved_s"] > 0.0
     finally:
         gw33.close()
+
+
+def test_v34_post_motion_look_preservation_real_cells_audit_and_52_defaults(monkeypatch: Any) -> None:
+    """#52/#53 regression test:
+    1) Post-motion plain `robot.look('all', tile=True)` inside a motion cell (`goto -> gripper -> goto -> look`)
+       preserves the warm contingency wave, passes `_has_trailing_tool_error_or_perception` on real HexaShell
+       stdout, triggers S1 selection (`mc_rounds=1, mc_s1_calls=1, mc_hits=1, mc_wall_saved_s>0`), and spends
+       ZERO wasted 0-cand in-flight Decision2 calls (`inflight_discrim_bg_calls == 0`).
+    2) Pure perception `look()` (no prior motion in turn), `look(crop/zoom/grid/marks/masks)`, and failed `look()`
+       ALL invalidate the wave and reset `_cell_motion_idx`.
+    3) `_has_trailing_tool_error_or_perception` audited against real HexaShell LIBERO-Pro 2.0 `cells.jsonl` outputs.
+    4) `AsyncTrajectoryStreamer` honors empirical `#52`/`#53` defaults and `RTC_V33_STOP_MIN_PROB` / `RTC_V32_STOP_MIN_PROB`."""
+    from robodive_v3.async_rtc import AsyncTrajectoryStreamer
+
+    # --- Part A: Real HexaShell `cells.jsonl` audit of `_has_trailing_tool_error_or_perception` ---
+    def _wrap_tool(content: Any) -> List[Dict[str, Any]]:
+        return _msgs() + [
+            {"role": "assistant", "content": ""},
+            {"role": "tool", "tool_call_id": "t_audit", "content": content},
+        ]
+
+    # Must ACCEPT normal post-motion & passive read-only outputs (including plain tiled look!)
+    for ok_out in (
+        "Move: at (0.612, 0.195, 0.040) pitch 90 yaw 0 roll 0  ±6 mm 0°  28 steps  [126 steps left]\n"
+        "Grip: closed on something ~3.7 cm wide (holding)  12 steps  [114 steps left]\n"
+        "[picture attached: agentview, wrist, side by side]\n— step 128 of 220 · reply 31 of 40",
+        "step 66 of 220 (154 left)\narm: grasp point (0.616, 0.175, 0.102) pitch 90 yaw 0 roll 0  gripper open 1.00",
+        "Camera agentview: 512x512, focal 618.0 px, at (1.319, 0.000, 0.698)",
+        [
+            {"type": "text", "text": "Move: at (0.612, 0.195, 0.040)  28 steps\n[picture attached: agentview, wrist]"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BLOCKEDThing#1Mask#2"}},
+        ],
+    ):
+        assert AgenticRtcGateway._has_trailing_tool_error_or_perception(_wrap_tool(ok_out)) is False, f"False positive on {ok_out!r}"
+
+    # Must REJECT real HexaShell errors, tracebacks, 3D perception discovery, and cropped/grid/marked looks
+    for bad_out in (
+        "Traceback (cell lines):\n  line 3:  print(m.center)\nAttributeError: 'Mask' object has no attribute 'center'",
+        "bowl Thing#3 'at (384, 298)'  center (0.596, 0.203, 0.012)  top 0.036  size 0.110x0.110x0.048",
+        "Mask#75 agentview 'at (384, 298)' score 0.98  centroid (383, 298)  box (348, 271)-(419, 327)",
+        "Spot (0.562, -0.019, 0.025) from agentview (244, 285) on plane z 0.025  (~2.5 mm per pixel)",
+        "[picture attached: agentview (crop)]\n— step 128 of 220",
+        "[picture attached: wrist (grid)]\n",
+        "[picture attached: agentview, wrist (marks)]\n",
+        "Move: BLOCKED - at (0.570, 0.086, 0.123)",
+    ):
+        assert AgenticRtcGateway._has_trailing_tool_error_or_perception(_wrap_tool(bad_out)) is True, f"Missed reject on {bad_out!r}"
+
+    # --- Part B: Env var alias check for `RTC_V33_STOP_MIN_PROB` vs `RTC_V32_STOP_MIN_PROB` ---
+    monkeypatch.setenv("RTC_V32_STOP_MIN_PROB", "0.72")
+    monkeypatch.delenv("RTC_V33_STOP_MIN_PROB", raising=False)
+    st_alias1 = AsyncTrajectoryStreamer(
+        endpoints=[],
+        api_key="dummy",
+        body_builder=lambda m, t, e: {},
+        pieces_factory=lambda: None,
+        classify_fn=lambda r: None,
+        history_bindings_fn=lambda m: {},
+        run_coro_fn=lambda c: None,
+    )
+    assert st_alias1._stop_min_prob == 0.72
+    st_alias1.close()
+
+    monkeypatch.setenv("RTC_V33_STOP_MIN_PROB", "0.85")
+    st_alias2 = AsyncTrajectoryStreamer(
+        endpoints=[],
+        api_key="dummy",
+        body_builder=lambda m, t, e: {},
+        pieces_factory=lambda: None,
+        classify_fn=lambda r: None,
+        history_bindings_fn=lambda m: {},
+        run_coro_fn=lambda c: None,
+    )
+    assert st_alias2._stop_min_prob == 0.85
+    st_alias2.close()
+    monkeypatch.delenv("RTC_V33_STOP_MIN_PROB", raising=False)
+    monkeypatch.delenv("RTC_V32_STOP_MIN_PROB", raising=False)
+
+    # --- Part C: Full LIBERO Cell-30 pipeline (`goto -> gripper -> goto -> look('all', tile=True)`) ---
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        last_c = body["messages"][-1]["content"]
+        is_mc = isinstance(last_c, list) and any(
+            isinstance(p, dict) and "Speculative Contingency Preparation" in str(p.get("text", ""))
+            for p in last_c
+        )
+        if is_mc:
+            txt = str(last_c[0].get("text", ""))
+            if "Option A" in txt:
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.70, 0.20, 0.12])"), delay_s=0.04))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.61, 0.20, 0.14])"), delay_s=0.05))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.61, 0.20, 0.04])"), delay_s=0.02))
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        qs = body.get("questions", {})
+        if "select_contingency" in qs:
+            return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.86, "opt_b": 0.08, "none_replan": 0.06}}}})
+        return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.80, "cand_1": 0.20}}}})
+
+    d2 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=1,
+        action_harvest_s=0.1,
+        async_rtc_enabled=True,
+        mc_mode="adaptive",
+        decision2_client=d2,
+        render_overlay_fn=lambda _c: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+        ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+
+    class _LiberoCellSess:
+        over = False
+        fail_look = False
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "image":
+                return np.zeros((24, 24, 3), dtype=np.uint8)
+            if name == "state":
+                return types.SimpleNamespace(at=[0.60, 0.20, 0.14])
+            if name == "look":
+                if self.fail_look:
+                    raise RuntimeError("Refused: untrusted camera")
+                return "[picture attached: agentview, wrist, side by side]"
+            time.sleep(0.03)
+            return types.SimpleNamespace(ok=True, reached=True, blocked=False, dropped=False, refused=False, at=[0.61, 0.20, 0.04], steps=10)
+
+    sess = _LiberoCellSess()
+    proxy = PreemptibleSessionProxy(sess, lambda: gw.streamer, contingency_getter=lambda: gw.contingency_preparer, chunk_m=0.25)
+    try:
+        # Turn 1: live S2
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        # Motion cell ending with `robot.look('all', tile=True)` (exact LIBERO Cell-30 pattern!)
+        proxy.dispatch("goto", ([0.61, 0.20, 0.04],), {})
+        proxy.dispatch("gripper", ("close",), {})
+        proxy.dispatch("goto", ([0.61, 0.20, 0.13],), {})
+        proxy.dispatch("look", ("all",), {"tile": True})
+
+        # Turn 2 with real HexaShell tool stdout -> MUST preserve wave & hit S1!
+        msgs_post_cell = _wrap_tool(
+            "Move: at (0.612, 0.195, 0.040)  28 steps\n"
+            "Grip: closed on something ~3.7 cm wide (holding)  12 steps\n"
+            "Move: at (0.613, 0.191, 0.126)  22 steps\n"
+            "[picture attached: agentview, wrist, side by side]\n"
+        )
+        r2 = gw.ask(msgs_post_cell, NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.70" in r2.calls[0]["function"]["arguments"]
+        tel = gw.telemetry()
+        assert tel["mc_waves_started"] == 1
+        assert tel["mc_rounds"] == 1
+        assert tel["mc_s1_calls"] == 1
+        assert tel["mc_hits"] == 1
+        assert tel["mc_wall_saved_s"] > 0.0
+        assert tel["inflight_discrim_bg_calls"] == 0, "Default no_cand_monitor=False must spend 0 wasted D2 calls in v3.4!"
+
+        # Pure perception `look()` on fresh Turn 2 (no prior motion in Turn 2) -> starts 0 waves!
+        proxy.dispatch("look", ("all",), {"tile": True})
+        assert gw.contingency_preparer._active_wave is None
+        assert gw.telemetry()["mc_waves_started"] == 1
+
+        # Cropped / grid / marked / failed `look()` after motion MUST invalidate wave & reset `_cell_motion_idx`!
+        for bad_look_kw in (
+            {"crop": (0, 0, 100, 100), "zoom": 2},
+            {"grid": True},
+            {"marks": [("world", (0.6, 0.2, 0.03), "pt")]},
+        ):
+            proxy.dispatch("goto", ([0.61, 0.20, 0.04],), {})
+            assert gw.contingency_preparer._active_wave is not None
+            proxy.dispatch("look", ("agentview",), bad_look_kw)
+            assert gw.contingency_preparer._active_wave is None, f"look({bad_look_kw}) must invalidate wave!"
+            assert proxy._cell_motion_idx == 0
+
+        # Failed `look()` (Refused exception) must also invalidate wave!
+        proxy.dispatch("goto", ([0.61, 0.20, 0.04],), {})
+        assert gw.contingency_preparer._active_wave is not None
+        sess.fail_look = True
+        try:
+            proxy.dispatch("look", ("all",), {"tile": True})
+            assert False, "Expected RuntimeError"
+        except RuntimeError:
+            pass
+        assert gw.contingency_preparer._active_wave is None
+        assert proxy._cell_motion_idx == 0
+    finally:
+        gw.close()

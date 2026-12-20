@@ -1005,11 +1005,31 @@ class PreemptibleSessionProxy:
         if streamer is None and prep is None:
             return self._session.dispatch(name, args, kwargs)
 
-        # Wave-v3.3/v3.4 (#38/#42): Preserve warm in-flight S2/contingency waves across passive read-only queries
-        # (`state`/`image`/`task`/`camera`), while ALWAYS invalidating on perception/coordinate discovery ops
-        # (`find`/`measure`/`look`/`look_crop`/`to_world`/`to_pixel`/`things`), `wait`, or unknown ops!
+        # Wave-v3.3/v3.4 (#38/#42/#52/#53):
+        # 1. Post-motion plain `robot.look()` inside a motion cell (no crop/zoom/marks/masks/grid; returns NO 3D coords,
+        #    only refreshes RGB images that S1 Decision2 already sees!) preserves warm S2/contingency waves & publishes fresh RGB.
+        # 2. Passive read-only queries (`state`/`image`/`task`/`camera`) preserve warm waves.
+        # 3. Pure perception `look()`, annotated/cropped `look(...)`, coordinate discovery ops (`find`/`measure`/
+        #    `look_crop`/`to_world`/`to_pixel`/`things`), `wait`, and failed `look()` ALWAYS reset `_cell_motion_idx` & hard-flush!
         if op not in _MOTION_OPS:
+            if op == "look" and not any(kwargs.get(k) for k in ("crop", "zoom", "marks", "masks", "grid")):
+                owner = streamer if streamer is not None else prep
+                cur_tseq = int(getattr(owner, "_current_turn_seq", 0))
+                if self._cell_turn_seq == cur_tseq and self._cell_motion_idx > 0:
+                    try:
+                        res_look = self._session.dispatch(name, args, kwargs)
+                    except BaseException:
+                        self._cell_motion_idx = 0
+                        if streamer is not None:
+                            self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
+                        if prep is not None:
+                            prep.invalidate_wave()
+                        raise
+                    if streamer is not None:
+                        self._publish_live_obs(streamer, arm=None)
+                    return res_look
             if op not in _PASSIVE_READONLY_OPS:
+                self._cell_motion_idx = 0
                 if streamer is not None:
                     self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
                 if prep is not None:
