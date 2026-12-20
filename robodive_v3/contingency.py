@@ -1972,21 +1972,31 @@ class ContingencyPreparer:
             hint = sc.s1_match_hint if sc is not None else opt.scenario_title
             proj_targets: List[List[float]] = [list(xyz) for xyz in opt.targets_xyz]
             if not proj_targets and opt.extracted_actions:
-                base_pt = (
-                    post_arms_tcp.get(opt.arm)
-                    if (post_arms_tcp and opt.arm in post_arms_tcp)
-                    else None
-                ) or post_tcp
-                if base_pt is not None:
-                    cur_pt = base_pt
-                    for a in opt.extracted_actions:
-                        if a.get("fn") == "goto" and isinstance(a.get("by_xyz"), (list, tuple)) and len(a["by_xyz"]) >= 3:
-                            cur_pt = (
-                                round(cur_pt[0] + float(a["by_xyz"][0]), 4),
-                                round(cur_pt[1] + float(a["by_xyz"][1]), 4),
-                                round(cur_pt[2] + float(a["by_xyz"][2]), 4),
-                            )
-                            proj_targets.append([cur_pt[0], cur_pt[1], cur_pt[2]])
+                cur_by_arm: Dict[str, Tuple[float, float, float]] = {}
+                for a in opt.extracted_actions:
+                    if a.get("fn") != "goto" or not isinstance(a.get("by_xyz"), (list, tuple)) or len(a["by_xyz"]) < 3:
+                        continue
+                    try:
+                        dx, dy, dz = float(a["by_xyz"][0]), float(a["by_xyz"][1]), float(a["by_xyz"][2])
+                    except (TypeError, ValueError):
+                        continue
+                    if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
+                        continue
+                    a_arm = a.get("arm") or opt.arm
+                    arm_k = a_arm if a_arm in ("left", "right") else "__default__"
+                    if arm_k not in cur_by_arm:
+                        if post_arms_tcp:
+                            base_pt = post_arms_tcp.get(a_arm) if a_arm in post_arms_tcp else None
+                        else:
+                            base_pt = post_tcp
+                        if base_pt is None:
+                            continue
+                        cur_by_arm[arm_k] = base_pt
+                    cp = cur_by_arm[arm_k]
+                    nxt = (round(cp[0] + dx, 4), round(cp[1] + dy, 4), round(cp[2] + dz, 4))
+                    if all(math.isfinite(v) for v in nxt):
+                        cur_by_arm[arm_k] = nxt
+                        proj_targets.append([nxt[0], nxt[1], nxt[2]])
             overlay_metas.append(
                 {
                     "option_id": opt.option_id,

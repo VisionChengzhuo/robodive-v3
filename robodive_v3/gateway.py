@@ -332,6 +332,10 @@ def _parse_ctx_overflow_max_tokens(err_text: str, cur_max_tokens: int) -> Option
             if avail < 128:
                 return None
             shrunk = min(4096, max(1024, avail)) if avail >= 1024 else avail
+            # #123: Real vLLM reports an early-exit lower bound ("at least N input tokens") when actual prompt is larger;
+            # cap shrunk to <= max(1024, cur_max_tokens // 2) so retry aggressively clears the overflow!
+            if "at least" in low and cur_max_tokens > 1024:
+                shrunk = min(shrunk, max(1024, cur_max_tokens // 2))
             if cur_max_tokens > 0 and shrunk >= cur_max_tokens:
                 shrunk = max(256, min(avail, cur_max_tokens - 256))
             return shrunk if (shrunk > 0 and (cur_max_tokens <= 0 or shrunk < cur_max_tokens)) else None
@@ -370,8 +374,14 @@ def _analyze_python_code(
             if _call_func_name(node).lower() not in _ACTION_CALL_NAMES:
                 continue
             kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
-            # #119/#120: `goto(..., dry_run=True)` is a read-only IK probe, NOT a physical motion action!
-            if "dry_run" in kw_map and isinstance(kw_map["dry_run"], ast.Constant) and kw_map["dry_run"].value is True:
+            # #119/#120/#123: `goto(..., dry_run=True)` (constant or bool variable) is a read-only IK probe, NOT a physical action!
+            dr_node = kw_map.get("dry_run")
+            dr_val = (
+                dr_node.value
+                if isinstance(dr_node, ast.Constant)
+                else (env.get(dr_node.id) if isinstance(dr_node, ast.Name) else None)
+            )
+            if dr_val is True:
                 continue
             has_action = True
             found_xyz: Optional[Tuple[float, float, float]] = None
@@ -432,6 +442,8 @@ def _analyze_python_code(
                 continue
             if isinstance(stmt, ast.Assign) and stmt.targets:
                 val = _safe_eval_ast(stmt.value, env)
+                if val is None and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool):
+                    val = stmt.value.value
                 for tgt in stmt.targets:
                     if isinstance(tgt, ast.Name):
                         if val is not None:
@@ -1721,7 +1733,16 @@ class AgenticRtcGateway(Gateway):
                 try:
                     reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
                 except GatewayError as exc:
-                    cur_mt_val = int(self._compaction_max_tokens if is_compaction else (self._max_tokens_cap or self.max_tokens or 4096))
+                    try:
+                        eff_base = int(self.max_tokens) if (self.max_tokens is not None and int(self.max_tokens) > 0) else 0
+                    except (TypeError, ValueError):
+                        eff_base = 0
+                    if is_compaction:
+                        cur_mt_val = min(eff_base, self._compaction_max_tokens) if eff_base > 0 else self._compaction_max_tokens
+                    elif self._max_tokens_cap > 0 and self._k > 1 and eff_base > 0:
+                        cur_mt_val = min(eff_base, self._max_tokens_cap)
+                    else:
+                        cur_mt_val = eff_base or 8192
                     shrunk = _parse_ctx_overflow_max_tokens(str(exc), cur_mt_val)
                     if shrunk is not None and not stop() and (deadline - time.monotonic()) > 1.5:
                         self._ctx_overflow_retries += 1

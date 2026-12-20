@@ -1726,7 +1726,7 @@ def test_v352_no_stale_rgb_action_only_by_proj_compaction_thinking_and_400_autos
     from robodive_v3.contingency import ComplexityContext, ContingencyPreparer
     from robodive_v3.gateway import classify_reply
 
-    # 1. `goto(..., dry_run=True)` classifies as perception (NOT physical action)
+    # 1. `goto(..., dry_run=True)` (both constant & bool variable `#123`) classifies as perception (NOT physical action)
     rep_dry = Reply(
         text="",
         calls=[{"id": "c_dry", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": "robot.goto((0.5, 0.1, 0.2), dry_run=True)"})}}],
@@ -1734,6 +1734,20 @@ def test_v352_no_stale_rgb_action_only_by_proj_compaction_thinking_and_400_autos
         usage={},
     )
     assert classify_reply(rep_dry).kind == "perception"
+    rep_dry_var = Reply(
+        text="",
+        calls=[{"id": "c_dry2", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": "flag = True\nrobot.goto((0.5, 0.1, 0.2), dry_run=flag)"})}}],
+        finish_reason="tool_calls",
+        usage={},
+    )
+    assert classify_reply(rep_dry_var).kind == "perception"
+    # `#123` real vLLM "at least N input tokens" bound shrinks aggressively (<= cur // 2)
+    from robodive_v3.gateway import _parse_ctx_overflow_max_tokens
+    shrunk_at_least = _parse_ctx_overflow_max_tokens(
+        "This model's maximum context length is 32768 tokens. However, you requested 4096 output tokens and your prompt contains at least 24577 input tokens.",
+        4096,
+    )
+    assert shrunk_at_least == 2048, f"Expected aggressive half-shrink on 'at least' bound, got {shrunk_at_least}"
 
     # 2 & 3 & 4. No stale pre-motion RGB after synthetic Turn t-1 + action-only MC bank + `by=` projection + non-nominal 0.55 gate
     seen_s2_msgs: List[List[Dict[str, Any]]] = []
