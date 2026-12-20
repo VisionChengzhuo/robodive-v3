@@ -109,6 +109,8 @@ class InMotionDecision:
 
     action: str  # "continue_active" | "early_stop" | "switch"
     candidate: Optional[FreshCandidate] = None
+    target_xyz: Optional[Tuple[float, float, float]] = None
+    angles: Optional[Tuple[float, float, float]] = None
     prob: float = 0.0
     margin: float = 0.0
     timed_out: bool = False
@@ -232,6 +234,18 @@ class AsyncTrajectoryStreamer:
     def publish_obs(self, slot: LatestObsSlot) -> None:
         """Called ONLY by the main thread to publish a fresh immutable observation."""
         with self._obs_lock:
+            prev = self._latest_obs
+            if prev is not None and (not slot.conv_wire or not slot.tools):
+                slot = LatestObsSlot(
+                    obs_ts=slot.obs_ts,
+                    primary_rgb=slot.primary_rgb if slot.primary_rgb is not None else prev.primary_rgb,
+                    wrist_rgb=slot.wrist_rgb if slot.wrist_rgb is not None else prev.wrist_rgb,
+                    left_wrist_rgb=slot.left_wrist_rgb if slot.left_wrist_rgb is not None else prev.left_wrist_rgb,
+                    tcp_xyz=slot.tcp_xyz if slot.tcp_xyz is not None else prev.tcp_xyz,
+                    task_description=slot.task_description or prev.task_description,
+                    conv_wire=slot.conv_wire if slot.conv_wire else prev.conv_wire,
+                    tools=slot.tools if slot.tools else prev.tools,
+                )
             self._latest_obs = slot
 
     def latest_obs(self) -> Optional[LatestObsSlot]:
@@ -566,7 +580,10 @@ class AsyncTrajectoryStreamer:
             )
 
         try:
-            overlay_rgb = overlay_fn(active_target_xyz, cand_metas)
+            try:
+                overlay_rgb = overlay_fn(active_target_xyz, cand_metas, arm=arm)
+            except TypeError:
+                overlay_rgb = overlay_fn(active_target_xyz, cand_metas)
         except Exception:
             overlay_rgb = None
         if overlay_rgb is None:
@@ -646,9 +663,12 @@ class AsyncTrajectoryStreamer:
                 if p_sw is not None and p_sw >= self._switch_min_prob and (p_sw - p_cont) >= self._switch_margin - 1e-9:
                     with self._tel_lock:
                         self._in_motion_switches += 1
+                    sw_cand = valid_cands[s_idx][0]
                     return InMotionDecision(
                         action="switch",
-                        candidate=valid_cands[s_idx][0],
+                        candidate=sw_cand,
+                        target_xyz=sw_cand.targets_xyz[0] if sw_cand.targets_xyz else None,
+                        angles=sw_cand.angles_deg,
                         prob=p_sw,
                         margin=p_sw - p_cont,
                         reason=choice,

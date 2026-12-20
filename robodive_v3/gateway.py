@@ -580,6 +580,7 @@ class AgenticRtcGateway(Gateway):
         async_rtc_enabled: Optional[bool] = None,
         prefetch_max_age_s: Optional[float] = None,
         streamer: Optional[AsyncTrajectoryStreamer] = None,
+        async_streamer: Optional[AsyncTrajectoryStreamer] = None,
     ) -> None:
         super().__init__(
             base_url,
@@ -679,8 +680,9 @@ class AgenticRtcGateway(Gateway):
         self._conv_lock = threading.Lock()
         self._last_messages: Tuple[Dict[str, Any], ...] = ()
         self._last_tools: Tuple[Dict[str, Any], ...] = ()
-        if streamer is not None:
-            self._streamer: Optional[AsyncTrajectoryStreamer] = streamer
+        chosen_streamer = async_streamer if async_streamer is not None else streamer
+        if chosen_streamer is not None:
+            self._streamer: Optional[AsyncTrajectoryStreamer] = chosen_streamer
         elif self._async_rtc_enabled:
             self._streamer = AsyncTrajectoryStreamer(
                 endpoints=self._endpoints,
