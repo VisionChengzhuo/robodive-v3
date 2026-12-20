@@ -1,0 +1,175 @@
+"""RoboDive v3.2 unit tests: AsyncTrajectoryStreamer, Decision2.select_in_motion, zero-wait prefetch handoff."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any, AsyncIterator, Dict, List
+
+import httpx
+import numpy as np
+
+from hexashell.runtime.episode import TOOLS as NATIVE_TOOLS
+from robodive_v3.async_rtc import AsyncTrajectoryStreamer, LatestObsSlot
+from robodive_v3.decision2 import Decision2Client, Decision2Config, build_in_motion_payload
+from robodive_v3.gateway import AgenticRtcGateway
+
+
+class _FastSSE(httpx.AsyncByteStream):
+    def __init__(self, chunks: List[str], *, delay_s: float = 0.01) -> None:
+        self._chunks = [c.encode("utf-8") for c in chunks]
+        self._delay_s = delay_s
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._delay_s > 0:
+            await asyncio.sleep(self._delay_s)
+        for c in self._chunks:
+            yield c
+            await asyncio.sleep(0)
+
+
+def _sse_goto(xyz: List[float], *, comp_tok: int = 40) -> List[str]:
+    args = json.dumps({"code": f"robot.goto({xyz}, pitch=90)"})
+    return [
+        f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_bg', 'type': 'function', 'function': {'name': 'python', 'arguments': args}}]}}]})}\n\n",
+        f"data: {json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}], 'usage': {'prompt_tokens': 120, 'completion_tokens': comp_tok}})}\n\n",
+        "data: [DONE]\n\n",
+    ]
+
+
+def _msgs() -> List[Dict[str, Any]]:
+    return [
+        {"role": "system", "content": "You are a robot controller."},
+        {"role": "user", "content": "# Task card\n\npick the cream cheese and place it in the basket"},
+    ]
+
+
+def test_v32_in_motion_payload_schema_and_exact_color_legend() -> None:
+    payload = build_in_motion_payload(
+        "pick cream cheese",
+        "goto([0.50, 0.10, 0.20])",
+        [{"code": "robot.goto([0.55, 0.12, 0.18])", "targets_xyz": [[0.55, 0.12, 0.18]], "ik_status": "[IK: ok]"}],
+        overlay_rgb={"primary": np.zeros((16, 16, 3), dtype=np.uint8), "wrist": np.zeros((16, 16, 3), dtype=np.uint8)},
+    )
+    txt = payload["input"][0]["text"]
+    assert "A (color=cyan" in txt
+    assert "C0=green, C1=orange, C2=magenta" in txt
+    assert payload["input"][1]["resolution"] == "high"
+    q = payload["questions"]["select_in_motion"]
+    assert q["type"] == "choice"
+    assert {"continue_active", "early_stop", "switch_c0"} <= set(q["criteria"].keys())
+
+
+def test_v32_staggered_background_streamer_in_motion_switch_early_stop_and_zero_wait_prefetch() -> None:
+    """End-to-end v3.2: staggered bg requests -> fresh candidates -> Decision2 switch & early_stop -> zero-wait ask() prefetch."""
+    bg_calls = 0
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal bg_calls
+        bg_calls += 1
+        # Newer frames produce corrected target [0.58, 0.14, 0.16]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_goto([0.58, 0.14, 0.16]), delay_s=0.01))
+
+    d2_mode = {"mode": "switch"}
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        if d2_mode["mode"] == "switch":
+            return httpx.Response(200, json={"answers": {"select_in_motion": {"probabilities": {"continue_active": 0.20, "early_stop": 0.05, "switch_c0": 0.75}}}})
+        if d2_mode["mode"] == "early_stop":
+            return httpx.Response(200, json={"answers": {"select_in_motion": {"probabilities": {"continue_active": 0.20, "early_stop": 0.75, "switch_c0": 0.05}}}})
+        return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.80, "cand_1": 0.20}}}})
+
+    d2 = Decision2Client(
+        Decision2Config(url="http://mock-d2/v1/decisions", backend="decision2", timeout_s=5.0),
+        transport=httpx.MockTransport(d2_handler),
+    )
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=2,
+        action_harvest_s=0.5,
+        async_rtc_enabled=True,
+        prefetch_max_age_s=5.0,
+        decision2_client=d2,
+        ik_check_fn=lambda xyz, ang, arm=None: {"ok": True, "err_mm": 0.2, "reason": "ok"},
+        ik_prescreen_enabled=True,
+        render_overlay_fn=lambda _m: {"primary": np.zeros((16, 16, 3), dtype=np.uint8)},
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    assert gw.streamer is not None
+    # Speed up stagger interval for unit test
+    gw.streamer._stagger_s = 0.05
+
+    try:
+        t_start = time.monotonic()
+        # Publish live in-motion observation (main thread ONLY)
+        gw.streamer.publish_obs(
+            LatestObsSlot(
+                obs_ts=t_start + 0.01,
+                primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8),
+                wrist_rgb=np.zeros((16, 16, 3), dtype=np.uint8),
+                tcp_xyz=(0.40, 0.05, 0.25),
+                task_description="pick cream cheese",
+                conv_wire=tuple(_msgs()),
+                tools=tuple(NATIVE_TOOLS),
+            )
+        )
+        gw.streamer.start_motion(active_obs_ts=t_start, active_target_xyz=(0.50, 0.10, 0.20))
+
+        # Wait briefly for staggered background streamer to produce >= 1 fresh candidate
+        deadline_wait = time.monotonic() + 2.0
+        while time.monotonic() < deadline_wait and gw.streamer.telemetry()["bg_fresh_candidates"] < 1:
+            time.sleep(0.02)
+
+        assert gw.streamer.telemetry()["bg_stagger_requests"] >= 1
+        assert gw.streamer.telemetry()["bg_fresh_candidates"] >= 1
+        gw.streamer.record_micro_chunk()
+
+        # 1. Online Decision2 SWITCH decision (p_switch=0.75 >= 0.45, margin=0.55 >= 0.12)
+        d2_mode["mode"] = "switch"
+        dec_sw = gw.streamer.evaluate_in_motion(
+            active_target_xyz=(0.50, 0.10, 0.20),
+            active_angles=(90.0, 0.0, 0.0),
+            active_obs_ts=t_start,
+            overlay_fn=lambda _active, _cands: {"primary": np.zeros((16, 16, 3), dtype=np.uint8)},
+            ik_check_fn=lambda xyz, ang, arm=None: {"ok": True, "err_mm": 0.2, "reason": "ok"},
+        )
+        assert dec_sw.action == "switch"
+        assert dec_sw.candidate is not None
+        assert dec_sw.candidate.targets_xyz[0] == (0.58, 0.14, 0.16)
+
+        # 2. Online Decision2 EARLY_STOP decision (p_stop=0.75 >= 0.60)
+        d2_mode["mode"] = "early_stop"
+        dec_stop = gw.streamer.evaluate_in_motion(
+            active_target_xyz=(0.50, 0.10, 0.20),
+            active_angles=(90.0, 0.0, 0.0),
+            active_obs_ts=t_start,
+            overlay_fn=lambda _active, _cands: {"primary": np.zeros((16, 16, 3), dtype=np.uint8)},
+        )
+        assert dec_stop.action == "early_stop"
+
+        # Stop motion while keeping fresh pool -> next ask() gets ZERO-WAIT prefetch hit!
+        gw.streamer.stop_motion(keep_fresh=True)
+        calls_before_ask = bg_calls
+        d2_mode["mode"] = "idle"
+        reply = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 30.0)
+        assert "0.58" in reply.calls[0]["function"]["arguments"]
+        assert bg_calls == calls_before_ask, "Zero-wait prefetch must NOT issue a new vLLM request!"
+
+        tel = gw.telemetry()
+        assert tel["bg_stagger_requests"] >= 1
+        assert tel["bg_fresh_candidates"] >= 1
+        assert tel["in_motion_d2_checks"] == 2
+        assert tel["in_motion_d2_ok"] == 2
+        assert tel["in_motion_d2_errors"] == 0
+        assert tel["in_motion_switches"] == 1
+        assert tel["in_motion_early_stops"] == 1
+        assert tel["micro_chunks_executed"] == 1
+        assert tel["prefetch_hits"] == 1
+        assert tel["overlap_saved_s"] > 0.0
+    finally:
+        gw.close()

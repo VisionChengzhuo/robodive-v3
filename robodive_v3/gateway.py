@@ -23,6 +23,7 @@ import httpx
 
 from hexashell.runtime.llm import Gateway, GatewayError, Reply, _whole, read_usage
 from robodive_v3.admission import LoadAdmissionController
+from robodive_v3.async_rtc import AsyncTrajectoryStreamer, FreshCandidate
 
 _ACTION_CALL_NAMES = frozenset(
     {
@@ -576,6 +577,9 @@ class AgenticRtcGateway(Gateway):
         ik_prescreen_enabled: Optional[bool] = None,
         result_dir: Optional[str | Path] = None,
         async_transport: Optional[httpx.AsyncBaseTransport] = None,
+        async_rtc_enabled: Optional[bool] = None,
+        prefetch_max_age_s: Optional[float] = None,
+        streamer: Optional[AsyncTrajectoryStreamer] = None,
     ) -> None:
         super().__init__(
             base_url,
@@ -668,6 +672,33 @@ class AgenticRtcGateway(Gateway):
         self._action_priority_triggered = 0
         self._perception_turns = 0
         self._action_turns = 0
+        self._prefetch_hits = 0
+        self._overlap_saved_s = 0.0
+        self._async_rtc_enabled = bool(async_rtc_enabled) if async_rtc_enabled is not None else _env_bool("RTC_V32_ASYNC", False)
+        self._prefetch_max_age_s = max(0.1, float(prefetch_max_age_s)) if prefetch_max_age_s is not None else _env_float("RTC_V32_PREFETCH_MAX_AGE_S", 2.0, minimum=0.1)
+        self._conv_lock = threading.Lock()
+        self._last_messages: Tuple[Dict[str, Any], ...] = ()
+        self._last_tools: Tuple[Dict[str, Any], ...] = ()
+        if streamer is not None:
+            self._streamer: Optional[AsyncTrajectoryStreamer] = streamer
+        elif self._async_rtc_enabled:
+            self._streamer = AsyncTrajectoryStreamer(
+                endpoints=self._endpoints,
+                api_key=self._api_key,
+                body_builder=self.body,
+                pieces_factory=self.pieces,
+                classify_fn=classify_reply,
+                history_bindings_fn=_extract_history_bindings,
+                run_coro_fn=self._run_on_persistent_loop,
+                decision2_client=self._decision2_client,
+                admission=self._admission,
+                bok_timeout_s=self._bok_timeout_s,
+                stream=self.stream,
+                ca_file=self._ca_file,
+                async_transport=self._async_transport,
+            )
+        else:
+            self._streamer = None
 
     def telemetry(self) -> Dict[str, Any]:
         return {
@@ -707,7 +738,31 @@ class AgenticRtcGateway(Gateway):
             "consec_perc_max": self._consec_perc_max,
             "perception_turns": self._perception_turns,
             "action_turns": self._action_turns,
+            "prefetch_hits": self._prefetch_hits,
+            "overlap_saved_s": round(self._overlap_saved_s, 3),
+            **(
+                self._streamer.telemetry()
+                if self._streamer is not None
+                else {
+                    "bg_stagger_requests": 0,
+                    "bg_fresh_candidates": 0,
+                    "in_motion_d2_checks": 0,
+                    "in_motion_d2_ok": 0,
+                    "in_motion_d2_errors": 0,
+                    "in_motion_switches": 0,
+                    "in_motion_early_stops": 0,
+                    "micro_chunks_executed": 0,
+                }
+            ),
         }
+
+    @property
+    def streamer(self) -> Optional[AsyncTrajectoryStreamer]:
+        return self._streamer
+
+    def snapshot_conversation(self) -> Tuple[Tuple[Dict[str, Any], ...], Tuple[Dict[str, Any], ...]]:
+        with self._conv_lock:
+            return self._last_messages, self._last_tools
 
     def write_telemetry(self, result_dir: Optional[str | Path] = None) -> Optional[Path]:
         target_dir = Path(result_dir) if result_dir is not None else self._result_dir
@@ -727,6 +782,11 @@ class AgenticRtcGateway(Gateway):
             return self._event_loop.run_until_complete(coro)
 
     def close(self) -> None:
+        if self._streamer is not None:
+            try:
+                self._streamer.close()
+            except Exception:
+                pass
         try:
             self.write_telemetry()
         except Exception:
@@ -757,6 +817,62 @@ class AgenticRtcGateway(Gateway):
         self._endpoint_cursor = (self._endpoint_cursor + 1) % len(eps)
         return [eps[(start + i) % len(eps)] for i in range(count)]
 
+    def _try_consume_prefetch(self, messages: list[dict], deadline: float) -> Optional[Reply]:
+        if self._streamer is None:
+            return None
+        fresh = self._streamer.get_fresh_candidates(max_age_s=self._prefetch_max_age_s, limit=3)
+        if not fresh:
+            return None
+        # Convert fresh candidates to _ClassifiedReply for unified IK + Decision2 visual verification
+        wrapped: List[_ClassifiedReply] = []
+        for idx, fc in enumerate(fresh):
+            wrapped.append(
+                _ClassifiedReply(
+                    racer_idx=idx,
+                    endpoint_url=fc.endpoint_url,
+                    reply=fc.reply,
+                    kind=fc.kind,
+                    code=fc.code,
+                    targets_xyz=list(fc.targets_xyz),
+                    angles_deg=fc.angles_deg,
+                    arm=fc.arm,
+                    arrived_at=fc.created_at,
+                    event={"kind": "request", "attempt": 1, "status": 200, "seconds": 0.0, "usage": fc.reply.usage or {}, "native_rtc": True, "prefetch_hit": True},
+                )
+            )
+        actions = [c for c in wrapped if c.kind == "action"]
+        chosen: Optional[_ClassifiedReply] = None
+        if actions:
+            # Run IK pre-screen + Decision2 visual verification when >=2 actions (or IK check for single action)
+            surv = self._run_ik_prescreen(actions)
+            # If every prefetched action was IK-unreachable, reject prefetch and fall through to live vLLM race!
+            if surv and all(isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False for c in surv):
+                self._streamer.clear_pool()
+                return None
+            if len(surv) >= 2 and self._decision2_client is not None:
+                chosen = self._run_on_persistent_loop(self._select_action(messages, surv, deadline=deadline))
+            else:
+                chosen = surv[0]
+        else:
+            chosen = wrapped[0]
+
+        self._streamer.clear_pool()
+        self._prefetch_hits += 1
+        est_saved = (self._llm_race_wall_s / float(self._native_rtc_turns)) if self._native_rtc_turns > 0 else 4.0
+        self._overlap_saved_s += max(0.5, min(15.0, est_saved))
+        self._native_rtc_turns += 1
+        if chosen.kind == "action":
+            self._action_turns += 1
+            self._consec_perception_turns = 0
+        elif chosen.kind == "perception":
+            self._perception_turns += 1
+            self._consec_perception_turns += 1
+            if self._consec_perception_turns > self._consec_perc_max:
+                self._consec_perc_max = self._consec_perception_turns
+        if chosen.event:
+            self.log(chosen.event)
+        return chosen.reply
+
     def ask(
         self,
         messages: list[dict],
@@ -766,6 +882,15 @@ class AgenticRtcGateway(Gateway):
         stop: Callable[[], bool] = lambda: False,
         tool_choice: str = "auto",
     ) -> Reply:
+        with self._conv_lock:
+            self._last_messages = tuple(dict(m) for m in messages)
+            self._last_tools = tuple(dict(t) for t in (tools or []))
+
+        if self._streamer is not None and tools and tool_choice != "none" and not stop():
+            prefetched = self._try_consume_prefetch(messages, deadline)
+            if prefetched is not None:
+                return prefetched
+
         if self._k <= 1 or not tools or tool_choice == "none":
             t0 = time.monotonic()
             reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
