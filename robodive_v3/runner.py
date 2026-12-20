@@ -473,7 +473,12 @@ class PreemptibleSessionProxy:
                     continue
                 break
         finally:
-            streamer.stop_motion(keep_fresh=(not early_stopped))
+            # Wave-v3.2.1: keep freshest in-flight bg streams alive across consecutive gotos & into ask()
+            # unless early_stopped; supports both drain_inflight kwarg and legacy stub stop_motion signatures.
+            try:
+                streamer.stop_motion(keep_fresh=(not early_stopped), drain_inflight=(not early_stopped))
+            except TypeError:
+                streamer.stop_motion(keep_fresh=(not early_stopped))
         return last_move
 
 

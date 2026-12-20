@@ -224,3 +224,43 @@ def test_v32_bug5_ndarray_target_chunks_and_unswitched_grip_only_on_final_chunk(
     assert all(kw.get("speed") == 0.05 for _, kw in gotos)
     assert all("grip" not in kw for _, kw in gotos[:-1])
     assert gotos[-1][1].get("grip") == 0.0
+
+
+def test_v321_proxy_passes_drain_inflight_true_on_normal_and_false_on_early_stop() -> None:
+    stop_calls: List[Tuple[bool, bool]] = []
+
+    class _Sess:
+        cameras = ["agentview", "wrist"]
+        over = False
+        tcp = (0.0, 0.0, 0.2)
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return SimpleNamespace(at=self.tcp)
+            if name == "image":
+                return np.full((32, 32, 3), 80, dtype=np.uint8)
+            if name == "goto":
+                self.tcp = tuple(args[0])
+                return SimpleNamespace(reached=True, dropped=False, blocked=False, at=self.tcp)
+            return None
+
+    class _SpyStreamer:
+        def __init__(self, action: str) -> None:
+            self._action = action
+
+        def publish_obs(self, slot: Any) -> None: pass
+        def start_motion(self, *a: Any, **kw: Any) -> None: pass
+        def record_micro_chunk(self) -> None: pass
+
+        def evaluate_in_motion(self, *a: Any, **kw: Any) -> Any:
+            return SimpleNamespace(action=self._action, target_xyz=None, angles=None, candidate=None)
+
+        def stop_motion(self, keep_fresh: bool = True, drain_inflight: bool = False) -> None:
+            stop_calls.append((keep_fresh, drain_inflight))
+
+    p1 = PreemptibleSessionProxy(_Sess(), lambda: _SpyStreamer("continue_active"), chunk_m=0.08)
+    p1.dispatch("goto", ([0.24, 0.0, 0.2],), {"speed": 0.1})
+    p2 = PreemptibleSessionProxy(_Sess(), lambda: _SpyStreamer("early_stop"), chunk_m=0.08)
+    p2.dispatch("goto", ([0.24, 0.0, 0.2],), {"speed": 0.1})
+
+    assert stop_calls == [(True, True), (False, False)]
