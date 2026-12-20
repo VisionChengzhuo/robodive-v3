@@ -142,6 +142,13 @@ def test_v32_staggered_background_streamer_in_motion_switch_early_stop_and_zero_
         assert dec_sw.candidate is not None
         assert dec_sw.candidate.targets_xyz[0] == (0.58, 0.14, 0.16)
 
+        # Publish a fresher frame so a new candidate arrives after switch evicted the old one
+        prev_f = gw.streamer.telemetry()["bg_fresh_candidates"]
+        gw.streamer.publish_obs(LatestObsSlot(obs_ts=t_start + 0.05, primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.45, 0.08, 0.22)))
+        dl_e = time.monotonic() + 2.0
+        while time.monotonic() < dl_e and gw.streamer.telemetry()["bg_fresh_candidates"] <= prev_f:
+            time.sleep(0.02)
+
         # 2. Online Decision2 EARLY_STOP decision (p_stop=0.75 >= 0.60)
         d2_mode["mode"] = "early_stop"
         dec_stop = gw.streamer.evaluate_in_motion(
@@ -152,7 +159,12 @@ def test_v32_staggered_background_streamer_in_motion_switch_early_stop_and_zero_
         )
         assert dec_stop.action == "early_stop"
 
-        # Stop motion while keeping fresh pool -> next ask() gets ZERO-WAIT prefetch hit!
+        # Wait for one new fresh candidate after early_stop cleared the pool, then test zero-wait prefetch!
+        prev_fresh = gw.streamer.telemetry()["bg_fresh_candidates"]
+        deadline_w2 = time.monotonic() + 2.0
+        while time.monotonic() < deadline_w2 and gw.streamer.telemetry()["bg_fresh_candidates"] <= prev_fresh:
+            time.sleep(0.02)
+
         gw.streamer.stop_motion(keep_fresh=True)
         calls_before_ask = bg_calls
         d2_mode["mode"] = "idle"
@@ -171,5 +183,79 @@ def test_v32_staggered_background_streamer_in_motion_switch_early_stop_and_zero_
         assert tel["micro_chunks_executed"] == 1
         assert tel["prefetch_hits"] == 1
         assert tel["overlap_saved_s"] > 0.0
+    finally:
+        gw.close()
+
+
+def test_v32_bug_fixes_context_push_no_replay_after_switch_and_cross_arm_filter() -> None:
+    """Regression for BUG-V3.2-1 (ask() pushes conv_wire/tools), BUG-V3.2-3 (no replay after switch), BUG-V3.2-4 (cross-arm)."""
+    req_count = 0
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal req_count
+        req_count += 1
+        # Emit right-arm goto on live ask(), left-arm goto on bg requests
+        code = 'robot.goto("right", [0.50, -0.15, 0.20])' if req_count <= 2 else 'robot.goto("left", [0.40, 0.20, 0.18])'
+        args = json.dumps({"code": code})
+        chunks = [
+            f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'c1', 'type': 'function', 'function': {'name': 'python', 'arguments': args}}]}}]})}\n\n",
+            f"data: {json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}], 'usage': {'prompt_tokens': 100, 'completion_tokens': 25}})}\n\n",
+            "data: [DONE]\n\n",
+        ]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(chunks, delay_s=0.01))
+
+    d2 = Decision2Client(
+        Decision2Config(url="http://mock-d2/v1/decisions", backend="decision2", timeout_s=5.0),
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"answers": {"select_in_motion": {"probabilities": {"continue_active": 0.15, "early_stop": 0.05, "switch_c0": 0.80}}}})
+        ),
+    )
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=1,
+        async_rtc_enabled=True,
+        decision2_client=d2,
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    assert gw.streamer is not None
+    gw.streamer._stagger_s = 0.04
+    try:
+        # BUG-V3.2-1: Call update_context via ask() (simulate k=2 so async_transport is used)
+        gw._k = 2
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 30.0)
+        # Publish ONLY RGB + TCP (empty conv_wire/tools) — streamer MUST already have conv_wire/tools from ask()!
+        t0 = time.monotonic()
+        gw.streamer.publish_obs(LatestObsSlot(obs_ts=t0 + 0.01, primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), tcp_xyz=(0.4, 0.0, 0.2)))
+        gw.streamer.start_motion(active_obs_ts=t0, active_target_xyz=(0.50, -0.15, 0.20), arm="right")
+        dl = time.monotonic() + 1.5
+        while time.monotonic() < dl and gw.streamer.telemetry()["bg_fresh_candidates"] < 1:
+            time.sleep(0.02)
+        assert gw.streamer.telemetry()["bg_stagger_requests"] >= 1, "BUG-V3.2-1: bg streamer must fire after ask()!"
+        assert gw.streamer.telemetry()["bg_fresh_candidates"] >= 1
+
+        # BUG-V3.2-4: Active arm is "right", fresh candidate is "left" -> MUST be filtered out (continue_active)!
+        dec_cross = gw.streamer.evaluate_in_motion(
+            active_target_xyz=(0.50, -0.15, 0.20),
+            active_obs_ts=t0,
+            arm="right",
+            overlay_fn=lambda _a, _c, arm=None: {"primary": np.zeros((8, 8, 3), dtype=np.uint8)},
+        )
+        assert dec_cross.action == "continue_active"
+        assert dec_cross.reason == "all_fresh_ik_unreachable"
+
+        # Now evaluate on matching arm="left" -> switches and evicts switched candidate (BUG-V3.2-3)!
+        gw.streamer.stop_motion(keep_fresh=True)
+        dec_same = gw.streamer.evaluate_in_motion(
+            active_target_xyz=(0.40, 0.10, 0.20),
+            active_obs_ts=t0,
+            arm="left",
+            overlay_fn=lambda _a, _c, arm=None: {"primary": np.zeros((8, 8, 3), dtype=np.uint8)},
+        )
+        assert dec_same.action == "switch"
+        # Pool must now be empty so next ask() does NOT replay the already-switched candidate!
+        assert len(gw.streamer.get_fresh_candidates(max_age_s=10.0)) == 0
     finally:
         gw.close()

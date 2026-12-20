@@ -101,6 +101,8 @@ class FreshCandidate:
     arm: Optional[str] = None
     reasoning_tokens: int = 0
     endpoint_url: str = ""
+    turn_seq: int = 0
+    motion_seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,7 @@ class FreshCandidatePool:
         min_obs_ts: float = 0.0,
         max_age_s: float = 4.0,
         kind: Optional[str] = None,
+        required_turn_seq: Optional[int] = None,
         limit: int = 3,
         now_ts: Optional[float] = None,
     ) -> List[FreshCandidate]:
@@ -147,6 +150,8 @@ class FreshCandidatePool:
             for c in self._items:
                 if c.obs_ts <= min_obs_ts:
                     continue
+                if required_turn_seq is not None and c.turn_seq != required_turn_seq:
+                    continue
                 if max_age_s > 0.0 and (now - c.obs_ts) > max_age_s:
                     continue
                 if kind is not None and c.kind != kind:
@@ -155,6 +160,11 @@ class FreshCandidatePool:
                 if len(out) >= limit:
                     break
             return out
+
+    def evict_up_to(self, obs_ts: float) -> None:
+        """Evict all candidates with `c.obs_ts <= obs_ts` (e.g. after consuming/switching to a candidate)."""
+        with self._lock:
+            self._items = [c for c in self._items if c.obs_ts > obs_ts]
 
     def clear(self) -> None:
         with self._lock:
@@ -216,9 +226,11 @@ class AsyncTrajectoryStreamer:
         self._pool = FreshCandidatePool(max_size=12)
 
         self._bg_lock = threading.Lock()
-        self._bg_stop_evt = threading.Event()
+        self._bg_stop_evt: Optional[threading.Event] = None
         self._bg_thread: Optional[threading.Thread] = None
         self._ep_cursor = 0
+        self._current_turn_seq: int = 0
+        self._motion_seq: int = 0
 
         # Non-silent telemetry counters
         self._tel_lock = threading.Lock()
@@ -230,6 +242,32 @@ class AsyncTrajectoryStreamer:
         self._in_motion_switches = 0
         self._in_motion_early_stops = 0
         self._micro_chunks_executed = 0
+
+    def update_context(
+        self,
+        conv_wire: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]],
+        *,
+        task_description: str = "",
+        turn_seq: Optional[int] = None,
+    ) -> None:
+        """Push latest conversation wire messages & tools from `gateway.ask()` (BUG-V3.2-1)."""
+        cw = tuple(dict(m) for m in conv_wire)
+        tl = tuple(dict(t) for t in tools)
+        with self._obs_lock:
+            if turn_seq is not None:
+                self._current_turn_seq = int(turn_seq)
+            prev = self._latest_obs
+            self._latest_obs = LatestObsSlot(
+                obs_ts=prev.obs_ts if prev is not None else time.monotonic(),
+                primary_rgb=prev.primary_rgb if prev is not None else None,
+                wrist_rgb=prev.wrist_rgb if prev is not None else None,
+                left_wrist_rgb=prev.left_wrist_rgb if prev is not None else None,
+                tcp_xyz=prev.tcp_xyz if prev is not None else None,
+                task_description=task_description or (prev.task_description if prev is not None else ""),
+                conv_wire=cw,
+                tools=tl,
+            )
 
     def publish_obs(self, slot: LatestObsSlot) -> None:
         """Called ONLY by the main thread to publish a fresh immutable observation."""
@@ -262,9 +300,16 @@ class AsyncTrajectoryStreamer:
         min_obs_ts: float = 0.0,
         max_age_s: float = 4.0,
         kind: Optional[str] = None,
+        required_turn_seq: Optional[int] = None,
         limit: int = 3,
     ) -> List[FreshCandidate]:
-        return self._pool.get_fresh(min_obs_ts=min_obs_ts, max_age_s=max_age_s, kind=kind, limit=limit)
+        return self._pool.get_fresh(
+            min_obs_ts=min_obs_ts,
+            max_age_s=max_age_s,
+            kind=kind,
+            required_turn_seq=required_turn_seq,
+            limit=limit,
+        )
 
     def clear_pool(self) -> None:
         self._pool.clear()
@@ -298,18 +343,31 @@ class AsyncTrajectoryStreamer:
                 "angles": tuple(float(a) for a in active_angles) if active_angles is not None else None,
                 "arm": arm,
             }
+        with self._obs_lock:
+            turn_seq = self._current_turn_seq
+            self._motion_seq += 1
+            motion_seq = self._motion_seq
+        stop_evt = threading.Event()
         with self._bg_lock:
-            self._bg_stop_evt.clear()
-            t = threading.Thread(target=self._bg_thread_main, name="v32-async-streamer", daemon=True)
+            self._bg_stop_evt = stop_evt
+            t = threading.Thread(
+                target=self._bg_thread_main,
+                args=(stop_evt, motion_seq, turn_seq),
+                name=f"v32-async-streamer-{motion_seq}",
+                daemon=True,
+            )
             self._bg_thread = t
             t.start()
 
     def stop_motion(self, *, keep_fresh: bool = True) -> None:
         """Stop background staggered streaming and cancel in-flight SSE streams cleanly."""
         with self._bg_lock:
-            self._bg_stop_evt.set()
+            stop_evt = self._bg_stop_evt
+            self._bg_stop_evt = None
             t = self._bg_thread
             self._bg_thread = None
+        if stop_evt is not None:
+            stop_evt.set()
         if t is not None and t.is_alive():
             t.join(timeout=1.5)
         with self._obs_lock:
@@ -359,11 +417,11 @@ class AsyncTrajectoryStreamer:
         msgs.append({"role": "user", "content": parts})
         return msgs
 
-    def _bg_thread_main(self) -> None:
+    def _bg_thread_main(self, stop_evt: threading.Event, motion_seq: int, turn_seq: int) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            loop.run_until_complete(self._bg_async_driver())
+            loop.run_until_complete(self._bg_async_driver(stop_evt, motion_seq, turn_seq))
         except Exception:
             pass
         finally:
@@ -372,7 +430,7 @@ class AsyncTrajectoryStreamer:
             except Exception:
                 pass
 
-    async def _bg_async_driver(self) -> None:
+    async def _bg_async_driver(self, stop_evt: threading.Event, motion_seq: int, turn_seq: int) -> None:
         client_kwargs: Dict[str, Any] = {
             "headers": {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
             "timeout": None,
@@ -388,7 +446,7 @@ class AsyncTrajectoryStreamer:
         inflight: set[asyncio.Task[None]] = set()
         async with httpx.AsyncClient(**client_kwargs) as client:
             try:
-                while not self._bg_stop_evt.is_set():
+                while not stop_evt.is_set():
                     # Prune finished tasks
                     inflight = {t for t in inflight if not t.done()}
 
@@ -408,12 +466,12 @@ class AsyncTrajectoryStreamer:
                         if ep_url:
                             with self._tel_lock:
                                 self._bg_stagger_requests += 1
-                            t = asyncio.create_task(self._bg_one_request(client, ep_url, slot, m_info))
+                            t = asyncio.create_task(self._bg_one_request(client, ep_url, slot, m_info, stop_evt, motion_seq, turn_seq))
                             inflight.add(t)
 
                     # Sleep stagger_s in small 50ms slices so stop_motion() wakes immediately
                     deadline_sleep = time.monotonic() + self._stagger_s
-                    while not self._bg_stop_evt.is_set() and time.monotonic() < deadline_sleep:
+                    while not stop_evt.is_set() and time.monotonic() < deadline_sleep:
                         await asyncio.sleep(min(0.05, max(0.005, deadline_sleep - time.monotonic())))
             finally:
                 for t in list(inflight):
@@ -431,6 +489,9 @@ class AsyncTrajectoryStreamer:
         endpoint_url: str,
         slot: LatestObsSlot,
         motion_info: Optional[Mapping[str, Any]],
+        stop_evt: threading.Event,
+        motion_seq: int,
+        turn_seq: int,
     ) -> None:
         msgs = self._build_in_motion_messages(slot, motion_info)
         if not msgs:
@@ -453,7 +514,7 @@ class AsyncTrajectoryStreamer:
                     else:
                         buf = b""
                         async for chunk in response.aiter_bytes():
-                            if self._bg_stop_evt.is_set():
+                            if stop_evt.is_set():
                                 return
                             if not chunk:
                                 continue
@@ -499,6 +560,8 @@ class AsyncTrajectoryStreamer:
         # Never store syntax_error, no_tool, or irreversible finish() in background pool!
         if cls.kind not in ("action", "perception"):
             return
+        if stop_evt.is_set():
+            return
         cand = FreshCandidate(
             obs_ts=slot.obs_ts,
             created_at=time.monotonic(),
@@ -510,6 +573,8 @@ class AsyncTrajectoryStreamer:
             arm=cls.arm,
             reasoning_tokens=int((usage or {}).get("reasoning", 0) or len(str(reply.reasoning or "")) // 4),
             endpoint_url=endpoint_url,
+            turn_seq=turn_seq,
+            motion_seq=motion_seq,
         )
         self._pool.put(cand)
         with self._tel_lock:
@@ -535,9 +600,11 @@ class AsyncTrajectoryStreamer:
         if not fresh:
             return InMotionDecision(action="continue_active", reason="no_fresh_action_cands")
 
-        # Read-only IK pre-filter: drop unreachable candidates before visual comparison
+        # BUG-V3.2-4: Drop cross-arm candidates when active arm is known, then run read-only IK pre-filter
         valid_cands: List[Tuple[FreshCandidate, str]] = []
         for c in fresh:
+            if arm is not None and c.arm is not None and c.arm != arm:
+                continue
             ik_tag = ""
             if ik_check_fn is not None and c.targets_xyz:
                 try:
@@ -651,6 +718,8 @@ class AsyncTrajectoryStreamer:
         if choice == "early_stop" and p_stop >= self._stop_min_prob:
             with self._tel_lock:
                 self._in_motion_early_stops += 1
+            # BUG-V3.2-3: Flush stale pre-abort candidates so next ask() replans cleanly from live RGB
+            self._pool.clear()
             return InMotionDecision(action="early_stop", prob=p_stop, margin=p_stop - p_cont, reason="early_stop")
 
         if choice.startswith("switch_c"):
@@ -664,6 +733,8 @@ class AsyncTrajectoryStreamer:
                     with self._tel_lock:
                         self._in_motion_switches += 1
                     sw_cand = valid_cands[s_idx][0]
+                    # BUG-V3.2-3: Evict switched candidate & older ones so next ask() never replays sw_cand!
+                    self._pool.evict_up_to(sw_cand.obs_ts)
                     return InMotionDecision(
                         action="switch",
                         candidate=sw_cand,

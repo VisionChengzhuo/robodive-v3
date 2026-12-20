@@ -680,6 +680,7 @@ class AgenticRtcGateway(Gateway):
         self._conv_lock = threading.Lock()
         self._last_messages: Tuple[Dict[str, Any], ...] = ()
         self._last_tools: Tuple[Dict[str, Any], ...] = ()
+        self._turn_seq: int = 0
         chosen_streamer = async_streamer if async_streamer is not None else streamer
         if chosen_streamer is not None:
             self._streamer: Optional[AsyncTrajectoryStreamer] = chosen_streamer
@@ -822,7 +823,11 @@ class AgenticRtcGateway(Gateway):
     def _try_consume_prefetch(self, messages: list[dict], deadline: float) -> Optional[Reply]:
         if self._streamer is None:
             return None
-        fresh = self._streamer.get_fresh_candidates(max_age_s=self._prefetch_max_age_s, limit=3)
+        fresh = self._streamer.get_fresh_candidates(
+            max_age_s=self._prefetch_max_age_s,
+            required_turn_seq=self._turn_seq,
+            limit=3,
+        )
         if not fresh:
             return None
         # Convert fresh candidates to _ClassifiedReply for unified IK + Decision2 visual verification
@@ -887,11 +892,31 @@ class AgenticRtcGateway(Gateway):
         with self._conv_lock:
             self._last_messages = tuple(dict(m) for m in messages)
             self._last_tools = tuple(dict(t) for t in (tools or []))
+            last_msgs_snap = self._last_messages
+            last_tools_snap = self._last_tools
 
         if self._streamer is not None and tools and tool_choice != "none" and not stop():
             prefetched = self._try_consume_prefetch(messages, deadline)
             if prefetched is not None:
+                self._turn_seq += 1
+                self._streamer.update_context(
+                    last_msgs_snap,
+                    last_tools_snap,
+                    task_description=_extract_task(messages),
+                    turn_seq=self._turn_seq,
+                )
                 return prefetched
+
+        self._turn_seq += 1
+        if self._streamer is not None:
+            # BUG-V3.2-1: Immediately push conv_wire/tools + new turn_seq into streamer so bg thread fires!
+            self._streamer.clear_pool()
+            self._streamer.update_context(
+                last_msgs_snap,
+                last_tools_snap,
+                task_description=_extract_task(messages),
+                turn_seq=self._turn_seq,
+            )
 
         if self._k <= 1 or not tools or tool_choice == "none":
             t0 = time.monotonic()
