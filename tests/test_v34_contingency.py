@@ -1604,9 +1604,27 @@ def test_v351_synthetic_turn_t_minus_1_anti_replay_and_holding_safety_gate() -> 
             holding=True,
             post_tcp_xyz=origin,
         ) is True, "Variable grip=g must resolve to 'open' and be vetoed!"
+        # #99-1 & #99-2: Cancelling cumulative `by=` moves & unresolved dynamic `goto` reset tracked pose!
+        assert _violates_holding_safety(
+            _mk_opt("robot.goto(by=(0, 0, 0.06))\nrobot.goto(by=(0, 0, -0.06))\nrobot.gripper('open')"),
+            holding=True,
+            post_tcp_xyz=None,
+        ) is True, "Cancelling cumulative by= moves must sum to 0m and veto gripper('open')!"
+        assert _violates_holding_safety(
+            _mk_opt("robot.goto((0.80, 0.20, 0.20))\nrobot.goto(dyn_pt)\nrobot.goto(by=(0, 0, 0.001))\nrobot.gripper('open')"),
+            holding=True,
+            post_tcp_xyz=origin,
+        ) is True, "Unresolved dynamic goto must clear arm_cur so later tiny by= fails closed!"
 
-        # P1-3: Missed grasp (`holding=False`) allows non-identical recovery retry, while leading look()+dup still blocked on nominal
+        # P1-3 & #99-3: Missed grasp (`holding=False`) allows non-identical recovery retry, while `look(); <identical>` still blocked!
         act_acts = extract_structured_actions(active_grasp_cell)
+        assert _is_stale_replay_option(
+            _mk_opt("robot.look('all')\n" + active_grasp_cell, oid="C", lbl="contact_failure_retry"),
+            active_code=active_grasp_cell,
+            active_actions=act_acts,
+            post_tcp_xyz=origin,
+            holding=False,
+        ) is True, "look() + identical executed action must STILL be rejected even when holding=False!"
         assert _is_stale_replay_option(
             _mk_opt("robot.goto((0.600, 0.190, 0.030))\nrobot.gripper('close')", oid="C", lbl="contact_failure_retry"),
             active_code=active_grasp_cell,

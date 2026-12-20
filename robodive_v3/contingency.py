@@ -769,12 +769,17 @@ def _is_stale_replay_option(
     if norm_act and norm_opt and norm_opt == norm_act:
         return True
 
+    opt_acts = [a for a in (opt.extracted_actions or ()) if a.get("fn") != "look"]
+    act_non_look = [a for a in (active_actions or ()) if a.get("fn") != "look"]
+    # #99-3: Strip look() before holding==False recovery bypass so `look(); <identical executed action>` is ALWAYS rejected!
+    if opt_acts and act_non_look and opt_acts == act_non_look:
+        return True
+
     # #93 P1-3: When live post-motion state confirms a missed/empty grasp (`holding is False`),
     # permit non-identical corrective recovery / re-grasp branches instead of blocking small 1-2cm retries!
     if holding is False and opt.scenario_label in _RECOVERY_SCENARIO_LABELS:
         return False
 
-    opt_acts = [a for a in (opt.extracted_actions or ()) if a.get("fn") != "look"]
     if not opt_acts:
         return False
     act_list = list(active_actions or ())
@@ -882,6 +887,7 @@ def _violates_holding_safety(
 
     arm_origin: Dict[str, Optional[Tuple[float, float, float]]] = {}
     arm_cur: Dict[str, Optional[Tuple[float, float, float]]] = {}
+    arm_rel_disp: Dict[str, Optional[Tuple[float, float, float]]] = {}
     arm_moved_away: Dict[str, bool] = {}
 
     for a in opt_acts:
@@ -892,6 +898,7 @@ def _violates_holding_safety(
             orig = _init_origin(arm_k)
             arm_origin[arm_k] = orig
             arm_cur[arm_k] = orig
+            arm_rel_disp[arm_k] = (0.0, 0.0, 0.0)
             arm_moved_away[arm_k] = False
 
         if fn == "goto":
@@ -906,11 +913,18 @@ def _violates_holding_safety(
                     new_p = (cur[0] + dx, cur[1] + dy, cur[2] + dz)
                     arm_cur[arm_k] = new_p
                     arm_moved_away[arm_k] = math.dist(new_p, arm_origin[arm_k]) >= 0.05
+                elif arm_rel_disp[arm_k] is not None:
+                    # #99-1: Track cumulative relative displacement when origin is unknown so cancelling by= moves veto!
+                    rd = arm_rel_disp[arm_k]
+                    new_rd = (rd[0] + dx, rd[1] + dy, rd[2] + dz)
+                    arm_rel_disp[arm_k] = new_rd
+                    arm_moved_away[arm_k] = math.dist((0.0, 0.0, 0.0), new_rd) >= 0.05
                 else:
-                    # Unknown TCP: only authorize if explicit relative displacement norm >= 5cm!
-                    arm_moved_away[arm_k] = math.dist((0.0, 0.0, 0.0), (dx, dy, dz)) >= 0.05
+                    arm_moved_away[arm_k] = False
             elif a.get("has_by"):
-                # Unparseable dynamic `by=...` -> fail closed
+                # #99-2: Unparseable dynamic `by=...` invalidates tracked pose -> fail closed!
+                arm_cur[arm_k] = None
+                arm_rel_disp[arm_k] = None
                 arm_moved_away[arm_k] = False
             elif a.get("target_xyz"):
                 g_xyz = (float(a["target_xyz"][0]), float(a["target_xyz"][1]), float(a["target_xyz"][2]))
@@ -918,9 +932,12 @@ def _violates_holding_safety(
                 if arm_origin[arm_k] is not None:
                     arm_moved_away[arm_k] = math.dist(g_xyz, arm_origin[arm_k]) >= 0.05
                 else:
-                    # Unknown grasp origin -> fail closed
+                    # Unknown grasp origin -> absolute goto cannot prove >=5cm from origin; clear relative accumulator too!
+                    arm_rel_disp[arm_k] = None
                     arm_moved_away[arm_k] = False
             else:
+                arm_cur[arm_k] = None
+                arm_rel_disp[arm_k] = None
                 arm_moved_away[arm_k] = False
         elif fn == "gripper" and a.get("grip_cmd") == "open":
             if _is_arm_held(arm_raw) and not arm_moved_away.get(arm_k, False):
