@@ -1007,7 +1007,8 @@ def _resolve_mc_endpoints(default_endpoints: Sequence[str]) -> Tuple[List[str], 
             if u and u not in mc_eps:
                 mc_eps.append(u)
         if mc_eps:
-            return mc_eps, True
+            norm_defaults = {_normalize_chat_url(u) for u in default_endpoints if _normalize_chat_url(u)}
+            return mc_eps, set(mc_eps).isdisjoint(norm_defaults)
     return list(default_endpoints), False
 
 
@@ -1035,12 +1036,17 @@ def _is_contact_or_descent_motion(
             by_xyz = a.get("by_xyz")
             if isinstance(by_xyz, (list, tuple)) and len(by_xyz) >= 3:
                 try:
-                    if float(by_xyz[2]) <= -0.015:
+                    bz = float(by_xyz[2])
+                    if math.isfinite(bz) and bz <= -0.015:
                         return True
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     pass
-    if float(ctx.delta_z_m) <= -0.015:
-        return True
+    try:
+        dz = float(ctx.delta_z_m)
+        if math.isfinite(dz) and dz <= -0.015:
+            return True
+    except (TypeError, ValueError, OverflowError):
+        pass
     if str(ctx.op_name or "").strip().lower() == "gripper" and not has_open_only and not active_actions:
         return True
     return False

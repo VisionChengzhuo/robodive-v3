@@ -2383,10 +2383,16 @@ def test_v361_smart_k1_dispatch_and_telemetry(monkeypatch) -> None:
     assert _classify_prev_turn_kind(_msgs_with_prev("robot.find('target')")) == "find_only"
     assert _classify_prev_turn_kind(_msgs_with_prev("robot.state()")) == "other_perc"
     assert _classify_prev_turn_kind(_msgs_with_prev("robot.look('all')")) == "look_only"
+    assert _classify_prev_turn_kind(_msgs_with_prev("robot.look('all')\nrobot.find('target')")) == "look_only"
     assert _classify_prev_turn_kind(_msgs_with_prev("robot.measure(m)")) == "measure"
     assert _classify_prev_turn_kind(_msgs_with_prev("robot.to_world(100, 120)")) == "to_world"
     assert _classify_prev_turn_kind(_msgs_with_prev("robot.goto([0.5, 0.1, 0.2])")) == "action"
     assert _classify_prev_turn_kind(_msgs_with_prev("robot.goto([0.5, 0.1, 0.2], dry_run=True)")) == "other_perc"
+    # #262 P1: empty / malformed / non-dict / non-python tool_calls MUST fail closed to "action" (K=3)!
+    assert _classify_prev_turn_kind(_msgs() + [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "python", "arguments": "{}"}}]}]) == "action"
+    assert _classify_prev_turn_kind(_msgs() + [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "python", "arguments": "[1, 2]"}}]}]) == "action"
+    assert _classify_prev_turn_kind(_msgs() + [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "finish", "arguments": "{\"status\":\"done\"}"}}]}]) == "action"
+    assert _classify_prev_turn_kind(_msgs_with_prev("robot.find('old')") + [{"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "other_tool", "arguments": "{}"}}]}]) == "action"
 
     req_counts = {"n": 0}
 
@@ -2409,6 +2415,11 @@ def test_v361_smart_k1_dispatch_and_telemetry(monkeypatch) -> None:
             gw.ask(_msgs_with_prev(code), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
             assert (req_counts["n"] - before) == 3, f"Expected K=3 after {code}, got {req_counts['n'] - before}"
         assert gw.telemetry()["smart_k1_turns"] == 3
+
+        # #262 P1: Post-compaction `[sys, user]` (`_native_rtc_turns > 0`) MUST keep full K=3 (NOT drop to K=1)!
+        before_post_comp = req_counts["n"]
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert (req_counts["n"] - before_post_comp) == 3 and gw.telemetry()["smart_k1_turns"] == 3
     finally:
         gw.close()
 
@@ -2459,6 +2470,25 @@ def test_v361_median_of_3_perception_harvest_and_no_shallow_action_cancel(monkey
         assert el < 0.60, f"PERC_ORDER=2 must cancel 1.5s straggler promptly, took {el:.2f}s"
     finally:
         gw_p.close()
+
+    # 1b. #262 P2-3: Reverse-depth perception ordering (1st arrival deeper than 2nd picks 1st at PERC_ORDER=2!)
+    r_idx = {"n": 0}
+
+    def s2_perc_rev(req: httpx.Request) -> httpx.Response:
+        i = r_idx["n"] % 3
+        r_idx["n"] += 1
+        if i == 0:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_rc("deep first arrival " * 10, "robot.find('deep_first')"), delay_s=0.01))
+        if i == 1:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_rc("tiny", "robot.find('shallow_second')"), delay_s=0.04))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_rc("slow tail " * 20, "robot.find('straggler')"), delay_s=1.50))
+
+    gw_pr = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", async_rtc_enabled=True, async_transport=httpx.MockTransport(s2_perc_rev))
+    try:
+        r_rev = gw_pr.ask(_msgs_with_prev("robot.look()"), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "deep_first" in r_rev.calls[0]["function"]["arguments"], "PERC_ORDER=2 must pick deeper of the 2 even when 1st arrival is deeper!"
+    finally:
+        gw_pr.close()
 
     # 2. Action turn (after measure -> K=3): NO_SHALLOW_CANCEL=1 waits for ALL 3 and anchors cand_0 to deepest!
     a_idx = {"n": 0}
@@ -2612,9 +2642,26 @@ def test_v361_mc_dedicated_api_bases_routing(monkeypatch) -> None:
         time.sleep(0.08)
         prep_ded.invalidate_wave()
         assert len(seen_urls) == 2
+        assert prep_ded._dedicated_mc_endpoints is True
         assert all("mc-ep" in u and "main-ep" not in u for u in seen_urls), f"Expected dedicated MC endpoints, got {seen_urls}"
     finally:
         prep_ded.close()
+
+    # #262 P2-2: Overlapping V3_MC_API_BASES must NOT mark dedicated=True (preserves main-pool admission throttling!)
+    monkeypatch.setenv("V3_MC_API_BASES", "http://main-ep:18400/v1, http://mc-ep1:19400/v1")
+    prep_ov = ContingencyPreparer(
+        endpoints=["http://main-ep:18400/v1/chat/completions"],
+        api_key="dummy",
+        body_builder=base_gw.body,
+        pieces_factory=base_gw.pieces,
+        run_coro_fn=loop.run_until_complete,
+        mc_mode="adaptive",
+        async_transport=httpx.MockTransport(s2_spy),
+    )
+    try:
+        assert prep_ov._dedicated_mc_endpoints is False
+    finally:
+        prep_ov.close()
 
     monkeypatch.delenv("V3_MC_API_BASES", raising=False)
     seen_urls.clear()
@@ -2701,12 +2748,44 @@ def test_v361_calibrated_s1_nominal_vs_non_nominal_thresholds(monkeypatch) -> No
         # Non-nominal opt_B (medium effort!): 0.68 (< 0.72) -> REJECT
         r3 = _run(3, {"opt_a": 0.08, "opt_b": 0.68, "none_replan": 0.24})
         assert r3 is not None and not r3.hit and r3.reason == "s1_below_threshold"
-        # Non-nominal opt_B: 0.74 but margin 0.74-0.48=0.26 (< 0.30) -> REJECT (note p_none=0.22 < 0.45)
-        r4 = _run(4, {"opt_a": 0.48, "opt_b": 0.74, "none_replan": 0.22})
-        assert r4 is not None and not r4.hit and r4.reason == "s1_below_threshold"
         # Non-nominal opt_B: 0.76 / margin 0.56 (>= 0.72, >= 0.30) -> HIT!
-        r5 = _run(5, {"opt_a": 0.04, "opt_b": 0.76, "none_replan": 0.20})
+        r5 = _run(4, {"opt_a": 0.04, "opt_b": 0.76, "none_replan": 0.20})
         assert r5 is not None and r5.hit is True and r5.chosen_option.option_id == "B"
+
+        # #262 P2-3: Normalized probabilities summing to 1.0 verify non-nominal margin floor (0.30) independently!
+        prep_m = ContingencyPreparer(
+            endpoints=["http://ep0:18400/v1/chat/completions"],
+            api_key="dummy",
+            body_builder=base_gw.body,
+            pieces_factory=base_gw.pieces,
+            run_coro_fn=loop.run_until_complete,
+            decision2_client=d2,
+            mc_mode="fixed",
+            fixed_b=2,
+            min_prob=0.50,
+            non_nominal_min_prob=0.50,
+            min_margin=0.20,
+            non_nominal_min_margin=0.30,
+            drain_s=2.0,
+            grace_s=0.2,
+            async_transport=httpx.MockTransport(s2_ab),
+        )
+        try:
+            d2_probs.clear()
+            d2_probs.update({"opt_b": 0.60, "opt_a": 0.35, "none_replan": 0.05})  # sum=1.0, margin=0.25 < 0.30!
+            prep_m.update_context(_msgs(), NATIVE_TOOLS, turn_seq=5, active_reply_code="robot.goto((0.50, 0.0, 0.20))")
+            prep_m.start_wave(slot, ComplexityContext(op_name="goto"), action_summary="goto")
+            r_m = prep_m.select_or_fallback(
+                required_turn_seq=5,
+                task_description="task",
+                ik_check_fn=lambda *a, **k: {"ok": True},
+                overlay_fn=lambda _m: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+                post_state_info={"tcp_xyz": (0.50, 0.0, 0.20), "holding": True},
+                deadline=time.monotonic() + 10.0,
+            )
+            assert r_m is not None and not r_m.hit and r_m.reason == "s1_below_threshold"
+        finally:
+            prep_m.close()
     finally:
         prep.close()
         base_gw.close()

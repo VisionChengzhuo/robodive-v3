@@ -651,31 +651,33 @@ def _classify_prev_turn_kind(messages: Sequence[Mapping[str, Any]]) -> str:
         tcs = m.get("tool_calls")
         if not isinstance(tcs, list) or not tcs:
             continue
+        found_assistant_tool = True
         for tc in tcs:
             if not isinstance(tc, Mapping):
-                continue
-            fn = tc.get("function") or {}
+                return "action"
+            fn = tc.get("function")
             if not isinstance(fn, Mapping):
-                continue
+                return "action"
             name = str(fn.get("name") or "").strip().lower()
             if name != "python":
-                continue
-            found_assistant_tool = True
+                return "action"
             raw_args = fn.get("arguments")
             try:
-                parsed = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args if isinstance(raw_args, Mapping) else {})
+                parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
             except Exception:
                 return "action"  # fail-safe: keep K=3 on unparseable prior turn
-            code = str(parsed.get("code") or "").strip() if isinstance(parsed, Mapping) else ""
-            if code:
-                last_codes.append(code)
-        if found_assistant_tool:
-            break
+            if not isinstance(parsed, Mapping):
+                return "action"
+            code = str(parsed.get("code") or "").strip()
+            if not code:
+                return "action"
+            last_codes.append(code)
+        break
 
     if not found_assistant_tool:
         return "start"
     if not last_codes:
-        return "other_perc"
+        return "action"
 
     called_names: set[str] = set()
     for code in last_codes:
@@ -698,10 +700,10 @@ def _classify_prev_turn_kind(messages: Sequence[Mapping[str, Any]]) -> str:
         return "measure"
     if "to_world" in called_names or "to_pixel" in called_names:
         return "to_world"
-    if "find" in called_names:
-        return "find_only"
     if "look" in called_names or "look_crop" in called_names:
         return "look_only"
+    if "find" in called_names:
+        return "find_only"
     return "other_perc"
 
 
@@ -2298,14 +2300,16 @@ class AgenticRtcGateway(Gateway):
             self._action_priority_after_perc > 0
             and self._consec_perception_turns >= self._action_priority_after_perc
         )
-        # #257/#259 v3.6.1 Smart Unbiased K=1: dispatch 1 unbiased medium call on read-only pre-perc turns
-        # (`start`, `find_only`, `other_perc`) when action_priority is inactive and no MC reuse is pending!
+        # #257/#259/#262 v3.6.1 Smart Unbiased K=1: dispatch 1 unbiased medium call on genuine Turn 1 (`start` with
+        # `_native_rtc_turns == 0`, NEVER post-compaction!) or read-only `find_only`/`other_perc` turns!
+        prev_kind = _classify_prev_turn_kind(messages)
+        smart_k1_eligible = (prev_kind == "start" and self._native_rtc_turns == 0) or prev_kind in ("find_only", "other_perc")
         if (
             self._smart_k1_enabled
             and eff_k > 1
             and not action_priority_active
             and not head_start_actions
-            and _classify_prev_turn_kind(messages) in ("start", "find_only", "other_perc")
+            and smart_k1_eligible
         ):
             eff_k = 1
             self._smart_k1_turns += 1
