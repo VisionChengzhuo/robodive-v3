@@ -905,8 +905,9 @@ class AsyncTrajectoryStreamer:
                 }
             )
         instr = (
-            "The python cell above is completing / has completed. Based on these fresher live RGB views, "
-            "emit ONLY the NEXT executable `python` tool call after it — NEVER repeat the executed move or grasp."
+            "The python cell above is completing / has completed. Post-action camera views are captured live and "
+            "will be visually verified before execution. Emit ONLY the NEXT physical action `python` tool call "
+            "after it — NEVER repeat the executed move or grasp."
             if injected_synthetic
             else "The robot is currently moving. Based on these fresher live RGB views, emit the single best "
             "updated `python` tool call (e.g. corrected `goto` target or next step) if needed."
@@ -917,11 +918,13 @@ class AsyncTrajectoryStreamer:
                 "text": f"[In-Motion Live Observation | TCP: {tcp_str}{tgt_str}]\n{instr}",
             }
         ]
-        for label, frame in (("primary", slot.primary_rgb), ("wrist", slot.wrist_rgb), ("left_wrist", slot.left_wrist_rgb)):
-            url = _encode_rgb_data_url(frame)
-            if url is not None:
-                parts.append({"type": "text", "text": f"[picture: {label}]"})
-                parts.append({"type": "image_url", "image_url": {"url": url, "detail": "high"}})
+        # #119/#120: Do NOT attach stale pre-motion RGB after synthetic Turn t-1 tool completion!
+        if not injected_synthetic:
+            for label, frame in (("primary", slot.primary_rgb), ("wrist", slot.wrist_rgb), ("left_wrist", slot.left_wrist_rgb)):
+                url = _encode_rgb_data_url(frame)
+                if url is not None:
+                    parts.append({"type": "text", "text": f"[picture: {label}]"})
+                    parts.append({"type": "image_url", "image_url": {"url": url, "detail": "high"}})
         msgs.append({"role": "user", "content": parts})
         return msgs
 

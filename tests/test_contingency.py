@@ -182,7 +182,7 @@ def test_parallel_wave_kv_prefix_sharing_and_finish_rejection() -> None:
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            stream=_FastSSE(_sse_code("robot.look()"), delay_s=0.02),
+            stream=_FastSSE(_sse_code("robot.goto([0.35, 0.05, 0.30])"), delay_s=0.02),
         )
 
     base_gw = Gateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b")
@@ -254,7 +254,7 @@ def test_s1_selection_ik_filter_dedup_hit_and_escape_hatches() -> None:
             # Duplicate of Option B -> should be deduplicated before S1!
             code = "robot.goto([0.42, 0.05, 0.22])"
         else:
-            code = "robot.look()"
+            code = "robot.goto([0.35, 0.05, 0.30])"
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(code), delay_s=0.01))
 
     d2_seen_payloads: List[Dict[str, Any]] = []

@@ -1153,8 +1153,9 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
         max_tokens=8192,
         async_rtc_enabled=True,
     )
-    assert gw_c._k == 3 and gw_c._action_m == 3 and gw_c._action_harvest_s == 4.0
-    assert gw_c._hetero_race_enabled is True and gw_c._perc_fast_order == 1
+    # #105/#117/#120 safe defaults: all-medium K=5, M=4, harvest=3.5s, hetero_race=False, perc_fast_order=2
+    assert gw_c._k == 5 and gw_c._action_m == 4 and gw_c._action_harvest_s == 3.5
+    assert gw_c._hetero_race_enabled is False and gw_c._perc_fast_order == 2
 
     orig_super = BaseGateway.ask
     BaseGateway.ask = _fake_super_ask  # type: ignore[method-assign]
@@ -1162,12 +1163,15 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
         gw_c.ask(_msgs(), [], deadline=time.monotonic() + 5.0)
         assert seen_comp_bodies[-1]["reasoning_effort"] == "low"
         assert seen_comp_bodies[-1]["chat_template_kwargs"]["reasoning_effort"] == "low"
+        assert seen_comp_bodies[-1]["chat_template_kwargs"]["enable_thinking"] is False
         assert seen_comp_bodies[-1]["max_tokens"] == 2048
-        assert bg_thread_bodies[-1].get("max_tokens") == 8192 and bg_thread_bodies[-1].get("reasoning_effort") != "low"
+        assert bg_thread_bodies[-1].get("max_tokens") == 4096 and bg_thread_bodies[-1].get("reasoning_effort") != "low"
+        assert bg_thread_bodies[-1].get("chat_template_kwargs", {}).get("enable_thinking") is not False
         assert gw_c.reasoning_effort == "medium" and gw_c.max_tokens == 8192
 
         gw_c.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 5.0, tool_choice="none")
         assert seen_comp_bodies[-1]["reasoning_effort"] == "low"
+        assert seen_comp_bodies[-1]["chat_template_kwargs"]["enable_thinking"] is False
         assert seen_comp_bodies[-1]["max_tokens"] == 2048
 
         comp_fail["raise"] = True
@@ -1177,15 +1181,15 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
         except RuntimeError:
             pass
         assert getattr(gw_c._thread_local, "compaction_override", None) is None
-        assert gw_c.body(_msgs(), NATIVE_TOOLS, "auto").get("max_tokens") == 8192
+        assert gw_c.body(_msgs(), NATIVE_TOOLS, "auto").get("max_tokens") == 4096
         assert gw_c.telemetry()["compaction_guard_applied"] == 3
     finally:
         BaseGateway.ask = orig_super  # type: ignore[method-assign]
         gw_c.close()
 
     # Verify low-effort >=2048 anti-truncation floor even when max_tokens=512 (for BOTH base_eff='medium' and 'low'!)
-    gw_floor_med = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", reasoning_effort="medium", max_tokens=512)
-    gw_floor_low = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", reasoning_effort="low", max_tokens=512)
+    gw_floor_med = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", reasoning_effort="medium", max_tokens=512, hetero_race_enabled=True)
+    gw_floor_low = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", reasoning_effort="low", max_tokens=512, hetero_race_enabled=True)
     try:
         p0_med, e0_med = gw_floor_med._build_racer_payload(gw_floor_med.body(_msgs(), NATIVE_TOOLS, "auto"), 0, 3)
         assert e0_med == "low" and json.loads(p0_med.decode("utf-8"))["max_tokens"] == 2048
@@ -1220,6 +1224,8 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
         reasoning_effort="medium",
         max_tokens=4096,
         async_rtc_enabled=True,
+        hetero_race_enabled=True,
+        perc_fast_order=1,
         action_harvest_s=0.25,
         perception_wait_s=0.5,
         async_transport=httpx.MockTransport(hetero_s2_handler),
@@ -1701,6 +1707,168 @@ def test_v351_synthetic_turn_t_minus_1_anti_replay_and_holding_safety_gate() -> 
             assert gw_pf.telemetry()["prefetch_discarded_stale"] >= 1
         finally:
             gw_pf.close()
+    finally:
+        loop.run_until_complete(d2.close())
+        prep.close()
+        loop.close()
+        base_gw.close()
+
+
+def test_v352_no_stale_rgb_action_only_by_proj_compaction_thinking_and_400_autoshrink() -> None:
+    """#119/#120 v3.5.2 regression tests:
+    1) No stale pre-motion RGB images attached after synthetic Turn t-1 in BOTH `ContingencyPreparer` & `AsyncTrajectoryStreamer`.
+    2) `goto(..., dry_run=True)` classifies as `perception`; `perception` / `look()` / `dry_run=True` excluded from MC `ready_opts`.
+    3) Relative `goto(by=(dx,dy,dz))` projects `post_tcp + by_xyz` into S1 overlay metas & Decision2 criteria.
+    4) Non-nominal `low`-effort branch requires `min_prob >= 0.55` while `medium` nominal branch accepts `0.52`.
+    5) vLLM HTTP 400 context-overflow auto-shrinks `max_tokens` and retries cleanly (`ctx_overflow_retries >= 1`)."""
+    from hexashell.runtime.llm import Gateway as BaseGateway
+    from robodive_v3.async_rtc import LatestObsSlot
+    from robodive_v3.contingency import ComplexityContext, ContingencyPreparer
+    from robodive_v3.gateway import classify_reply
+
+    # 1. `goto(..., dry_run=True)` classifies as perception (NOT physical action)
+    rep_dry = Reply(
+        text="",
+        calls=[{"id": "c_dry", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": "robot.goto((0.5, 0.1, 0.2), dry_run=True)"})}}],
+        finish_reason="tool_calls",
+        usage={},
+    )
+    assert classify_reply(rep_dry).kind == "perception"
+
+    # 2 & 3 & 4. No stale pre-motion RGB after synthetic Turn t-1 + action-only MC bank + `by=` projection + non-nominal 0.55 gate
+    seen_s2_msgs: List[List[Dict[str, Any]]] = []
+    seen_overlay_metas: List[List[Dict[str, Any]]] = []
+    d2_mode = {"m": "pick_b_low_52"}
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_s2_msgs.append(body["messages"])
+        txt = str(body["messages"][-1]["content"][0]["text"])
+        if "Option A" in txt:
+            # Relative lift `by=(0, 0, 0.09)` -> MUST project post_tcp + (0, 0, 0.09) for S1 overlay!
+            code = "robot.goto(by=(0.0, 0.0, 0.09), speed=0.12)"
+        elif "Option B" in txt:
+            # Non-nominal `low`-effort branch -> requires p >= 0.55!
+            code = "robot.goto((0.68, 0.22, 0.14))"
+        elif "Option C" in txt:
+            # 0-step perception `robot.look()` -> MUST be excluded from action-only MC bank!
+            code = "robot.look('all', tile=True)"
+        else:
+            # `goto(..., dry_run=True)` -> MUST be excluded from action-only MC bank!
+            code = "print(robot.goto((0.70, 0.20, 0.15), dry_run=True))"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(code), delay_s=0.01))
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        if d2_mode["m"] == "pick_b_low_52":
+            # Option B (low-effort non-nominal) at 0.52 (< 0.55) -> MUST reject as `s1_below_threshold`!
+            return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.18, "opt_b": 0.52, "none_replan": 0.30}}}})
+        # Option A (medium-effort nominal) at 0.52 (>= 0.48, margin 0.22 >= 0.12) -> MUST HIT!
+        return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.52, "opt_b": 0.18, "none_replan": 0.30}}}})
+
+    def overlay_spy(metas: Any) -> Dict[str, Any]:
+        seen_overlay_metas.append(list(metas))
+        return {"primary": np.zeros((24, 24, 3), dtype=np.uint8)}
+
+    d2 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
+    base_gw = BaseGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b")
+    loop = asyncio.new_event_loop()
+    prep = ContingencyPreparer(
+        endpoints=["http://ep0:18400/v1/chat/completions"],
+        api_key="dummy",
+        body_builder=base_gw.body,
+        pieces_factory=base_gw.pieces,
+        run_coro_fn=loop.run_until_complete,
+        decision2_client=d2,
+        mc_mode="fixed",
+        fixed_b=4,
+        drain_s=2.0,
+        grace_s=0.3,
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    rgb_img = np.full((24, 24, 3), 120, dtype=np.uint8)
+    slot = LatestObsSlot(
+        obs_ts=time.monotonic(),
+        primary_rgb=rgb_img,
+        wrist_rgb=rgb_img,
+        tcp_xyz=(0.60, 0.20, 0.04),
+        conv_wire=tuple(_msgs()),
+        tools=tuple(NATIVE_TOOLS),
+    )
+    try:
+        prep.update_context(_msgs(), NATIVE_TOOLS, task_description="lift workpiece", turn_seq=1, active_reply_code="robot.goto((0.60, 0.20, 0.04))", s2_latency_s=5.0)
+        prep.start_wave(slot, ComplexityContext(op_name="goto"), action_summary="goto(0.60,0.20,0.04)")
+        res_b = prep.select_or_fallback(
+            required_turn_seq=1,
+            task_description="lift workpiece",
+            ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+            overlay_fn=overlay_spy,
+            post_state_info={"tcp_xyz": (0.60, 0.20, 0.04), "holding": True, "summary": "holding=True"},
+            deadline=time.monotonic() + 10.0,
+        )
+        # Verify NO stale pre-motion image_url parts were attached after synthetic Turn t-1!
+        assert len(seen_s2_msgs) == 4
+        for msgs_i in seen_s2_msgs:
+            user_parts = msgs_i[-1]["content"]
+            assert not any(isinstance(p, dict) and p.get("type") == "image_url" for p in user_parts), "Must NOT attach stale pre-motion RGB after synthetic Turn t-1!"
+
+        # Verify ONLY action options A & B survived (C=`look()` and D=`dry_run=True` excluded!),
+        # AND Option A `by=(0, 0, 0.09)` projected to `[0.6, 0.2, 0.13]`!
+        metas0 = seen_overlay_metas[-1]
+        assert [m["option_id"] for m in metas0] == ["A", "B"], f"Expected action-only ['A', 'B'], got {[m['option_id'] for m in metas0]}"
+        assert metas0[0]["targets_xyz"] == [[0.6, 0.2, 0.13]], f"Expected by= projection [[0.6, 0.2, 0.13]], got {metas0[0]['targets_xyz']}"
+        # Option B (low-effort non-nominal) at 0.52 < 0.55 MUST be rejected!
+        assert res_b is not None and not res_b.hit and res_b.reason == "s1_below_threshold"
+
+        # Now Option A (medium-effort nominal) at 0.52 >= 0.48 MUST HIT!
+        d2_mode["m"] = "pick_a_med_52"
+        prep.update_context(_msgs(), NATIVE_TOOLS, task_description="lift workpiece", turn_seq=2, active_reply_code="robot.goto((0.60, 0.20, 0.04))", s2_latency_s=5.0)
+        prep.start_wave(slot, ComplexityContext(op_name="goto"), action_summary="goto(0.60,0.20,0.04)")
+        res_a = prep.select_or_fallback(
+            required_turn_seq=2,
+            task_description="lift workpiece",
+            ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+            overlay_fn=overlay_spy,
+            post_state_info={"tcp_xyz": (0.60, 0.20, 0.04), "holding": True, "summary": "holding=True"},
+            deadline=time.monotonic() + 10.0,
+        )
+        assert res_a is not None and res_a.hit is True and res_a.chosen_option is not None and res_a.chosen_option.option_id == "A"
+
+        # 5. vLLM HTTP 400 context-overflow auto-shrink retry in `_stream_one`!
+        seen_mt: List[int] = []
+
+        def overflow_s2_handler(req: httpx.Request) -> httpx.Response:
+            b = json.loads(req.content.decode("utf-8"))
+            mt = int(b.get("max_tokens", 0))
+            seen_mt.append(mt)
+            if mt > 2500:
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": "This model's maximum context length is 32768 tokens. However, you requested 4096 output tokens and your request has 30500 input tokens (34596 > 32768)."
+                        }
+                    },
+                )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.50, 0.05, 0.20])"), delay_s=0.01))
+
+        gw_ov = AgenticRtcGateway(
+            "http://ep0:18400/v1",
+            "dummy",
+            "sensenova-roborosi-27b",
+            k=2,
+            action_m=1,
+            action_harvest_s=0.2,
+            max_tokens=8192,
+            async_transport=httpx.MockTransport(overflow_s2_handler),
+        )
+        try:
+            r_ov = gw_ov.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+            assert "0.50" in r_ov.calls[0]["function"]["arguments"]
+            assert any(m == 4096 for m in seen_mt), f"Expected initial cap 4096, got {seen_mt}"
+            assert any(m == 2140 for m in seen_mt), f"Expected auto-shrunk max_tokens=32768-30500-128=2140, got {seen_mt}"
+            assert gw_ov.telemetry()["ctx_overflow_retries"] >= 1
+        finally:
+            gw_ov.close()
     finally:
         loop.run_until_complete(d2.close())
         prep.close()

@@ -621,6 +621,7 @@ class ContingencyOption:
     turn_seq: int = 0
     wave_id: int = 0
     reasoning_tokens: int = 0
+    branch_effort: str = ""
 
 
 @dataclass
@@ -975,6 +976,7 @@ class ContingencyPreparer:
         min_ready: Optional[int] = None,
         max_option_age_s: Optional[float] = None,
         min_prob: Optional[float] = None,
+        non_nominal_min_prob: Optional[float] = None,
         min_margin: Optional[float] = None,
         replan_veto_prob: Optional[float] = None,
         s1_timeout_s: Optional[float] = None,
@@ -1013,8 +1015,19 @@ class ContingencyPreparer:
         self._max_option_age_s = max(
             0.5, float(max_option_age_s if max_option_age_s is not None else _env_float("RTC_MC_MAX_AGE_S", 15.0, minimum=0.5))
         )
-        # #72/#74 calibrated S1 hit gate: recovers valid 0.567 (margin=0.135) hits while strictly rejecting ambiguous/replan outcomes!
+        # #72/#74/#120 calibrated S1 hit gate: 0.48 for medium nominal/recovery, >=0.55 for non-nominal low-effort offset branches!
         self._min_prob = max(0.0, min(1.0, float(min_prob if min_prob is not None else _env_float("RTC_MC_MIN_PROB", 0.48, minimum=0.0))))
+        self._non_nominal_min_prob = max(
+            0.0,
+            min(
+                1.0,
+                float(
+                    non_nominal_min_prob
+                    if non_nominal_min_prob is not None
+                    else _env_float("RTC_MC_NON_NOMINAL_MIN_PROB", 0.55, minimum=0.0)
+                ),
+            ),
+        )
         self._min_margin = max(0.0, min(1.0, float(min_margin if min_margin is not None else _env_float("RTC_MC_MIN_MARGIN", 0.12, minimum=0.0))))
         self._replan_veto_prob = max(
             0.0, min(1.0, float(replan_veto_prob if replan_veto_prob is not None else _env_float("RTC_MC_REPLAN_VETO_PROB", 0.45, minimum=0.0)))
@@ -1403,8 +1416,10 @@ class ContingencyPreparer:
         if injected_synthetic:
             closing_instr = (
                 "CRITICAL: The python cell above ALREADY EXECUTED with the simulated tool outcome above. "
-                "Emit ONLY the NEXT executable `python` tool call after it — NEVER repeat the executed move/grasp "
-                "and NEVER call `finish()`. Keep reasoning focused and use pure-RGB geometry cleanly."
+                "Post-action camera views are being captured live as the motion completes and will be visually "
+                "verified by the fast S1 selector before execution. Emit ONLY the NEXT physical action `python` "
+                "tool call (e.g. `goto`/`gripper`) — NEVER repeat the executed move/grasp, NEVER emit read-only "
+                "`look()`/`state()` checks, and NEVER call `finish()`."
             )
         else:
             closing_instr = (
@@ -1420,11 +1435,14 @@ class ContingencyPreparer:
             f"{closing_instr}"
         )
         parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt_text}]
-        for label, frame in (("primary", slot.primary_rgb), ("wrist", slot.wrist_rgb), ("left_wrist", slot.left_wrist_rgb)):
-            url = _encode_rgb_data_url(frame)
-            if url is not None:
-                parts.append({"type": "text", "text": f"[picture: {label}]"})
-                parts.append({"type": "image_url", "image_url": {"url": url, "detail": "high"}})
+        # #119/#120: Do NOT attach stale pre-motion RGB after synthetic Turn t-1 tool completion (pre-motion views
+        # are already in `slot.conv_wire`; attaching them after "Move: reached cleanly" contradicts the tool result!).
+        if not injected_synthetic:
+            for label, frame in (("primary", slot.primary_rgb), ("wrist", slot.wrist_rgb), ("left_wrist", slot.left_wrist_rgb)):
+                url = _encode_rgb_data_url(frame)
+                if url is not None:
+                    parts.append({"type": "text", "text": f"[picture: {label}]"})
+                    parts.append({"type": "image_url", "image_url": {"url": url, "detail": "high"}})
         msgs.append({"role": "user", "content": parts})
         return msgs
 
@@ -1628,8 +1646,9 @@ class ContingencyPreparer:
                 history_env=repl_snapshot.bindings,
                 arrived_at=time.monotonic(),
             )
-            # Never store syntax_error, no_tool, or irreversible finish() in speculative contingency bank!
-            if cls.kind not in ("action", "perception"):
+            # #119/#120: Action-only MC bank! Never store syntax_error, no_tool, finish(), or 0-step perception
+            # (`look()`/`state()`/`dry_run=True`) in speculative contingency bank!
+            if cls.kind != "action":
                 return
             if hard_stop_evt.is_set():
                 return
@@ -1655,6 +1674,7 @@ class ContingencyPreparer:
                 turn_seq=wave.turn_seq,
                 wave_id=wave.wave_id,
                 reasoning_tokens=int((usage or {}).get("reasoning", 0) or len(str(reply.reasoning or "")) // 4),
+                branch_effort=branch_eff,
             )
             with self._wave_cond:
                 if self._active_wave is wave and not hard_stop_evt.is_set():
@@ -1939,7 +1959,8 @@ class ContingencyPreparer:
         if self._decision2_client is None or overlay_fn is None:
             return _record_replan("no_s1_or_overlay", shown=len(dedup_opts))
 
-        # 3. Render fresh post-action multi-view pure-RGB overlay with labeled options A..F
+        # 3. Render fresh post-action multi-view pure-RGB overlay with labeled options A..H
+        # (#120: also project relative `goto(by=(dx,dy,dz))` moves as `post_tcp + by_xyz`!)
         overlay_metas: List[Dict[str, Any]] = []
         d2_options: List[Dict[str, Any]] = []
         opt_by_key: Dict[str, ContingencyOption] = {}
@@ -1949,13 +1970,30 @@ class ContingencyPreparer:
             ik_tag = "[IK: ok]" if opt.ik_valid is True else ""
             sc = _SCENARIO_BY_LABEL.get(opt.scenario_label)
             hint = sc.s1_match_hint if sc is not None else opt.scenario_title
+            proj_targets: List[List[float]] = [list(xyz) for xyz in opt.targets_xyz]
+            if not proj_targets and opt.extracted_actions:
+                base_pt = (
+                    post_arms_tcp.get(opt.arm)
+                    if (post_arms_tcp and opt.arm in post_arms_tcp)
+                    else None
+                ) or post_tcp
+                if base_pt is not None:
+                    cur_pt = base_pt
+                    for a in opt.extracted_actions:
+                        if a.get("fn") == "goto" and isinstance(a.get("by_xyz"), (list, tuple)) and len(a["by_xyz"]) >= 3:
+                            cur_pt = (
+                                round(cur_pt[0] + float(a["by_xyz"][0]), 4),
+                                round(cur_pt[1] + float(a["by_xyz"][1]), 4),
+                                round(cur_pt[2] + float(a["by_xyz"][2]), 4),
+                            )
+                            proj_targets.append([cur_pt[0], cur_pt[1], cur_pt[2]])
             overlay_metas.append(
                 {
                     "option_id": opt.option_id,
                     "scenario_label": opt.scenario_label,
                     "color_name": opt.color_name,
                     "code": opt.code,
-                    "targets_xyz": [list(xyz) for xyz in opt.targets_xyz],
+                    "targets_xyz": proj_targets,
                     "arm": opt.arm,
                 }
             )
@@ -1969,7 +2007,7 @@ class ContingencyPreparer:
                     "match_hint": hint,
                     "code": opt.code,
                     "summary": _extract_code_summary(opt.code, max_len=140),
-                    "targets_xyz": [list(xyz) for xyz in opt.targets_xyz],
+                    "targets_xyz": proj_targets,
                     "arm": opt.arm,
                     "ik_status": ik_tag,
                 }
@@ -2105,7 +2143,13 @@ class ContingencyPreparer:
                 margin=margin,
                 shown=len(dedup_opts),
             )
-        if p_best < self._min_prob or margin < (self._min_margin - 1e-9):
+        chosen_cand = opt_by_key[choice]
+        eff_min_prob = (
+            max(self._min_prob, self._non_nominal_min_prob)
+            if (chosen_cand.scenario_label != "nominal_success" and chosen_cand.branch_effort == "low")
+            else self._min_prob
+        )
+        if p_best < eff_min_prob or margin < (self._min_margin - 1e-9):
             return _record_replan(
                 "s1_below_threshold",
                 s1_ms=s1_ms,

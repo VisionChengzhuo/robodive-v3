@@ -312,6 +312,36 @@ def _code_has_wait(code: str) -> bool:
     return False
 
 
+def _parse_ctx_overflow_max_tokens(err_text: str, cur_max_tokens: int) -> Optional[int]:
+    """Parse vLLM HTTP 400 context-length overflow error and compute a safe shrunk `max_tokens` (#117/#119/#120)."""
+    txt = str(err_text or "")
+    low = txt.lower()
+    is_ctx = ("maximum context length" in low) or (
+        "max_tokens" in low and any(k in low for k in ("context", "exceed", "too large", "input tokens", "prompt"))
+    )
+    if not is_ctx:
+        return None
+    m = re.search(r"maximum context length is\s+(\d+)\s+tokens.*?(\d+)\s+input tokens", txt, flags=re.IGNORECASE | re.DOTALL)
+    if m is None:
+        m = re.search(r"maximum context length is\s+(\d+)\s+tokens.*?resulted in\s+(\d+)\s+tokens", txt, flags=re.IGNORECASE | re.DOTALL)
+    if m is not None:
+        try:
+            ctx_lim = int(m.group(1))
+            in_tok = int(m.group(2))
+            avail = ctx_lim - in_tok - 128
+            if avail < 128:
+                return None
+            shrunk = min(4096, max(1024, avail)) if avail >= 1024 else avail
+            if cur_max_tokens > 0 and shrunk >= cur_max_tokens:
+                shrunk = max(256, min(avail, cur_max_tokens - 256))
+            return shrunk if (shrunk > 0 and (cur_max_tokens <= 0 or shrunk < cur_max_tokens)) else None
+        except (TypeError, ValueError):
+            pass
+    if cur_max_tokens > 1024:
+        return max(1024, cur_max_tokens // 2)
+    return None
+
+
 def _analyze_python_code(
     code: str,
     history_env: Optional[Mapping[str, Any]] = None,
@@ -339,6 +369,10 @@ def _analyze_python_code(
                 continue
             if _call_func_name(node).lower() not in _ACTION_CALL_NAMES:
                 continue
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            # #119/#120: `goto(..., dry_run=True)` is a read-only IK probe, NOT a physical motion action!
+            if "dry_run" in kw_map and isinstance(kw_map["dry_run"], ast.Constant) and kw_map["dry_run"].value is True:
+                continue
             has_action = True
             found_xyz: Optional[Tuple[float, float, float]] = None
             for arg in node.args[:2]:
@@ -355,7 +389,6 @@ def _analyze_python_code(
                     sz = _as_finite_float(_safe_eval_ast(node.args[off + 2], env))
                     if sx is not None and sy is not None and sz is not None:
                         found_xyz = (sx, sy, sz)
-            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
             if found_xyz is None:
                 for key in ("pos", "target", "xyz", "to", "point"):
                     if key in kw_map:
@@ -684,10 +717,11 @@ class AgenticRtcGateway(Gateway):
         self._endpoints: List[str] = eps or [self.url]
         self._endpoint_cursor: int = 0
 
+        # #105/#117/#120 safe defaults: all-medium K=5, M=4, harvest=3.5s, hetero_race=False, perc_fast_order=2
         self._hetero_race_enabled = (
             bool(hetero_race_enabled)
             if hetero_race_enabled is not None
-            else _env_bool("RTC_V35_HETERO_RACE", True)
+            else _env_bool("RTC_V35_HETERO_RACE", False)
         )
         raw_comp_eff = compaction_effort if compaction_effort is not None else os.environ.get("RTC_V35_COMPACTION_EFFORT", "low")
         self._compaction_effort = str(raw_comp_eff or "low").strip().lower()
@@ -696,10 +730,11 @@ class AgenticRtcGateway(Gateway):
             if compaction_max_tokens is not None
             else _env_int("RTC_V35_COMPACTION_MAX_TOKENS", 2048, minimum=256)
         )
+        self._max_tokens_cap = _env_int("RTC_V35_MAX_TOKENS_CAP", 4096, minimum=0)
         default_k = 3 if self._hetero_race_enabled else 5
         self._k = max(1, int(k)) if k is not None else _env_int("RTC_NATIVE_K", default_k, minimum=1)
-        self._action_m = max(1, int(action_m)) if action_m is not None else _env_int("RTC_NATIVE_ACTION_M", 3, minimum=1)
-        self._action_harvest_s = max(0.0, float(action_harvest_s)) if action_harvest_s is not None else _env_float("RTC_NATIVE_ACTION_HARVEST_S", 4.0, minimum=0.0)
+        self._action_m = max(1, int(action_m)) if action_m is not None else _env_int("RTC_NATIVE_ACTION_M", 4, minimum=1)
+        self._action_harvest_s = max(0.0, float(action_harvest_s)) if action_harvest_s is not None else _env_float("RTC_NATIVE_ACTION_HARVEST_S", 3.5, minimum=0.0)
         self._perception_order = max(1, int(perception_order)) if perception_order is not None else _env_int("RTC_NATIVE_PERCEPTION_ORDER", 2, minimum=1)
         self._perception_wait_s = max(0.0, float(perception_wait_s)) if perception_wait_s is not None else _env_float("RTC_NATIVE_PERCEPTION_WAIT_S", 4.0, minimum=0.0)
         self._action_priority_after_perc = (
@@ -776,7 +811,7 @@ class AgenticRtcGateway(Gateway):
         self._inflight_drain_s = max(0.0, float(inflight_drain_s)) if inflight_drain_s is not None else _env_float("RTC_V32_INFLIGHT_DRAIN_S", 4.0, minimum=0.0)
         self._prefetch_min_bok_cands = max(1, int(prefetch_min_bok_cands)) if prefetch_min_bok_cands is not None else _env_int("RTC_V33_PREFETCH_MIN_BOK_CANDS", 2, minimum=1)
         self._prefetch_min_conf = max(0.0, float(prefetch_min_conf)) if prefetch_min_conf is not None else _env_float("RTC_V33_PREFETCH_MIN_CONF", self._idle_min_prob, minimum=0.0)
-        default_perc_fast = 1 if self._async_rtc_enabled else 0
+        default_perc_fast = 2 if self._async_rtc_enabled else 0
         self._perc_fast_order = max(0, int(perc_fast_order)) if perc_fast_order is not None else _env_int("RTC_V33_PERC_ORDER", default_perc_fast, minimum=0)
         self._perc_fast_wait_s = _env_float("RTC_V35_PERC_FAST_WAIT_S", 0.0, minimum=0.0)
         self._slow_thinking_effort = str(slow_thinking_effort or os.environ.get("RTC_V33_SLOW_THINKING_EFFORT", "xhigh") or "xhigh").strip().lower()
@@ -784,6 +819,7 @@ class AgenticRtcGateway(Gateway):
         self._slow_thinking_turns = 0
         self._prefetch_low_conf_rejects = 0
         self._compaction_guard_applied = 0
+        self._ctx_overflow_retries = 0
         self._mc_bok_reuse_merges = 0
         self._conv_lock = threading.Lock()
         self._last_messages: Tuple[Dict[str, Any], ...] = ()
@@ -923,6 +959,7 @@ class AgenticRtcGateway(Gateway):
             "slow_thinking_turns": self._slow_thinking_turns,
             "prefetch_low_conf_rejects": self._prefetch_low_conf_rejects,
             "compaction_guard_applied": self._compaction_guard_applied,
+            "ctx_overflow_retries": self._ctx_overflow_retries,
             "hetero_race_enabled": self._hetero_race_enabled,
             "mc_bok_reuse_merges": self._mc_bok_reuse_merges,
             "overlap_saved_s": round(self._overlap_saved_s, 3),
@@ -1291,15 +1328,19 @@ class AgenticRtcGateway(Gateway):
         return False
 
     def body(self, messages: Any, tools: Any, tool_choice: str = "auto") -> Dict[str, Any]:
-        """Override Gateway.body() with thread-local compaction guard (#79 P1-1: never mutates shared self.*)."""
+        """Override Gateway.body() with thread-local compaction guard (`enable_thinking=False` + `<=2048`),
+        normal tool-turn `max_tokens <= 4096` cap, and 400 context-overflow shrink override (#79/#119/#120)."""
         out = dict(super().body(messages, tools, tool_choice))
         override = getattr(self._thread_local, "compaction_override", None)
         if isinstance(override, Mapping):
             eff = str(override.get("reasoning_effort") or "").strip().lower()
+            ctk = dict(out.get("chat_template_kwargs") or {})
             if eff in ("low", "medium", "xhigh"):
                 out["reasoning_effort"] = eff
-                ctk = dict(out.get("chat_template_kwargs") or {})
                 ctk["reasoning_effort"] = eff
+            if override.get("enable_thinking") is False:
+                ctk["enable_thinking"] = False
+            if ctk:
                 out["chat_template_kwargs"] = ctk
             cap_mt = override.get("max_tokens")
             if cap_mt is not None:
@@ -1313,6 +1354,22 @@ class AgenticRtcGateway(Gateway):
                     except (TypeError, ValueError):
                         cur_mt = 0
                     out["max_tokens"] = min(cur_mt, cap_int) if cur_mt > 0 else cap_int
+        elif self._max_tokens_cap > 0 and self._k > 1:
+            # #119/#120: Cap normal tool-turn max_tokens (default 4096) on parallel runs (preserving k=1 exact baseline parity!)
+            try:
+                cur_mt = int(out.get("max_tokens") or 0)
+            except (TypeError, ValueError):
+                cur_mt = 0
+            if cur_mt > self._max_tokens_cap:
+                out["max_tokens"] = self._max_tokens_cap
+        ctx_ov = getattr(self._thread_local, "ctx_max_tokens_override", None)
+        if ctx_ov is not None:
+            try:
+                ctx_int = int(ctx_ov)
+            except (TypeError, ValueError):
+                ctx_int = 0
+            if ctx_int > 0:
+                out["max_tokens"] = ctx_int
         return out
 
     def _collect_post_state_info(self, messages: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -1650,18 +1707,31 @@ class AgenticRtcGateway(Gateway):
             is_compaction = (not tools) or (tool_choice == "none")
             t0 = time.monotonic()
             prev_override = getattr(self._thread_local, "compaction_override", None)
+            prev_ctx_ov = getattr(self._thread_local, "ctx_max_tokens_override", None)
             try:
                 if is_compaction:
-                    # #71/#72/#74/#79 P1-1 Thread-Local Compaction Guard: prevents 8192-tok hangs & HTTP 400 crashes
-                    # WITHOUT mutating shared self.reasoning_effort / self.max_tokens read by bg threads!
+                    # #71/#72/#74/#79/#119/#120 Compaction Guard: disable thinking tokens + cap <=2048 so compaction
+                    # completes in ~2s with real summary text (never 2048/2048 empty reasoning truncation)!
                     self._compaction_guard_applied += 1
                     self._thread_local.compaction_override = {
                         "reasoning_effort": self._compaction_effort,
                         "max_tokens": self._compaction_max_tokens,
+                        "enable_thinking": False,
                     }
-                reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+                try:
+                    reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+                except GatewayError as exc:
+                    cur_mt_val = int(self._compaction_max_tokens if is_compaction else (self._max_tokens_cap or self.max_tokens or 4096))
+                    shrunk = _parse_ctx_overflow_max_tokens(str(exc), cur_mt_val)
+                    if shrunk is not None and not stop() and (deadline - time.monotonic()) > 1.5:
+                        self._ctx_overflow_retries += 1
+                        self._thread_local.ctx_max_tokens_override = shrunk
+                        reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+                    else:
+                        raise
             finally:
                 self._thread_local.compaction_override = prev_override
+                self._thread_local.ctx_max_tokens_override = prev_ctx_ov
             el_s = max(0.0, time.monotonic() - t0)
             self._native_rtc_turns += 1
             self._llm_race_wall_s += el_s
@@ -1761,6 +1831,7 @@ class AgenticRtcGateway(Gateway):
         stop: Callable[[], bool],
         history_env: Mapping[str, Any],
         racer_effort: str = "",
+        _allow_ctx_shrink_retry: bool = True,
     ) -> Tuple[int, Optional[_ClassifiedReply], Optional[str]]:
         t0 = time.monotonic()
         parts = self.pieces()
@@ -1811,6 +1882,31 @@ class AgenticRtcGateway(Gateway):
             return 0, None, f"{type(exc).__name__}: {exc}"
 
         took = max(0.0, time.monotonic() - t0)
+        # #117/#119/#120: Auto-shrink max_tokens ONCE on vLLM HTTP 400 context-length overflow!
+        if status == 400 and _allow_ctx_shrink_retry and not stop() and (timeout_s - took) > 1.0:
+            err_blob = f"{problem or ''} {json.dumps(data, ensure_ascii=False)[:400] if isinstance(data, dict) else str(data or '')[:400]}"
+            try:
+                body_obj = json.loads(payload.decode("utf-8", "replace"))
+                cur_mt = int(body_obj.get("max_tokens") or 0)
+            except Exception:
+                body_obj = None
+                cur_mt = 0
+            shrunk = _parse_ctx_overflow_max_tokens(err_blob, cur_mt)
+            if shrunk is not None and isinstance(body_obj, dict):
+                body_obj["max_tokens"] = shrunk
+                shrunk_payload = json.dumps(body_obj, ensure_ascii=False).encode("utf-8", "replace")
+                self._ctx_overflow_retries += 1
+                return await self._stream_one(
+                    client,
+                    racer_idx,
+                    endpoint_url,
+                    shrunk_payload,
+                    max(1.0, timeout_s - took),
+                    stop,
+                    history_env,
+                    racer_effort=racer_effort,
+                    _allow_ctx_shrink_retry=False,
+                )
         if status == 200 and isinstance(data, dict) and data.get("choices"):
             choice = data["choices"][0]
             msg = choice.get("message") or {}
@@ -2135,7 +2231,10 @@ class AgenticRtcGateway(Gateway):
                             break
                         wait_to = min(wait_to, max(0.01, rem))
                     elif act_first_ts is not None:
+                        cur_total_act = len(hs_actions) + len(live_action_cands)
                         rem = self._action_harvest_s - (now - act_first_ts)
+                        if cur_total_act >= 3 and self._action_m > 3:
+                            rem = min(rem, 2.0 - (now - act_first_ts))
                         if rem <= 0.0:
                             break
                         wait_to = min(wait_to, max(0.01, rem))
@@ -2218,7 +2317,13 @@ class AgenticRtcGateway(Gateway):
                         continue
 
                     if live_action_cands and (b_act or act_first_ts is not None):
-                        if self._action_m <= 1 or self._action_harvest_s <= 0.0 or total_actions >= self._action_m or not tasks:
+                        if (
+                            self._action_m <= 1
+                            or self._action_harvest_s <= 0.0
+                            or total_actions >= self._action_m
+                            or (total_actions >= 3 and act_first_ts is not None and (time.monotonic() - act_first_ts) >= 2.0)
+                            or not tasks
+                        ):
                             break
                         continue
 
