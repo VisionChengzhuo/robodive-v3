@@ -726,6 +726,7 @@ class AgenticRtcGateway(Gateway):
 
         self._loop_lock = threading.Lock()
         self._event_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread_local = threading.local()
 
         # Telemetry counters (non-silent, zero secrets)
         self._native_rtc_turns = 0
@@ -1222,6 +1223,31 @@ class AgenticRtcGateway(Gateway):
                 return True
         return False
 
+    def body(self, messages: Any, tools: Any, tool_choice: str = "auto") -> Dict[str, Any]:
+        """Override Gateway.body() with thread-local compaction guard (#79 P1-1: never mutates shared self.*)."""
+        out = dict(super().body(messages, tools, tool_choice))
+        override = getattr(self._thread_local, "compaction_override", None)
+        if isinstance(override, Mapping):
+            eff = str(override.get("reasoning_effort") or "").strip().lower()
+            if eff in ("low", "medium", "xhigh"):
+                out["reasoning_effort"] = eff
+                ctk = dict(out.get("chat_template_kwargs") or {})
+                ctk["reasoning_effort"] = eff
+                out["chat_template_kwargs"] = ctk
+            cap_mt = override.get("max_tokens")
+            if cap_mt is not None:
+                try:
+                    cap_int = int(cap_mt)
+                except (TypeError, ValueError):
+                    cap_int = 0
+                if cap_int > 0:
+                    try:
+                        cur_mt = int(out.get("max_tokens") or 0)
+                    except (TypeError, ValueError):
+                        cur_mt = 0
+                    out["max_tokens"] = min(cur_mt, cap_int) if cur_mt > 0 else cap_int
+        return out
+
     def _try_consume_contingency(
         self,
         messages: list[dict],
@@ -1292,7 +1318,6 @@ class AgenticRtcGateway(Gateway):
                         )
                     )
                 if reused_wrapped:
-                    self._mc_bok_reuse_merges += 1
                     return None, "", reused_wrapped
             return None, "", []
         opt = res.chosen_option
@@ -1481,20 +1506,19 @@ class AgenticRtcGateway(Gateway):
         if self._k <= 1 or not tools or tool_choice == "none":
             is_compaction = (not tools) or (tool_choice == "none")
             t0 = time.monotonic()
-            prev_effort = self.reasoning_effort
-            prev_max_tokens = self.max_tokens
+            prev_override = getattr(self._thread_local, "compaction_override", None)
             try:
                 if is_compaction:
-                    # #71/#72/#74 Compaction Guard: prevent 8192-tok medium-reasoning hangs & empty-text HTTP 400 crashes!
+                    # #71/#72/#74/#79 P1-1 Thread-Local Compaction Guard: prevents 8192-tok hangs & HTTP 400 crashes
+                    # WITHOUT mutating shared self.reasoning_effort / self.max_tokens read by bg threads!
                     self._compaction_guard_applied += 1
-                    if self._compaction_effort in ("low", "medium", "xhigh"):
-                        self.reasoning_effort = self._compaction_effort
-                    cur_mt = int(prev_max_tokens) if (prev_max_tokens is not None and int(prev_max_tokens) > 0) else 0
-                    self.max_tokens = min(cur_mt, self._compaction_max_tokens) if cur_mt > 0 else self._compaction_max_tokens
+                    self._thread_local.compaction_override = {
+                        "reasoning_effort": self._compaction_effort,
+                        "max_tokens": self._compaction_max_tokens,
+                    }
                 reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
             finally:
-                self.reasoning_effort = prev_effort
-                self.max_tokens = prev_max_tokens
+                self._thread_local.compaction_override = prev_override
             el_s = max(0.0, time.monotonic() - t0)
             self._native_rtc_turns += 1
             self._llm_race_wall_s += el_s
@@ -1556,6 +1580,7 @@ class AgenticRtcGateway(Gateway):
             ctk = dict(body_i.get("chat_template_kwargs") or {})
             ctk["reasoning_effort"] = "low"
             body_i["chat_template_kwargs"] = ctk
+        if racer_eff == "low":
             cur_mt = body_i.get("max_tokens")
             if cur_mt is not None:
                 try:
@@ -1880,7 +1905,8 @@ class AgenticRtcGateway(Gateway):
                 pass
             eff_k = max(1, min(self._k, int(self._admission.target_k())))
 
-        hs_actions = list(head_start_actions or [])
+        # #79 P1-3: Cap combined head-start actions to max(0, eff_k - 2) so >= 2 fresh live racers ALWAYS run!
+        hs_actions = list(head_start_actions or [])[: max(0, eff_k - 2)]
         live_k = max(1, eff_k - len(hs_actions))
         race_eps = self._pick_race_endpoints(live_k)
         timeout_s = min(self.request_timeout_s, max(1.0, left - 0.5))
@@ -2035,7 +2061,7 @@ class AgenticRtcGateway(Gateway):
                             break
                         continue
 
-                    if perception_cands and not live_action_cands:
+                    if perception_cands and not live_action_cands and not wait_cands:
                         if use_fast_perc and eff_perc_order <= 1 and eff_perc_wait_s > 0.0:
                             if not tasks:
                                 break
@@ -2059,12 +2085,20 @@ class AgenticRtcGateway(Gateway):
             finally:
                 await self._cancel_losers(tasks, task_eps)
 
-            # Unified Mixed-Pool Arbitration (v3.3/v3.5):
-            # Merge head-start actions with live actions ONLY when live racers confirm >=1 action (never blind-execute
-            # an unconfirmed head-start/MC option alone without a fresh live S2 candidate in BoK!).
-            merged_actions = list(hs_actions) + list(live_action_cands)
+            # Unified Mixed-Pool Arbitration (v3.3/v3.5/#79 P1-2):
+            # 1) Fresh live action candidates ALWAYS come first (`cand_0`, ...).
+            # 2) Pre-screen IK on `live_action_cands`: ONLY merge `hs_actions` if >=1 fresh live action survives IK
+            #    (so if all live actions fail IK, speculative `hs_actions` can NEVER execute alone with 0 BoK!).
+            live_surv = self._run_ik_prescreen(list(live_action_cands)) if live_action_cands else []
+            live_has_reachable = any(
+                not (isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False)
+                for c in live_surv
+            )
+            merged_actions = (list(live_surv) + list(hs_actions)) if (live_surv and live_has_reachable) else list(live_surv)
             if winner is None:
                 if live_action_cands and (len(merged_actions) >= 2 or action_priority_active or not perception_cands):
+                    if any(bool(c.event.get("mc_bok_reused")) for c in merged_actions):
+                        self._mc_bok_reuse_merges += 1
                     winner = await self._select_action(messages, merged_actions, deadline=deadline)
                 elif perception_cands:
                     self._perception_fast_returns += 1
@@ -2072,6 +2106,8 @@ class AgenticRtcGateway(Gateway):
                         self._perc_fast_returns += 1
                     winner = _select_fallback(perception_cands, self._fallback_strategy)[1]
                 elif live_action_cands:
+                    if any(bool(c.event.get("mc_bok_reused")) for c in merged_actions):
+                        self._mc_bok_reuse_merges += 1
                     winner = await self._select_action(messages, merged_actions, deadline=deadline)
                 elif wait_cands:
                     winner = wait_cands[0]

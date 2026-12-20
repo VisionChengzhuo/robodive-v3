@@ -1124,12 +1124,20 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
     from robodive_v3.async_rtc import LatestObsSlot
     from robodive_v3.contingency import ComplexityContext, ContingencyPreparer
 
-    # --- 1. Compaction Guard ---
-    seen_comp: List[Tuple[str, Any]] = []
+    # --- 1. Thread-Local Compaction Guard (wire payload + zero bg thread leak!) ---
+    import threading as _threading
+
+    seen_comp_bodies: List[Dict[str, Any]] = []
+    bg_thread_bodies: List[Dict[str, Any]] = []
     comp_fail = {"raise": False}
 
     def _fake_super_ask(self_gw: Any, messages: Any, tools: Any, **kw: Any) -> Reply:
-        seen_comp.append((str(self_gw.reasoning_effort), self_gw.max_tokens))
+        b_main = self_gw.body(messages, tools, kw.get("tool_choice", "auto"))
+        seen_comp_bodies.append(b_main)
+        # Verify a concurrent background thread calling self_gw.body() NEVER sees compaction override!
+        t = _threading.Thread(target=lambda: bg_thread_bodies.append(self_gw.body(messages, NATIVE_TOOLS, "auto")))
+        t.start()
+        t.join(timeout=2.0)
         if comp_fail["raise"]:
             raise RuntimeError("transient_err")
         return Reply(text="compact summary", calls=[], finish_reason="stop", usage={"prompt": 20, "completion": 10})
@@ -1149,12 +1157,15 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
     BaseGateway.ask = _fake_super_ask  # type: ignore[method-assign]
     try:
         gw_c.ask(_msgs(), [], deadline=time.monotonic() + 5.0)
-        assert seen_comp[-1] == ("low", 2048)
+        assert seen_comp_bodies[-1]["reasoning_effort"] == "low"
+        assert seen_comp_bodies[-1]["chat_template_kwargs"]["reasoning_effort"] == "low"
+        assert seen_comp_bodies[-1]["max_tokens"] == 2048
+        assert bg_thread_bodies[-1].get("max_tokens") == 8192 and bg_thread_bodies[-1].get("reasoning_effort") != "low"
         assert gw_c.reasoning_effort == "medium" and gw_c.max_tokens == 8192
 
         gw_c.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 5.0, tool_choice="none")
-        assert seen_comp[-1] == ("low", 2048)
-        assert gw_c.reasoning_effort == "medium" and gw_c.max_tokens == 8192
+        assert seen_comp_bodies[-1]["reasoning_effort"] == "low"
+        assert seen_comp_bodies[-1]["max_tokens"] == 2048
 
         comp_fail["raise"] = True
         try:
@@ -1162,11 +1173,24 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
             assert False, "Expected RuntimeError"
         except RuntimeError:
             pass
-        assert gw_c.reasoning_effort == "medium" and gw_c.max_tokens == 8192
+        assert getattr(gw_c._thread_local, "compaction_override", None) is None
+        assert gw_c.body(_msgs(), NATIVE_TOOLS, "auto").get("max_tokens") == 8192
         assert gw_c.telemetry()["compaction_guard_applied"] == 3
     finally:
         BaseGateway.ask = orig_super  # type: ignore[method-assign]
         gw_c.close()
+
+    # Verify low-effort >=2048 anti-truncation floor even when max_tokens=512 (for BOTH base_eff='medium' and 'low'!)
+    gw_floor_med = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", reasoning_effort="medium", max_tokens=512)
+    gw_floor_low = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", reasoning_effort="low", max_tokens=512)
+    try:
+        p0_med, e0_med = gw_floor_med._build_racer_payload(gw_floor_med.body(_msgs(), NATIVE_TOOLS, "auto"), 0, 3)
+        assert e0_med == "low" and json.loads(p0_med.decode("utf-8"))["max_tokens"] == 2048
+        p0_low, e0_low = gw_floor_low._build_racer_payload(gw_floor_low.body(_msgs(), NATIVE_TOOLS, "auto"), 0, 3)
+        assert e0_low == "low" and json.loads(p0_low.decode("utf-8"))["max_tokens"] == 2048
+    finally:
+        gw_floor_med.close()
+        gw_floor_low.close()
 
     # --- 2. Heterogeneous 1x low + 2x medium Live Race + Safe Fast Perception ---
     race_bodies: List[Dict[str, Any]] = []
@@ -1248,8 +1272,9 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
         loop.close()
         base_gw.close()
 
-    # End-to-end calibrated S1 hit (0.5675 vs 0.4325) + Zero-Waste MC->BoK reuse vs explicit replan no-reuse
+    # End-to-end calibrated S1 hit (0.5675 vs 0.4325) + Zero-Waste MC->BoK reuse vs explicit replan & all-live-IK-fail no-reuse
     s1_case = {"mode": "hit_567"}
+    live_mode = {"xyz": "[0.48, 0.0, 0.20]"}
     live_counts = {"n": 0}
     bok_cand_counts: List[int] = []
 
@@ -1266,7 +1291,7 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
                 return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.52, 0.02, 0.24])"), delay_s=0.01))
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.54, 0.04, 0.22])"), delay_s=0.01))
         live_counts["n"] += 1
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.48, 0.0, 0.20])"), delay_s=0.01))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(f"robot.goto({live_mode['xyz']})"), delay_s=0.01))
 
     def mc_d2_handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode("utf-8"))
@@ -1277,7 +1302,7 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
                 # Exact `#71` A800 sample that previously tripped `s1_replan_veto` (0.35)!
                 return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.5675, "opt_b": 0.0, "none_replan": 0.4325}}}})
             if m == "timeout_429":
-                return httpx.Response(500, json={"error": "rate_limit"})
+                return httpx.Response(429, json={"error": "rate_limit"})
             if m == "below_thresh":
                 return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.44, "opt_b": 0.34, "none_replan": 0.22}}}})
             if m == "explicit_replan":
@@ -1304,7 +1329,7 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
         mc_fixed_b=2,
         decision2_client=d2_mc,
         render_overlay_fn=lambda _c: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
-        ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+        ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": abs(float(xyz[0])) < 2.0},
         async_transport=httpx.MockTransport(mc_s2_handler),
     )
     slot_mc = LatestObsSlot(obs_ts=time.monotonic(), primary_rgb=np.zeros((24, 24, 3), dtype=np.uint8), conv_wire=tuple(_msgs()), tools=tuple(NATIVE_TOOLS))
@@ -1352,5 +1377,13 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
         gw_mc.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
         assert (live_counts["n"] - live_before) == 3, "s1_replan_veto must NEVER reuse rejected MC options!"
         assert gw_mc.telemetry()["mc_bok_reuse_merges"] == 2
+
+        # Case F (#79 P1-2): All live actions fail IK -> MUST NOT drop live & blind-execute speculative MC option alone!
+        s1_case["mode"] = "below_thresh"
+        live_mode["xyz"] = "[9.99, 9.99, 9.99]"
+        gw_mc.contingency_preparer.start_wave(slot_mc, ComplexityContext(op_name="goto"), action_summary="goto")
+        r_ik_fail = gw_mc.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "9.99" in r_ik_fail.calls[0]["function"]["arguments"], "Speculative MC option must NOT execute alone when all live fail IK!"
+        assert gw_mc.telemetry()["mc_bok_reuse_merges"] == 2, "mc_bok_reuse_merges must NOT increment when MC is not merged!"
     finally:
         gw_mc.close()

@@ -1610,7 +1610,7 @@ class ContingencyPreparer:
                 f"s1_exception:{type(exc).__name__}",
                 s1_ms=s1_ms,
                 shown=len(dedup_opts),
-                reusable_actions=_collect_reusable_actions(),
+                reusable_actions=(_collect_reusable_actions() if not stop() else ()),
             )
 
         s1_ms = float(getattr(verdict, "latency_ms", 0.0) or max(0.0, (time.monotonic() - t_s1) * 1000.0))
@@ -1625,7 +1625,7 @@ class ContingencyPreparer:
                 f"s1_timeout:{getattr(verdict, 'reason', 'timeout')}",
                 s1_ms=s1_ms,
                 shown=len(dedup_opts),
-                reusable_actions=_collect_reusable_actions(),
+                reusable_actions=(_collect_reusable_actions() if not stop() else ()),
             )
 
         if stop():
