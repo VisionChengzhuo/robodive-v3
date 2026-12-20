@@ -183,7 +183,7 @@ def build_selection_payload(
                 "type": "image",
                 "mime_type": "image/jpeg",
                 "data": b64,
-                "resolution": "MEDIUM",
+                "resolution": "high",
             }
         )
 

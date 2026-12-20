@@ -294,6 +294,11 @@ def test_v3_bug_fixes_color_legend_filter_unreachable_c1_arm_meta_and_missing_wa
     # BUG-V3-1: Exact color legend alignment with vision_ik._CANDIDATE_COLORS
     payload = build_selection_payload("pick bowl", [{"code": "a"}, {"code": "b"}], overlay_rgb=np.zeros((8, 8, 3), dtype=np.uint8))
     assert "C0=green, C1=orange, C2=magenta, C3=yellow" in payload["input"][0]["text"]
+    assert set(payload.keys()) == {"model", "input", "questions"}
+    assert payload["input"][1]["type"] == "image"
+    assert payload["input"][1]["mime_type"] == "image/jpeg"
+    assert payload["input"][1]["resolution"] == "high"
+    assert payload["questions"]["select_idle"]["type"] == "choice"
 
     # BUG-V3-2: Reachable C0 + unreachable C1 -> unreachable C1 MUST be filtered out before BoK!
     seen_meta: List[Any] = []
