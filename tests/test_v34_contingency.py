@@ -299,12 +299,12 @@ def test_v34_proxy_flushes_on_all_non_motion_ops_and_supports_dual_arm_gripper_a
     assert prep.stopped == 2
 
     # Coordinate-discovery & view/wait ops MUST invalidate speculative contingency so stdout is never bypassed,
-    # while passive read-only queries (`state`/`image`/`task`/`to_pixel`/`to_world`/`camera`) preserve warm waves (#38)!
-    for op in ("find", "measure", "look", "look_crop", "things", "wait"):
+    # while passive read-only queries (`state`/`image`/`task`/`camera`) preserve warm waves (#38/#42)!
+    for op in ("find", "measure", "look", "look_crop", "to_world", "to_pixel", "things", "wait"):
         prev_inv = prep.invalidated
         proxy.dispatch(op, (), {})
         assert prep.invalidated == prev_inv + 1, f"Discovery/wait op {op!r} must invalidate contingency wave!"
-    for ro_op in ("state", "image", "task", "to_pixel", "to_world", "camera"):
+    for ro_op in ("state", "image", "task", "camera"):
         prev_inv = prep.invalidated
         proxy.dispatch(ro_op, (), {})
         assert prep.invalidated == prev_inv, f"Passive read-only op {ro_op!r} must NOT nuke an active motion cell wave!"

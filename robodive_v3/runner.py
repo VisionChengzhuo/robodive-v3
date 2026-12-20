@@ -238,7 +238,7 @@ def _env_float(name: str, default: float) -> float:
 _MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "arc", "push_arc"})
 # #38 Gate-2 guardrail: passive read-only status/geometry queries do NOT discover new objects or mutate sim,
 # so they preserve warm in-flight S2/contingency waves during a motion cell (`goto(); print(robot.state())`).
-_PASSIVE_READONLY_OPS = frozenset({"state", "image", "task", "to_pixel", "to_world", "camera"})
+_PASSIVE_READONLY_OPS = frozenset({"state", "image", "task", "camera"})
 
 
 class _InFlightPreempt(Exception):
@@ -1005,9 +1005,9 @@ class PreemptibleSessionProxy:
         if streamer is None and prep is None:
             return self._session.dispatch(name, args, kwargs)
 
-        # Wave-v3.3/v3.4 (#38): Preserve warm in-flight S2/contingency waves across passive read-only queries
-        # (`state`/`image`/`task`/`to_pixel`/`to_world`/`camera`), while ALWAYS invalidating on perception
-        # discovery ops (`find`/`measure`/`look`/`look_crop`/`things`), `wait`, or unknown ops!
+        # Wave-v3.3/v3.4 (#38/#42): Preserve warm in-flight S2/contingency waves across passive read-only queries
+        # (`state`/`image`/`task`/`camera`), while ALWAYS invalidating on perception/coordinate discovery ops
+        # (`find`/`measure`/`look`/`look_crop`/`to_world`/`to_pixel`/`things`), `wait`, or unknown ops!
         if op not in _MOTION_OPS:
             if op not in _PASSIVE_READONLY_OPS:
                 if streamer is not None:
