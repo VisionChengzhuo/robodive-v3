@@ -655,6 +655,7 @@ class AgenticRtcGateway(Gateway):
         mc_max_b: Optional[int] = None,
         contingency_preparer: Any = None,
         render_contingency_overlay_fn: Optional[Callable[[Sequence[Mapping[str, Any]]], Any]] = None,
+        state_reader_fn: Optional[Callable[[], Optional[Mapping[str, Any]]]] = None,
         hetero_race_enabled: Optional[bool] = None,
         compaction_effort: Optional[str] = None,
         compaction_max_tokens: Optional[int] = None,
@@ -791,6 +792,7 @@ class AgenticRtcGateway(Gateway):
         self._render_contingency_overlay_fn = (
             render_contingency_overlay_fn if render_contingency_overlay_fn is not None else render_overlay_fn
         )
+        self._state_reader_fn = state_reader_fn
         raw_mc_mode = mc_mode if mc_mode is not None else os.environ.get("RTC_MC_MODE", "off")
         eff_mc_mode = str(raw_mc_mode or "off").strip().lower()
         if contingency_preparer is not None:
@@ -863,6 +865,8 @@ class AgenticRtcGateway(Gateway):
                 "mc_options_ready": 0,
                 "mc_ik_rejected": 0,
                 "mc_dedup_dropped": 0,
+                "mc_replay_rejected": 0,
+                "mc_holding_vetoed": 0,
                 "mc_s1_calls": 0,
                 "mc_s1_errors": 0,
                 "mc_s1_latency_ms": 0.0,
@@ -1248,6 +1252,58 @@ class AgenticRtcGateway(Gateway):
                     out["max_tokens"] = min(cur_mt, cap_int) if cur_mt > 0 else cap_int
         return out
 
+    def _collect_post_state_info(self, messages: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        """Collect authoritative live post-motion TCP, gripper holding state, and concise tool feedback (#85/#86)."""
+        info: Dict[str, Any] = {}
+        if self._state_reader_fn is not None:
+            try:
+                st = self._state_reader_fn()
+                if isinstance(st, Mapping):
+                    info.update(st)
+            except Exception:
+                pass
+        if "tcp_xyz" not in info and self._streamer is not None:
+            try:
+                lo = self._streamer.latest_obs() if hasattr(self._streamer, "latest_obs") else None
+                if lo is not None and getattr(lo, "tcp_xyz", None) is not None:
+                    info["tcp_xyz"] = lo.tcp_xyz
+            except Exception:
+                pass
+        # Extract concise Move/Grip lines from trailing tool text (never base64!)
+        trailing_texts: List[str] = []
+        for m in reversed(messages):
+            role = str(m.get("role") or "").strip().lower()
+            if role == "tool":
+                c = m.get("content")
+                if isinstance(c, str):
+                    trailing_texts.append(c)
+                elif isinstance(c, list):
+                    trailing_texts.append(
+                        "\n".join(str(p.get("text") or "") for p in c if isinstance(p, Mapping) and p.get("type") == "text")
+                    )
+            elif role == "assistant":
+                break
+        if trailing_texts:
+            combined = "\n".join(reversed(trailing_texts))
+            low = combined.lower()
+            if "holding" not in info or info.get("holding") is None:
+                idx_hold = low.rfind("(holding)")
+                idx_slip = max(low.rfind("slipped out"), low.rfind("closed empty"), low.rfind("grip: opened"))
+                if idx_hold >= 0 and idx_hold > idx_slip:
+                    info["holding"] = True
+                elif idx_slip >= 0:
+                    info["holding"] = False
+            mg_lines = [
+                ln.strip()
+                for ln in combined.splitlines()
+                if ln.strip().startswith(("Move:", "Grip:", "note:"))
+            ]
+            tool_sum = " | ".join(mg_lines[-3:])[:160]
+            if tool_sum:
+                base_sum = str(info.get("summary") or "").strip()
+                info["summary"] = f"{base_sum} | {tool_sum}".strip(" |") if base_sum else tool_sum
+        return info
+
     def _try_consume_contingency(
         self,
         messages: list[dict],
@@ -1261,14 +1317,26 @@ class AgenticRtcGateway(Gateway):
         if self._has_trailing_tool_error_or_perception(messages):
             prep.invalidate_wave()
             return None, "", []
-        res = prep.select_or_fallback(
-            required_turn_seq=self._turn_seq,
-            task_description=_extract_task(messages),
-            ik_check_fn=(self._ik_check_fn if self._ik_prescreen_enabled else None),
-            overlay_fn=self._render_contingency_overlay_fn,
-            deadline=deadline,
-            stop=stop,
-        )
+        post_state_info = self._collect_post_state_info(messages)
+        try:
+            res = prep.select_or_fallback(
+                required_turn_seq=self._turn_seq,
+                task_description=_extract_task(messages),
+                ik_check_fn=(self._ik_check_fn if self._ik_prescreen_enabled else None),
+                overlay_fn=self._render_contingency_overlay_fn,
+                post_state_info=post_state_info,
+                deadline=deadline,
+                stop=stop,
+            )
+        except TypeError:
+            res = prep.select_or_fallback(
+                required_turn_seq=self._turn_seq,
+                task_description=_extract_task(messages),
+                ik_check_fn=(self._ik_check_fn if self._ik_prescreen_enabled else None),
+                overlay_fn=self._render_contingency_overlay_fn,
+                deadline=deadline,
+                stop=stop,
+            )
         om = getattr(prep, "_last_overlay_meta", None)
         if isinstance(om, Mapping) and om:
             self._overlay_render_ok_count += 1

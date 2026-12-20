@@ -313,6 +313,7 @@ def build_contingency_payload(
     options: Sequence[Mapping[str, Any]],
     *,
     overlay_rgb: Any,
+    post_state_summary: str = "",
     model: str = "gemini-decision-2",
     jpeg_quality: int = 90,
 ) -> Dict[str, Any]:
@@ -328,9 +329,15 @@ def build_contingency_payload(
     lines = [
         f"TASK: {str(task_description or 'complete manipulation task')[:360]}",
         f"JUST EXECUTED: {str(executed_action_summary or 'robot motion')[:180]}",
-        f"LIVE POST-ACTION VIEWS ({len(images)}): {view_names}",
-        "PRE-PREPARED CONTINGENCY OPTIONS (color-coded A=green, B=orange, C=magenta, D=yellow, E=cyan, F=red, G=lime, H=violet on overlay):",
     ]
+    if str(post_state_summary or "").strip():
+        lines.append(f"LIVE POST-ACTION STATE: {str(post_state_summary).strip()[:220]}")
+    lines.extend(
+        [
+            f"LIVE POST-ACTION VIEWS ({len(images)}): {view_names}",
+            "PRE-PREPARED CONTINGENCY OPTIONS (color-coded A=green, B=orange, C=magenta, D=yellow, E=cyan, F=red, G=lime, H=violet on overlay):",
+        ]
+    )
     criteria: Dict[str, str] = {}
     for idx, opt in enumerate(opts):
         oid = str(opt.get("option_id") or chr(ord("A") + idx)).strip().upper()
@@ -373,10 +380,12 @@ def build_contingency_payload(
             "select_contingency": {
                 "type": "choice",
                 "instructions": (
-                    "Inspect the live post-action multi-view RGB images to see what ACTUALLY happened after the "
-                    "previous action (succeeded cleanly, slightly misaligned, grasp/contact failed, or disturbed). "
-                    "Choose the single pre-prepared Option A..H whose scenario and projected trajectory match reality "
-                    "best, or choose none_replan if none fits safely and accurately."
+                    "Inspect the live post-action multi-view RGB images and LIVE POST-ACTION STATE to see what "
+                    "ACTUALLY happened after the JUST EXECUTED action (succeeded cleanly, slightly misaligned, "
+                    "grasp/contact failed, or disturbed). Choose the single pre-prepared Option A..H whose scenario "
+                    "and projected trajectory cleanly advance to the NEXT stage matching reality. NEVER select an "
+                    "option that repeats the JUST EXECUTED action, moves backwards, or prematurely opens a holding "
+                    "gripper; choose none_replan if none fits safely and accurately."
                 ),
                 "criteria": criteria,
             }
@@ -648,6 +657,7 @@ class Decision2Client:
         options: Sequence[Mapping[str, Any]],
         *,
         overlay_rgb: Any = None,
+        post_state_summary: str = "",
         timeout_s: Optional[float] = None,
     ) -> SelectionVerdict:
         """Fast S1 multiple-choice visual selection over pre-computed contingency options (`opt_a..opt_h` | `none_replan`)."""
@@ -690,6 +700,7 @@ class Decision2Client:
             executed_action_summary,
             opts,
             overlay_rgb=overlay_rgb,
+            post_state_summary=post_state_summary,
             model=self.config.model,
             jpeg_quality=self.config.jpeg_quality,
         )

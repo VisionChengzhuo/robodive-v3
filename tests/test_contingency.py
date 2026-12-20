@@ -217,10 +217,13 @@ def test_parallel_wave_kv_prefix_sharing_and_finish_rejection() -> None:
         wave, opts, _w = prep._collect_ready_options(required_turn_seq=1, deadline=time.monotonic() + 5.0, stop=lambda: False)
         assert wave is not None
         assert len(seen_payloads) == 4
-        # Verify exact KV prefix sharing across all 4 concurrent S2 requests!
-        prefix0 = seen_payloads[0]["messages"][:-1]
-        for p in seen_payloads[1:]:
-            assert p["messages"][:-1] == prefix0, "All B branches must share identical conv_wire KV prefix!"
+        # Verify exact KV prefix sharing across all 4 concurrent S2 requests (conv_wire + synthetic assistant Turn t-1)!
+        prefix0 = seen_payloads[0]["messages"][:-2]
+        assert seen_payloads[0]["messages"][-3]["role"] == "assistant"
+        assert "0.40" in seen_payloads[0]["messages"][-3]["tool_calls"][0]["function"]["arguments"]
+        for p in seen_payloads:
+            assert p["messages"][:-2] == prefix0, "All B branches must share identical conv_wire + synthetic assistant KV prefix!"
+            assert p["messages"][-2]["role"] == "tool" and p["messages"][-2]["tool_call_id"] == "mc_active"
             assert "CURRENTLY EXECUTING ACTION:" in p["messages"][-1]["content"][0]["text"]
         # Option C (finish) must be excluded; Options A, B, D must survive!
         ids = [o.option_id for o in opts]

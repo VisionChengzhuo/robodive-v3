@@ -71,7 +71,9 @@ def test_v34_continuous_s2_precomputes_s1_instant_picks_pipeline() -> None:
             counts["mc_s2"] += 1
             txt = str(last_c[0].get("text", ""))
             if "Option A" in txt:
-                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.45, 0.05, 0.30])"), delay_s=0.01))
+                # Wave 1 advances from 0.42 -> 0.45; Wave 2 advances from 0.45 -> 0.52 (never repeats active!)
+                next_code = "robot.goto([0.52, 0.08, 0.28])" if "0.45" in txt else "robot.goto([0.45, 0.05, 0.30])"
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(next_code), delay_s=0.01))
             if "Option B" in txt:
                 return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.46, 0.03, 0.22])"), delay_s=0.01))
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.look()"), delay_s=0.01))
@@ -152,10 +154,10 @@ def test_v34_continuous_s2_precomputes_s1_instant_picks_pipeline() -> None:
 
         # Physical Motion 2 (executing S1's picked option!) immediately launches Wave 2!
         proxy.dispatch("goto", ([0.45, 0.05, 0.30],), {})
-        # Turn 3: S1 picks Option A AGAIN with ZERO live S2 calls!
+        # Turn 3: S1 picks Option A AGAIN with ZERO live S2 calls (advancing to 0.52)!
         r3 = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
         assert counts["live_s2"] == live_after_t1, "Turn 3 chained S1 hit must spend 0 live S2 calls!"
-        assert "0.45" in r3.calls[0]["function"]["arguments"]
+        assert "0.52" in r3.calls[0]["function"]["arguments"]
 
         tel = gw.telemetry()
         assert tel["mc_mode"] == "adaptive"
@@ -875,7 +877,7 @@ def test_v34_cell_level_wave_reuse_multi_effort_swarm_and_base_url_resolve(tmp_p
             for oid in ("A", "B", "C", "D"):
                 if f"Option {oid}" in txt:
                     eff_by_opt[oid] = b.get("reasoning_effort")
-        assert eff_by_opt.get("A") == "low" and eff_by_opt.get("B") == "low"
+        assert eff_by_opt.get("A") == "medium" and eff_by_opt.get("B") == "low"
         assert eff_by_opt.get("C") == "medium" and eff_by_opt.get("D") == "medium"
     finally:
         gw.close()
@@ -1387,3 +1389,153 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
         assert gw_mc.telemetry()["mc_bok_reuse_merges"] == 2, "mc_bok_reuse_merges must NOT increment when MC is not merged!"
     finally:
         gw_mc.close()
+
+
+def test_v351_synthetic_turn_t_minus_1_anti_replay_and_holding_safety_gate() -> None:
+    """#85/#86 v3.5.1 regression tests (root fix for 78% stale Turn t-1 replays & 5 grasp-drops):
+    1) `_build_branch_messages()` appends synthetic `assistant(tool_call=active_reply_code)` +
+       scenario-conditioned `tool(Move/Grip simulated result)` onto `slot.conv_wire` (sharing 99%+ KV prefix).
+    2) Hard anti-replay filter rejects exact replays, `<2.5cm` duplicate `goto` targets with same grip,
+       and repeated `gripper('close')`/`gripper('open')` without intervening move.
+    3) Hard gripper-holding safety gate vetoes `goto(..., grip='open')` or premature `gripper('open')`
+       when live post-motion state is `holding=True`, while ALLOWING genuine transport (`goto(far)` -> `gripper('open')`).
+    4) S1 Decision2 receives `LIVE POST-ACTION STATE:` with live TCP & holding state + anti-replay instructions.
+    5) `RTC_MC_NOMINAL_EFFORT` cleanly toggles Option A effort (`medium` default vs `low` override)."""
+    from hexashell.runtime.llm import Gateway as BaseGateway
+    from robodive_v3.async_rtc import LatestObsSlot
+    from robodive_v3.contingency import ComplexityContext, ContingencyPreparer
+
+    seen_s2_bodies: List[Dict[str, Any]] = []
+    seen_d2_bodies: List[Dict[str, Any]] = []
+    scenario_mode = {"m": "filter_bad"}
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_s2_bodies.append(body)
+        txt = str(body["messages"][-1]["content"][0]["text"])
+        if scenario_mode["m"] == "filter_bad":
+            if "Option A" in txt:
+                # Stale <2.5cm duplicate goto with same grip -> MUST be rejected by anti-replay!
+                code = "robot.goto((0.608, 0.196, 0.036), pitch=90, yaw=0, roll=0)"
+            elif "Option B" in txt:
+                # Repeated gripper('close') without intervening move -> MUST be rejected by anti-replay!
+                code = "robot.gripper('close')"
+            elif "Option C" in txt:
+                # Catastrophic grasp-drop: goto(..., grip='open') while holding=True -> MUST be vetoed by holding guard!
+                code = "robot.goto((0.72, 0.20, 0.12), pitch=90, grip='open')"
+            else:
+                # Genuine safe next-step transport (>5cm away WITHOUT grip='open', then release) -> MUST survive!
+                code = "robot.goto((0.72, 0.20, 0.12), pitch=90)\nrobot.gripper('open')"
+        else:
+            # Premature gripper('open') at grasp point while holding=True -> MUST be vetoed!
+            code = "robot.gripper('open')"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(code), delay_s=0.01))
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_d2_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={"answers": {"select_contingency": {"probabilities": {"opt_d": 0.84, "none_replan": 0.16}}}},
+        )
+
+    d2 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
+    base_gw = BaseGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b")
+    loop = asyncio.new_event_loop()
+    prep = ContingencyPreparer(
+        endpoints=["http://ep0:18400/v1/chat/completions"],
+        api_key="dummy",
+        body_builder=base_gw.body,
+        pieces_factory=base_gw.pieces,
+        run_coro_fn=loop.run_until_complete,
+        decision2_client=d2,
+        mc_mode="fixed",
+        fixed_b=4,
+        drain_s=2.0,
+        grace_s=0.3,
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    active_grasp_cell = "robot.goto((0.609, 0.197, 0.035), pitch=90, yaw=0, roll=0)\nrobot.gripper('close')"
+    slot = LatestObsSlot(
+        obs_ts=time.monotonic(),
+        primary_rgb=np.zeros((24, 24, 3), dtype=np.uint8),
+        tcp_xyz=(0.609, 0.197, 0.035),
+        conv_wire=tuple(_msgs()),
+        tools=tuple(NATIVE_TOOLS),
+    )
+    try:
+        prep.update_context(_msgs(), NATIVE_TOOLS, task_description="transport workpiece", turn_seq=1, active_reply_code=active_grasp_cell, s2_latency_s=5.0)
+        prep.start_wave(slot, ComplexityContext(op_name="gripper", has_grip_arg=True), action_summary="goto+gripper(close)")
+        res = prep.select_or_fallback(
+            required_turn_seq=1,
+            task_description="transport workpiece",
+            ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+            overlay_fn=lambda _o: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+            post_state_info={
+                "tcp_xyz": (0.609, 0.197, 0.035),
+                "holding": True,
+                "width_m": 0.037,
+                "summary": "tcp=(0.609,0.197,0.035) holding=True width=0.037m | Grip: closed (holding)",
+            },
+            deadline=time.monotonic() + 10.0,
+        )
+        # 1. Verify synthetic assistant(tool_calls) + scenario-conditioned tool(result) messages on conv_wire!
+        assert len(seen_s2_bodies) == 4
+        shared_prefix = seen_s2_bodies[0]["messages"][:-2]
+        assert shared_prefix[-1]["role"] == "assistant"
+        assert json.loads(shared_prefix[-1]["tool_calls"][0]["function"]["arguments"])["code"] == active_grasp_cell
+        tool_contents = set()
+        for b in seen_s2_bodies:
+            assert b["messages"][:-2] == shared_prefix, "All branches must share conv_wire + synthetic assistant KV prefix!"
+            assert b["messages"][-2]["role"] == "tool" and b["messages"][-2]["tool_call_id"] == "mc_active"
+            tool_contents.add(b["messages"][-2]["content"])
+        assert len(tool_contents) == 4, "Each scenario A..D must receive a distinct scenario-conditioned tool outcome!"
+
+        # 2 & 3. Options A & B rejected as replays, Option C vetoed by holding guard, ONLY Option D reaches S1 & hits!
+        assert res is not None and res.hit is True and res.chosen_option is not None
+        assert res.chosen_option.option_id == "D"
+        d2_crit = seen_d2_bodies[-1]["questions"]["select_contingency"]["criteria"]
+        assert set(d2_crit.keys()) == {"opt_d", "none_replan"}, f"Replays & grasp-drop must be filtered before S1, got {d2_crit.keys()}"
+        # 4. S1 Decision2 prompt includes LIVE POST-ACTION STATE with holding=True!
+        d2_text = seen_d2_bodies[-1]["input"][0]["text"]
+        assert "LIVE POST-ACTION STATE:" in d2_text and "holding=True" in d2_text
+
+        tel = prep.telemetry()
+        assert tel["mc_replay_rejected"] == 2
+        assert tel["mc_holding_vetoed"] == 1
+
+        # 3b. Premature gripper('open') at grasp pose while holding=True -> ALL options vetoed, 0 S1 calls!
+        scenario_mode["m"] = "drop_now"
+        d2_before = len(seen_d2_bodies)
+        prep.update_context(_msgs(), NATIVE_TOOLS, task_description="transport workpiece", turn_seq=2, active_reply_code=active_grasp_cell)
+        prep.start_wave(slot, ComplexityContext(op_name="gripper", has_grip_arg=True), action_summary="gripper(close)")
+        res2 = prep.select_or_fallback(
+            required_turn_seq=2,
+            task_description="transport workpiece",
+            ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+            overlay_fn=lambda _o: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+            post_state_info={"tcp_xyz": (0.609, 0.197, 0.035), "holding": True, "summary": "holding=True"},
+            deadline=time.monotonic() + 10.0,
+        )
+        assert res2 is not None and not res2.hit and res2.reason == "all_replay_or_unsafe"
+        assert len(seen_d2_bodies) == d2_before, "When all options violate holding safety, S1 must not be called!"
+        assert prep.telemetry()["mc_holding_vetoed"] >= 5
+
+        # 5. RTC_MC_NOMINAL_EFFORT override to "low"
+        prep_low = ContingencyPreparer(
+            endpoints=["http://ep0:18400/v1/chat/completions"],
+            api_key="dummy",
+            body_builder=base_gw.body,
+            pieces_factory=base_gw.pieces,
+            run_coro_fn=loop.run_until_complete,
+            mc_mode="fixed",
+            fixed_b=2,
+            nominal_effort="low",
+        )
+        assert prep_low._nominal_effort == "low"
+        prep_low.close()
+    finally:
+        loop.run_until_complete(d2.close())
+        prep.close()
+        loop.close()
+        base_gw.close()

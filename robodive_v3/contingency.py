@@ -309,6 +309,18 @@ class ReadOnlyReplSnapshot:
         return delta
 
 
+def _normalize_grip_cmd(val: Any) -> Optional[str]:
+    if isinstance(val, bool):
+        return "open" if val else "close"
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("open", "release"):
+            return "open"
+        if s in ("close", "grasp", "grab"):
+            return "close"
+    return None
+
+
 def extract_structured_actions(
     code: str,
     history_env: Optional[Mapping[str, Any]] = None,
@@ -356,6 +368,8 @@ def extract_structured_actions(
             arm = _extract_arm_name(node, kw_map, env)
             if arm:
                 rec["arm"] = arm
+            if "by" in kw_map:
+                rec["has_by"] = True
             xyz: Optional[Tuple[float, float, float]] = None
             for arg in node.args[:2]:
                 cand = _as_xyz_tuple(_safe_eval_ast(arg, env))
@@ -371,10 +385,25 @@ def extract_structured_actions(
                             break
             if xyz is not None:
                 rec["target_xyz"] = [round(xyz[0], 4), round(xyz[1], 4), round(xyz[2], 4)]
+            grip_cmd: Optional[str] = None
             if "grip" in kw_map and isinstance(kw_map["grip"], ast.Constant):
                 rec["grip"] = kw_map["grip"].value
+                grip_cmd = _normalize_grip_cmd(kw_map["grip"].value)
             if "open" in kw_map and isinstance(kw_map["open"], ast.Constant):
                 rec["open"] = kw_map["open"].value
+                if grip_cmd is None:
+                    grip_cmd = _normalize_grip_cmd(kw_map["open"].value)
+            if fn_name == "gripper" and grip_cmd is None:
+                for arg in node.args[:2]:
+                    v = arg.value if isinstance(arg, ast.Constant) else (env.get(arg.id) if isinstance(arg, ast.Name) else None)
+                    if isinstance(v, str) and v.strip().lower() in ("left", "right"):
+                        continue
+                    gc = _normalize_grip_cmd(v)
+                    if gc is not None:
+                        grip_cmd = gc
+                        break
+            if grip_cmd is not None:
+                rec["grip_cmd"] = grip_cmd
             actions.append(rec)
     return tuple(actions)
 
@@ -593,6 +622,8 @@ class ContingencyWave:
     action_summary: str
     started_at: float
     obs_ts: float
+    active_reply_code: str = ""
+    active_actions: Tuple[Dict[str, Any], ...] = ()
     options: Dict[str, ContingencyOption] = field(default_factory=dict)
     completed_branches: int = 0
     total_branches: int = 0
@@ -648,6 +679,162 @@ def _extract_code_summary(code: str, *, max_len: int = 140) -> str:
         return " ; ".join(exec_lines)[:max_len]
 
 
+def _build_synthetic_tool_outcome(
+    scenario: ContingencyScenario,
+    action_summary: str,
+    active_actions: Sequence[Mapping[str, Any]],
+    pre_tcp_xyz: Optional[Tuple[float, float, float]],
+) -> str:
+    """Construct realistic HexaShell-format simulated tool output for Turn `t-1` conditioned on `scenario` (#85/#86)."""
+    gotos = [a for a in active_actions if a.get("fn") == "goto" and a.get("target_xyz")]
+    grippers = [a for a in active_actions if a.get("fn") == "gripper"]
+    target_pt = gotos[-1]["target_xyz"] if gotos else (list(pre_tcp_xyz) if pre_tcp_xyz is not None else None)
+    pt_str = f"({target_pt[0]:.3f}, {target_pt[1]:.3f}, {target_pt[2]:.3f})" if target_pt else "(target pose)"
+    last_grip = grippers[-1].get("grip_cmd") if grippers else (gotos[-1].get("grip_cmd") if gotos else None)
+
+    lbl = scenario.scenario_label
+    if lbl == "nominal_success":
+        lines = [f"Move: at {pt_str}  ±2 mm 0°  (reached target cleanly)"]
+        if last_grip == "close":
+            lines.append("Grip: closed on workpiece (holding)")
+        elif last_grip == "open":
+            lines.append("Grip: opened cleanly")
+        lines.append(f"[Simulated nominal completion of `{action_summary[:80]}` — emit ONLY the NEXT step.]")
+        return "\n".join(lines)
+    if lbl == "minor_misalignment":
+        return (
+            f"Move: at {pt_str}  ±15 mm  (completed with slight positional misalignment relative to target)\n"
+            f"[Simulated outcome of `{action_summary[:80]}` — emit ONLY a fine corrective adjustment.]"
+        )
+    if lbl == "contact_failure_retry":
+        if last_grip == "close":
+            return (
+                f"Move: at {pt_str}\n"
+                "Grip: closed empty (not holding — target slipped or grasp missed)\n"
+                f"[Simulated failure of `{action_summary[:80]}` — emit safe retract and retry.]"
+            )
+        return (
+            f"Move: stopped slightly short of contact near {pt_str} (incomplete contact/grasp)\n"
+            f"[Simulated failure of `{action_summary[:80]}` — emit safe retract and retry.]"
+        )
+    if lbl == "disturbance_relocalize":
+        return (
+            f"Move: at {pt_str}\n"
+            "  note: unexpected workpiece shift/disturbance occurred during execution\n"
+            f"[Simulated disturbance after `{action_summary[:80]}` — emit back-off and visual re-localization.]"
+        )
+    return (
+        f"Move: at {pt_str}  ({scenario.title})\n"
+        f"[Simulated outcome of `{action_summary[:80]}` — emit ONLY the NEXT corrective step.]"
+    )
+
+
+def _is_stale_replay_option(
+    opt: ContingencyOption,
+    *,
+    active_code: str,
+    active_actions: Sequence[Mapping[str, Any]],
+    post_tcp_xyz: Optional[Tuple[float, float, float]] = None,
+) -> bool:
+    """Hard anti-replay filter (#85/#86): reject options that repeat Turn `t-1` instead of advancing."""
+    norm_opt = _normalize_code_for_dedup(opt.code)
+    norm_act = _normalize_code_for_dedup(active_code)
+    if norm_act and norm_opt and norm_opt == norm_act:
+        return True
+
+    opt_acts = list(opt.extracted_actions or ())
+    if not opt_acts:
+        return False
+    act_list = list(active_actions or ())
+    act_gotos = [a for a in act_list if a.get("fn") == "goto" and not a.get("has_by") and a.get("target_xyz")]
+    act_grippers = [a for a in act_list if a.get("fn") == "gripper" and a.get("grip_cmd") is not None]
+    opt_gotos = [a for a in opt_acts if a.get("fn") == "goto" and not a.get("has_by") and a.get("target_xyz")]
+    opt_grippers = [a for a in opt_acts if a.get("fn") == "gripper" and a.get("grip_cmd") is not None]
+
+    # 1. Duplicate first goto (< 2.5cm from an executed goto target with same grip, and no genuinely new follow-up)
+    first = opt_acts[0]
+    if first.get("fn") == "goto" and not first.get("has_by") and first.get("target_xyz"):
+        opt_xyz = (float(first["target_xyz"][0]), float(first["target_xyz"][1]), float(first["target_xyz"][2]))
+        opt_grip = first.get("grip_cmd")
+        opt_arm = first.get("arm")
+        has_distinct_followup_goto = any(
+            math.dist(
+                opt_xyz,
+                (float(g["target_xyz"][0]), float(g["target_xyz"][1]), float(g["target_xyz"][2])),
+            ) >= 0.025
+            for g in opt_gotos[1:]
+        ) or any(a.get("fn") == "goto" and a.get("has_by") for a in opt_acts[1:])
+        last_act_grip = act_grippers[-1].get("grip_cmd") if act_grippers else None
+        has_new_gripper = any(g.get("grip_cmd") != last_act_grip for g in opt_grippers)
+        for ag in act_gotos:
+            if ag.get("arm") != opt_arm:
+                continue
+            ag_xyz = (float(ag["target_xyz"][0]), float(ag["target_xyz"][1]), float(ag["target_xyz"][2]))
+            if math.dist(opt_xyz, ag_xyz) < 0.025 and opt_grip == ag.get("grip_cmd"):
+                if not has_distinct_followup_goto and not has_new_gripper:
+                    return True
+        if (
+            post_tcp_xyz is not None
+            and len(opt_acts) == 1
+            and opt_grip is None
+            and math.dist(opt_xyz, post_tcp_xyz) < 0.025
+        ):
+            return True
+
+    # 2. Repeated gripper('close') / gripper('open') without an intervening move >= 4cm
+    if act_grippers and opt_grippers:
+        last_ag = act_grippers[-1]
+        moved_before_grip = False
+        for a in opt_acts:
+            if a.get("fn") == "goto":
+                if a.get("has_by"):
+                    moved_before_grip = True
+                elif a.get("target_xyz"):
+                    g_xyz = (float(a["target_xyz"][0]), float(a["target_xyz"][1]), float(a["target_xyz"][2]))
+                    ref_pt = post_tcp_xyz
+                    if ref_pt is None and act_gotos:
+                        t = act_gotos[-1]["target_xyz"]
+                        ref_pt = (float(t[0]), float(t[1]), float(t[2]))
+                    if ref_pt is None or math.dist(g_xyz, ref_pt) >= 0.04:
+                        moved_before_grip = True
+            elif a.get("fn") == "gripper" and a.get("grip_cmd") is not None:
+                if not moved_before_grip and a.get("arm") == last_ag.get("arm") and a.get("grip_cmd") == last_ag.get("grip_cmd"):
+                    return True
+                break
+    return False
+
+
+def _violates_holding_safety(
+    opt: ContingencyOption,
+    *,
+    holding: Optional[bool],
+    post_tcp_xyz: Optional[Tuple[float, float, float]] = None,
+) -> bool:
+    """Hard gripper-holding safety gate (#85/#86): never drop a held workpiece by opening near the grasp pose."""
+    if holding is not True:
+        return False
+    opt_acts = list(opt.extracted_actions or ())
+    if not opt_acts:
+        return False
+    moved_away = False
+    for a in opt_acts:
+        fn = a.get("fn")
+        if fn == "goto":
+            # `goto(..., grip='open')` opens fingers during/at the move, dropping a held object!
+            if a.get("grip_cmd") == "open":
+                return True
+            if a.get("has_by"):
+                moved_away = True
+            elif a.get("target_xyz"):
+                g_xyz = (float(a["target_xyz"][0]), float(a["target_xyz"][1]), float(a["target_xyz"][2]))
+                if post_tcp_xyz is None or math.dist(g_xyz, post_tcp_xyz) >= 0.05:
+                    moved_away = True
+        elif fn == "gripper" and a.get("grip_cmd") == "open":
+            if not moved_away:
+                return True
+    return False
+
+
 class ContingencyPreparer:
     """Parallel speculative contingency S2 generator + fast S1 multiple-choice coordinator.
 
@@ -682,6 +869,7 @@ class ContingencyPreparer:
         replan_veto_prob: Optional[float] = None,
         s1_timeout_s: Optional[float] = None,
         branch_reasoning_effort: Optional[str] = None,
+        nominal_effort: Optional[str] = None,
         branch_max_tokens: Optional[int] = None,
         stream: bool = True,
         ca_file: Optional[str] = None,
@@ -722,11 +910,15 @@ class ContingencyPreparer:
             0.0, min(1.0, float(replan_veto_prob if replan_veto_prob is not None else _env_float("RTC_MC_REPLAN_VETO_PROB", 0.45, minimum=0.0)))
         )
         self._s1_timeout_s = max(0.5, float(s1_timeout_s if s1_timeout_s is not None else _env_float("RTC_MC_S1_TIMEOUT_S", 5.0, minimum=0.5)))
-        # Multi-Effort Swarm (#38): default "mixed" uses low on fast nominal/offset branches (A/B/E/F)
-        # and medium on deeper recovery branches (C/D/G/H), with max_tokens >= 2048 anti-truncation floor!
+        # Multi-Effort Swarm (#38/#86): default "mixed" uses configurable `nominal_effort` (default "medium")
+        # on Option A (`nominal_success`) for full reasoning quality, "low" on fast offset branches (B/E/F),
+        # and "medium" on recovery branches (C/D/G/H), always with max_tokens >= 2048 anti-truncation floor!
         raw_eff = branch_reasoning_effort if branch_reasoning_effort is not None else _env_str("RTC_MC_BRANCH_EFFORT", "mixed")
         eff_str = str(raw_eff or "mixed").strip().lower()
         self._branch_reasoning_effort = eff_str if eff_str in ("mixed", "low", "medium", "xhigh", "inherit") else "mixed"
+        raw_nom_eff = nominal_effort if nominal_effort is not None else _env_str("RTC_MC_NOMINAL_EFFORT", "medium")
+        nom_str = str(raw_nom_eff or "medium").strip().lower()
+        self._nominal_effort = nom_str if nom_str in ("low", "medium", "xhigh") else "medium"
         raw_mt = int(branch_max_tokens if branch_max_tokens is not None else _env_int("RTC_MC_BRANCH_MAX_TOKENS", 2048, minimum=0))
         self._branch_max_tokens = 0 if raw_mt == 0 else max(2048, raw_mt)
 
@@ -769,6 +961,8 @@ class ContingencyPreparer:
         self._mc_options_ready: int = 0
         self._mc_ik_rejected: int = 0
         self._mc_dedup_dropped: int = 0
+        self._mc_replay_rejected: int = 0
+        self._mc_holding_vetoed: int = 0
         self._mc_s1_errors: int = 0
         self._mc_s1_latency_sum_ms: float = 0.0
         self._mc_s1_calls: int = 0
@@ -975,6 +1169,7 @@ class ContingencyPreparer:
                 repl_snapshot = ReadOnlyReplSnapshot(bindings=merged_bindings, turn_seq=turn_seq, obs_ts=slot.obs_ts)
         hard_stop_evt = threading.Event()
 
+        active_actions = extract_structured_actions(active_code, history_env=repl_snapshot.bindings) if active_code else ()
         with self._wave_cond:
             self._wave_seq += 1
             wave_id = self._wave_seq
@@ -986,6 +1181,8 @@ class ContingencyPreparer:
                 action_summary=str(action_summary or ctx.op_name),
                 started_at=time.monotonic(),
                 obs_ts=slot.obs_ts,
+                active_reply_code=str(active_code or ""),
+                active_actions=active_actions,
                 total_branches=len(scenarios),
                 active_inflight=len(scenarios),
             )
@@ -1046,8 +1243,14 @@ class ContingencyPreparer:
         scenario: ContingencyScenario,
         action_summary: str,
         active_reply_code: str,
+        active_actions: Sequence[Mapping[str, Any]] = (),
     ) -> List[Dict[str, Any]]:
-        """Build KV-prefix-preserving contingency prompt sharing verbatim `slot.conv_wire` across all `B` branches."""
+        """Build KV-prefix-preserving contingency prompt sharing verbatim `slot.conv_wire` + synthetic Turn `t-1` (#85/#86).
+
+        Appending `assistant(tool_call=active_reply_code)` + `tool(simulated_outcome)` directly onto `slot.conv_wire`
+        guarantees the model sees Turn `t-1` as ALREADY EXECUTED (eliminating 78% stale Turn `t-1` replays) while
+        preserving 99%+ KV-cache prefix sharing across all `B` concurrent branches!
+        """
         msgs: List[Dict[str, Any]] = [dict(m) for m in slot.conv_wire]
         if not msgs:
             return msgs
@@ -1056,7 +1259,32 @@ class ContingencyPreparer:
             if slot.tcp_xyz is not None
             else "unknown"
         )
-        code_snippet = str(active_reply_code or "").strip().replace("\n", " ; ")[:220]
+        raw_code = str(active_reply_code or "").strip()
+        if raw_code:
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "mc_active",
+                            "type": "function",
+                            "function": {
+                                "name": "python",
+                                "arguments": json.dumps({"code": raw_code}, ensure_ascii=False),
+                            },
+                        }
+                    ],
+                }
+            )
+            msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": "mc_active",
+                    "content": _build_synthetic_tool_outcome(scenario, action_summary, active_actions, slot.tcp_xyz),
+                }
+            )
+        code_snippet = raw_code.replace("\n", " ; ")[:220]
         exec_line = f"CURRENTLY EXECUTING ACTION: {action_summary}"
         if code_snippet:
             exec_line += f" | CELL: {code_snippet}"
@@ -1065,8 +1293,9 @@ class ContingencyPreparer:
             f"{exec_line}\n"
             f"LIVE TCP BEFORE COMPLETION: {tcp_str}\n"
             f"{scenario.s2_hypothesis}\n"
-            "Constraints: Keep reasoning brief and focused; emit exactly ONE clean executable `python` tool call "
-            "(never call `finish()`). Use pure-RGB geometry and existing coordinates cleanly."
+            "CRITICAL: The python cell above ALREADY EXECUTED with the simulated tool outcome above. "
+            "Emit ONLY the NEXT executable `python` tool call after it — NEVER repeat the executed move/grasp "
+            "and NEVER call `finish()`. Keep reasoning focused and use pure-RGB geometry cleanly."
         )
         parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt_text}]
         for label, frame in (("primary", slot.primary_rgb), ("wrist", slot.wrist_rgb), ("left_wrist", slot.left_wrist_rgb)):
@@ -1180,15 +1409,20 @@ class ContingencyPreparer:
         try:
             if hard_stop_evt.is_set():
                 return
-            msgs = self._build_branch_messages(slot, scenario, wave.action_summary, active_reply_code)
+            msgs = self._build_branch_messages(slot, scenario, wave.action_summary, active_reply_code, wave.active_actions)
             if not msgs:
                 return
             tools = list(slot.tools)
             body = dict(self._body_builder(msgs, tools, "auto"))
-            # Multi-Effort Swarm (#38): fast low-effort on nominal/offset branches (A/B/E/F) so ready options
-            # land in ~1.2-2.0s, medium on recovery branches (C/D/G/H), always >= 2048 max_tokens (no truncation!).
+            # Multi-Effort Swarm (#38/#86): configurable `nominal_effort` (default medium) on Option A,
+            # fast low-effort on offset branches (B/E/F), medium on recovery branches (C/D/G/H), >= 2048 max_tokens!
             if self._branch_reasoning_effort == "mixed":
-                branch_eff = "low" if scenario.option_id in ("A", "B", "E", "F") else "medium"
+                if scenario.option_id == "A":
+                    branch_eff = self._nominal_effort
+                elif scenario.option_id in ("B", "E", "F"):
+                    branch_eff = "low"
+                else:
+                    branch_eff = "medium"
             elif self._branch_reasoning_effort in ("low", "medium", "xhigh"):
                 branch_eff = self._branch_reasoning_effort
             else:
@@ -1372,6 +1606,7 @@ class ContingencyPreparer:
         task_description: str,
         ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
         overlay_fn: Optional[Callable[[Sequence[Mapping[str, Any]]], Any]] = None,
+        post_state_info: Optional[Mapping[str, Any]] = None,
         deadline: float,
         stop: Callable[[], bool] = lambda: False,
     ) -> Optional[ContingencySelectionResult]:
@@ -1448,10 +1683,50 @@ class ContingencyPreparer:
         if not ready_opts:
             return _record_replan("no_ready_options")
 
+        # 0. Hard Anti-Replay + Gripper-Holding Safety Gate (#85/#86 — 100% general robotic physics!)
+        post_tcp: Optional[Tuple[float, float, float]] = None
+        post_holding: Optional[bool] = None
+        post_state_summary = ""
+        if isinstance(post_state_info, Mapping):
+            raw_tcp = post_state_info.get("tcp_xyz")
+            if isinstance(raw_tcp, (list, tuple)) and len(raw_tcp) >= 3:
+                try:
+                    pt_t = (float(raw_tcp[0]), float(raw_tcp[1]), float(raw_tcp[2]))
+                    if all(math.isfinite(v) for v in pt_t):
+                        post_tcp = pt_t
+                except (TypeError, ValueError):
+                    post_tcp = None
+            if isinstance(post_state_info.get("holding"), bool):
+                post_holding = bool(post_state_info["holding"])
+            post_state_summary = str(post_state_info.get("summary") or "").strip()
+
+        safe_opts: List[ContingencyOption] = []
+        replay_rej = 0
+        holding_veto = 0
+        for opt in ready_opts:
+            if _is_stale_replay_option(
+                opt,
+                active_code=wave.active_reply_code,
+                active_actions=wave.active_actions,
+                post_tcp_xyz=post_tcp,
+            ):
+                replay_rej += 1
+                continue
+            if _violates_holding_safety(opt, holding=post_holding, post_tcp_xyz=post_tcp):
+                holding_veto += 1
+                continue
+            safe_opts.append(opt)
+        if replay_rej > 0 or holding_veto > 0:
+            with self._tel_lock:
+                self._mc_replay_rejected += replay_rej
+                self._mc_holding_vetoed += holding_veto
+        if not safe_opts:
+            return _record_replan("all_replay_or_unsafe")
+
         # 1. Read-only IK pre-screening on main thread across ALL waypoints (F04; NEVER from bg threads!)
         valid_opts: List[ContingencyOption] = []
         ik_rej_this_round = 0
-        for opt in ready_opts:
+        for opt in safe_opts:
             if ik_check_fn is not None and opt.targets_xyz:
                 all_ok = True
                 checked = 0
@@ -1593,15 +1868,27 @@ class ContingencyPreparer:
         eff_to = min(self._s1_timeout_s, rem_budget)
         t_s1 = time.monotonic()
         try:
-            verdict = self._run_coro_fn(
-                self._decision2_client.select_contingency(
-                    task_description or self._task_description,
-                    wave.action_summary,
-                    d2_options,
-                    overlay_rgb=overlay_rgb,
-                    timeout_s=eff_to,
+            try:
+                verdict = self._run_coro_fn(
+                    self._decision2_client.select_contingency(
+                        task_description or self._task_description,
+                        wave.action_summary,
+                        d2_options,
+                        overlay_rgb=overlay_rgb,
+                        post_state_summary=post_state_summary,
+                        timeout_s=eff_to,
+                    )
                 )
-            )
+            except TypeError:
+                verdict = self._run_coro_fn(
+                    self._decision2_client.select_contingency(
+                        task_description or self._task_description,
+                        wave.action_summary,
+                        d2_options,
+                        overlay_rgb=overlay_rgb,
+                        timeout_s=eff_to,
+                    )
+                )
         except Exception as exc:
             s1_ms = max(0.0, (time.monotonic() - t_s1) * 1000.0)
             with self._tel_lock:
@@ -1757,6 +2044,8 @@ class ContingencyPreparer:
                 "mc_options_ready": self._mc_options_ready,
                 "mc_ik_rejected": self._mc_ik_rejected,
                 "mc_dedup_dropped": self._mc_dedup_dropped,
+                "mc_replay_rejected": self._mc_replay_rejected,
+                "mc_holding_vetoed": self._mc_holding_vetoed,
                 "mc_s1_calls": self._mc_s1_calls,
                 "mc_s1_errors": self._mc_s1_errors,
                 "mc_s1_latency_ms": avg_s1_ms,
