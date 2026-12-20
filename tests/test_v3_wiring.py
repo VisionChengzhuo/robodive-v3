@@ -245,3 +245,13 @@ def test_v3_ops_defaults_and_zero_legacy_references(monkeypatch) -> None:
         assert sh.is_file()
         sh_txt = sh.read_text(encoding="utf-8")
         assert "launch_xpl_v3.py" in sh_txt and "OPENAI_API_KEY" in sh_txt and "HEXASHELL_SAM3_URL" in sh_txt
+
+
+def test_v3_launch_xpl_registers_model_template_contract() -> None:
+    lx_path = Path("/ytech_m2v8_hdd/tcz/agentic-rtc/ops/v3/launch_xpl_v3.py")
+    if lx_path.is_file():
+        src = lx_path.read_text(encoding="utf-8")
+        assert "class Model(ModelTemplate):" in src
+        assert "mod.Model = Model" in src
+        for meth in ("def reset(", "def update_obs(", "def get_action(", "def on_trial_end("):
+            assert meth in src, f"Missing {meth} on XPolicyLab Model"
