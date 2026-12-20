@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import inspect
 import json
 import math
 import os
@@ -339,6 +340,8 @@ def extract_structured_actions(
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign) and stmt.targets:
             val = _safe_eval_ast(stmt.value, env)
+            if val is None and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, (str, bool)):
+                val = stmt.value.value
             for tgt in stmt.targets:
                 if isinstance(tgt, ast.Name):
                     if val is not None:
@@ -370,6 +373,9 @@ def extract_structured_actions(
                 rec["arm"] = arm
             if "by" in kw_map:
                 rec["has_by"] = True
+                by_cand = _as_xyz_tuple(_safe_eval_ast(kw_map["by"], env))
+                if by_cand is not None:
+                    rec["by_xyz"] = [round(by_cand[0], 4), round(by_cand[1], 4), round(by_cand[2], 4)]
             xyz: Optional[Tuple[float, float, float]] = None
             for arg in node.args[:2]:
                 cand = _as_xyz_tuple(_safe_eval_ast(arg, env))
@@ -386,13 +392,19 @@ def extract_structured_actions(
             if xyz is not None:
                 rec["target_xyz"] = [round(xyz[0], 4), round(xyz[1], 4), round(xyz[2], 4)]
             grip_cmd: Optional[str] = None
-            if "grip" in kw_map and isinstance(kw_map["grip"], ast.Constant):
-                rec["grip"] = kw_map["grip"].value
-                grip_cmd = _normalize_grip_cmd(kw_map["grip"].value)
-            if "open" in kw_map and isinstance(kw_map["open"], ast.Constant):
-                rec["open"] = kw_map["open"].value
-                if grip_cmd is None:
-                    grip_cmd = _normalize_grip_cmd(kw_map["open"].value)
+            if "grip" in kw_map:
+                g_node = kw_map["grip"]
+                g_val = g_node.value if isinstance(g_node, ast.Constant) else (env.get(g_node.id) if isinstance(g_node, ast.Name) else None)
+                if g_val is not None:
+                    rec["grip"] = g_val
+                    grip_cmd = _normalize_grip_cmd(g_val)
+            if "open" in kw_map:
+                o_node = kw_map["open"]
+                o_val = o_node.value if isinstance(o_node, ast.Constant) else (env.get(o_node.id) if isinstance(o_node, ast.Name) else None)
+                if o_val is not None:
+                    rec["open"] = o_val
+                    if grip_cmd is None:
+                        grip_cmd = _normalize_grip_cmd(o_val)
             if fn_name == "gripper" and grip_cmd is None:
                 for arg in node.args[:2]:
                     v = arg.value if isinstance(arg, ast.Constant) else (env.get(arg.id) if isinstance(arg, ast.Name) else None)
@@ -729,20 +741,40 @@ def _build_synthetic_tool_outcome(
     )
 
 
+_RECOVERY_SCENARIO_LABELS = frozenset(
+    {
+        "contact_failure_retry",
+        "minor_misalignment",
+        "lateral_offset_neg",
+        "lateral_offset_pos",
+        "depth_offset_short",
+        "depth_offset_overshoot",
+    }
+)
+
+
 def _is_stale_replay_option(
     opt: ContingencyOption,
     *,
     active_code: str,
     active_actions: Sequence[Mapping[str, Any]],
     post_tcp_xyz: Optional[Tuple[float, float, float]] = None,
+    arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]] = None,
+    holding: Optional[bool] = None,
 ) -> bool:
-    """Hard anti-replay filter (#85/#86): reject options that repeat Turn `t-1` instead of advancing."""
+    """Hard anti-replay filter (#85/#86/#93): reject options that repeat Turn `t-1` instead of advancing,
+    while allowing non-identical corrective retry/re-grasp recovery when live grasp actually missed (`holding is False`)."""
     norm_opt = _normalize_code_for_dedup(opt.code)
     norm_act = _normalize_code_for_dedup(active_code)
     if norm_act and norm_opt and norm_opt == norm_act:
         return True
 
-    opt_acts = list(opt.extracted_actions or ())
+    # #93 P1-3: When live post-motion state confirms a missed/empty grasp (`holding is False`),
+    # permit non-identical corrective recovery / re-grasp branches instead of blocking small 1-2cm retries!
+    if holding is False and opt.scenario_label in _RECOVERY_SCENARIO_LABELS:
+        return False
+
+    opt_acts = [a for a in (opt.extracted_actions or ()) if a.get("fn") != "look"]
     if not opt_acts:
         return False
     act_list = list(active_actions or ())
@@ -751,7 +783,7 @@ def _is_stale_replay_option(
     opt_gotos = [a for a in opt_acts if a.get("fn") == "goto" and not a.get("has_by") and a.get("target_xyz")]
     opt_grippers = [a for a in opt_acts if a.get("fn") == "gripper" and a.get("grip_cmd") is not None]
 
-    # 1. Duplicate first goto (< 2.5cm from an executed goto target with same grip, and no genuinely new follow-up)
+    # 1. Duplicate first motion goto (even after leading `look()`): < 2.5cm from executed goto target with same grip
     first = opt_acts[0]
     if first.get("fn") == "goto" and not first.get("has_by") and first.get("target_xyz"):
         opt_xyz = (float(first["target_xyz"][0]), float(first["target_xyz"][1]), float(first["target_xyz"][2]))
@@ -773,32 +805,38 @@ def _is_stale_replay_option(
             if math.dist(opt_xyz, ag_xyz) < 0.025 and opt_grip == ag.get("grip_cmd"):
                 if not has_distinct_followup_goto and not has_new_gripper:
                     return True
+        arm_post_tcp = (arms_tcp.get(opt_arm) if (arms_tcp and opt_arm) else None) or post_tcp_xyz
         if (
-            post_tcp_xyz is not None
+            arm_post_tcp is not None
             and len(opt_acts) == 1
             and opt_grip is None
-            and math.dist(opt_xyz, post_tcp_xyz) < 0.025
+            and math.dist(opt_xyz, arm_post_tcp) < 0.025
         ):
             return True
 
-    # 2. Repeated gripper('close') / gripper('open') without an intervening move >= 4cm
+    # 2. Repeated gripper('close') / gripper('open') without an intervening same-arm move >= 4cm
     if act_grippers and opt_grippers:
         last_ag = act_grippers[-1]
+        target_arm = last_ag.get("arm")
         moved_before_grip = False
         for a in opt_acts:
-            if a.get("fn") == "goto":
-                if a.get("has_by"):
-                    moved_before_grip = True
+            if a.get("fn") == "goto" and a.get("arm") == target_arm:
+                by_xyz = a.get("by_xyz")
+                if isinstance(by_xyz, (list, tuple)) and len(by_xyz) >= 3:
+                    if math.dist((0.0, 0.0, 0.0), (float(by_xyz[0]), float(by_xyz[1]), float(by_xyz[2]))) >= 0.04:
+                        moved_before_grip = True
                 elif a.get("target_xyz"):
                     g_xyz = (float(a["target_xyz"][0]), float(a["target_xyz"][1]), float(a["target_xyz"][2]))
-                    ref_pt = post_tcp_xyz
-                    if ref_pt is None and act_gotos:
-                        t = act_gotos[-1]["target_xyz"]
-                        ref_pt = (float(t[0]), float(t[1]), float(t[2]))
-                    if ref_pt is None or math.dist(g_xyz, ref_pt) >= 0.04:
+                    ref_pt = (arms_tcp.get(target_arm) if (arms_tcp and target_arm) else None) or post_tcp_xyz
+                    if ref_pt is None:
+                        same_arm_gotos = [ag for ag in act_gotos if ag.get("arm") == target_arm]
+                        if same_arm_gotos:
+                            t = same_arm_gotos[-1]["target_xyz"]
+                            ref_pt = (float(t[0]), float(t[1]), float(t[2]))
+                    if ref_pt is not None and math.dist(g_xyz, ref_pt) >= 0.04:
                         moved_before_grip = True
-            elif a.get("fn") == "gripper" and a.get("grip_cmd") is not None:
-                if not moved_before_grip and a.get("arm") == last_ag.get("arm") and a.get("grip_cmd") == last_ag.get("grip_cmd"):
+            elif a.get("fn") == "gripper" and a.get("grip_cmd") is not None and a.get("arm") == target_arm:
+                if not moved_before_grip and a.get("grip_cmd") == last_ag.get("grip_cmd"):
                     return True
                 break
     return False
@@ -809,28 +847,83 @@ def _violates_holding_safety(
     *,
     holding: Optional[bool],
     post_tcp_xyz: Optional[Tuple[float, float, float]] = None,
+    arms_holding: Optional[Mapping[str, bool]] = None,
+    arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]] = None,
 ) -> bool:
-    """Hard gripper-holding safety gate (#85/#86): never drop a held workpiece by opening near the grasp pose."""
-    if holding is not True:
+    """Hard per-arm gripper-holding safety gate (#85/#86/#93 P1-1/P1-2):
+    - Dual-arm isolated: tracks per-arm holding & displacement (`arms_holding`/`arms_tcp`).
+    - Updates current arm pose on every `goto` so `goto(far); goto(near); gripper('open')` resets `moved_away=False`.
+    - Fails closed on tiny `by=[0,0,0.001]` or unknown TCP (`post_tcp_xyz is None` unless `by_xyz` norm >= 5cm)."""
+    has_dual = isinstance(arms_holding, Mapping) and len(arms_holding) > 0
+    if has_dual:
+        if not any(bool(v) for v in arms_holding.values()):
+            return False
+    elif holding is not True:
         return False
+
     opt_acts = list(opt.extracted_actions or ())
     if not opt_acts:
         return False
-    moved_away = False
+
+    def _is_arm_held(arm_k: Optional[str]) -> bool:
+        if has_dual:
+            if arm_k in ("left", "right"):
+                return bool(arms_holding.get(arm_k, False))
+            # Unspecified arm on dual-arm robot when any arm is holding -> fail closed
+            return any(bool(v) for v in arms_holding.values())
+        return holding is True
+
+    def _init_origin(arm_k: str) -> Optional[Tuple[float, float, float]]:
+        if isinstance(arms_tcp, Mapping) and arm_k in arms_tcp:
+            return arms_tcp[arm_k]
+        if not has_dual:
+            return post_tcp_xyz
+        return None
+
+    arm_origin: Dict[str, Optional[Tuple[float, float, float]]] = {}
+    arm_cur: Dict[str, Optional[Tuple[float, float, float]]] = {}
+    arm_moved_away: Dict[str, bool] = {}
+
     for a in opt_acts:
         fn = a.get("fn")
+        arm_raw = a.get("arm")
+        arm_k = arm_raw if arm_raw in ("left", "right") else "__default__"
+        if arm_k not in arm_origin:
+            orig = _init_origin(arm_k)
+            arm_origin[arm_k] = orig
+            arm_cur[arm_k] = orig
+            arm_moved_away[arm_k] = False
+
         if fn == "goto":
-            # `goto(..., grip='open')` opens fingers during/at the move, dropping a held object!
-            if a.get("grip_cmd") == "open":
+            # `goto(..., grip='open')` opens fingers during/at the move, dropping a held workpiece!
+            if a.get("grip_cmd") == "open" and _is_arm_held(arm_raw):
                 return True
-            if a.get("has_by"):
-                moved_away = True
+            by_xyz = a.get("by_xyz")
+            if isinstance(by_xyz, (list, tuple)) and len(by_xyz) >= 3:
+                dx, dy, dz = float(by_xyz[0]), float(by_xyz[1]), float(by_xyz[2])
+                if arm_cur[arm_k] is not None and arm_origin[arm_k] is not None:
+                    cur = arm_cur[arm_k]
+                    new_p = (cur[0] + dx, cur[1] + dy, cur[2] + dz)
+                    arm_cur[arm_k] = new_p
+                    arm_moved_away[arm_k] = math.dist(new_p, arm_origin[arm_k]) >= 0.05
+                else:
+                    # Unknown TCP: only authorize if explicit relative displacement norm >= 5cm!
+                    arm_moved_away[arm_k] = math.dist((0.0, 0.0, 0.0), (dx, dy, dz)) >= 0.05
+            elif a.get("has_by"):
+                # Unparseable dynamic `by=...` -> fail closed
+                arm_moved_away[arm_k] = False
             elif a.get("target_xyz"):
                 g_xyz = (float(a["target_xyz"][0]), float(a["target_xyz"][1]), float(a["target_xyz"][2]))
-                if post_tcp_xyz is None or math.dist(g_xyz, post_tcp_xyz) >= 0.05:
-                    moved_away = True
+                arm_cur[arm_k] = g_xyz
+                if arm_origin[arm_k] is not None:
+                    arm_moved_away[arm_k] = math.dist(g_xyz, arm_origin[arm_k]) >= 0.05
+                else:
+                    # Unknown grasp origin -> fail closed
+                    arm_moved_away[arm_k] = False
+            else:
+                arm_moved_away[arm_k] = False
         elif fn == "gripper" and a.get("grip_cmd") == "open":
-            if not moved_away:
+            if _is_arm_held(arm_raw) and not arm_moved_away.get(arm_k, False):
                 return True
     return False
 
@@ -1260,7 +1353,9 @@ class ContingencyPreparer:
             else "unknown"
         )
         raw_code = str(active_reply_code or "").strip()
-        if raw_code:
+        # #93 P1-5: Only inject synthetic assistant+tool when raw_code is non-empty AND tail isn't already assistant!
+        injected_synthetic = bool(raw_code and str(msgs[-1].get("role") or "").strip().lower() != "assistant")
+        if injected_synthetic:
             msgs.append(
                 {
                     "role": "assistant",
@@ -1288,14 +1383,24 @@ class ContingencyPreparer:
         exec_line = f"CURRENTLY EXECUTING ACTION: {action_summary}"
         if code_snippet:
             exec_line += f" | CELL: {code_snippet}"
+        if injected_synthetic:
+            closing_instr = (
+                "CRITICAL: The python cell above ALREADY EXECUTED with the simulated tool outcome above. "
+                "Emit ONLY the NEXT executable `python` tool call after it — NEVER repeat the executed move/grasp "
+                "and NEVER call `finish()`. Keep reasoning focused and use pure-RGB geometry cleanly."
+            )
+        else:
+            closing_instr = (
+                "Constraints: Assume the currently executing action completes with the outcome above. "
+                "Emit ONLY the NEXT executable `python` tool call (never repeat the executing action and never call `finish()`). "
+                "Keep reasoning focused and use pure-RGB geometry cleanly."
+            )
         prompt_text = (
             f"[Speculative Contingency Preparation | Option {scenario.option_id} ({scenario.scenario_label})]\n"
             f"{exec_line}\n"
             f"LIVE TCP BEFORE COMPLETION: {tcp_str}\n"
             f"{scenario.s2_hypothesis}\n"
-            "CRITICAL: The python cell above ALREADY EXECUTED with the simulated tool outcome above. "
-            "Emit ONLY the NEXT executable `python` tool call after it — NEVER repeat the executed move/grasp "
-            "and NEVER call `finish()`. Keep reasoning focused and use pure-RGB geometry cleanly."
+            f"{closing_instr}"
         )
         parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt_text}]
         for label, frame in (("primary", slot.primary_rgb), ("wrist", slot.wrist_rgb), ("left_wrist", slot.left_wrist_rgb)):
@@ -1683,9 +1788,11 @@ class ContingencyPreparer:
         if not ready_opts:
             return _record_replan("no_ready_options")
 
-        # 0. Hard Anti-Replay + Gripper-Holding Safety Gate (#85/#86 — 100% general robotic physics!)
+        # 0. Hard Anti-Replay + Per-Arm Gripper-Holding Safety Gate (#85/#86/#93 — 100% general robotic physics!)
         post_tcp: Optional[Tuple[float, float, float]] = None
         post_holding: Optional[bool] = None
+        post_arms_holding: Optional[Dict[str, bool]] = None
+        post_arms_tcp: Optional[Dict[str, Tuple[float, float, float]]] = None
         post_state_summary = ""
         if isinstance(post_state_info, Mapping):
             raw_tcp = post_state_info.get("tcp_xyz")
@@ -1698,6 +1805,24 @@ class ContingencyPreparer:
                     post_tcp = None
             if isinstance(post_state_info.get("holding"), bool):
                 post_holding = bool(post_state_info["holding"])
+            raw_ah = post_state_info.get("arms_holding")
+            if isinstance(raw_ah, Mapping):
+                parsed_ah = {str(k).strip().lower(): bool(v) for k, v in raw_ah.items() if isinstance(v, bool)}
+                if parsed_ah:
+                    post_arms_holding = parsed_ah
+            raw_at = post_state_info.get("arms_tcp")
+            if isinstance(raw_at, Mapping):
+                parsed_at: Dict[str, Tuple[float, float, float]] = {}
+                for k, v in raw_at.items():
+                    if isinstance(v, (list, tuple)) and len(v) >= 3:
+                        try:
+                            pt_a = (float(v[0]), float(v[1]), float(v[2]))
+                            if all(math.isfinite(x) for x in pt_a):
+                                parsed_at[str(k).strip().lower()] = pt_a
+                        except (TypeError, ValueError):
+                            pass
+                if parsed_at:
+                    post_arms_tcp = parsed_at
             post_state_summary = str(post_state_info.get("summary") or "").strip()
 
         safe_opts: List[ContingencyOption] = []
@@ -1709,10 +1834,18 @@ class ContingencyPreparer:
                 active_code=wave.active_reply_code,
                 active_actions=wave.active_actions,
                 post_tcp_xyz=post_tcp,
+                arms_tcp=post_arms_tcp,
+                holding=post_holding,
             ):
                 replay_rej += 1
                 continue
-            if _violates_holding_safety(opt, holding=post_holding, post_tcp_xyz=post_tcp):
+            if _violates_holding_safety(
+                opt,
+                holding=post_holding,
+                post_tcp_xyz=post_tcp,
+                arms_holding=post_arms_holding,
+                arms_tcp=post_arms_tcp,
+            ):
                 holding_veto += 1
                 continue
             safe_opts.append(opt)
@@ -1868,27 +2001,26 @@ class ContingencyPreparer:
         eff_to = min(self._s1_timeout_s, rem_budget)
         t_s1 = time.monotonic()
         try:
+            d2_kwargs: Dict[str, Any] = {
+                "overlay_rgb": overlay_rgb,
+                "timeout_s": eff_to,
+            }
             try:
-                verdict = self._run_coro_fn(
-                    self._decision2_client.select_contingency(
-                        task_description or self._task_description,
-                        wave.action_summary,
-                        d2_options,
-                        overlay_rgb=overlay_rgb,
-                        post_state_summary=post_state_summary,
-                        timeout_s=eff_to,
-                    )
+                sig = inspect.signature(self._decision2_client.select_contingency)
+                if "post_state_summary" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    d2_kwargs["post_state_summary"] = post_state_summary
+            except (TypeError, ValueError):
+                d2_kwargs["post_state_summary"] = post_state_summary
+            verdict = self._run_coro_fn(
+                self._decision2_client.select_contingency(
+                    task_description or self._task_description,
+                    wave.action_summary,
+                    d2_options,
+                    **d2_kwargs,
                 )
-            except TypeError:
-                verdict = self._run_coro_fn(
-                    self._decision2_client.select_contingency(
-                        task_description or self._task_description,
-                        wave.action_summary,
-                        d2_options,
-                        overlay_rgb=overlay_rgb,
-                        timeout_s=eff_to,
-                    )
-                )
+            )
         except Exception as exc:
             s1_ms = max(0.0, (time.monotonic() - t_s1) * 1000.0)
             with self._tel_lock:

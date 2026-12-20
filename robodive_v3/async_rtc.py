@@ -332,6 +332,7 @@ class AsyncTrajectoryStreamer:
         self._req_seq: int = 0
         self._ep_cursor = 0
         self._current_turn_seq: int = 0
+        self._active_reply_code: str = ""
         self._turn_plan_ts: float = 0.0
         self._last_motion_turn_seq: int = -1
         self._motion_seq: int = 0
@@ -392,13 +393,16 @@ class AsyncTrajectoryStreamer:
         *,
         task_description: str = "",
         turn_seq: Optional[int] = None,
+        active_reply_code: Optional[str] = None,
     ) -> None:
-        """Push latest conversation wire messages & tools from `gateway.ask()` (BUG-V3.2-1)."""
+        """Push latest conversation wire messages, tools & active cell code from `gateway.ask()` (BUG-V3.2-1/#94/#95)."""
         cw = tuple(dict(m) for m in conv_wire)
         tl = tuple(dict(t) for t in tools)
         turn_advanced = False
         new_tseq = self._current_turn_seq
         with self._obs_lock:
+            if active_reply_code is not None:
+                self._active_reply_code = str(active_reply_code)
             if turn_seq is not None:
                 tseq_int = int(turn_seq)
                 if tseq_int != self._current_turn_seq:
@@ -856,23 +860,61 @@ class AsyncTrajectoryStreamer:
         return ep
 
     def _build_in_motion_messages(self, slot: LatestObsSlot, motion_info: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-        """Append a single live pure-RGB in-motion observation message onto `slot.conv_wire` (KV-prefix-preserving)."""
+        """Append synthetic Turn `t-1` (when active cell known) + live pure-RGB observation onto `slot.conv_wire` (#94/#95)."""
         msgs: List[Dict[str, Any]] = [dict(m) for m in slot.conv_wire]
         if not msgs:
             return msgs
         tcp_str = f"[{slot.tcp_xyz[0]:.3f}, {slot.tcp_xyz[1]:.3f}, {slot.tcp_xyz[2]:.3f}]" if slot.tcp_xyz else "unknown"
         tgt_str = ""
-        if motion_info and motion_info.get("target_xyz"):
-            tx, ty, tz = motion_info["target_xyz"]
-            tgt_str = f" | ACTIVE_TARGET: [{tx:.3f}, {ty:.3f}, {tz:.3f}]"
+        act_summary = "robot motion"
+        if motion_info:
+            if motion_info.get("active_summary"):
+                act_summary = str(motion_info["active_summary"])[:140]
+            if motion_info.get("target_xyz"):
+                tx, ty, tz = motion_info["target_xyz"]
+                tgt_str = f" | ACTIVE_TARGET: [{tx:.3f}, {ty:.3f}, {tz:.3f}]"
+        with self._obs_lock:
+            raw_code = str(self._active_reply_code or "").strip()
+        injected_synthetic = bool(raw_code and str(msgs[-1].get("role") or "").strip().lower() != "assistant")
+        if injected_synthetic:
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "bg_active",
+                            "type": "function",
+                            "function": {
+                                "name": "python",
+                                "arguments": json.dumps({"code": raw_code}, ensure_ascii=False),
+                            },
+                        }
+                    ],
+                }
+            )
+            pt_lbl = tgt_str.replace(" | ACTIVE_TARGET: ", "") if tgt_str else tcp_str
+            msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": "bg_active",
+                    "content": (
+                        f"Move: executing/reached {pt_lbl} ({act_summary}).\n"
+                        "[Simulated nominal completion of the cell above — emit ONLY the NEXT step after it; NEVER repeat Turn t-1.]"
+                    ),
+                }
+            )
+        instr = (
+            "The python cell above is completing / has completed. Based on these fresher live RGB views, "
+            "emit ONLY the NEXT executable `python` tool call after it — NEVER repeat the executed move or grasp."
+            if injected_synthetic
+            else "The robot is currently moving. Based on these fresher live RGB views, emit the single best "
+            "updated `python` tool call (e.g. corrected `goto` target or next step) if needed."
+        )
         parts: List[Dict[str, Any]] = [
             {
                 "type": "text",
-                "text": (
-                    f"[In-Motion Live Observation | TCP: {tcp_str}{tgt_str}]\n"
-                    "The robot is currently moving. Based on these fresher live RGB views, emit the single best "
-                    "updated `python` tool call (e.g. corrected `goto` target or next step) if needed."
-                ),
+                "text": f"[In-Motion Live Observation | TCP: {tcp_str}{tgt_str}]\n{instr}",
             }
         ]
         for label, frame in (("primary", slot.primary_rgb), ("wrist", slot.wrist_rgb), ("left_wrist", slot.left_wrist_rgb)):

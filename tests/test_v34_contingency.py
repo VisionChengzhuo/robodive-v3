@@ -889,7 +889,8 @@ def test_v34_cell_level_wave_reuse_multi_effort_swarm_and_base_url_resolve(tmp_p
         body = json.loads(req.content.decode("utf-8"))
         last_c = body["messages"][-1]["content"]
         is_bg = isinstance(last_c, list) and any(isinstance(p, dict) and "In-Motion Live Observation" in str(p.get("text", "")) for p in last_c)
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.44, 0.0, 0.24])"), delay_s=(0.14 if is_bg else 0.02)))
+        code = "robot.goto([0.48, 0.05, 0.28])" if is_bg else "robot.goto([0.40, 0.0, 0.20])"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(code), delay_s=(0.14 if is_bg else 0.02)))
 
     gw33 = AgenticRtcGateway(
         "http://ep0:18400/v1",
@@ -1534,6 +1535,154 @@ def test_v351_synthetic_turn_t_minus_1_anti_replay_and_holding_safety_gate() -> 
         )
         assert prep_low._nominal_effort == "low"
         prep_low.close()
+
+        # 6. #93 P1-1..P1-5 surgical regression checks:
+        from robodive_v3.contingency import (
+            ContingencyOption,
+            _is_stale_replay_option,
+            _violates_holding_safety,
+            extract_structured_actions,
+        )
+        from robodive_v3.runner import _build_session_state_reader
+
+        def _mk_opt(code: str, *, oid: str = "A", lbl: str = "nominal_success") -> ContingencyOption:
+            rep = Reply(text="", calls=[], finish_reason="tool_calls", usage={})
+            return ContingencyOption(
+                option_id=oid,
+                scenario_label=lbl,
+                scenario_title=lbl,
+                color_name="green",
+                code=code,
+                reply=rep,
+                kind="action",
+                extracted_actions=extract_structured_actions(code),
+            )
+
+        # P1-1: Dual-arm isolation (left holding, right empty)
+        ah = {"left": True, "right": False}
+        atcp = {"left": (0.30, 0.20, 0.20), "right": (0.30, -0.20, 0.20)}
+        assert _violates_holding_safety(
+            _mk_opt("robot.goto('right', [0.60, -0.20, 0.20])\nrobot.gripper('left', 'open')"),
+            holding=True,
+            arms_holding=ah,
+            arms_tcp=atcp,
+        ) is True, "Moving right arm must NOT authorize opening held left gripper!"
+        assert _violates_holding_safety(
+            _mk_opt("robot.gripper('right', 'open')"),
+            holding=True,
+            arms_holding=ah,
+            arms_tcp=atcp,
+        ) is False, "Opening empty right gripper while left holds must be ALLOWED!"
+
+        # P1-1: _build_session_state_reader handles dual-arm & dict state cleanly
+        class _DictSess:
+            over = False
+            def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+                return {"at": [0.5, 0.1, 0.2], "holding": True, "width_m": 0.04}
+        st_d = _build_session_state_reader(_DictSess())()
+        assert st_d["tcp_xyz"] == (0.5, 0.1, 0.2) and st_d["holding"] is True
+
+        # P1-2: tiny `by=[0,0,0.001]`, `goto(far); goto(near); gripper('open')`, unknown TCP, and var `grip=g`
+        origin = (0.609, 0.197, 0.035)
+        assert _violates_holding_safety(
+            _mk_opt("robot.goto(by=(0, 0, 0.001))\nrobot.gripper('open')"),
+            holding=True,
+            post_tcp_xyz=origin,
+        ) is True, "Tiny 1mm by= offset must NOT authorize opening held gripper!"
+        assert _violates_holding_safety(
+            _mk_opt("robot.goto((0.80, 0.20, 0.20))\nrobot.goto((0.610, 0.197, 0.040))\nrobot.gripper('open')"),
+            holding=True,
+            post_tcp_xyz=origin,
+        ) is True, "Returning near grasp pose must reset moved_away and veto gripper('open')!"
+        assert _violates_holding_safety(
+            _mk_opt("robot.goto((0.80, 0.20, 0.20))\nrobot.gripper('open')"),
+            holding=True,
+            post_tcp_xyz=None,
+        ) is True, "Unknown post_tcp_xyz must fail closed!"
+        assert _violates_holding_safety(
+            _mk_opt("g = 'open'\nrobot.goto((0.80, 0.20, 0.20), grip=g)"),
+            holding=True,
+            post_tcp_xyz=origin,
+        ) is True, "Variable grip=g must resolve to 'open' and be vetoed!"
+
+        # P1-3: Missed grasp (`holding=False`) allows non-identical recovery retry, while leading look()+dup still blocked on nominal
+        act_acts = extract_structured_actions(active_grasp_cell)
+        assert _is_stale_replay_option(
+            _mk_opt("robot.goto((0.600, 0.190, 0.030))\nrobot.gripper('close')", oid="C", lbl="contact_failure_retry"),
+            active_code=active_grasp_cell,
+            active_actions=act_acts,
+            post_tcp_xyz=origin,
+            holding=False,
+        ) is False, "Missed-grasp recovery retry must survive when holding=False!"
+        assert _is_stale_replay_option(
+            _mk_opt("robot.look('all')\nrobot.goto((0.608, 0.196, 0.036))", oid="A", lbl="nominal_success"),
+            active_code=active_grasp_cell,
+            active_actions=act_acts,
+            post_tcp_xyz=origin,
+            holding=True,
+        ) is True, "Leading look() must NOT mask duplicate goto on nominal_success!"
+
+        # P1-5: Synthetic tail guard prevents consecutive assistant messages & bogus tool-outcome text when raw_code empty
+        from robodive_v3.contingency import CONTINGENCY_SCENARIOS
+        slot_asst_tail = LatestObsSlot(
+            obs_ts=time.monotonic(),
+            conv_wire=tuple(_msgs() + [{"role": "assistant", "content": "thinking"}]),
+            tools=tuple(NATIVE_TOOLS),
+        )
+        m_no_dup = prep._build_branch_messages(slot_asst_tail, CONTINGENCY_SCENARIOS[0], "goto", active_grasp_cell, act_acts)
+        assert m_no_dup[-2]["role"] == "assistant" and m_no_dup[-1]["role"] == "user"
+        assert "simulated tool outcome above" not in m_no_dup[-1]["content"][0]["text"]
+
+        # 7. #94/#95: AsyncTrajectoryStreamer synthetic Turn t-1 + prefetch anti-replay (RoboDojo dual-arm safe!)
+        gw_pf = AgenticRtcGateway(
+            "http://ep0:18400/v1",
+            "dummy",
+            "sensenova-roborosi-27b",
+            k=2,
+            action_m=1,
+            async_rtc_enabled=True,
+            mc_mode="off",
+            prefetch_min_bok_cands=1,
+            state_reader_fn=lambda: {"arms_holding": {"left": True, "right": False}, "arms_tcp": {"left": (0.30, 0.20, 0.20), "right": (0.30, -0.20, 0.20)}},
+        )
+        assert gw_pf.streamer is not None
+        try:
+            active_dual = "robot.goto('left', [0.30, 0.20, 0.20])\nrobot.gripper('left', 'close')"
+            gw_pf._turn_seq = 1
+            gw_pf.streamer.update_context(_msgs(), NATIVE_TOOLS, task_description="dual task", turn_seq=1, active_reply_code=active_dual)
+            bg_msgs = gw_pf.streamer._build_in_motion_messages(
+                LatestObsSlot(obs_ts=time.monotonic(), tcp_xyz=(0.30, 0.20, 0.20), conv_wire=tuple(_msgs()), tools=tuple(NATIVE_TOOLS)),
+                {"target_xyz": (0.30, 0.20, 0.20), "active_summary": "goto(left)"},
+            )
+            assert bg_msgs[-3]["role"] == "assistant"
+            assert json.loads(bg_msgs[-3]["tool_calls"][0]["function"]["arguments"])["code"] == active_dual
+            assert bg_msgs[-2]["role"] == "tool" and bg_msgs[-2]["tool_call_id"] == "bg_active"
+
+            # Inject a 2mm duplicate replay into prefetch pool -> MUST be rejected by _try_consume_prefetch!
+            now_t = time.monotonic()
+            dup_code = "robot.goto('left', [0.302, 0.200, 0.200])"
+            gw_pf.streamer._pool.put(
+                FreshCandidate(
+                    obs_ts=now_t,
+                    created_at=now_t,
+                    reply=Reply(
+                        text="",
+                        calls=[{"id": "c_dup", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": dup_code})}}],
+                        finish_reason="tool_calls",
+                        usage={"prompt": 10, "completion": 10},
+                    ),
+                    kind="action",
+                    code=dup_code,
+                    targets_xyz=((0.302, 0.200, 0.200),),
+                    arm="left",
+                    turn_seq=1,
+                )
+            )
+            pf_rep, pf_hs = gw_pf._try_consume_prefetch(_msgs(), time.monotonic() + 5.0)
+            assert pf_rep is None and pf_hs == [], "2mm stale Turn t-1 replay must be rejected from prefetch!"
+            assert gw_pf.telemetry()["prefetch_discarded_stale"] >= 1
+        finally:
+            gw_pf.close()
     finally:
         loop.run_until_complete(d2.close())
         prep.close()

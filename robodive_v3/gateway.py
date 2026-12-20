@@ -1099,6 +1099,69 @@ class AgenticRtcGateway(Gateway):
             self._streamer.clear_pool()
             return None, []
 
+        # #94/#95 Anti-Replay & Per-Arm Gripper-Holding Safety Gate for AsyncTrajectoryStreamer prefetch too!
+        st_tseq = int(getattr(self._streamer, "_current_turn_seq", -1))
+        st_active_code = (
+            str(getattr(self._streamer, "_active_reply_code", "") or "").strip()
+            if st_tseq == self._turn_seq
+            else ""
+        )
+        post_info = self._collect_post_state_info(messages)
+        if st_active_code or post_info.get("holding") is True or post_info.get("arms_holding"):
+            from robodive_v3.contingency import (
+                ContingencyOption,
+                _is_stale_replay_option,
+                _violates_holding_safety,
+                extract_structured_actions,
+            )
+
+            hist_env = _extract_history_bindings(messages)
+            act_actions = extract_structured_actions(st_active_code, history_env=hist_env) if st_active_code else ()
+            post_tcp = post_info.get("tcp_xyz")
+            post_holding = post_info.get("holding") if isinstance(post_info.get("holding"), bool) else None
+            post_ah = post_info.get("arms_holding") if isinstance(post_info.get("arms_holding"), Mapping) else None
+            post_at = post_info.get("arms_tcp") if isinstance(post_info.get("arms_tcp"), Mapping) else None
+            filtered_actions: List[_ClassifiedReply] = []
+            for c in actions:
+                tmp_opt = ContingencyOption(
+                    option_id="PF",
+                    scenario_label="nominal_success",
+                    scenario_title="prefetch",
+                    color_name="green",
+                    code=c.code,
+                    reply=c.reply,
+                    kind=c.kind,
+                    extracted_actions=extract_structured_actions(c.code, history_env=hist_env),
+                    targets_xyz=tuple(c.targets_xyz),
+                    angles_deg=c.angles_deg,
+                    arm=c.arm,
+                )
+                if st_active_code and _is_stale_replay_option(
+                    tmp_opt,
+                    active_code=st_active_code,
+                    active_actions=act_actions,
+                    post_tcp_xyz=post_tcp,
+                    arms_tcp=post_at,
+                    holding=post_holding,
+                ):
+                    self._prefetch_discarded_stale += 1
+                    continue
+                if _violates_holding_safety(
+                    tmp_opt,
+                    holding=post_holding,
+                    post_tcp_xyz=post_tcp,
+                    arms_holding=post_ah,
+                    arms_tcp=post_at,
+                ):
+                    self._prefetch_discarded_stale += 1
+                    continue
+                filtered_actions.append(c)
+            actions = filtered_actions
+            if not actions:
+                self._streamer.cancel_draining()
+                self._streamer.clear_pool()
+                return None, []
+
         # Run IK pre-screen on prefetched action candidates
         surv = self._run_ik_prescreen(actions)
         if surv and all(isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False for c in surv):
@@ -1318,25 +1381,25 @@ class AgenticRtcGateway(Gateway):
             prep.invalidate_wave()
             return None, "", []
         post_state_info = self._collect_post_state_info(messages)
+        sel_kwargs: Dict[str, Any] = {
+            "required_turn_seq": self._turn_seq,
+            "task_description": _extract_task(messages),
+            "ik_check_fn": (self._ik_check_fn if self._ik_prescreen_enabled else None),
+            "overlay_fn": self._render_contingency_overlay_fn,
+            "deadline": deadline,
+            "stop": stop,
+        }
         try:
-            res = prep.select_or_fallback(
-                required_turn_seq=self._turn_seq,
-                task_description=_extract_task(messages),
-                ik_check_fn=(self._ik_check_fn if self._ik_prescreen_enabled else None),
-                overlay_fn=self._render_contingency_overlay_fn,
-                post_state_info=post_state_info,
-                deadline=deadline,
-                stop=stop,
-            )
-        except TypeError:
-            res = prep.select_or_fallback(
-                required_turn_seq=self._turn_seq,
-                task_description=_extract_task(messages),
-                ik_check_fn=(self._ik_check_fn if self._ik_prescreen_enabled else None),
-                overlay_fn=self._render_contingency_overlay_fn,
-                deadline=deadline,
-                stop=stop,
-            )
+            import inspect as _inspect
+
+            sig = _inspect.signature(prep.select_or_fallback)
+            if "post_state_info" in sig.parameters or any(
+                p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                sel_kwargs["post_state_info"] = post_state_info
+        except (TypeError, ValueError):
+            sel_kwargs["post_state_info"] = post_state_info
+        res = prep.select_or_fallback(**sel_kwargs)
         om = getattr(prep, "_last_overlay_meta", None)
         if isinstance(om, Mapping) and om:
             self._overlay_render_ok_count += 1
@@ -1489,6 +1552,14 @@ class AgenticRtcGateway(Gateway):
                     active_reply_code=cls_slow.code,
                     s2_latency_s=el_s,
                 )
+            if self._streamer is not None:
+                self._streamer.update_context(
+                    last_msgs_snap,
+                    last_tools_snap,
+                    task_description=task_txt,
+                    turn_seq=self._turn_seq,
+                    active_reply_code=cls_slow.code,
+                )
             if cls_slow.kind == "action":
                 self._action_turns += 1
                 self._consec_perception_turns = 0
@@ -1524,6 +1595,7 @@ class AgenticRtcGateway(Gateway):
                         last_tools_snap,
                         task_description=task_txt,
                         turn_seq=self._turn_seq,
+                        active_reply_code=mc_code,
                     )
                 return mc_reply
 
@@ -1532,12 +1604,14 @@ class AgenticRtcGateway(Gateway):
             prefetched, pf_head_start = self._try_consume_prefetch(messages, deadline, stop=stop)
             if prefetched is not None:
                 self._turn_seq += 1
+                pf_code = classify_reply(prefetched).code
                 if self._streamer is not None:
                     self._streamer.update_context(
                         last_msgs_snap,
                         last_tools_snap,
                         task_description=task_txt,
                         turn_seq=self._turn_seq,
+                        active_reply_code=pf_code,
                     )
                 if self._contingency_preparer is not None:
                     self._contingency_preparer.update_context(
@@ -1545,7 +1619,7 @@ class AgenticRtcGateway(Gateway):
                         last_tools_snap,
                         task_description=task_txt,
                         turn_seq=self._turn_seq,
-                        active_reply_code=classify_reply(prefetched).code,
+                        active_reply_code=pf_code,
                     )
                 return prefetched
             if pf_head_start:
@@ -1569,6 +1643,7 @@ class AgenticRtcGateway(Gateway):
                 last_tools_snap,
                 task_description=task_txt,
                 turn_seq=self._turn_seq,
+                active_reply_code="",
             )
 
         if self._k <= 1 or not tools or tool_choice == "none":
@@ -1592,14 +1667,23 @@ class AgenticRtcGateway(Gateway):
             self._llm_race_wall_s += el_s
             self._total_prompt_tokens += int((reply.usage or {}).get("prompt", 0) or 0)
             self._total_completion_tokens += int((reply.usage or {}).get("completion", 0) or 0)
+            reply_code = classify_reply(reply).code
             if self._contingency_preparer is not None:
                 self._contingency_preparer.update_context(
                     last_msgs_snap,
                     last_tools_snap,
                     task_description=task_txt,
                     turn_seq=self._turn_seq,
-                    active_reply_code=classify_reply(reply).code,
+                    active_reply_code=reply_code,
                     s2_latency_s=el_s,
+                )
+            if self._streamer is not None and not is_compaction:
+                self._streamer.update_context(
+                    last_msgs_snap,
+                    last_tools_snap,
+                    task_description=task_txt,
+                    turn_seq=self._turn_seq,
+                    active_reply_code=reply_code,
                 )
             return reply
 
@@ -1618,14 +1702,23 @@ class AgenticRtcGateway(Gateway):
                 )
             )
             el_s = max(0.0, time.monotonic() - t0)
+            reply_code = classify_reply(reply).code
             if self._contingency_preparer is not None:
                 self._contingency_preparer.update_context(
                     last_msgs_snap,
                     last_tools_snap,
                     task_description=task_txt,
                     turn_seq=self._turn_seq,
-                    active_reply_code=classify_reply(reply).code,
+                    active_reply_code=reply_code,
                     s2_latency_s=el_s,
+                )
+            if self._streamer is not None:
+                self._streamer.update_context(
+                    last_msgs_snap,
+                    last_tools_snap,
+                    task_description=task_txt,
+                    turn_seq=self._turn_seq,
+                    active_reply_code=reply_code,
                 )
             return reply
         finally:

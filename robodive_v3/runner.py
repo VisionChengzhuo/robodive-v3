@@ -1517,6 +1517,8 @@ def _build_session_state_reader(session: Any) -> Callable[[], Dict[str, Any]]:
         arms = getattr(st, "arms", None) if not isinstance(st, Mapping) else st.get("arms")
         if isinstance(arms, Mapping) and arms:
             parts: List[str] = []
+            arms_holding: Dict[str, bool] = {}
+            arms_tcp: Dict[str, Tuple[float, float, float]] = {}
             any_holding = False
             saw_holding = False
             for arm_k in ("left", "right"):
@@ -1528,10 +1530,12 @@ def _build_session_state_reader(session: Any) -> Callable[[], Dict[str, Any]]:
                 w = getattr(ast_obj, "width_m", None) if not isinstance(ast_obj, Mapping) else ast_obj.get("width_m")
                 if isinstance(h, bool):
                     saw_holding = True
+                    arms_holding[arm_k] = h
                     any_holding = any_holding or h
                 if isinstance(at, (list, tuple)) and len(at) >= 3:
                     try:
                         pt = (float(at[0]), float(at[1]), float(at[2]))
+                        arms_tcp[arm_k] = pt
                         if arm_k == "right" or "tcp_xyz" not in out:
                             out["tcp_xyz"] = pt
                         h_str = f" holding={h}" if isinstance(h, bool) else ""
@@ -1539,6 +1543,10 @@ def _build_session_state_reader(session: Any) -> Callable[[], Dict[str, Any]]:
                         parts.append(f"{arm_k}:tcp=({pt[0]:.3f},{pt[1]:.3f},{pt[2]:.3f}){h_str}{w_str}")
                     except (TypeError, ValueError):
                         pass
+            if arms_holding:
+                out["arms_holding"] = arms_holding
+            if arms_tcp:
+                out["arms_tcp"] = arms_tcp
             if saw_holding:
                 out["holding"] = any_holding
             if parts:
@@ -1546,7 +1554,8 @@ def _build_session_state_reader(session: Any) -> Callable[[], Dict[str, Any]]:
             return out
 
         arm_obj = getattr(st, "arm", None) if not isinstance(st, Mapping) else st.get("arm")
-        src_obj = arm_obj if (arm_obj is not None and getattr(st, "at", None) is None) else st
+        has_top_at = (st.get("at") is not None) if isinstance(st, Mapping) else (getattr(st, "at", None) is not None)
+        src_obj = arm_obj if (arm_obj is not None and not has_top_at) else st
         at = getattr(src_obj, "at", None) if not isinstance(src_obj, Mapping) else src_obj.get("at")
         holding = getattr(src_obj, "holding", None) if not isinstance(src_obj, Mapping) else src_obj.get("holding")
         if holding is None and arm_obj is not None:
@@ -1701,7 +1710,7 @@ def run_episode(
     contingency_overlay_fn = build_session_contingency_overlay_renderer(session) if use_contingency else None
     in_motion_overlay_fn = build_session_in_motion_overlay_renderer(session) if use_async_rtc else None
     ik_check_fn = build_session_ik_checker(session)
-    state_reader_fn = _build_session_state_reader(session) if use_contingency else None
+    state_reader_fn = _build_session_state_reader(session) if (use_async_rtc or use_contingency) else None
     created_gateways: List[AgenticRtcGateway] = []
     ep_session: Any = (
         PreemptibleSessionProxy(
