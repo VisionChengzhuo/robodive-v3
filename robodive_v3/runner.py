@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import math
 import os
 import re
 import sys
@@ -26,7 +27,13 @@ from urllib.parse import urlparse
 from .admission import LoadAdmissionController
 from .decision2 import Decision2Client, Decision2Config
 from .gateway import AgenticRtcGateway
-from .vision_ik import build_session_ik_checker, build_session_rgb_overlay_renderer
+from .vision_ik import (
+    _is_dual_arm_session,
+    _is_session_over,
+    build_session_ik_checker,
+    build_session_in_motion_overlay_renderer,
+    build_session_rgb_overlay_renderer,
+)
 
 OFFICIAL_ROBORSI_MAX_TOKENS: int = 8192
 OFFICIAL_ROBORSI_TEMPERATURE: float = 1.0
@@ -209,6 +216,255 @@ def resolve_endpoints(
     return urls
 
 
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+class PreemptibleSessionProxy:
+    """Zero-intrusion main-thread proxy wrapping upstream HexaShell `session` for Wave-v3.2 in-motion preemption.
+
+    - Intercepts ONLY `dispatch("goto", args, kwargs)` when `dry_run=False` and move distance > `chunk_m` (default 0.08m).
+    - All other calls (and `dry_run=True` IK checks) pass straight through to the underlying `session`.
+    - Strictly main-thread only: background `AsyncTrajectoryStreamer` NEVER touches `session` directly.
+    - Preserves original `pitch`/`yaw`/`roll`/`speed` on every micro-chunk; applies `grip` ONLY on the final chunk.
+    """
+
+    def __init__(
+        self,
+        session: Any,
+        streamer_getter: Callable[[], Any],
+        *,
+        ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+        in_motion_overlay_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+        chunk_m: Optional[float] = None,
+        max_switches_per_goto: int = 3,
+    ) -> None:
+        self._session = session
+        self._streamer_getter = streamer_getter
+        self._ik_check_fn = ik_check_fn
+        self._in_motion_overlay_fn = in_motion_overlay_fn
+        self._chunk_m = max(0.02, float(chunk_m if chunk_m is not None else _env_float("RTC_V32_CHUNK_M", 0.08)))
+        self._max_switches = max(0, int(max_switches_per_goto))
+        self._is_dual = _is_dual_arm_session(session)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+    def _read_tcp_xyz(self, arm: Optional[str] = None) -> Optional[Tuple[float, float, float]]:
+        if _is_session_over(self._session):
+            return None
+        try:
+            st = self._session.dispatch("state", (), {})
+        except Exception:
+            return None
+        if st is None:
+            return None
+        at = None
+        arms = getattr(st, "arms", None) if not isinstance(st, Mapping) else st.get("arms")
+        if isinstance(arms, Mapping) and arms:
+            arm_key = str(arm or "").strip().lower()
+            arm_st = (arms.get(arm_key) if arm_key in arms else None) or arms.get("right") or next(iter(arms.values()), None)
+            if arm_st is not None:
+                at = getattr(arm_st, "at", None) if not isinstance(arm_st, Mapping) else arm_st.get("at")
+        if at is None:
+            at = getattr(st, "at", None) if not isinstance(st, Mapping) else st.get("at")
+        if isinstance(at, (list, tuple)) and len(at) >= 3:
+            try:
+                return (float(at[0]), float(at[1]), float(at[2]))
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _publish_live_obs(self, streamer: Any, arm: Optional[str] = None) -> float:
+        """Sample live pure-RGB frames + TCP on main thread and publish immutable `LatestObsSlot`."""
+        ts = time.monotonic()
+        if streamer is None or _is_session_over(self._session):
+            return ts
+        p_cam = "head" if self._is_dual else "agentview"
+        w_cam = "right_wrist" if self._is_dual else "wrist"
+        p_rgb = w_rgb = lw_rgb = None
+        try:
+            p_rgb = self._session.dispatch("image", (p_cam,), {})
+        except Exception:
+            pass
+        try:
+            w_rgb = self._session.dispatch("image", (w_cam,), {})
+        except Exception:
+            pass
+        if self._is_dual:
+            try:
+                lw_rgb = self._session.dispatch("image", ("left_wrist",), {})
+            except Exception:
+                pass
+        tcp = self._read_tcp_xyz(arm=arm)
+        try:
+            from .async_rtc import LatestObsSlot
+
+            prev = streamer.latest_obs() if hasattr(streamer, "latest_obs") and callable(streamer.latest_obs) else getattr(streamer, "_latest_obs", None)
+            slot = LatestObsSlot(
+                obs_ts=ts,
+                primary_rgb=p_rgb,
+                wrist_rgb=w_rgb,
+                left_wrist_rgb=lw_rgb,
+                tcp_xyz=tcp,
+                task_description=str(getattr(prev, "task_description", "") or ""),
+                conv_wire=tuple(getattr(prev, "conv_wire", ()) or ()),
+                tools=tuple(getattr(prev, "tools", ()) or ()),
+            )
+            streamer.publish_obs(slot)
+        except Exception:
+            pass
+        return ts
+
+    def _parse_goto_target(
+        self,
+        args: tuple,
+        kwargs: Mapping[str, Any],
+    ) -> Optional[Tuple[Optional[str], Tuple[float, float, float]]]:
+        """Extract `(arm, target_xyz)` if `goto` targets a plain 3D point; return None for relative/multi-point/Thing."""
+        if kwargs.get("by") is not None:
+            return None
+        arm: Optional[str] = None
+        xyz_raw: Any = None
+        if self._is_dual:
+            if len(args) >= 2 and isinstance(args[0], str):
+                if args[0] == "both":
+                    return None
+                arm = args[0]
+                xyz_raw = args[1]
+            elif len(args) == 1 and isinstance(args[0], str):
+                arm = args[0]
+                xyz_raw = kwargs.get("xyz")
+            else:
+                return None
+        else:
+            if len(args) >= 1:
+                xyz_raw = args[0]
+            else:
+                xyz_raw = kwargs.get("xyz")
+        if isinstance(xyz_raw, (list, tuple)) and len(xyz_raw) == 3 and all(isinstance(v, (int, float)) for v in xyz_raw):
+            pt = (float(xyz_raw[0]), float(xyz_raw[1]), float(xyz_raw[2]))
+            if all(math.isfinite(v) for v in pt):
+                return (arm, pt)
+        return None
+
+    def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+        if str(name or "").strip().lower() != "goto" or bool(kwargs.get("dry_run", False)):
+            return self._session.dispatch(name, args, kwargs)
+
+        streamer = self._streamer_getter()
+        if streamer is None:
+            return self._session.dispatch(name, args, kwargs)
+
+        parsed = self._parse_goto_target(args, kwargs)
+        if parsed is None:
+            return self._session.dispatch(name, args, kwargs)
+        arm, target_xyz = parsed
+
+        tcp = self._read_tcp_xyz(arm=arm)
+        if tcp is None:
+            return self._session.dispatch(name, args, kwargs)
+
+        dist = math.dist(tcp, target_xyz)
+        if dist <= self._chunk_m:
+            # Short move: execute directly in 1 call, then refresh live obs
+            res = self._session.dispatch(name, args, kwargs)
+            self._publish_live_obs(streamer, arm=arm)
+            return res
+
+        # Chunked preemptable execution preserving speed/angles on EVERY chunk; `grip` applied ONLY on final chunk!
+        base_kw = dict(kwargs)
+        final_grip = base_kw.pop("grip", None)
+        base_kw.pop("xyz", None)
+        cur_angles: Optional[Tuple[float, float, float]] = None
+        if all(base_kw.get(k) is not None for k in ("pitch", "yaw", "roll")):
+            try:
+                cur_angles = (float(base_kw["pitch"]), float(base_kw["yaw"]), float(base_kw["roll"]))
+            except (TypeError, ValueError):
+                cur_angles = None
+
+        active_obs_ts = self._publish_live_obs(streamer, arm=arm)
+        streamer.start_motion(active_obs_ts, target_xyz, active_angles=cur_angles, arm=arm)
+        last_move: Any = None
+        switches_done = 0
+        try:
+            cur_tcp = tcp
+            cur_target = target_xyz
+            while not _is_session_over(self._session):
+                rem_dist = math.dist(cur_tcp, cur_target)
+                n_chunks = max(1, int(math.ceil(rem_dist / self._chunk_m)))
+                switched = False
+                stopped = False
+                for step_i in range(1, n_chunks + 1):
+                    frac = float(step_i) / float(n_chunks)
+                    wp = [
+                        cur_tcp[0] + frac * (cur_target[0] - cur_tcp[0]),
+                        cur_tcp[1] + frac * (cur_target[1] - cur_tcp[1]),
+                        cur_tcp[2] + frac * (cur_target[2] - cur_tcp[2]),
+                    ]
+                    chunk_kw = dict(base_kw)
+                    if cur_angles is not None:
+                        chunk_kw["pitch"], chunk_kw["yaw"], chunk_kw["roll"] = cur_angles
+                    if step_i == n_chunks and final_grip is not None:
+                        chunk_kw["grip"] = final_grip
+                    chunk_args: tuple = (arm, wp) if (self._is_dual and arm is not None) else (wp,)
+                    last_move = self._session.dispatch("goto", chunk_args, chunk_kw)
+                    if hasattr(streamer, "record_micro_chunk"):
+                        streamer.record_micro_chunk()
+                    # Stop immediately if sim ended, blocked, or dropped
+                    if _is_session_over(self._session) or bool(getattr(last_move, "dropped", False)) or bool(getattr(last_move, "blocked", False)):
+                        stopped = True
+                        break
+                    # Refresh live obs on main thread after each micro-chunk
+                    self._publish_live_obs(streamer, arm=arm)
+                    if step_i < n_chunks:
+                        decision = streamer.evaluate_in_motion(
+                            cur_target,
+                            cur_angles,
+                            active_obs_ts=active_obs_ts,
+                            overlay_fn=self._in_motion_overlay_fn,
+                            ik_check_fn=self._ik_check_fn,
+                            arm=arm,
+                        )
+                        act = str(getattr(decision, "action", "continue_active") or "continue_active")
+                        if act == "early_stop":
+                            stopped = True
+                            break
+                        if act == "switch" and switches_done < self._max_switches:
+                            cand = getattr(decision, "candidate", None)
+                            new_xyz = getattr(decision, "target_xyz", None)
+                            if new_xyz is None and cand is not None:
+                                c_targets = getattr(cand, "targets_xyz", None)
+                                if c_targets and len(c_targets) >= 1:
+                                    new_xyz = c_targets[0]
+                            if new_xyz is not None and len(new_xyz) >= 3:
+                                cur_target = (float(new_xyz[0]), float(new_xyz[1]), float(new_xyz[2]))
+                                c_ang = getattr(decision, "angles", None)
+                                if c_ang is None and cand is not None:
+                                    c_ang = getattr(cand, "angles_deg", None)
+                                if c_ang is not None and len(c_ang) >= 3:
+                                    cur_angles = (float(c_ang[0]), float(c_ang[1]), float(c_ang[2]))
+                                active_obs_ts = float(getattr(cand, "obs_ts", time.monotonic()))
+                                new_tcp = self._read_tcp_xyz(arm=arm)
+                                cur_tcp = new_tcp if new_tcp is not None else tuple(wp)  # type: ignore[assignment]
+                                switches_done += 1
+                                switched = True
+                                break
+                if switched and not stopped:
+                    continue
+                break
+        finally:
+            streamer.stop_motion(keep_fresh=True)
+        return last_move
+
+
 def _read_result_status(ep_dir: Optional[Path]) -> tuple[str, str]:
     if ep_dir is None:
         return ("", "")
@@ -250,8 +506,11 @@ def run_episode(
     from hexashell.runtime.episode import Episode  # type: ignore[import]
 
     eff_mode = str(mode or "v3").strip().lower()
-    if eff_mode not in ("baseline", "v3"):
-        raise ValueError(f"Unsupported mode={mode!r}; expected 'baseline' or 'v3'")
+    if eff_mode not in ("baseline", "v3", "v3_async"):
+        raise ValueError(f"Unsupported mode={mode!r}; expected 'baseline', 'v3', or 'v3_async'")
+    use_async_rtc = (eff_mode == "v3_async") or (
+        eff_mode == "v3" and os.environ.get("RTC_V32_ASYNC", "").strip().lower() in ("1", "true", "yes", "on")
+    )
     if bool(getattr(settings, "depth", False)):
         raise RuntimeError("Pure-RGB compliance violation: settings.depth must be False")
     if bool(getattr(settings, "skills", False)):
@@ -343,8 +602,19 @@ def run_episode(
             d2_init_error = type(exc).__name__
 
     overlay_fn = build_session_rgb_overlay_renderer(session)
+    in_motion_overlay_fn = build_session_in_motion_overlay_renderer(session) if use_async_rtc else None
     ik_check_fn = build_session_ik_checker(session)
     created_gateways: List[AgenticRtcGateway] = []
+    ep_session: Any = (
+        PreemptibleSessionProxy(
+            session,
+            lambda: (getattr(created_gateways[-1], "streamer", None) if created_gateways else None),
+            ik_check_fn=ik_check_fn,
+            in_motion_overlay_fn=in_motion_overlay_fn,
+        )
+        if use_async_rtc
+        else session
+    )
 
     def _gateway_factory(
         base_url: str,
@@ -379,6 +649,7 @@ def run_episode(
             decision2_init_error=d2_init_error,
             render_overlay_fn=overlay_fn,
             ik_check_fn=ik_check_fn,
+            async_rtc_enabled=use_async_rtc,
             result_dir=Path(result_dir),
             async_transport=async_transport,
             **extra_kwargs,
@@ -389,7 +660,7 @@ def run_episode(
     try:
         with local_vllm_parity_context(settings):
             with patch_episode_gateway(_gateway_factory):
-                ep = Episode(session, settings, Path(result_dir))
+                ep = Episode(ep_session, settings, Path(result_dir))
                 ep.run()
     finally:
         rec = getattr(ep, "rec", None)
@@ -416,7 +687,7 @@ def run_episode(
         turns_done = max(turns_done, int(getattr(created_gateways[-1], "_native_rtc_turns", 0) or 0))
     res_end, res_err = _read_result_status(ep_dir)
     return {
-        "mode": "v3",
+        "mode": ("v3_async" if use_async_rtc else "v3"),
         "wall_s": round(max(0.0, time.monotonic() - t0), 3),
         "turns": turns_done,
         "end": res_end,
@@ -438,7 +709,7 @@ def play_robodojo(bridge: Any, info: Dict[str, Any], cfg: Dict[str, Any], result
     if not getattr(settings, "sam3_url", "") and os.environ.get("HEXASHELL_SAM3_URL"):
         settings.sam3_url = os.environ["HEXASHELL_SAM3_URL"]
     mode = str(cfg.get("mode") or os.environ.get("V3_MODE") or "v3").strip().lower()
-    if mode not in ("baseline", "v3"):
+    if mode not in ("baseline", "v3", "v3_async"):
         mode = "baseline" if mode == "sync_baseline" else "v3"
     return run_episode(
         RoboDojoSession(bridge, info),
@@ -472,7 +743,7 @@ def make_robodojo_policy_host(cfg: Dict[str, Any]) -> Any:
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m robodive_v3.runner", description="RoboDive v3 unified runner (baseline | v3)")
     ap.add_argument("--bench", default="liberopro2", choices=("liberopro2",))
-    ap.add_argument("--mode", default="v3", choices=("baseline", "v3"))
+    ap.add_argument("--mode", default="v3", choices=("baseline", "v3", "v3_async"))
     ap.add_argument("--task", required=True)
     ap.add_argument("--seed", type=int, required=True)
     ap.add_argument("--out", required=True)
@@ -565,6 +836,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "PreemptibleSessionProxy",
     "build_arg_parser",
     "local_vllm_parity_context",
     "patch_episode_gateway",

@@ -1,0 +1,191 @@
+"""Wave-v3.2 wiring & preemption tests: in-motion overlay (A=cyan + C0..C2), PreemptibleSessionProxy switch/early_stop/speed/grip, ops/v3 summarize."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, List, Tuple
+
+import numpy as np
+
+from robodive_v3.runner import PreemptibleSessionProxy
+from robodive_v3.vision_ik import (
+    build_session_in_motion_overlay_renderer,
+    render_in_motion_overlay,
+)
+
+
+def test_v32_in_motion_overlay_draws_active_cyan_and_fresh_candidates() -> None:
+    rgb = np.full((64, 64, 3), 40, dtype=np.uint8)
+    proj = lambda xyz: (32.0 + float(xyz[0]) * 20.0, 32.0 + float(xyz[1]) * 20.0)
+    ov = render_in_motion_overlay(
+        rgb,
+        proj,
+        active_target_xyz=(0.5, 0.2, 0.2),
+        candidates=[
+            {"candidate_id": "cand_0", "targets_xyz": [[0.5, -0.2, 0.2]]},
+            {"candidate_id": "cand_1", "targets_xyz": [[-0.4, 0.3, 0.2]]},
+        ],
+        start_xyz=(0.0, 0.0, 0.2),
+    )
+    assert ov is not None
+    arr = np.asarray(ov)
+    assert arr.shape == (64, 64, 3)
+    # Verify cyan active pixels (0, 220, 255) and green C0 pixels (40, 220, 90) were drawn
+    assert np.any((arr[:, :, 0] == 0) & (arr[:, :, 1] == 220) & (arr[:, :, 2] == 255))
+    assert np.any((arr[:, :, 0] == 40) & (arr[:, :, 1] == 220) & (arr[:, :, 2] == 90))
+
+    class _FakeSession:
+        cameras = ["agentview", "wrist"]
+        over = False
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return SimpleNamespace(at=(0.0, 0.0, 0.2))
+            if name == "image":
+                return rgb
+            if name == "to_pixel":
+                xyz, cam = args
+                return proj(xyz)
+            return None
+
+    renderer = build_session_in_motion_overlay_renderer(_FakeSession())
+    out = renderer((0.5, 0.2, 0.2), [{"candidate_id": "cand_0", "targets_xyz": [[0.5, -0.2, 0.2]]}])
+    assert out is not None
+    assert out["_overlay_meta"] == {"projected_primary": True, "projected_wrist": True, "raw_only": False}
+    assert "primary" in out and "wrist" in out
+
+
+def test_v32_preemptible_proxy_chunks_preserves_speed_delays_grip_and_switches() -> None:
+    """Verify PreemptibleSessionProxy preserves speed on EVERY chunk, applies grip ONLY on last chunk, and hot-switches target."""
+    dispatched: List[Tuple[str, tuple, dict]] = []
+
+    class _MovingSession:
+        cameras = ["agentview", "wrist"]
+        over = False
+
+        def __init__(self) -> None:
+            self.tcp = (0.0, 0.0, 0.2)
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            dispatched.append((name, args, dict(kwargs)))
+            if name == "state":
+                return SimpleNamespace(at=self.tcp)
+            if name == "image":
+                return np.full((32, 32, 3), 80, dtype=np.uint8)
+            if name == "goto":
+                if not kwargs.get("dry_run"):
+                    wp = args[0]
+                    self.tcp = (float(wp[0]), float(wp[1]), float(wp[2]))
+                return SimpleNamespace(reached=True, dropped=False, blocked=False, at=self.tcp)
+            return None
+
+    eval_calls = {"n": 0}
+    lifecycle: List[str] = []
+
+    class _FakeStreamer:
+        def publish_obs(self, slot: Any) -> None:
+            lifecycle.append("publish")
+
+        def start_motion(self, active_obs_ts: float, active_target_xyz: Any, active_angles: Any = None, arm: Any = None) -> None:
+            lifecycle.append("start")
+
+        def stop_motion(self, keep_fresh: bool = True) -> None:
+            lifecycle.append("stop")
+
+        def record_micro_chunk(self) -> None:
+            lifecycle.append("chunk")
+
+        def evaluate_in_motion(self, active_target_xyz: Any, active_angles: Any, **kw: Any) -> Any:
+            eval_calls["n"] += 1
+            if eval_calls["n"] == 1:
+                # Hot-switch mid-motion to new corrected target (0.24, 0.16, 0.20)
+                return SimpleNamespace(action="switch", target_xyz=(0.24, 0.16, 0.20), angles=(85.0, 10.0, 0.0), candidate=None)
+            return SimpleNamespace(action="continue_active", target_xyz=None, angles=None, candidate=None)
+
+    sess = _MovingSession()
+    streamer = _FakeStreamer()
+    proxy = PreemptibleSessionProxy(sess, lambda: streamer, chunk_m=0.08)
+
+    # dry_run=True MUST bypass chunking completely!
+    proxy.dispatch("goto", ([0.5, 0.0, 0.2],), {"dry_run": True, "speed": 0.05})
+    assert len([d for d in dispatched if d[0] == "goto"]) == 1
+    assert dispatched[-1][2]["dry_run"] is True
+    dispatched.clear()
+
+    # Live long move (0.24m -> 3 chunks) with speed=0.05 and grip=0.0 -> switched after chunk 1 to (0.24, 0.16, 0.20)
+    move = proxy.dispatch("goto", ([0.24, 0.0, 0.2],), {"speed": 0.05, "pitch": 90.0, "yaw": 0.0, "roll": 0.0, "grip": 0.0})
+    assert move.reached is True
+    gotos = [d for d in dispatched if d[0] == "goto"]
+    assert len(gotos) >= 3
+    # Every chunk preserved speed=0.05
+    assert all(g[2].get("speed") == 0.05 for g in gotos)
+    # grip=0.0 applied ONLY on the final chunk (never mid-flight!)
+    assert all("grip" not in g[2] for g in gotos[:-1])
+    assert gotos[-1][2].get("grip") == 0.0
+    # Final TCP arrived at the SWITCHED target (0.24, 0.16, 0.20) with switched pitch=85.0!
+    assert abs(sess.tcp[0] - 0.24) < 1e-6 and abs(sess.tcp[1] - 0.16) < 1e-6
+    assert gotos[-1][2].get("pitch") == 85.0
+    assert lifecycle[0] == "publish" and "start" in lifecycle and lifecycle[-1] == "stop"
+
+
+def test_v32_preemptible_proxy_early_stop_aborts_immediately() -> None:
+    gotos: List[Any] = []
+
+    class _Sess:
+        cameras = ["agentview", "wrist"]
+        over = False
+        tcp = (0.0, 0.0, 0.2)
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return SimpleNamespace(at=self.tcp)
+            if name == "image":
+                return np.full((32, 32, 3), 80, dtype=np.uint8)
+            if name == "goto":
+                gotos.append(args[0])
+                self.tcp = tuple(args[0])
+                return SimpleNamespace(reached=True, dropped=False, blocked=False, at=self.tcp)
+            return None
+
+    class _StopStreamer:
+        def publish_obs(self, slot: Any) -> None: pass
+        def start_motion(self, *a: Any, **kw: Any) -> None: pass
+        def stop_motion(self, keep_fresh: bool = True) -> None: pass
+        def record_micro_chunk(self) -> None: pass
+        def evaluate_in_motion(self, *a: Any, **kw: Any) -> Any:
+            return SimpleNamespace(action="early_stop", target_xyz=None, angles=None, candidate=None)
+
+    proxy = PreemptibleSessionProxy(_Sess(), lambda: _StopStreamer(), chunk_m=0.08)
+    proxy.dispatch("goto", ([0.32, 0.0, 0.2],), {"speed": 0.10, "grip": 0.0})
+    # Aborted right after micro-chunk 1 (did NOT execute chunks 2..4!)
+    assert len(gotos) == 1
+    assert abs(gotos[0][0] - 0.08) < 1e-6
+
+
+def test_v32_summarize_aggregates_async_metrics(tmp_path: Path) -> None:
+    ep = tmp_path / "run_v32" / "libero_object_t1_D05_s152"
+    ep.mkdir(parents=True)
+    (ep / "result.json").write_text(json.dumps({"task": "libero_object_t1_D05", "seed": 152, "success": True, "seconds": 95.0, "turns": 12}))
+    (ep / "native_rtc_telemetry.json").write_text(json.dumps({
+        "native_rtc_turns": 12,
+        "bg_stagger_requests": 18,
+        "bg_fresh_candidates": 9,
+        "in_motion_switches": 2,
+        "in_motion_early_stops": 1,
+        "prefetch_hits": 4,
+        "overlap_saved_s": 14.5,
+        "micro_chunks_executed": 22,
+    }))
+    out_json = tmp_path / "sum.json"
+    subprocess.run([sys.executable, "/ytech_m2v8_hdd/tcz/agentic-rtc/ops/v3/summarize.py", "--run", f"V32={tmp_path / 'run_v32'}", "--out-json", str(out_json)], check=True)
+    row = json.loads(out_json.read_text())["runs"][0]
+    assert row["bg_stagger_requests"] == 18
+    assert row["in_motion_switches"] == 2
+    assert row["in_motion_early_stops"] == 1
+    assert row["prefetch_hits"] == 4
+    assert row["overlap_saved_s"] == 14.5
+    assert row["micro_chunks_executed"] == 22

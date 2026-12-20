@@ -382,9 +382,228 @@ def build_session_ik_checker(
     return _check_ik
 
 
+
+_ACTIVE_COLOR: Tuple[int, int, int] = (0, 220, 255)  # A: cyan (exact Decision2 in-motion legend)
+
+
+def render_in_motion_overlay(
+    base_rgb: Any,
+    project_fn: Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]],
+    *,
+    active_target_xyz: Sequence[float],
+    candidates: Sequence[Mapping[str, Any]],
+    start_xyz: Optional[Sequence[float]] = None,
+    max_candidates: int = 3,
+) -> Optional[Any]:
+    """Project active remaining trajectory `A` (cyan) + up to 3 fresh candidates `C0..C2` (green/orange/magenta)."""
+    pil = _to_pil_rgb(base_rgb)
+    if pil is None or _PILImageDraw is None:
+        return None
+    img = pil.copy()
+    w, h = img.size
+    draw = _PILImageDraw.Draw(img)
+
+    def _in_bounds(uv: Optional[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
+        if uv is None:
+            return None
+        u, v = float(uv[0]), float(uv[1])
+        if not (math.isfinite(u) and math.isfinite(v)):
+            return None
+        if -0.1 * w <= u <= 1.1 * w and -0.1 * h <= v <= 1.1 * h:
+            return (max(0.0, min(float(w - 1), u)), max(0.0, min(float(h - 1), v)))
+        return None
+
+    start_uv: Optional[Tuple[float, float]] = None
+    if start_xyz is not None and len(start_xyz) >= 3:
+        try:
+            start_uv = _in_bounds(project_fn((float(start_xyz[0]), float(start_xyz[1]), float(start_xyz[2]))))
+        except Exception:
+            start_uv = None
+
+    drawn_any = False
+    # 1. Draw Active trajectory A (cyan)
+    if isinstance(active_target_xyz, (list, tuple, np.ndarray)) and len(active_target_xyz) >= 3:
+        try:
+            act_uv = _in_bounds(
+                project_fn((float(active_target_xyz[0]), float(active_target_xyz[1]), float(active_target_xyz[2])))
+            )
+        except Exception:
+            act_uv = None
+        if act_uv is not None:
+            drawn_any = True
+            if start_uv is not None:
+                _draw_arrow(draw, start_uv, act_uv, _ACTIVE_COLOR)
+            au, av = act_uv
+            r = 6
+            draw.ellipse([(au - r, av - r), (au + r, av + r)], fill=_ACTIVE_COLOR, outline=(0, 0, 0), width=1)
+            draw.text((min(w - 16, au + 6), max(2, av - 10)), "A", fill=_ACTIVE_COLOR)
+
+    # 2. Draw Fresh Candidates C0=green, C1=orange, C2=magenta
+    for idx, cand in enumerate(list(candidates)[: max(1, min(3, int(max_candidates)))]):
+        pts = _extract_candidate_xyz(cand)
+        if not pts:
+            continue
+        color = _CANDIDATE_COLORS[idx % len(_CANDIDATE_COLORS)]
+        proj_uvs: List[Tuple[float, float]] = []
+        for xyz in pts:
+            uv = _in_bounds(project_fn(xyz))
+            if uv is not None:
+                proj_uvs.append(uv)
+        if not proj_uvs:
+            continue
+        drawn_any = True
+        chain = ([start_uv] + proj_uvs) if start_uv is not None else proj_uvs
+        for p0, p1 in zip(chain, chain[1:]):
+            _draw_arrow(draw, p0, p1, color)
+        end_u, end_v = proj_uvs[-1]
+        r = 5
+        draw.ellipse([(end_u - r, end_v - r), (end_u + r, end_v + r)], fill=color, outline=(0, 0, 0), width=1)
+        draw.text((min(w - 22, end_u + 6), max(2, end_v - 10)), f"C{idx}", fill=color)
+
+    if not drawn_any:
+        return None
+    if start_uv is not None:
+        su, sv = start_uv
+        draw.ellipse([(su - 4, sv - 4), (su + 4, sv + 4)], fill=(255, 255, 255), outline=(0, 0, 0), width=1)
+    return img
+
+
+def build_session_in_motion_overlay_renderer(
+    session: Any,
+) -> Callable[..., Optional[Dict[str, Any]]]:
+    """Build a main-thread pure-RGB in-motion overlay renderer (`A=cyan` + `C0..C2=green/orange/magenta`)."""
+
+    def _safe_image(cam: str) -> Any:
+        if _is_session_over(session):
+            return None
+        disp = getattr(session, "dispatch", None)
+        if callable(disp):
+            try:
+                img = disp("image", (cam,), {})
+                if img is not None:
+                    return img
+            except Exception:
+                pass
+        fn = getattr(session, "image", None)
+        if callable(fn):
+            try:
+                return fn(cam)
+            except Exception:
+                return None
+        return None
+
+    def _safe_tcp_xyz(arm: Optional[str] = None) -> Optional[Tuple[float, float, float]]:
+        if _is_session_over(session):
+            return None
+        disp = getattr(session, "dispatch", None)
+        if not callable(disp):
+            return None
+        try:
+            st = disp("state", (), {})
+        except Exception:
+            return None
+        if st is None:
+            return None
+        at = None
+        arms = getattr(st, "arms", None) if not isinstance(st, Mapping) else st.get("arms")
+        if isinstance(arms, Mapping) and arms:
+            arm_key = str(arm or "").strip().lower()
+            arm_st = (arms.get(arm_key) if arm_key in arms else None) or arms.get("right") or next(iter(arms.values()), None)
+            if arm_st is not None:
+                at = getattr(arm_st, "at", None) if not isinstance(arm_st, Mapping) else arm_st.get("at")
+        if at is None:
+            at = getattr(st, "at", None) if not isinstance(st, Mapping) else st.get("at")
+        if isinstance(at, (list, tuple)) and len(at) >= 3:
+            try:
+                return (float(at[0]), float(at[1]), float(at[2]))
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _make_projector(cam: str) -> Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]]:
+        disp = getattr(session, "dispatch", None)
+        to_pixel_fn = getattr(session, "to_pixel", None)
+
+        def _parse_px(res: Any) -> Optional[Tuple[float, float]]:
+            if isinstance(res, Mapping):
+                u = res.get("u", res.get("x"))
+                v = res.get("v", res.get("y"))
+                if u is not None and v is not None:
+                    return (float(u), float(v))
+            elif isinstance(res, (list, tuple)) and len(res) >= 2:
+                return (float(res[0]), float(res[1]))
+            return None
+
+        def _project(xyz: Tuple[float, float, float]) -> Optional[Tuple[float, float]]:
+            pt = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
+            if callable(disp) and not _is_session_over(session):
+                try:
+                    px = _parse_px(disp("to_pixel", (pt, cam), {}))
+                    if px is not None:
+                        return px
+                except Exception:
+                    pass
+            if callable(to_pixel_fn):
+                try:
+                    return _parse_px(to_pixel_fn(cam, [pt[0], pt[1], pt[2]]))
+                except Exception:
+                    return None
+            return None
+
+        return _project
+
+    def _render(
+        active_target_xyz: Sequence[float],
+        candidates: Sequence[Mapping[str, Any]],
+        arm: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        dual = _is_dual_arm_session(session)
+        view_specs: List[Tuple[str, str]] = (
+            [("primary", "head"), ("wrist", "right_wrist"), ("left_wrist", "left_wrist")]
+            if dual
+            else [("primary", "agentview"), ("wrist", "wrist")]
+        )
+        start_xyz = _safe_tcp_xyz(arm=arm)
+        overlays: Dict[str, Any] = {}
+        projected_primary = False
+        projected_wrist = False
+        for key, cam in view_specs:
+            rgb = _safe_image(cam)
+            if rgb is None:
+                continue
+            ov = render_in_motion_overlay(
+                rgb,
+                _make_projector(cam),
+                active_target_xyz=active_target_xyz,
+                candidates=candidates,
+                start_xyz=start_xyz,
+                max_candidates=min(3, max(1, len(candidates))),
+            )
+            if ov is not None:
+                overlays[key] = ov
+                if key == "primary":
+                    projected_primary = True
+                else:
+                    projected_wrist = True
+            else:
+                pil_live = _to_pil_rgb(rgb)
+                overlays[key] = pil_live if pil_live is not None else rgb
+        if not overlays:
+            return None
+        overlays["_overlay_meta"] = {
+            "projected_primary": projected_primary,
+            "projected_wrist": projected_wrist,
+            "raw_only": (not projected_primary) and (not projected_wrist),
+        }
+        return overlays
+
+    return _render
+
 __all__ = [
     "_is_session_over",
     "build_session_ik_checker",
     "build_session_rgb_overlay_renderer",
+    "build_session_in_motion_overlay_renderer",
+    "render_in_motion_overlay",
     "render_trajectory_overlay",
 ]
