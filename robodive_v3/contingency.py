@@ -1032,7 +1032,7 @@ class ContingencyPreparer:
         self._replan_veto_prob = max(
             0.0, min(1.0, float(replan_veto_prob if replan_veto_prob is not None else _env_float("RTC_MC_REPLAN_VETO_PROB", 0.45, minimum=0.0)))
         )
-        self._s1_timeout_s = max(0.5, float(s1_timeout_s if s1_timeout_s is not None else _env_float("RTC_MC_S1_TIMEOUT_S", 5.0, minimum=0.5)))
+        self._s1_timeout_s = max(0.5, float(s1_timeout_s if s1_timeout_s is not None else _env_float("RTC_MC_S1_TIMEOUT_S", 7.0, minimum=0.5)))
         # Multi-Effort Swarm (#38/#86): default "mixed" uses configurable `nominal_effort` (default "medium")
         # on Option A (`nominal_success`) for full reasoning quality, "low" on fast offset branches (B/E/F),
         # and "medium" on recovery branches (C/D/G/H), always with max_tokens >= 2048 anti-truncation floor!
@@ -1987,6 +1987,8 @@ class ContingencyPreparer:
                     if arm_k not in cur_by_arm:
                         if post_arms_tcp:
                             base_pt = post_arms_tcp.get(a_arm) if a_arm in post_arms_tcp else None
+                        elif a_arm in ("left", "right"):
+                            base_pt = None
                         else:
                             base_pt = post_tcp
                         if base_pt is None:

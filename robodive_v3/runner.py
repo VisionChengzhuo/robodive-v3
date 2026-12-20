@@ -1657,17 +1657,17 @@ def run_episode(
         if endpoint_urls:
             admission = LoadAdmissionController(endpoint_urls)
 
-    # BoK timeout defaults to 5.0s (never clipped at 0.25s/1.0s)
+    # BoK timeout defaults to 10.0s (0ms overhead on 200 OK; gives 429 3-4 jittered retries)
     bok_env = os.environ.get("RTC_DECISION2_BOK_TIMEOUT_S", "").strip()
     if bok_env:
         try:
             eff_d2_timeout = max(0.5, float(bok_env))
         except ValueError:
-            eff_d2_timeout = 5.0
+            eff_d2_timeout = 10.0
     elif decision2_timeout_s is not None:
-        eff_d2_timeout = max(5.0, float(decision2_timeout_s))
+        eff_d2_timeout = max(10.0, float(decision2_timeout_s))
     else:
-        eff_d2_timeout = 5.0
+        eff_d2_timeout = 10.0
 
     d2_url = str(
         decision2_url
@@ -1889,7 +1889,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--decision2-backend", default="decision2", choices=("decision2", "mock"))
     ap.add_argument("--decision2-url", default="https://generativelanguage.googleapis.com/v1beta/decisions")
     ap.add_argument("--decision2-model", default="gemini-decision-2")
-    ap.add_argument("--decision2-timeout-s", type=float, default=5.0)
+    ap.add_argument("--decision2-timeout-s", type=float, default=10.0)
     ap.add_argument("--set", dest="overrides", action="append", default=[])
     return ap
 

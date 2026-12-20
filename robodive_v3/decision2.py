@@ -15,12 +15,52 @@ import random
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import httpx
 import numpy as np
 from PIL import Image
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return max(minimum, int(default))
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return max(minimum, int(default))
+
+
+def _parse_retry_after(value: Optional[str]) -> Optional[float]:
+    """Parse HTTP `Retry-After` header (numeric seconds or RFC-7231 HTTP-date) into non-negative seconds."""
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        sec = float(raw)
+        if math.isfinite(sec):
+            return max(0.0, sec)
+        return None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        if not math.isfinite(delta):
+            return None
+        return max(0.0, delta)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _clamp01(val: Any, default: float = 0.0) -> float:
@@ -87,7 +127,7 @@ class Decision2Config:
     url: str = "https://generativelanguage.googleapis.com/v1beta/decisions"
     model: str = "gemini-decision-2"
     backend: str = "decision2"  # "decision2" | "mock"
-    timeout_s: float = 5.0
+    timeout_s: float = 10.0
     api_key: str = ""
     api_key_file: str = ""
     proxy: str = ""
@@ -431,7 +471,7 @@ class Decision2Client:
         *,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         mock_select_fn: Optional[Callable[[str, Sequence[Mapping[str, Any]], Any], Any]] = None,
-        _shared_retry_state: Optional[Tuple[threading.Lock, List[int]]] = None,
+        _shared_retry_state: Optional[Tuple[threading.Lock, List[Any]]] = None,
     ) -> None:
         self.config = config
         self._transport = transport
@@ -440,8 +480,11 @@ class Decision2Client:
         self._client_loop_id: Optional[int] = None
         self._proxy: Optional[str] = _resolve_proxy(config.proxy)
         self._retry_lock, self._retry_box = (
-            _shared_retry_state if _shared_retry_state is not None else (threading.Lock(), [0])
+            _shared_retry_state if _shared_retry_state is not None else (threading.Lock(), [0, 0.0])
         )
+        with self._retry_lock:
+            if len(self._retry_box) < 2:
+                self._retry_box.append(0.0)
 
     def fork_for_loop(self) -> "Decision2Client":
         """Create a loop-isolated sibling client sharing config/transport/retry counters (thread-safe across event loops)."""
@@ -458,36 +501,66 @@ class Decision2Client:
             return int(self._retry_box[0])
 
     async def _post_with_retry(self, payload: Dict[str, Any], headers: Dict[str, str], eff_to: float) -> httpx.Response:
-        """POST to Decision2 with a single jittered retry (0.35-0.65s) on HTTP 429/503 inside `eff_to` budget."""
+        """POST to Decision2 with multi-attempt jittered exponential backoff + Retry-After on HTTP 429/503."""
+        max_retries = _env_int("RTC_DECISION2_MAX_RETRIES", 4, minimum=0)
+        min_post_budget = 0.8
         deadline = time.monotonic() + float(eff_to)
         client = self._ensure_http_client()
-        rem = max(0.05, deadline - time.monotonic())
-        resp = await asyncio.wait_for(
-            client.post(
-                self.config.url,
-                json=payload,
-                headers=headers,
-                timeout=httpx.Timeout(rem, connect=min(rem, 2.0)),
-            ),
-            timeout=rem,
-        )
-        if resp.status_code in (429, 503):
-            delay = random.uniform(0.35, 0.65)
-            rem_after = deadline - time.monotonic() - delay
-            if rem_after >= 0.25:
+
+        # Respect shared monotonic cooldown across sibling forked loops when budget permits (0.0ms on 200 OK).
+        with self._retry_lock:
+            cd_until = float(self._retry_box[1]) if len(self._retry_box) > 1 else 0.0
+        now = time.monotonic()
+        if cd_until > now:
+            cd_wait = (cd_until - now) + random.uniform(0.02, 0.15)
+            if deadline - now - cd_wait >= min_post_budget:
+                await asyncio.sleep(cd_wait)
+
+        resp: Optional[httpx.Response] = None
+        for attempt in range(max_retries + 1):
+            rem = deadline - time.monotonic()
+            if rem <= 0.05:
+                if resp is not None:
+                    break
+                raise asyncio.TimeoutError("Decision2 deadline exhausted")
+            resp = await asyncio.wait_for(
+                client.post(
+                    self.config.url,
+                    json=payload,
+                    headers=headers,
+                    timeout=httpx.Timeout(rem, connect=min(rem, 2.0)),
+                ),
+                timeout=rem,
+            )
+            if resp.status_code not in (429, 503):
+                resp.raise_for_status()
+                return resp
+
+            ra_s = _parse_retry_after(resp.headers.get("Retry-After"))
+            base = min(3.0, 0.5 * (1.8 ** attempt))
+            if ra_s is not None:
+                delay = ra_s + random.uniform(0.0, min(0.2, 0.1 * max(ra_s, 0.2)))
+            else:
+                delay = random.uniform(0.6 * base, 1.2 * base)
+
+            # Publish bounded shared cooldown (<= 3.0s) so forked sibling loops don't slam the same 429 burst window.
+            cd_cap = min(max(0.0, delay), 3.0)
+            if cd_cap > 0.0:
+                now_cd = time.monotonic()
                 with self._retry_lock:
-                    self._retry_box[0] += 1
-                await asyncio.sleep(delay)
-                rem2 = max(0.05, deadline - time.monotonic())
-                resp = await asyncio.wait_for(
-                    client.post(
-                        self.config.url,
-                        json=payload,
-                        headers=headers,
-                        timeout=httpx.Timeout(rem2, connect=min(rem2, 2.0)),
-                    ),
-                    timeout=rem2,
-                )
+                    if len(self._retry_box) > 1 and now_cd + cd_cap > float(self._retry_box[1]):
+                        self._retry_box[1] = now_cd + cd_cap
+
+            if attempt >= max_retries:
+                break
+            rem_after = deadline - time.monotonic() - delay
+            if rem_after < min_post_budget:
+                break
+            with self._retry_lock:
+                self._retry_box[0] = int(self._retry_box[0]) + 1
+            await asyncio.sleep(delay)
+
+        assert resp is not None
         resp.raise_for_status()
         return resp
 

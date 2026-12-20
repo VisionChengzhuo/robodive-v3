@@ -1888,3 +1888,197 @@ def test_v352_no_stale_rgb_action_only_by_proj_compaction_thinking_and_400_autos
         prep.close()
         loop.close()
         base_gw.close()
+
+
+def test_v353_decision2_429_resilience_and_dual_arm_by_guard(monkeypatch):
+    """v3.5.3 (#140): Verify multi-attempt 429 retry (Retry-After + jittered backoff + shared cooldown),
+    0-retry 200 OK fast path, doomed-POST budget abort, calibrated timeouts, and dual-arm by= guard."""
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+    import pytest
+    from hexashell.runtime.llm import Gateway as BaseGateway
+    from robodive_v3.async_rtc import LatestObsSlot
+    from robodive_v3.contingency import ComplexityContext, ContingencyPreparer
+    from robodive_v3.decision2 import _parse_retry_after
+
+    for env_k in ("RTC_DECISION2_MAX_RETRIES", "RTC_DECISION2_BOK_TIMEOUT_S", "RTC_MC_S1_TIMEOUT_S", "RTC_V33_INFLIGHT_D2_TIMEOUT_S"):
+        monkeypatch.delenv(env_k, raising=False)
+
+    # 1. Retry-After parser: numeric seconds + RFC-7231 HTTP-date + invalid handling
+    assert _parse_retry_after("1.5") == pytest.approx(1.5)
+    assert _parse_retry_after("0") == pytest.approx(0.0)
+    assert _parse_retry_after("-3") == pytest.approx(0.0)
+    assert _parse_retry_after("not-a-date") is None
+    assert _parse_retry_after(None) is None
+    fut_hdr = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=2), usegmt=True)
+    ra_fut = _parse_retry_after(fut_hdr)
+    assert ra_fut is not None and 0.5 <= ra_fut <= 3.5
+
+    loop = asyncio.new_event_loop()
+    rgb = {"primary": np.zeros((24, 24, 3), dtype=np.uint8)}
+    cands = [{"summary": "cand A"}, {"summary": "cand B"}]
+    opts = [
+        {"option_key": "opt_a", "option_id": "A", "scenario_label": "nominal_success", "color_name": "green", "summary": "lift"},
+        {"option_key": "opt_b", "option_id": "B", "scenario_label": "minor_misalignment", "color_name": "orange", "summary": "adjust"},
+    ]
+
+    try:
+        # 2. Fast path: 200 OK has 0 retries and 0 cooldown overhead
+        ok_calls = {"n": 0}
+
+        def h_ok(req: httpx.Request) -> httpx.Response:
+            ok_calls["n"] += 1
+            return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.2, "cand_1": 0.8}}}})
+
+        d2_ok = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2"), transport=httpx.MockTransport(h_ok))
+        t0 = time.monotonic()
+        v_ok = loop.run_until_complete(d2_ok.select_best_idle("task", cands, overlay_rgb=rgb))
+        ok_dt = time.monotonic() - t0
+        assert not v_ok.timed_out and v_ok.choice == "cand_1"
+        assert ok_calls["n"] == 1 and d2_ok.d2_429_retries == 0
+        assert ok_dt < 0.5
+        loop.run_until_complete(d2_ok.close())
+
+        # 3. Multi-attempt 429 (Retry-After numeric + jittered exponential backoff) recovers cleanly on attempt 3
+        rec_calls = {"n": 0}
+
+        def h_recover(req: httpx.Request) -> httpx.Response:
+            rec_calls["n"] += 1
+            if rec_calls["n"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "0.05"}, json={"error": "rate_limit"})
+            if rec_calls["n"] == 2:
+                return httpx.Response(429, json={"error": "rate_limit"})
+            return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.82, "opt_b": 0.10, "none_replan": 0.08}}}})
+
+        d2_rec = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2"), transport=httpx.MockTransport(h_recover))
+        t0 = time.monotonic()
+        v_rec = loop.run_until_complete(d2_rec.select_contingency("task", "goto", opts, overlay_rgb=rgb, timeout_s=7.0))
+        rec_dt = time.monotonic() - t0
+        assert not v_rec.timed_out and v_rec.choice == "opt_a"
+        assert rec_calls["n"] == 3 and d2_rec.d2_429_retries == 2
+        # attempt 0 (Retry-After 0.05) + attempt 1 (base=0.9, uniform(0.54, 1.08)) -> >= 0.55s
+        assert rec_dt >= 0.55
+        loop.run_until_complete(d2_rec.close())
+
+        # 4. Expired budget aborts immediately without doomed POST (both tight timeout and huge Retry-After)
+        abort_calls = {"n": 0}
+
+        def h_abort(req: httpx.Request) -> httpx.Response:
+            abort_calls["n"] += 1
+            return httpx.Response(429, headers={"Retry-After": "60"}, json={"error": "rate_limit"})
+
+        d2_ab = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2"), transport=httpx.MockTransport(h_abort))
+        t0 = time.monotonic()
+        v_ab = loop.run_until_complete(d2_ab.select_best_idle("task", cands, overlay_rgb=rgb, timeout_s=10.0))
+        ab_dt = time.monotonic() - t0
+        assert v_ab.timed_out and v_ab.reason == "HTTP_429"
+        assert abort_calls["n"] == 1 and d2_ab.d2_429_retries == 0
+        assert ab_dt < 0.5
+        loop.run_until_complete(d2_ab.close())
+
+        # Tight timeout (< 0.8s remaining after backoff) also skips doomed retry
+        tight_calls = {"n": 0}
+
+        def h_tight(req: httpx.Request) -> httpx.Response:
+            tight_calls["n"] += 1
+            return httpx.Response(429, headers={"Retry-After": "0.4"}, json={"error": "rate_limit"})
+
+        d2_tight = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2"), transport=httpx.MockTransport(h_tight))
+        t0 = time.monotonic()
+        v_tight = loop.run_until_complete(d2_tight.select_best_idle("task", cands, overlay_rgb=rgb, timeout_s=1.0))
+        tight_dt = time.monotonic() - t0
+        assert v_tight.timed_out and v_tight.reason == "HTTP_429"
+        assert tight_calls["n"] == 1 and d2_tight.d2_429_retries == 0
+        assert tight_dt < 0.4
+
+        # 5. Forked sibling loop respects shared monotonic cooldown published by parent's 429!
+        sib_calls = {"n": 0}
+
+        def h_sib(req: httpx.Request) -> httpx.Response:
+            sib_calls["n"] += 1
+            return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.9, "cand_1": 0.1}}}})
+
+        d2_sib = d2_tight.fork_for_loop()
+        d2_sib._transport = httpx.MockTransport(h_sib)
+        t0 = time.monotonic()
+        v_sib = loop.run_until_complete(d2_sib.select_best_idle("task", cands, overlay_rgb=rgb, timeout_s=5.0))
+        sib_dt = time.monotonic() - t0
+        assert not v_sib.timed_out and v_sib.choice == "cand_0"
+        assert sib_calls["n"] == 1
+        assert sib_dt >= 0.25, f"Sibling loop must wait for parent's shared 429 cooldown (~0.4s), waited {sib_dt:.3f}s"
+        loop.run_until_complete(d2_sib.close())
+        loop.run_until_complete(d2_tight.close())
+
+        # 6. Calibrated timeout defaults (10.0s BoK, 7.0s MC S1, 2.0s in-flight D2 unchanged)
+        assert Decision2Config().timeout_s == pytest.approx(10.0)
+        gw_def = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", async_rtc_enabled=True, mc_mode="adaptive")
+        try:
+            assert gw_def._bok_timeout_s == pytest.approx(10.0)
+            assert gw_def.contingency_preparer is not None and gw_def.contingency_preparer._s1_timeout_s == pytest.approx(7.0)
+            assert gw_def.streamer is not None and gw_def.streamer._bok_timeout_s == pytest.approx(10.0)
+            assert gw_def.streamer._inflight_d2_timeout_s == pytest.approx(2.0)
+        finally:
+            gw_def.close()
+
+        # 7. Dual-arm by= projection guard (#129 P2): never borrow post_tcp when arm is left/right and post_arms_tcp is empty
+        seen_metas: List[List[Dict[str, Any]]] = []
+
+        def s2_left_by(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_FastSSE(_sse_code("robot.goto(by=(0.0, 0.0, 0.10), arm='left')"), delay_s=0.01),
+            )
+
+        d2_mock = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="mock"))
+        base_gw = BaseGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b")
+        prep = ContingencyPreparer(
+            endpoints=["http://ep0:18400/v1/chat/completions"],
+            api_key="dummy",
+            body_builder=base_gw.body,
+            pieces_factory=base_gw.pieces,
+            run_coro_fn=loop.run_until_complete,
+            decision2_client=d2_mock,
+            mc_mode="fixed",
+            fixed_b=1,
+            drain_s=2.0,
+            grace_s=0.2,
+            async_transport=httpx.MockTransport(s2_left_by),
+        )
+        slot = LatestObsSlot(
+            obs_ts=time.monotonic(),
+            primary_rgb=np.zeros((24, 24, 3), dtype=np.uint8),
+            tcp_xyz=(0.50, 0.00, 0.20),
+            conv_wire=tuple(_msgs()),
+            tools=tuple(NATIVE_TOOLS),
+        )
+        try:
+            prep.update_context(_msgs(), NATIVE_TOOLS, task_description="dual-arm task", turn_seq=1, active_reply_code="robot.goto((0.20, 0.30, 0.10), arm='left')")
+            prep.start_wave(slot, ComplexityContext(op_name="goto"), action_summary="goto")
+            prep.select_or_fallback(
+                required_turn_seq=1,
+                task_description="dual-arm task",
+                ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+                overlay_fn=lambda m: (seen_metas.append(list(m)), {"primary": np.zeros((24, 24, 3), dtype=np.uint8)})[1],
+                post_state_info={"tcp_xyz": (0.50, 0.00, 0.20), "holding": True, "summary": "holding=True"},
+                deadline=time.monotonic() + 10.0,
+            )
+            assert seen_metas[-1][0]["targets_xyz"] == [], f"Must NOT borrow post_tcp for left arm when post_arms_tcp is empty, got {seen_metas[-1][0]['targets_xyz']}"
+
+            prep.update_context(_msgs(), NATIVE_TOOLS, task_description="dual-arm task", turn_seq=2, active_reply_code="robot.goto((0.20, 0.30, 0.10), arm='left')")
+            prep.start_wave(slot, ComplexityContext(op_name="goto"), action_summary="goto")
+            prep.select_or_fallback(
+                required_turn_seq=2,
+                task_description="dual-arm task",
+                ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+                overlay_fn=lambda m: (seen_metas.append(list(m)), {"primary": np.zeros((24, 24, 3), dtype=np.uint8)})[1],
+                post_state_info={"tcp_xyz": (0.50, 0.00, 0.20), "arms_tcp": {"left": (0.20, 0.30, 0.10), "right": (0.20, -0.30, 0.10)}, "holding": True, "summary": "holding=True"},
+                deadline=time.monotonic() + 10.0,
+            )
+            assert seen_metas[-1][0]["targets_xyz"] == [[0.2, 0.3, 0.2]]
+        finally:
+            prep.close()
+            base_gw.close()
+            loop.run_until_complete(d2_mock.close())
+    finally:
+        loop.close()

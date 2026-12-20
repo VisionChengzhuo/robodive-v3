@@ -285,7 +285,7 @@ class AsyncTrajectoryStreamer:
             if slow_thinking_after_early_stops is not None
             else _env_int("RTC_V33_SLOW_THINKING_AFTER_ES", 2, minimum=1)
         )
-        self._bok_timeout_s = max(0.05, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 5.0, minimum=0.05)
+        self._bok_timeout_s = max(0.05, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 10.0, minimum=0.05)
         self._inflight_discrim_enabled = (
             bool(inflight_discrim_enabled)
             if inflight_discrim_enabled is not None

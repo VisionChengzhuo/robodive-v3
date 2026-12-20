@@ -761,7 +761,7 @@ class AgenticRtcGateway(Gateway):
         self._terminal_consensus_window_s = max(0.0, float(terminal_consensus_window_s)) if terminal_consensus_window_s is not None else _env_float("RTC_TERMINAL_CONSENSUS_WINDOW_S", 6.0, minimum=0.0)
         self._idle_margin = max(0.0, float(idle_margin)) if idle_margin is not None else _env_float("RTC_BEST_OF_K_IDLE_MARGIN", 0.10, minimum=0.0)
         self._idle_min_prob = max(0.0, float(idle_min_prob)) if idle_min_prob is not None else _env_float("RTC_BEST_OF_K_IDLE_MIN_PROB", 0.38, minimum=0.0)
-        self._bok_timeout_s = max(0.5, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 5.0, minimum=0.5)
+        self._bok_timeout_s = max(0.5, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 10.0, minimum=0.5)
 
         self._admission = admission
         self._decision2_client = decision2_client
@@ -860,7 +860,6 @@ class AgenticRtcGateway(Gateway):
                 fixed_b=mc_fixed_b,
                 min_b=mc_min_b,
                 max_b=mc_max_b,
-                s1_timeout_s=self._bok_timeout_s,
                 stream=self.stream,
                 ca_file=self._ca_file,
                 async_transport=self._async_transport,
