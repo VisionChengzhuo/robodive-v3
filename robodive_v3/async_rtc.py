@@ -160,7 +160,7 @@ class FreshCandidatePool:
         now_ts: Optional[float] = None,
     ) -> List[FreshCandidate]:
         now = time.monotonic() if now_ts is None else float(now_ts)
-        eff_obs_age = max(float(max_age_s), float(max_obs_age_s)) if max_age_s > 0.0 else 0.0
+        eff_obs_age = float(max_obs_age_s) if max_obs_age_s > 0.0 else 0.0
         with self._lock:
             out: List[FreshCandidate] = []
             for c in self._items:
@@ -409,8 +409,11 @@ class AsyncTrajectoryStreamer:
         required_turn_seq: Optional[int] = None,
         min_elapsed_s: Optional[float] = None,
         limit: int = 3,
+        stop: Optional[Callable[[], bool]] = None,
     ) -> List[FreshCandidate]:
         """Wait up to `timeout_s` for an already-hot in-flight bg stream to land in FreshCandidatePool."""
+        if stop is not None and stop():
+            return []
         fresh = self._pool.get_fresh(max_age_s=max_age_s, required_turn_seq=required_turn_seq, limit=limit)
         if fresh or timeout_s <= 0.0:
             return fresh
@@ -418,6 +421,8 @@ class AsyncTrajectoryStreamer:
             return []
         deadline = time.monotonic() + float(timeout_s)
         while True:
+            if stop is not None and stop():
+                return []
             fresh = self._pool.get_fresh(max_age_s=max_age_s, required_turn_seq=required_turn_seq, limit=limit)
             if fresh:
                 return fresh
@@ -624,6 +629,8 @@ class AsyncTrajectoryStreamer:
             )
 
         inflight: Dict[asyncio.Task[None], float] = {}
+        dropped_tasks: List[asyncio.Task[None]] = []
+        driver_req_ids: set[int] = set()
         async with httpx.AsyncClient(**client_kwargs) as client:
             try:
                 while not spawn_stop_evt.is_set() and not hard_stop_evt.is_set():
@@ -649,7 +656,17 @@ class AsyncTrajectoryStreamer:
                                 self._bg_stagger_requests += 1
                             started_at = time.monotonic()
                             t = asyncio.create_task(
-                                self._bg_one_request(client, ep_url, slot, m_info, hard_stop_evt, motion_seq, turn_seq, started_at)
+                                self._bg_one_request(
+                                    client,
+                                    ep_url,
+                                    slot,
+                                    m_info,
+                                    hard_stop_evt,
+                                    motion_seq,
+                                    turn_seq,
+                                    started_at,
+                                    driver_req_ids,
+                                )
                             )
                             inflight[t] = started_at
 
@@ -668,6 +685,7 @@ class AsyncTrajectoryStreamer:
                         for drop_t, _ts in ranked[self._drain_keep_n :]:
                             if not drop_t.done():
                                 drop_t.cancel()
+                            dropped_tasks.append(drop_t)
                         inflight = keep_map
                     drain_deadline = time.monotonic() + max(6.0, self._inflight_drain_s + 4.0)
                     while inflight and not hard_stop_evt.is_set() and time.monotonic() < drain_deadline:
@@ -679,14 +697,21 @@ class AsyncTrajectoryStreamer:
                         for dt in done_set:
                             inflight.pop(dt, None)
             finally:
-                for t in list(inflight.keys()):
+                all_tasks = list(inflight.keys()) + dropped_tasks
+                for t in all_tasks:
                     if not t.done():
                         t.cancel()
-                if inflight:
+                if all_tasks:
                     try:
-                        await asyncio.wait_for(asyncio.gather(*inflight.keys(), return_exceptions=True), timeout=1.0)
+                        await asyncio.wait_for(asyncio.gather(*all_tasks, return_exceptions=True), timeout=1.0)
                     except asyncio.TimeoutError:
                         pass
+                # Belt-and-suspenders: purge any remaining req_id from this driver so _inflight_meta can never leak
+                if driver_req_ids:
+                    with self._inflight_lock:
+                        for rid in driver_req_ids:
+                            self._inflight_meta.pop(rid, None)
+                    self._pool.notify_all()
 
     async def _bg_one_request(
         self,
@@ -698,6 +723,7 @@ class AsyncTrajectoryStreamer:
         motion_seq: int,
         turn_seq: int,
         started_at: float,
+        driver_req_ids: set[int],
     ) -> None:
         msgs = self._build_in_motion_messages(slot, motion_info)
         if not msgs:
@@ -710,6 +736,7 @@ class AsyncTrajectoryStreamer:
             self._req_seq += 1
             req_id = self._req_seq
             self._inflight_meta[req_id] = (started_at, slot.obs_ts, turn_seq)
+            driver_req_ids.add(req_id)
         t0 = started_at
         done = False
         try:

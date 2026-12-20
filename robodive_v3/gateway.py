@@ -823,8 +823,16 @@ class AgenticRtcGateway(Gateway):
         self._endpoint_cursor = (self._endpoint_cursor + 1) % len(eps)
         return [eps[(start + i) % len(eps)] for i in range(count)]
 
-    def _try_consume_prefetch(self, messages: list[dict], deadline: float) -> Optional[Reply]:
+    def _try_consume_prefetch(
+        self,
+        messages: list[dict],
+        deadline: float,
+        stop: Callable[[], bool] = lambda: False,
+    ) -> Optional[Reply]:
         if self._streamer is None:
+            return None
+        if stop():
+            self._streamer.cancel_draining()
             return None
         fresh = self._streamer.get_fresh_candidates(
             max_age_s=self._prefetch_max_age_s,
@@ -841,9 +849,10 @@ class AgenticRtcGateway(Gateway):
                     max_age_s=self._prefetch_max_age_s,
                     required_turn_seq=self._turn_seq,
                     limit=3,
+                    stop=stop,
                 )
                 wait_s = max(0.0, time.monotonic() - t_wait)
-        if not fresh:
+        if stop() or not fresh:
             self._streamer.cancel_draining()
             return None
         # Convert fresh candidates to _ClassifiedReply for unified IK + Decision2 visual verification
@@ -915,7 +924,7 @@ class AgenticRtcGateway(Gateway):
             last_tools_snap = self._last_tools
 
         if self._streamer is not None and tools and tool_choice != "none" and not stop():
-            prefetched = self._try_consume_prefetch(messages, deadline)
+            prefetched = self._try_consume_prefetch(messages, deadline, stop=stop)
             if prefetched is not None:
                 self._turn_seq += 1
                 self._streamer.update_context(

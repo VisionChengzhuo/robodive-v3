@@ -448,3 +448,72 @@ def test_v321_consecutive_goto_relay_triggers_in_motion_switch_and_early_stop_ca
         assert gw.streamer.active_inflight_count() == 0
     finally:
         gw.close()
+
+
+def test_v321_stop_aborts_drain_and_soft_stop_prune_never_leaks_inflight_meta() -> None:
+    """BUG-V3.2.1-1 & BUG-V3.2.1-2 regression:
+    - Soft-stop pruning (`bg_max_inflight=3` -> `drain_keep_n=1`) must gather dropped tasks & purge `_inflight_meta`.
+    - `stop()` callback firing mid-drain immediately aborts `wait_for_fresh_candidates` & `_try_consume_prefetch`."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        msgs = body.get("messages") or []
+        last_content = msgs[-1].get("content") if msgs else ""
+        is_bg = isinstance(last_content, list) and any(
+            isinstance(p, dict) and "[In-Motion Live Observation" in str(p.get("text", ""))
+            for p in last_content
+        )
+        if is_bg:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_FastSSE(_sse_goto([0.42, 0.05, 0.19]), delay_s=0.60),
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_FastSSE(_sse_goto([0.50, 0.10, 0.22]), delay_s=0.01),
+        )
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=2,
+        action_harvest_s=0.2,
+        async_rtc_enabled=True,
+        inflight_drain_s=2.0,
+        async_transport=httpx.MockTransport(handler),
+    )
+    assert gw.streamer is not None
+    gw.streamer._stagger_s = 0.05
+    gw.streamer._bg_max_inflight = 3
+    gw.streamer._drain_keep_n = 1
+    gw.streamer._inflight_min_elapsed_s = 0.02
+
+    try:
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        t_obs = time.monotonic() + 0.001
+        gw.streamer.publish_obs(
+            LatestObsSlot(obs_ts=t_obs, primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.3, 0.0, 0.2))
+        )
+        gw.streamer.start_motion(active_obs_ts=t_obs, active_target_xyz=(0.50, 0.10, 0.22))
+        # Let 3 staggered bg streams spawn, then soft-stop with drain_keep_n=1 (prunes 2 dropped tasks!)
+        time.sleep(0.18)
+        gw.streamer.stop_motion(keep_fresh=True, drain_inflight=True)
+
+        # Trigger stop() mid-drain -> wait_for_fresh_candidates & _try_consume_prefetch must abort fast!
+        stop_flag = {"stopped": False}
+        import threading as _th
+        _th.Timer(0.06, lambda: stop_flag.__setitem__("stopped", True)).start()
+        t0 = time.monotonic()
+        res = gw._try_consume_prefetch(_msgs(), deadline=time.monotonic() + 10.0, stop=lambda: stop_flag["stopped"])
+        elapsed = time.monotonic() - t0
+        assert res is None
+        assert elapsed < 0.4, f"Expected immediate stop() abort during drain, took {elapsed:.3f}s"
+
+        # After cancel_draining(), _inflight_meta MUST be completely empty (zero leaked req_ids!)
+        assert gw.streamer.active_inflight_count() == 0
+        assert not gw.streamer.has_hot_inflight(min_elapsed_s=0.0)
+    finally:
+        gw.close()
