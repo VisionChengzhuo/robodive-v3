@@ -329,20 +329,24 @@ def _parse_ctx_overflow_max_tokens(err_text: str, cur_max_tokens: int) -> Option
             ctx_lim = int(m.group(1))
             in_tok = int(m.group(2))
             avail = ctx_lim - in_tok - 128
-            if avail < 128:
+            # #189/#190: Never shrink max_tokens below 1536 (prevents 79-405 tok length truncations);
+            # let HTTP 400 bubble cleanly to HexaShell to trigger fast enable_thinking=False compaction!
+            if avail < 1536:
                 return None
-            shrunk = min(4096, max(1024, avail)) if avail >= 1024 else avail
+            shrunk = min(4096, avail)
             # #123: Real vLLM reports an early-exit lower bound ("at least N input tokens") when actual prompt is larger;
-            # cap shrunk to <= max(1024, cur_max_tokens // 2) so retry aggressively clears the overflow!
-            if "at least" in low and cur_max_tokens > 1024:
-                shrunk = min(shrunk, max(1024, cur_max_tokens // 2))
+            # cap shrunk to <= max(1536, cur_max_tokens // 2) so retry aggressively clears the overflow!
+            if "at least" in low and cur_max_tokens > 1536:
+                shrunk = min(shrunk, max(1536, cur_max_tokens // 2))
             if cur_max_tokens > 0 and shrunk >= cur_max_tokens:
-                shrunk = max(256, min(avail, cur_max_tokens - 256))
-            return shrunk if (shrunk > 0 and (cur_max_tokens <= 0 or shrunk < cur_max_tokens)) else None
+                shrunk = min(avail, cur_max_tokens - 256)
+            if shrunk < 1536:
+                return None
+            return shrunk if (cur_max_tokens <= 0 or shrunk < cur_max_tokens) else None
         except (TypeError, ValueError):
             pass
-    if cur_max_tokens > 1024:
-        return max(1024, cur_max_tokens // 2)
+    if cur_max_tokens > 1536:
+        return max(1536, cur_max_tokens // 2)
     return None
 
 

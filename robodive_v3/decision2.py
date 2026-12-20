@@ -539,7 +539,10 @@ class Decision2Client:
             ra_s = _parse_retry_after(resp.headers.get("Retry-After"))
             base = min(3.0, 0.5 * (1.8 ** attempt))
             if ra_s is not None:
-                delay = ra_s + random.uniform(0.0, min(0.2, 0.1 * max(ra_s, 0.2)))
+                # #189/#190: Clamp large server Retry-After (e.g. >=10s) to <=3.0s matching cd_cap so 7s/10s budgets
+                # still execute jittered retries instead of aborting on attempt 0 with 0 retries.
+                ra_c = min(ra_s, 3.0)
+                delay = random.uniform(0.75 * ra_c, 1.05 * ra_c) if ra_c > 0.0 else random.uniform(0.02, 0.15)
             else:
                 delay = random.uniform(0.6 * base, 1.2 * base)
 

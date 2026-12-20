@@ -1960,7 +1960,25 @@ def test_v353_decision2_429_resilience_and_dual_arm_by_guard(monkeypatch):
         assert rec_dt >= 0.55
         loop.run_until_complete(d2_rec.close())
 
-        # 4. Expired budget aborts immediately without doomed POST (both tight timeout and huge Retry-After)
+        # 4a. #189/#190: Huge Retry-After (e.g. 60s) clamps to <=3.0s and retries cleanly when budget permits!
+        clamp_calls = {"n": 0}
+
+        def h_clamp(req: httpx.Request) -> httpx.Response:
+            clamp_calls["n"] += 1
+            if clamp_calls["n"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "60"}, json={"error": "rate_limit"})
+            return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.15, "cand_1": 0.85}}}})
+
+        d2_cl = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2"), transport=httpx.MockTransport(h_clamp))
+        t0 = time.monotonic()
+        v_cl = loop.run_until_complete(d2_cl.select_best_idle("task", cands, overlay_rgb=rgb, timeout_s=10.0))
+        cl_dt = time.monotonic() - t0
+        assert not v_cl.timed_out and v_cl.choice == "cand_1"
+        assert clamp_calls["n"] == 2 and d2_cl.d2_429_retries == 1
+        assert 2.0 <= cl_dt <= 4.0, f"Expected clamped Retry-After sleep in ~[2.25, 3.15]s, got {cl_dt:.3f}s"
+        loop.run_until_complete(d2_cl.close())
+
+        # 4b. Expired deadline with huge Retry-After (clamped ~2.25-3.15s > rem_after on 2.0s budget) aborts without doomed POST
         abort_calls = {"n": 0}
 
         def h_abort(req: httpx.Request) -> httpx.Response:
@@ -1969,7 +1987,7 @@ def test_v353_decision2_429_resilience_and_dual_arm_by_guard(monkeypatch):
 
         d2_ab = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2"), transport=httpx.MockTransport(h_abort))
         t0 = time.monotonic()
-        v_ab = loop.run_until_complete(d2_ab.select_best_idle("task", cands, overlay_rgb=rgb, timeout_s=10.0))
+        v_ab = loop.run_until_complete(d2_ab.select_best_idle("task", cands, overlay_rgb=rgb, timeout_s=2.0))
         ab_dt = time.monotonic() - t0
         assert v_ab.timed_out and v_ab.reason == "HTTP_429"
         assert abort_calls["n"] == 1 and d2_ab.d2_429_retries == 0
@@ -2080,5 +2098,24 @@ def test_v353_decision2_429_resilience_and_dual_arm_by_guard(monkeypatch):
             prep.close()
             base_gw.close()
             loop.run_until_complete(d2_mock.close())
+        # 8. #189/#190: _parse_ctx_overflow_max_tokens NEVER shrinks below 1536 (lets 400 trigger HexaShell compaction cleanly)
+        from robodive_v3.gateway import _parse_ctx_overflow_max_tokens
+
+        assert _parse_ctx_overflow_max_tokens(
+            "This model's maximum context length is 32768 tokens. However, you requested 4096 output tokens and your request has 32600 input tokens.",
+            4096,
+        ) is None
+        assert _parse_ctx_overflow_max_tokens(
+            "This model's maximum context length is 32768 tokens. However, you requested 4096 output tokens and your request has 31500 input tokens.",
+            4096,
+        ) is None
+        assert _parse_ctx_overflow_max_tokens(
+            "This model's maximum context length is 32768 tokens. However, you requested 4096 output tokens and your request has 31104 input tokens.",
+            4096,
+        ) == 1536
+        assert _parse_ctx_overflow_max_tokens(
+            "This model's maximum context length is 32768 tokens. However, you requested 1600 output tokens and your request has 30500 input tokens.",
+            1600,
+        ) is None
     finally:
         loop.close()
