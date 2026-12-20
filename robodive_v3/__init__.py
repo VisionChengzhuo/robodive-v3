@@ -13,10 +13,24 @@ from robodive_v3.async_rtc import (
 )
 from robodive_v3.decision2 import Decision2Client, Decision2Config, SelectionVerdict
 from robodive_v3.gateway import AgenticRtcGateway, classify_reply
+from robodive_v3.contingency import (
+    ComplexityContext,
+    ContingencyOption,
+    ContingencyPreparer,
+    ContingencyScenario,
+    ContingencySelectionResult,
+    ReadOnlyReplSnapshot,
+    estimate_branch_budget,
+)
 
 __all__ = [
     "AgenticRtcGateway",
     "AsyncTrajectoryStreamer",
+    "ComplexityContext",
+    "ContingencyOption",
+    "ContingencyPreparer",
+    "ContingencyScenario",
+    "ContingencySelectionResult",
     "Decision2Client",
     "Decision2Config",
     "FreshCandidate",
@@ -24,6 +38,8 @@ __all__ = [
     "InMotionDecision",
     "LatestObsSlot",
     "LoadAdmissionController",
+    "ReadOnlyReplSnapshot",
     "SelectionVerdict",
     "classify_reply",
+    "estimate_branch_budget",
 ]

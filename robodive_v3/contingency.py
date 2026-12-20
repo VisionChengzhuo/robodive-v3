@@ -1,0 +1,1611 @@
+"""RoboDive v3.4 Speculative Contingency Multiple-Choice Engine (S2 Serves S1).
+
+Core architecture:
+- S2 (`ContingencyPreparer`) runs while physical motion executes, spawning `B` parallel
+  speculative threads against the vLLM pool (all sharing the exact `conv_wire` KV prefix).
+- Dynamic branch budget `B in [2, 6]` is chosen by `estimate_branch_budget` using strictly
+  general, task-agnostic manipulation physics & pure-RGB visual signals (supports `adaptive`,
+  `fixed`, and `off` ablation modes).
+- Each branch executes strictly against an immutable `ReadOnlyReplSnapshot` (zero live REPL
+  pollution, zero simulator calls from background threads) and prepares one distinct
+  post-action contingency option (`A..F`).
+- When physical motion finishes, S1 (`Decision2Client.select_contingency`) inspects the fresh
+  post-action multi-view pure-RGB frames with projected trajectory overlays (`A..F`) plus an
+  explicit `none_replan` escape hatch.
+- High-confidence S1 hit -> zero-wait atomic commit (saving an entire S2 generation cycle).
+- `none_replan` / low confidence / timeout / no valid options -> seamless fallback to live S2 BoK.
+
+Strict invariants:
+- 100% Pure RGB (`depth=False`), zero simulator ground truth, zero task/object-name rules.
+- Zero modifications to upstream `hexashell/`, zero legacy v2 imports, zero secret logging.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import math
+import os
+import re
+import ssl
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import httpx
+import numpy as np
+from PIL import Image
+
+from hexashell.runtime.llm import Reply, _whole, read_usage
+from robodive_v3.admission import LEVEL_SATURATED, LoadAdmissionController
+from robodive_v3.async_rtc import LatestObsSlot, _encode_rgb_data_url
+from robodive_v3.gateway import (
+    _ACTION_CALL_NAMES,
+    _as_finite_float,
+    _as_xyz_tuple,
+    _call_func_name,
+    _extract_arm_name,
+    _extract_history_bindings,
+    _safe_eval_ast,
+    classify_reply,
+)
+
+# 8 maximally distinct RGB colors aligned across contingency.py, vision_ik.py, and decision2.py
+CONTINGENCY_COLORS: Tuple[Tuple[int, int, int], ...] = (
+    (40, 220, 90),    # A: green
+    (255, 165, 30),   # B: orange
+    (220, 60, 220),   # C: magenta
+    (250, 230, 50),   # D: yellow
+    (40, 220, 255),   # E: cyan
+    (255, 85, 85),    # F: red
+    (160, 255, 60),   # G: lime
+    (160, 110, 255),  # H: violet
+)
+
+CONTINGENCY_COLOR_NAMES: Tuple[str, ...] = (
+    "green",
+    "orange",
+    "magenta",
+    "yellow",
+    "cyan",
+    "red",
+    "lime",
+    "violet",
+)
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return max(minimum, int(default))
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return max(minimum, int(default))
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return max(minimum, float(default))
+    try:
+        v = float(raw)
+        return max(minimum, v) if math.isfinite(v) else max(minimum, float(default))
+    except ValueError:
+        return max(minimum, float(default))
+
+
+def _env_str(name: str, default: str) -> str:
+    raw = os.environ.get(name, "").strip()
+    return raw if raw else default
+
+
+@dataclass(frozen=True)
+class ContingencyScenario:
+    """Task-agnostic general robotic manipulation post-action outcome hypothesis."""
+
+    option_id: str        # "A" .. "F"
+    scenario_label: str   # canonical telemetry key
+    color_name: str
+    title: str
+    s2_hypothesis: str
+    s1_match_hint: str
+
+
+CONTINGENCY_SCENARIOS: Tuple[ContingencyScenario, ...] = (
+    ContingencyScenario(
+        option_id="A",
+        scenario_label="nominal_success",
+        color_name="green",
+        title="Nominal Success -> Advance Next Stage",
+        s2_hypothesis=(
+            "OUTCOME A (Nominal Success): Assume the currently executing motion/gripper action completes cleanly "
+            "and accurately (target reached, grasp secure, or placement stable). Emit the single best immediate "
+            "next-stage `python` tool call to advance the manipulation sequence (e.g., grasp/lift, transport, "
+            "place, or release). Do NOT repeat the already-succeeded step."
+        ),
+        s1_match_hint="Current action succeeded cleanly; execute this immediate next-stage step.",
+    ),
+    ContingencyScenario(
+        option_id="B",
+        scenario_label="minor_misalignment",
+        color_name="orange",
+        title="Minor Misalignment -> Fine Re-Alignment",
+        s2_hypothesis=(
+            "OUTCOME B (Minor Misalignment / Offset): Assume the currently executing motion finishes slightly "
+            "off-target (small residual positional/rotational offset, short reach, or slight overshoot relative "
+            "to the intended contact/placement zone). Emit a single `python` tool call performing a small, "
+            "careful corrective re-alignment or fine re-approach."
+        ),
+        s1_match_hint="End-effector or workpiece is slightly misaligned/short/overshot; apply this fine correction.",
+    ),
+    ContingencyScenario(
+        option_id="C",
+        scenario_label="contact_failure_retry",
+        color_name="magenta",
+        title="Failure / Slip -> Safe Retract & Retry",
+        s2_hypothesis=(
+            "OUTCOME C (Failure / Slip / Incomplete Contact): Assume the currently executing grasp, contact, "
+            "or placement failed (empty grasp, workpiece slipped, contact blocked, or motion fell short). "
+            "Emit a single `python` tool call that safely retracts/opens as needed and retries cleanly "
+            "instead of blindly proceeding to the next stage."
+        ),
+        s1_match_hint="Grasp missed, object slipped, or contact failed; safely retract and retry.",
+    ),
+    ContingencyScenario(
+        option_id="D",
+        scenario_label="disturbance_relocalize",
+        color_name="yellow",
+        title="Disturbance / Displacement -> Back-Off & Re-Localize",
+        s2_hypothesis=(
+            "OUTCOME D (Unexpected Disturbance / Displacement): Assume an unexpected physical disturbance "
+            "occurred (workpiece tipped, rolled, shifted significantly, or workspace layout changed). "
+            "Emit a single `python` tool call that safely backs off to a clear vantage point and/or performs "
+            "fresh visual re-localization (`look` / `find` / `measure`) to re-assess the scene."
+        ),
+        s1_match_hint="Unexpected shift, tip-over, or disturbance occurred; back off and re-localize visually.",
+    ),
+    ContingencyScenario(
+        option_id="E",
+        scenario_label="lateral_offset_neg",
+        color_name="cyan",
+        title="Lateral Shift (-Y) -> Negative-Lateral Correction",
+        s2_hypothesis=(
+            "OUTCOME E (Negative-Lateral Shift): Assume after the current action the target workpiece or "
+            "contact region ended up shifted slightly toward the negative lateral axis (-Y / left side in "
+            "primary camera view) relative to the nominal expectation. Emit a single `python` tool call "
+            "with a small corrective shift toward -Y before continuing."
+        ),
+        s1_match_hint="Target/object shifted toward negative lateral (-Y / left); apply this lateral correction.",
+    ),
+    ContingencyScenario(
+        option_id="F",
+        scenario_label="lateral_offset_pos",
+        color_name="red",
+        title="Lateral Shift (+Y) -> Positive-Lateral Correction",
+        s2_hypothesis=(
+            "OUTCOME F (Positive-Lateral Shift): Assume after the current action the target workpiece or "
+            "contact region ended up shifted slightly toward the positive lateral axis (+Y / right side in "
+            "primary camera view) relative to the nominal expectation. Emit a single `python` tool call "
+            "with a small corrective shift toward +Y before continuing."
+        ),
+        s1_match_hint="Target/object shifted toward positive lateral (+Y / right); apply this lateral correction.",
+    ),
+    ContingencyScenario(
+        option_id="G",
+        scenario_label="depth_offset_short",
+        color_name="lime",
+        title="Short Reach / High Clearance -> Deeper Fine Approach",
+        s2_hypothesis=(
+            "OUTCOME G (Short Reach / Insufficient Contact Depth): Assume after the current action the "
+            "end-effector stopped slightly short along approach depth or slightly above the intended contact "
+            "plane (+Z clearance). Emit a single `python` tool call performing a small, controlled step closer "
+            "or lower to establish clean contact."
+        ),
+        s1_match_hint="End-effector stopped slightly short or too high above target; advance slightly closer/lower.",
+    ),
+    ContingencyScenario(
+        option_id="H",
+        scenario_label="depth_offset_overshoot",
+        color_name="violet",
+        title="Overshoot / Tight Contact -> Slight Back-Off & Re-Entry",
+        s2_hypothesis=(
+            "OUTCOME H (Overshoot / Over-Insertion): Assume after the current action the end-effector "
+            "overshot slightly past the target center or pressed too close to the support surface. Emit a "
+            "single `python` tool call pulling back slightly to safe clearance and re-aligning cleanly."
+        ),
+        s1_match_hint="End-effector overshot or pressed too tightly; pull back slightly and re-align.",
+    ),
+)
+
+_SCENARIO_BY_LABEL: Dict[str, ContingencyScenario] = {s.scenario_label: s for s in CONTINGENCY_SCENARIOS}
+
+
+@dataclass(frozen=True)
+class ReadOnlyReplSnapshot:
+    """Strictly immutable, side-effect-free snapshot of REPL scalar/3D bindings.
+
+    Background contingency threads operate exclusively on this snapshot and NEVER
+    mutate or execute against the live HexaShell REPL or simulator session.
+    """
+
+    bindings: Mapping[str, Any] = field(default_factory=dict)
+    turn_seq: int = 0
+    obs_ts: float = 0.0
+
+    @classmethod
+    def from_messages(
+        cls,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        turn_seq: int = 0,
+        obs_ts: float = 0.0,
+    ) -> "ReadOnlyReplSnapshot":
+        extracted = _extract_history_bindings(messages)
+        # Shallow-freeze values so background code can never mutate shared state
+        frozen: Dict[str, Any] = {}
+        for k, v in extracted.items():
+            if isinstance(v, list):
+                frozen[str(k)] = tuple(v)
+            else:
+                frozen[str(k)] = v
+        return cls(bindings=frozen, turn_seq=int(turn_seq), obs_ts=float(obs_ts))
+
+    def compute_delta(self, code: str) -> Dict[str, Any]:
+        """Statically compute variable assignments introduced by `code` without touching live REPL."""
+        src = str(code or "").strip()
+        if not src:
+            return {}
+        try:
+            tree = ast.parse(src)
+        except (SyntaxError, RecursionError, OverflowError):
+            return {}
+        local_env: Dict[str, Any] = dict(self.bindings)
+        delta: Dict[str, Any] = {}
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                tgt = stmt.targets[0]
+                val = _safe_eval_ast(stmt.value, local_env)
+                if isinstance(tgt, ast.Name) and val is not None:
+                    local_env[tgt.id] = val
+                    delta[tgt.id] = val
+                elif (
+                    isinstance(tgt, (ast.Tuple, ast.List))
+                    and isinstance(val, (list, tuple))
+                    and len(tgt.elts) == len(val)
+                ):
+                    for elt, v in zip(tgt.elts, val):
+                        if isinstance(elt, ast.Name) and v is not None:
+                            local_env[elt.id] = v
+                            delta[elt.id] = v
+            elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+                lf = _as_finite_float(local_env.get(stmt.target.id))
+                rf = _as_finite_float(_safe_eval_ast(stmt.value, local_env))
+                if lf is not None and rf is not None:
+                    new_v: Optional[float] = None
+                    if isinstance(stmt.op, ast.Add):
+                        new_v = lf + rf
+                    elif isinstance(stmt.op, ast.Sub):
+                        new_v = lf - rf
+                    if new_v is not None and math.isfinite(new_v):
+                        local_env[stmt.target.id] = new_v
+                        delta[stmt.target.id] = new_v
+        return delta
+
+
+def extract_structured_actions(
+    code: str,
+    history_env: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Dict[str, Any], ...]:
+    """Statically extract structured robot action summaries from Python code (zero eval/exec)."""
+    src = str(code or "").strip()
+    if not src:
+        return ()
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, RecursionError, OverflowError):
+        return ()
+    env: Dict[str, Any] = dict(history_env) if history_env else {}
+    actions: List[Dict[str, Any]] = []
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            tgt = stmt.targets[0]
+            val = _safe_eval_ast(stmt.value, env)
+            if isinstance(tgt, ast.Name) and val is not None:
+                env[tgt.id] = val
+        for node in ast.walk(stmt):
+            if not isinstance(node, ast.Call):
+                continue
+            fn_name = _call_func_name(node).lower()
+            if fn_name not in _ACTION_CALL_NAMES and fn_name not in ("look", "find", "measure", "both", "home"):
+                continue
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            rec: Dict[str, Any] = {"fn": fn_name}
+            arm = _extract_arm_name(node, kw_map, env)
+            if arm:
+                rec["arm"] = arm
+            xyz: Optional[Tuple[float, float, float]] = None
+            for arg in node.args[:2]:
+                cand = _as_xyz_tuple(_safe_eval_ast(arg, env))
+                if cand is not None:
+                    xyz = cand
+                    break
+            if xyz is None:
+                for key in ("pos", "target", "xyz", "to", "point"):
+                    if key in kw_map:
+                        cand = _as_xyz_tuple(_safe_eval_ast(kw_map[key], env))
+                        if cand is not None:
+                            xyz = cand
+                            break
+            if xyz is not None:
+                rec["target_xyz"] = [round(xyz[0], 4), round(xyz[1], 4), round(xyz[2], 4)]
+            if "grip" in kw_map and isinstance(kw_map["grip"], ast.Constant):
+                rec["grip"] = kw_map["grip"].value
+            if "open" in kw_map and isinstance(kw_map["open"], ast.Constant):
+                rec["open"] = kw_map["open"].value
+            actions.append(rec)
+    return tuple(actions)
+
+
+def _to_rgb_float_array(rgb: Any, size: Tuple[int, int]) -> Optional[np.ndarray]:
+    if rgb is None:
+        return None
+    try:
+        pil: Optional[Image.Image] = None
+        if isinstance(rgb, Image.Image):
+            pil = rgb.convert("RGB")
+        elif isinstance(rgb, np.ndarray) and rgb.ndim == 3 and rgb.shape[2] >= 3:
+            arr = rgb[:, :, :3]
+            if np.issubdtype(arr.dtype, np.floating):
+                scale = 255.0 if float(np.nanmax(arr)) <= 1.0 + 1e-6 else 1.0
+                arr = np.clip(arr * scale, 0, 255).astype(np.uint8)
+            elif arr.dtype != np.uint8:
+                arr = np.clip(arr, 0, 255).astype(np.uint8)
+            pil = Image.fromarray(arr, mode="RGB")
+        if pil is None:
+            return None
+        small = pil.resize(size, Image.Resampling.BILINEAR)
+        return np.asarray(small, dtype=np.float32) / 255.0
+    except Exception:
+        return None
+
+
+def compute_rgb_change_score(prev_rgb: Any, curr_rgb: Any) -> float:
+    """Pure-RGB frame-to-frame normalized mean absolute difference in `[0.0, 1.0]`."""
+    a = _to_rgb_float_array(prev_rgb, (32, 32))
+    b = _to_rgb_float_array(curr_rgb, (32, 32))
+    if a is None or b is None:
+        return 0.0
+    diff = float(np.mean(np.abs(a - b)))
+    return max(0.0, min(1.0, diff)) if math.isfinite(diff) else 0.0
+
+
+def compute_rgb_complexity_score(rgb: Any) -> float:
+    """Pure-RGB downsampled spatial gradient proxy in `[0.0, 1.0]` (zero depth, zero GT)."""
+    arr = _to_rgb_float_array(rgb, (48, 48))
+    if arr is None:
+        return 0.0
+    gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    gx = np.abs(gray[:, 1:] - gray[:, :-1])
+    gy = np.abs(gray[1:, :] - gray[:-1, :])
+    # Typical cluttered RGB manipulation scenes have mean abs gradient ~0.04..0.18; scale to [0, 1]
+    grad = float(0.5 * (np.mean(gx) + np.mean(gy))) * 3.5
+    return max(0.0, min(1.0, grad)) if math.isfinite(grad) else 0.0
+
+
+@dataclass(frozen=True)
+class ComplexityContext:
+    """100% general, task-agnostic physical & pure-RGB complexity signals for branch budgeting."""
+
+    op_name: str = "goto"          # "goto" | "gripper" | "both" | "other"
+    move_dist_m: float = 0.0
+    delta_z_m: float = 0.0         # target_z - tcp_z (negative = descending toward contact)
+    has_grip_arg: bool = False
+    cell_motion_count: int = 1
+    is_dual_arm: bool = False
+    turn_index: int = 0
+    recent_retries: int = 0
+    recent_early_stops: int = 0
+    recent_ik_rejects: int = 0
+    recent_mc_replans: int = 0
+    visual_change_score: float = 0.0
+    visual_complexity_score: float = 0.0
+
+
+def estimate_branch_budget(
+    ctx: ComplexityContext,
+    *,
+    mode: str = "adaptive",
+    fixed_b: int = 4,
+    min_b: int = 2,
+    max_b: int = 6,
+    admission_cap: Optional[int] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Dynamically compute speculative branch count `B` from general robotic complexity signals.
+
+    Supports ablation modes:
+    - `off`: returns `0` (disables speculative contingency generation)
+    - `fixed`: returns `clamp(fixed_b, 1, 6)` (respecting optional `admission_cap`)
+    - `adaptive`: scores action phase, contact proximity, recent execution instability,
+      dual-arm coordination, and pure-RGB visual change/complexity -> maps to `B in [min_b, max_b]`.
+    """
+    eff_mode = str(mode or "adaptive").strip().lower()
+    cap_hi = max(1, min(len(CONTINGENCY_SCENARIOS), int(max_b)))
+    cap_lo = max(1, min(cap_hi, int(min_b)))
+
+    if eff_mode == "off":
+        return 0, {"mode": "off", "score": 0, "raw_b": 0, "final_b": 0, "factors": []}
+
+    if eff_mode == "fixed":
+        fb = max(1, min(len(CONTINGENCY_SCENARIOS), int(fixed_b)))
+        final_b = min(fb, int(admission_cap)) if (admission_cap is not None and admission_cap > 0) else fb
+        final_b = max(1, final_b)
+        return final_b, {"mode": "fixed", "score": 0, "raw_b": fb, "final_b": final_b, "factors": ["fixed"]}
+
+    score = 0
+    factors: List[str] = []
+    op = str(ctx.op_name or "").strip().lower()
+
+    # 1. Action phase & contact proximity
+    if op == "gripper" or ctx.has_grip_arg:
+        score += 2
+        factors.append("gripper_transition:+2")
+    elif op == "both":
+        score += 2
+        factors.append("bimanual_sync:+2")
+    elif op == "goto":
+        if ctx.move_dist_m <= 0.12 or ctx.delta_z_m <= -0.03:
+            score += 2
+            factors.append("precision_or_descent:+2")
+        elif ctx.move_dist_m <= 0.22:
+            score += 1
+            factors.append("medium_approach:+1")
+        else:
+            factors.append("free_transit:+0")
+
+    if ctx.cell_motion_count >= 2:
+        score += 1
+        factors.append("multi_step_cell:+1")
+
+    # 2. Recent execution instability (retries / blocked / early-stop / IK reject / replan)
+    instability = (
+        max(0, int(ctx.recent_retries))
+        + max(0, int(ctx.recent_early_stops))
+        + max(0, int(ctx.recent_ik_rejects))
+        + max(0, int(ctx.recent_mc_replans))
+    )
+    if instability >= 2:
+        score += 2
+        factors.append(f"instability({instability}):+2")
+    elif instability == 1:
+        score += 1
+        factors.append("instability(1):+1")
+
+    # 3. Pure-RGB visual change & scene clutter complexity
+    if ctx.visual_change_score >= 0.08:
+        score += 1
+        factors.append(f"rgb_change({ctx.visual_change_score:.2f}):+1")
+    if ctx.visual_complexity_score >= 0.20:
+        score += 1
+        factors.append(f"rgb_complexity({ctx.visual_complexity_score:.2f}):+1")
+
+    # 4. Embodiment complexity
+    if ctx.is_dual_arm:
+        score += 1
+        factors.append("dual_arm:+1")
+
+    # Deterministic score -> B mapping (2..8)
+    if score <= 1:
+        raw_b = 2
+    elif score == 2:
+        raw_b = 3
+    elif score == 3:
+        raw_b = 4
+    elif score == 4:
+        raw_b = 5
+    elif score == 5:
+        raw_b = 6
+    elif score == 6:
+        raw_b = 7
+    else:
+        raw_b = 8
+
+    bounded = max(cap_lo, min(cap_hi, raw_b))
+    final_b = min(bounded, int(admission_cap)) if (admission_cap is not None and admission_cap > 0) else bounded
+    final_b = max(1, final_b)
+    return final_b, {
+        "mode": "adaptive",
+        "score": score,
+        "raw_b": raw_b,
+        "final_b": final_b,
+        "factors": factors,
+    }
+
+
+@dataclass
+class ContingencyOption:
+    """One pre-computed executable contingency option prepared by S2 for S1 selection."""
+
+    option_id: str
+    scenario_label: str
+    scenario_title: str
+    color_name: str
+    code: str
+    reply: Reply
+    kind: str  # "action" | "perception"
+    extracted_actions: Tuple[Dict[str, Any], ...] = ()
+    targets_xyz: Tuple[Tuple[float, float, float], ...] = ()
+    angles_deg: Optional[Tuple[float, float, float]] = None
+    arm: Optional[str] = None
+    ik_valid: Optional[bool] = None
+    ik_err_mm: Optional[float] = None
+    ik_reason: str = ""
+    repl_snapshot_delta: Dict[str, Any] = field(default_factory=dict)
+    obs_timestamp: float = 0.0
+    created_at: float = 0.0
+    gen_latency_s: float = 0.0
+    endpoint_url: str = ""
+    turn_seq: int = 0
+    wave_id: int = 0
+    reasoning_tokens: int = 0
+
+
+@dataclass
+class ContingencyWave:
+    """In-flight / ready bank of speculative contingency options for one physical execution."""
+
+    wave_id: int
+    turn_seq: int
+    branch_budget: int
+    complexity_score: int
+    action_summary: str
+    started_at: float
+    obs_ts: float
+    options: Dict[str, ContingencyOption] = field(default_factory=dict)
+    completed_branches: int = 0
+    total_branches: int = 0
+    active_inflight: int = 0
+
+
+@dataclass(frozen=True)
+class ContingencySelectionResult:
+    """Outcome of S1 Decision2 multiple-choice selection over prepared contingency options."""
+
+    hit: bool
+    chosen_option: Optional[ContingencyOption] = None
+    reason: str = ""
+    choice: str = "none_replan"
+    confidence: float = 0.0
+    margin: float = 0.0
+    s1_latency_ms: float = 0.0
+    wait_drain_s: float = 0.0
+    wall_saved_s: float = 0.0
+    n_candidates_shown: int = 0
+    branch_budget: int = 0
+
+
+def _normalize_code_for_dedup(code: str) -> str:
+    lines = [re.sub(r"\s+", " ", ln.strip()) for ln in str(code or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    return "\n".join(lines)
+
+
+class ContingencyPreparer:
+    """Parallel speculative contingency S2 generator + fast S1 multiple-choice coordinator.
+
+    Thread-safety contract:
+    - Main thread calls `update_context`, `start_wave`, `stop_wave`, `invalidate_wave`,
+      `record_motion_outcome`, and `select_or_fallback`.
+    - Background thread NEVER calls any simulator API and NEVER mutates live REPL state;
+      it only executes concurrent HTTP SSE streams to S2 endpoints using immutable
+      `LatestObsSlot` + `ReadOnlyReplSnapshot`.
+    """
+
+    def __init__(
+        self,
+        *,
+        endpoints: Sequence[str],
+        api_key: str,
+        body_builder: Callable[[List[Dict[str, Any]], List[Dict[str, Any]], str], Dict[str, Any]],
+        pieces_factory: Callable[[], Any],
+        run_coro_fn: Callable[[Any], Any],
+        decision2_client: Any = None,
+        admission: Optional[LoadAdmissionController] = None,
+        mc_mode: Optional[str] = None,
+        fixed_b: Optional[int] = None,
+        min_b: Optional[int] = None,
+        max_b: Optional[int] = None,
+        drain_s: Optional[float] = None,
+        grace_s: Optional[float] = None,
+        max_option_age_s: Optional[float] = None,
+        min_prob: Optional[float] = None,
+        min_margin: Optional[float] = None,
+        replan_veto_prob: Optional[float] = None,
+        s1_timeout_s: Optional[float] = None,
+        stream: bool = True,
+        ca_file: Optional[str] = None,
+        async_transport: Optional[httpx.AsyncBaseTransport] = None,
+    ) -> None:
+        self._endpoints = list(endpoints)
+        self._api_key = api_key
+        self._body_builder = body_builder
+        self._pieces_factory = pieces_factory
+        self._run_coro_fn = run_coro_fn
+        self._decision2_client = decision2_client
+        self._admission = admission
+        self._stream = bool(stream)
+        self._ca_file = ca_file
+        self._async_transport = async_transport
+
+        raw_mode = mc_mode if mc_mode is not None else _env_str("RTC_MC_MODE", "off")
+        eff_mode = str(raw_mode or "off").strip().lower()
+        if eff_mode not in ("adaptive", "fixed", "off"):
+            eff_mode = "adaptive"
+        self._mc_mode = eff_mode
+        max_scenarios = len(CONTINGENCY_SCENARIOS)
+        self._fixed_b = max(1, min(max_scenarios, int(fixed_b if fixed_b is not None else _env_int("RTC_MC_FIXED_B", 4, minimum=1))))
+        self._min_b = max(1, min(max_scenarios, int(min_b if min_b is not None else _env_int("RTC_MC_MIN_B", 2, minimum=1))))
+        self._max_b = max(self._min_b, min(max_scenarios, int(max_b if max_b is not None else _env_int("RTC_MC_MAX_B", 6, minimum=1))))
+        self._drain_s = max(0.0, float(drain_s if drain_s is not None else _env_float("RTC_MC_DRAIN_S", 2.5, minimum=0.0)))
+        self._grace_s = max(0.0, float(grace_s if grace_s is not None else _env_float("RTC_MC_GRACE_S", 0.45, minimum=0.0)))
+        self._max_option_age_s = max(
+            0.5, float(max_option_age_s if max_option_age_s is not None else _env_float("RTC_MC_MAX_AGE_S", 15.0, minimum=0.5))
+        )
+        self._min_prob = max(0.0, min(1.0, float(min_prob if min_prob is not None else _env_float("RTC_MC_MIN_PROB", 0.45, minimum=0.0))))
+        self._min_margin = max(0.0, min(1.0, float(min_margin if min_margin is not None else _env_float("RTC_MC_MIN_MARGIN", 0.10, minimum=0.0))))
+        self._replan_veto_prob = max(
+            0.0, min(1.0, float(replan_veto_prob if replan_veto_prob is not None else _env_float("RTC_MC_REPLAN_VETO_PROB", 0.35, minimum=0.0)))
+        )
+        self._s1_timeout_s = max(0.5, float(s1_timeout_s if s1_timeout_s is not None else _env_float("RTC_MC_S1_TIMEOUT_S", 5.0, minimum=0.5)))
+
+        # Conversation & execution context state
+        self._ctx_lock = threading.Lock()
+        self._conv_wire: Tuple[Dict[str, Any], ...] = ()
+        self._tools: Tuple[Dict[str, Any], ...] = ()
+        self._task_description: str = ""
+        self._current_turn_seq: int = 0
+        self._active_reply_code: str = ""
+        self._prev_primary_rgb: Any = None
+        self._ep_cursor: int = 0
+
+        # Instability / complexity tracking (strictly task-agnostic)
+        self._recent_retries: int = 0
+        self._recent_early_stops: int = 0
+        self._recent_ik_rejects: int = 0
+        self._recent_mc_replans: int = 0
+        self._last_s2_latency_ema_s: float = 5.0
+
+        # Wave & background thread state
+        self._wave_lock = threading.Lock()
+        self._wave_cond = threading.Condition(self._wave_lock)
+        self._wave_seq: int = 0
+        self._active_wave: Optional[ContingencyWave] = None
+        self._bg_thread: Optional[threading.Thread] = None
+        self._bg_hard_stop_evt: Optional[threading.Event] = None
+        self._draining_threads: List[Tuple[threading.Thread, threading.Event]] = []
+
+        # Telemetry (100% compatible with ops/v3/summarize.py & required mc_* keys)
+        self._tel_lock = threading.Lock()
+        self._mc_rounds: int = 0
+        self._mc_hits: int = 0
+        self._mc_replans: int = 0
+        self._mc_explicit_replans: int = 0
+        self._mc_low_conf_fallbacks: int = 0
+        self._mc_hit_conf_sum: float = 0.0
+        self._mc_waves_started: int = 0
+        self._mc_branches_spawned: int = 0
+        self._mc_options_ready: int = 0
+        self._mc_ik_rejected: int = 0
+        self._mc_dedup_dropped: int = 0
+        self._mc_s1_errors: int = 0
+        self._mc_s1_latency_sum_ms: float = 0.0
+        self._mc_s1_calls: int = 0
+        self._mc_wall_saved_s: float = 0.0
+        self._mc_branch_hist: Dict[str, int] = {s.scenario_label: 0 for s in CONTINGENCY_SCENARIOS}
+        self._mc_samples: List[Dict[str, Any]] = []
+        self._last_overlay_meta: Dict[str, Any] = {}
+
+    @property
+    def enabled(self) -> bool:
+        return self._mc_mode != "off"
+
+    @property
+    def mc_mode(self) -> str:
+        return self._mc_mode
+
+    def update_context(
+        self,
+        conv_wire: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]],
+        *,
+        task_description: str = "",
+        turn_seq: Optional[int] = None,
+        active_reply_code: Optional[str] = None,
+        s2_latency_s: Optional[float] = None,
+    ) -> None:
+        """Update KV-prefix wire history & currently executing assistant cell code from `gateway.ask()`."""
+        cw = tuple(dict(m) for m in conv_wire)
+        tl = tuple(dict(t) for t in tools)
+        turn_advanced = False
+        with self._ctx_lock:
+            if turn_seq is not None:
+                ti = int(turn_seq)
+                if ti != self._current_turn_seq:
+                    turn_advanced = True
+                    self._current_turn_seq = ti
+            self._conv_wire = cw
+            self._tools = tl
+            if task_description:
+                self._task_description = str(task_description)
+            if active_reply_code is not None:
+                self._active_reply_code = str(active_reply_code)
+            if s2_latency_s is not None and math.isfinite(float(s2_latency_s)) and float(s2_latency_s) > 0.05:
+                v = float(s2_latency_s)
+                self._last_s2_latency_ema_s = 0.65 * self._last_s2_latency_ema_s + 0.35 * v
+        if turn_advanced:
+            self.invalidate_wave()
+
+    def set_active_reply_code(self, code: str) -> None:
+        with self._ctx_lock:
+            self._active_reply_code = str(code or "")
+
+    def record_motion_outcome(
+        self,
+        *,
+        success: bool = True,
+        early_stopped: bool = False,
+        ik_rejected: int = 0,
+    ) -> None:
+        with self._ctx_lock:
+            if not success:
+                self._recent_retries = min(4, self._recent_retries + 1)
+            else:
+                self._recent_retries = max(0, self._recent_retries - 1)
+            if early_stopped:
+                self._recent_early_stops = min(4, self._recent_early_stops + 1)
+            else:
+                self._recent_early_stops = max(0, self._recent_early_stops - 1)
+            if ik_rejected > 0:
+                self._recent_ik_rejects = min(4, self._recent_ik_rejects + int(ik_rejected))
+            else:
+                self._recent_ik_rejects = max(0, self._recent_ik_rejects - 1)
+
+    def build_complexity_context(
+        self,
+        *,
+        op_name: str,
+        move_dist_m: float = 0.0,
+        delta_z_m: float = 0.0,
+        has_grip_arg: bool = False,
+        cell_motion_count: int = 1,
+        is_dual_arm: bool = False,
+        primary_rgb: Any = None,
+    ) -> ComplexityContext:
+        with self._ctx_lock:
+            prev_rgb = self._prev_primary_rgb
+            if primary_rgb is not None:
+                self._prev_primary_rgb = primary_rgb
+            turn_idx = self._current_turn_seq
+            r_ret = self._recent_retries
+            r_es = self._recent_early_stops
+            r_ik = self._recent_ik_rejects
+            r_rep = self._recent_mc_replans
+        vis_change = compute_rgb_change_score(prev_rgb, primary_rgb) if (prev_rgb is not None and primary_rgb is not None) else 0.0
+        vis_comp = compute_rgb_complexity_score(primary_rgb) if primary_rgb is not None else 0.0
+        return ComplexityContext(
+            op_name=op_name,
+            move_dist_m=float(move_dist_m),
+            delta_z_m=float(delta_z_m),
+            has_grip_arg=bool(has_grip_arg),
+            cell_motion_count=max(1, int(cell_motion_count)),
+            is_dual_arm=bool(is_dual_arm),
+            turn_index=turn_idx,
+            recent_retries=r_ret,
+            recent_early_stops=r_es,
+            recent_ik_rejects=r_ik,
+            recent_mc_replans=r_rep,
+            visual_change_score=vis_change,
+            visual_complexity_score=vis_comp,
+        )
+
+    def _admission_cap(self) -> Optional[int]:
+        if self._admission is None:
+            return None
+        # Only throttle contingency width when vLLM queue is genuinely SATURATED
+        if getattr(self._admission, "level", "") == LEVEL_SATURATED:
+            return max(2, min(self._max_b, int(self._admission.target_k()) + 1))
+        return None
+
+    def _pick_endpoints(self, count: int) -> List[str]:
+        if not self._endpoints:
+            return []
+        eps = list(self._endpoints)
+        if self._admission is not None and len(eps) > 1:
+            eps.sort(key=lambda u: (self._admission.waiting(u), self._admission.running(u) or 0.0))
+            return [eps[i % len(eps)] for i in range(count)]
+        with self._ctx_lock:
+            start = self._ep_cursor % len(eps)
+            self._ep_cursor = (self._ep_cursor + 1) % len(eps)
+        return [eps[(start + i) % len(eps)] for i in range(count)]
+
+    def start_wave(
+        self,
+        slot: LatestObsSlot,
+        ctx: ComplexityContext,
+        *,
+        action_summary: str = "",
+    ) -> int:
+        """Spawn `B` parallel speculative S2 contingency branches while physical motion runs.
+
+        Returns the chosen branch budget `B` (0 if disabled or missing conversation context).
+        """
+        if not self.enabled:
+            return 0
+        with self._ctx_lock:
+            conv_wire = slot.conv_wire if slot.conv_wire else self._conv_wire
+            tools = slot.tools if slot.tools else self._tools
+            task_desc = slot.task_description or self._task_description
+            turn_seq = self._current_turn_seq
+            active_code = self._active_reply_code
+        if not conv_wire or not tools or not self._endpoints:
+            return 0
+
+        budget, meta = estimate_branch_budget(
+            ctx,
+            mode=self._mc_mode,
+            fixed_b=self._fixed_b,
+            min_b=self._min_b,
+            max_b=self._max_b,
+            admission_cap=self._admission_cap(),
+        )
+        if budget <= 0:
+            return 0
+
+        # Stop any prior wave cleanly before launching the new one
+        self.invalidate_wave()
+
+        scenarios = CONTINGENCY_SCENARIOS[:budget]
+        ep_urls = self._pick_endpoints(len(scenarios))
+        eff_slot = LatestObsSlot(
+            obs_ts=slot.obs_ts,
+            primary_rgb=slot.primary_rgb,
+            wrist_rgb=slot.wrist_rgb,
+            left_wrist_rgb=slot.left_wrist_rgb,
+            tcp_xyz=slot.tcp_xyz,
+            task_description=task_desc,
+            conv_wire=conv_wire,
+            tools=tools,
+        )
+        repl_snapshot = ReadOnlyReplSnapshot.from_messages(conv_wire, turn_seq=turn_seq, obs_ts=slot.obs_ts)
+        if active_code:
+            active_delta = repl_snapshot.compute_delta(active_code)
+            if active_delta:
+                merged_bindings = dict(repl_snapshot.bindings)
+                merged_bindings.update(active_delta)
+                repl_snapshot = ReadOnlyReplSnapshot(bindings=merged_bindings, turn_seq=turn_seq, obs_ts=slot.obs_ts)
+        hard_stop_evt = threading.Event()
+
+        with self._wave_cond:
+            self._wave_seq += 1
+            wave_id = self._wave_seq
+            wave = ContingencyWave(
+                wave_id=wave_id,
+                turn_seq=turn_seq,
+                branch_budget=budget,
+                complexity_score=int(meta.get("score", 0)),
+                action_summary=str(action_summary or ctx.op_name),
+                started_at=time.monotonic(),
+                obs_ts=slot.obs_ts,
+                total_branches=len(scenarios),
+                active_inflight=len(scenarios),
+            )
+            self._active_wave = wave
+            self._bg_hard_stop_evt = hard_stop_evt
+            t = threading.Thread(
+                target=self._wave_thread_main,
+                args=(wave, eff_slot, repl_snapshot, scenarios, ep_urls, active_code, hard_stop_evt),
+                name=f"v34-mc-wave-{wave_id}",
+                daemon=True,
+            )
+            self._bg_thread = t
+            t.start()
+
+        with self._tel_lock:
+            self._mc_waves_started += 1
+            self._mc_branches_spawned += len(scenarios)
+        return budget
+
+    def stop_wave(self, *, keep_ready: bool = True, drain_inflight: bool = True) -> None:
+        """Called when physical motion finishes. If `keep_ready` & `drain_inflight`, let hot branches finish."""
+        with self._wave_cond:
+            t = self._bg_thread
+            evt = self._bg_hard_stop_evt
+            self._draining_threads = [(th, ev) for th, ev in self._draining_threads if th.is_alive()]
+            if keep_ready and drain_inflight:
+                if t is not None and evt is not None and t.is_alive():
+                    self._draining_threads.append((t, evt))
+                self._bg_thread = None
+                self._bg_hard_stop_evt = None
+                return
+            to_stop = list(self._draining_threads)
+            self._draining_threads = []
+            if t is not None and evt is not None:
+                to_stop.append((t, evt))
+            self._bg_thread = None
+            self._bg_hard_stop_evt = None
+            if not keep_ready:
+                self._active_wave = None
+                self._wave_cond.notify_all()
+
+        for _th, ev in to_stop:
+            ev.set()
+        for th, _ev in to_stop:
+            if th.is_alive():
+                th.join(timeout=1.0)
+
+    def invalidate_wave(self) -> None:
+        """Hard-cancel all in-flight contingency branches and clear ready options (e.g., on perception/early-stop)."""
+        self.stop_wave(keep_ready=False, drain_inflight=False)
+
+    def close(self) -> None:
+        self.invalidate_wave()
+
+    def _build_branch_messages(
+        self,
+        slot: LatestObsSlot,
+        scenario: ContingencyScenario,
+        action_summary: str,
+        active_reply_code: str,
+    ) -> List[Dict[str, Any]]:
+        """Build KV-prefix-preserving contingency prompt sharing verbatim `slot.conv_wire` across all `B` branches."""
+        msgs: List[Dict[str, Any]] = [dict(m) for m in slot.conv_wire]
+        if not msgs:
+            return msgs
+        tcp_str = (
+            f"[{slot.tcp_xyz[0]:.3f}, {slot.tcp_xyz[1]:.3f}, {slot.tcp_xyz[2]:.3f}]"
+            if slot.tcp_xyz is not None
+            else "unknown"
+        )
+        code_snippet = str(active_reply_code or "").strip().replace("\n", " ; ")[:220]
+        exec_line = f"CURRENTLY EXECUTING ACTION: {action_summary}"
+        if code_snippet:
+            exec_line += f" | CELL: {code_snippet}"
+        prompt_text = (
+            f"[Speculative Contingency Preparation | Option {scenario.option_id} ({scenario.scenario_label})]\n"
+            f"{exec_line}\n"
+            f"LIVE TCP BEFORE COMPLETION: {tcp_str}\n"
+            f"{scenario.s2_hypothesis}\n"
+            "Constraints: Emit exactly ONE executable `python` tool call (never call `finish()`). "
+            "Use pure-RGB geometry and existing coordinates cleanly."
+        )
+        parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+        for label, frame in (("primary", slot.primary_rgb), ("wrist", slot.wrist_rgb), ("left_wrist", slot.left_wrist_rgb)):
+            url = _encode_rgb_data_url(frame)
+            if url is not None:
+                parts.append({"type": "text", "text": f"[picture: {label}]"})
+                parts.append({"type": "image_url", "image_url": {"url": url, "detail": "high"}})
+        msgs.append({"role": "user", "content": parts})
+        return msgs
+
+    def _wave_thread_main(
+        self,
+        wave: ContingencyWave,
+        slot: LatestObsSlot,
+        repl_snapshot: ReadOnlyReplSnapshot,
+        scenarios: Sequence[ContingencyScenario],
+        ep_urls: Sequence[str],
+        active_reply_code: str,
+        hard_stop_evt: threading.Event,
+    ) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(
+                self._run_wave_async(wave, slot, repl_snapshot, scenarios, ep_urls, active_reply_code, hard_stop_evt)
+            )
+        except Exception:
+            pass
+        finally:
+            with self._wave_cond:
+                wave.active_inflight = 0
+                self._wave_cond.notify_all()
+            try:
+                loop.close()
+            except Exception:
+                pass
+
+    async def _run_wave_async(
+        self,
+        wave: ContingencyWave,
+        slot: LatestObsSlot,
+        repl_snapshot: ReadOnlyReplSnapshot,
+        scenarios: Sequence[ContingencyScenario],
+        ep_urls: Sequence[str],
+        active_reply_code: str,
+        hard_stop_evt: threading.Event,
+    ) -> None:
+        client_kwargs: Dict[str, Any] = {
+            "headers": {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
+            "timeout": None,
+            "trust_env": False,
+        }
+        if self._async_transport is not None:
+            client_kwargs["transport"] = self._async_transport
+        else:
+            client_kwargs["verify"] = (
+                ssl.create_default_context(cafile=str(Path(self._ca_file).expanduser())) if self._ca_file else True
+            )
+
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            tasks: List[asyncio.Task[None]] = []
+            for sc, ep_url in zip(scenarios, ep_urls):
+                tasks.append(
+                    asyncio.create_task(
+                        self._run_one_branch(
+                            client,
+                            wave,
+                            slot,
+                            repl_snapshot,
+                            sc,
+                            ep_url,
+                            active_reply_code,
+                            hard_stop_evt,
+                        )
+                    )
+                )
+            try:
+                pending = set(tasks)
+                while pending:
+                    if hard_stop_evt.is_set():
+                        break
+                    done_set, pending = await asyncio.wait(pending, timeout=0.05, return_when=asyncio.FIRST_COMPLETED)
+                    if done_set:
+                        for dt in done_set:
+                            try:
+                                dt.result()
+                            except (asyncio.CancelledError, Exception):
+                                pass
+            finally:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                if tasks:
+                    try:
+                        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        pass
+
+    async def _run_one_branch(
+        self,
+        client: httpx.AsyncClient,
+        wave: ContingencyWave,
+        slot: LatestObsSlot,
+        repl_snapshot: ReadOnlyReplSnapshot,
+        scenario: ContingencyScenario,
+        endpoint_url: str,
+        active_reply_code: str,
+        hard_stop_evt: threading.Event,
+    ) -> None:
+        t0 = time.monotonic()
+        try:
+            if hard_stop_evt.is_set():
+                return
+            msgs = self._build_branch_messages(slot, scenario, wave.action_summary, active_reply_code)
+            if not msgs:
+                return
+            tools = list(slot.tools)
+            payload = json.dumps(self._body_builder(msgs, tools, "auto"), ensure_ascii=False).encode("utf-8", "replace")
+            parts = self._pieces_factory()
+            done = False
+            if not self._stream:
+                resp = await client.post(endpoint_url, content=payload, timeout=20.0)
+                status, data, _err = _whole(resp)
+            else:
+                async with client.stream("POST", endpoint_url, content=payload, timeout=20.0) as response:
+                    if response.status_code != 200 or "event-stream" not in response.headers.get("content-type", ""):
+                        await response.aread()
+                        status, data, _err = _whole(response)
+                    else:
+                        buf = b""
+                        async for chunk in response.aiter_bytes():
+                            if hard_stop_evt.is_set():
+                                return
+                            if not chunk:
+                                continue
+                            buf += chunk
+                            while b"\n" in buf:
+                                raw_line, buf = buf.split(b"\n", 1)
+                                line = raw_line.rstrip(b"\r").decode("utf-8", "replace")
+                                if not line.startswith("data:"):
+                                    continue
+                                data_str = line[5:].strip()
+                                if data_str == "[DONE]":
+                                    done = True
+                                    break
+                                if parts.first_s is None:
+                                    parts.first_s = time.monotonic() - t0
+                                failed = parts.add(data_str)
+                                if failed:
+                                    return
+                            if done:
+                                break
+                        status, data, _err = parts.answer()
+
+            if hard_stop_evt.is_set():
+                return
+            if status != 200 or not isinstance(data, dict) or not data.get("choices"):
+                return
+            choice = data["choices"][0]
+            msg = choice.get("message") or {}
+            usage = read_usage(data.get("usage"))
+            gen_s = max(0.0, time.monotonic() - t0)
+            reply = Reply(
+                text=msg["content"] if isinstance(msg.get("content"), str) else "",
+                calls=list(msg.get("tool_calls") or []),
+                finish_reason=choice.get("finish_reason"),
+                usage=usage,
+                reasoning=msg.get("reasoning_content") or msg.get("reasoning"),
+                attempts=1,
+                seconds=gen_s,
+                raw_message=msg,
+            )
+            cls = classify_reply(
+                reply,
+                racer_idx=0,
+                endpoint_url=endpoint_url,
+                history_env=repl_snapshot.bindings,
+                arrived_at=time.monotonic(),
+            )
+            # Never store syntax_error, no_tool, or irreversible finish() in speculative contingency bank!
+            if cls.kind not in ("action", "perception"):
+                return
+            if hard_stop_evt.is_set():
+                return
+
+            opt = ContingencyOption(
+                option_id=scenario.option_id,
+                scenario_label=scenario.scenario_label,
+                scenario_title=scenario.title,
+                color_name=scenario.color_name,
+                code=cls.code,
+                reply=reply,
+                kind=cls.kind,
+                extracted_actions=extract_structured_actions(cls.code, history_env=repl_snapshot.bindings),
+                targets_xyz=tuple(cls.targets_xyz),
+                angles_deg=cls.angles_deg,
+                arm=cls.arm,
+                ik_valid=None,
+                repl_snapshot_delta=repl_snapshot.compute_delta(cls.code),
+                obs_timestamp=slot.obs_ts,
+                created_at=time.monotonic(),
+                gen_latency_s=gen_s,
+                endpoint_url=endpoint_url,
+                turn_seq=wave.turn_seq,
+                wave_id=wave.wave_id,
+                reasoning_tokens=int((usage or {}).get("reasoning", 0) or len(str(reply.reasoning or "")) // 4),
+            )
+            with self._wave_cond:
+                if self._active_wave is wave and not hard_stop_evt.is_set():
+                    wave.options[scenario.option_id] = opt
+                    with self._tel_lock:
+                        self._mc_options_ready += 1
+                    self._wave_cond.notify_all()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+        finally:
+            with self._wave_cond:
+                wave.completed_branches += 1
+                wave.active_inflight = max(0, wave.active_inflight - 1)
+                self._wave_cond.notify_all()
+
+    def _collect_ready_options(
+        self,
+        *,
+        required_turn_seq: int,
+        deadline: float,
+        stop: Callable[[], bool],
+    ) -> Tuple[Optional[ContingencyWave], List[ContingencyOption], float]:
+        """Collect ready options from the active wave, waiting up to `drain_s` / `grace_s` for hot branches."""
+        t_wait0 = time.monotonic()
+        with self._wave_cond:
+            wave = self._active_wave
+            if wave is None or wave.turn_seq != required_turn_seq:
+                return None, [], 0.0
+
+            drain_deadline = min(deadline - 0.5, t_wait0 + self._drain_s)
+            grace_deadline: Optional[float] = None
+            while True:
+                if stop() or self._active_wave is not wave:
+                    return None, [], max(0.0, time.monotonic() - t_wait0)
+                now = time.monotonic()
+                n_ready = len(wave.options)
+                if wave.active_inflight <= 0:
+                    break
+                if n_ready >= wave.total_branches:
+                    break
+                if n_ready >= 1:
+                    if grace_deadline is None:
+                        # If only 1 option arrived so far and more branches are still in-flight,
+                        # give a slightly wider grace window so S1 sees a richer multi-option menu.
+                        eff_grace = max(self._grace_s, 0.6) if (n_ready == 1 and wave.total_branches >= 2) else self._grace_s
+                        grace_deadline = min(drain_deadline, now + eff_grace)
+                    elif n_ready >= 2:
+                        grace_deadline = min(grace_deadline, now + self._grace_s)
+                    if now >= grace_deadline:
+                        break
+                    rem = max(0.005, min(0.05, grace_deadline - now))
+                else:
+                    if now >= drain_deadline:
+                        break
+                    rem = max(0.005, min(0.05, drain_deadline - now))
+                self._wave_cond.wait(timeout=rem)
+
+            now_done = time.monotonic()
+            order = [s.option_id for s in CONTINGENCY_SCENARIOS]
+            opts = [
+                wave.options[oid]
+                for oid in order
+                if oid in wave.options and (now_done - wave.options[oid].created_at) <= self._max_option_age_s
+            ]
+            return wave, opts, max(0.0, now_done - t_wait0)
+
+    def select_or_fallback(
+        self,
+        *,
+        required_turn_seq: int,
+        task_description: str,
+        ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+        overlay_fn: Optional[Callable[[Sequence[Mapping[str, Any]]], Any]] = None,
+        deadline: float,
+        stop: Callable[[], bool] = lambda: False,
+    ) -> Optional[ContingencySelectionResult]:
+        """Main-thread fast S1 multiple-choice selection over pre-computed contingency options.
+
+        Returns `None` if no contingency wave existed for this turn (e.g. after perception tool).
+        Returns `ContingencySelectionResult(hit=True, chosen_option=...)` on confident S1 match.
+        Returns `ContingencySelectionResult(hit=False, ...)` on `none_replan` / low confidence / fallback.
+        """
+        if not self.enabled:
+            return None
+        if stop():
+            self.invalidate_wave()
+            return None
+
+        wave, ready_opts, wait_drain_s = self._collect_ready_options(
+            required_turn_seq=required_turn_seq,
+            deadline=deadline,
+            stop=stop,
+        )
+        if wave is None:
+            return None
+
+        # Always stop stragglers and consume this wave once we begin S1 arbitration
+        self.invalidate_wave()
+
+        def _record_replan(reason: str, *, s1_ms: float = 0.0, choice: str = "none_replan", conf: float = 0.0, margin: float = 0.0, shown: int = 0) -> ContingencySelectionResult:
+            with self._ctx_lock:
+                self._recent_mc_replans = min(4, self._recent_mc_replans + 1)
+            with self._tel_lock:
+                self._mc_rounds += 1
+                self._mc_replans += 1
+                if reason == "s1_replan":
+                    self._mc_explicit_replans += 1
+                elif reason in ("s1_below_threshold", "s1_replan_veto"):
+                    self._mc_low_conf_fallbacks += 1
+                self._mc_samples.append(
+                    {
+                        "wave_id": wave.wave_id,
+                        "hit": False,
+                        "choice": choice,
+                        "reason": reason,
+                        "conf": round(conf, 4),
+                        "margin": round(margin, 4),
+                        "shown": shown,
+                        "budget": wave.branch_budget,
+                        "s1_ms": round(s1_ms, 1),
+                    }
+                )
+                if len(self._mc_samples) > 10:
+                    self._mc_samples = self._mc_samples[-10:]
+            return ContingencySelectionResult(
+                hit=False,
+                reason=reason,
+                choice=choice,
+                confidence=conf,
+                margin=margin,
+                s1_latency_ms=s1_ms,
+                wait_drain_s=wait_drain_s,
+                n_candidates_shown=shown,
+                branch_budget=wave.branch_budget,
+            )
+
+        if not ready_opts:
+            return _record_replan("no_ready_options")
+
+        # 1. Read-only IK pre-screening on main thread (NEVER from bg threads!)
+        valid_opts: List[ContingencyOption] = []
+        ik_rej_this_round = 0
+        for opt in ready_opts:
+            if ik_check_fn is not None and opt.targets_xyz:
+                try:
+                    try:
+                        res = ik_check_fn(opt.targets_xyz[0], opt.angles_deg, arm=opt.arm)
+                    except TypeError:
+                        res = ik_check_fn(opt.targets_xyz[0], opt.angles_deg)
+                    if isinstance(res, Mapping):
+                        if isinstance(res.get("ok"), bool):
+                            opt.ik_valid = bool(res["ok"])
+                        if res.get("err_mm") is not None:
+                            try:
+                                opt.ik_err_mm = float(res["err_mm"])
+                            except (TypeError, ValueError):
+                                pass
+                        if res.get("reason"):
+                            opt.ik_reason = str(res["reason"])[:120]
+                except Exception:
+                    pass
+            if opt.ik_valid is False:
+                ik_rej_this_round += 1
+                continue
+            valid_opts.append(opt)
+
+        if ik_rej_this_round > 0:
+            with self._tel_lock:
+                self._mc_ik_rejected += ik_rej_this_round
+            self.record_motion_outcome(success=True, ik_rejected=ik_rej_this_round)
+
+        if not valid_opts:
+            return _record_replan("all_ik_unreachable")
+
+        # 2. Deduplicate identical code so S1 doesn't split probability mass across identical options
+        dedup_opts: List[ContingencyOption] = []
+        seen_norm: set[str] = set()
+        dedup_dropped = 0
+        for opt in valid_opts:
+            norm = _normalize_code_for_dedup(opt.code)
+            if norm and norm in seen_norm:
+                dedup_dropped += 1
+                continue
+            if norm:
+                seen_norm.add(norm)
+            dedup_opts.append(opt)
+        if dedup_dropped > 0:
+            with self._tel_lock:
+                self._mc_dedup_dropped += dedup_dropped
+
+        if self._decision2_client is None or overlay_fn is None:
+            return _record_replan("no_s1_or_overlay", shown=len(dedup_opts))
+
+        # 3. Render fresh post-action multi-view pure-RGB overlay with labeled options A..F
+        overlay_metas: List[Dict[str, Any]] = []
+        d2_options: List[Dict[str, Any]] = []
+        opt_by_key: Dict[str, ContingencyOption] = {}
+        for opt in dedup_opts:
+            key = f"opt_{opt.option_id.lower()}"
+            opt_by_key[key] = opt
+            ik_tag = "[IK: ok]" if opt.ik_valid is True else ""
+            sc = _SCENARIO_BY_LABEL.get(opt.scenario_label)
+            hint = sc.s1_match_hint if sc is not None else opt.scenario_title
+            overlay_metas.append(
+                {
+                    "option_id": opt.option_id,
+                    "scenario_label": opt.scenario_label,
+                    "color_name": opt.color_name,
+                    "code": opt.code,
+                    "targets_xyz": [list(xyz) for xyz in opt.targets_xyz],
+                    "arm": opt.arm,
+                }
+            )
+            d2_options.append(
+                {
+                    "option_key": key,
+                    "option_id": opt.option_id,
+                    "scenario_label": opt.scenario_label,
+                    "scenario_title": opt.scenario_title,
+                    "color_name": opt.color_name,
+                    "match_hint": hint,
+                    "code": opt.code,
+                    "summary": opt.code.splitlines()[0][:140] if opt.code else "",
+                    "targets_xyz": [list(xyz) for xyz in opt.targets_xyz],
+                    "arm": opt.arm,
+                    "ik_status": ik_tag,
+                }
+            )
+
+        try:
+            overlay_rgb = overlay_fn(overlay_metas)
+        except Exception:
+            overlay_rgb = None
+        if overlay_rgb is None:
+            return _record_replan("overlay_none", shown=len(dedup_opts))
+        overlay_meta: Dict[str, Any] = {}
+        if isinstance(overlay_rgb, dict) and "_overlay_meta" in overlay_rgb:
+            raw_meta = overlay_rgb.get("_overlay_meta")
+            if isinstance(raw_meta, Mapping):
+                overlay_meta = dict(raw_meta)
+            overlay_rgb = {k: v for k, v in overlay_rgb.items() if k != "_overlay_meta"}
+        self._last_overlay_meta = overlay_meta
+
+        # 4. Call fast S1 Decision2 multiple-choice selector
+        eff_to = min(self._s1_timeout_s, max(0.5, deadline - time.monotonic() - 0.5))
+        t_s1 = time.monotonic()
+        try:
+            verdict = self._run_coro_fn(
+                self._decision2_client.select_contingency(
+                    task_description or self._task_description,
+                    wave.action_summary,
+                    d2_options,
+                    overlay_rgb=overlay_rgb,
+                    timeout_s=eff_to,
+                )
+            )
+        except Exception as exc:
+            s1_ms = max(0.0, (time.monotonic() - t_s1) * 1000.0)
+            with self._tel_lock:
+                self._mc_s1_errors += 1
+            return _record_replan(f"s1_exception:{type(exc).__name__}", s1_ms=s1_ms, shown=len(dedup_opts))
+
+        s1_ms = float(getattr(verdict, "latency_ms", 0.0) or max(0.0, (time.monotonic() - t_s1) * 1000.0))
+        with self._tel_lock:
+            self._mc_s1_calls += 1
+            self._mc_s1_latency_sum_ms += s1_ms
+
+        if bool(getattr(verdict, "timed_out", False)):
+            with self._tel_lock:
+                self._mc_s1_errors += 1
+            return _record_replan(
+                f"s1_timeout:{getattr(verdict, 'reason', 'timeout')}",
+                s1_ms=s1_ms,
+                shown=len(dedup_opts),
+            )
+
+        choice = str(getattr(verdict, "choice", "none_replan") or "none_replan").strip().lower()
+        raw_probs = getattr(verdict, "probs", None)
+        if not isinstance(raw_probs, Mapping) or not raw_probs:
+            return _record_replan("s1_missing_probs", s1_ms=s1_ms, choice=choice, shown=len(dedup_opts))
+
+        probs: Dict[str, float] = {}
+        for k, v in raw_probs.items():
+            fv = _as_finite_float(v)
+            if fv is not None and 0.0 <= fv <= 1.0:
+                probs[str(k).strip().lower()] = fv
+
+        p_none = probs.get("none_replan", 0.0)
+        if choice == "none_replan" or choice not in opt_by_key:
+            return _record_replan(
+                "s1_replan",
+                s1_ms=s1_ms,
+                choice=choice,
+                conf=probs.get(choice, p_none),
+                shown=len(dedup_opts),
+            )
+
+        p_best = probs.get(choice, 0.0)
+        other_ps = [v for k, v in probs.items() if k != choice]
+        p_second = max(other_ps) if other_ps else 0.0
+        margin = p_best - p_second
+
+        if p_none >= self._replan_veto_prob:
+            return _record_replan(
+                "s1_replan_veto",
+                s1_ms=s1_ms,
+                choice=choice,
+                conf=p_best,
+                margin=margin,
+                shown=len(dedup_opts),
+            )
+        if p_best < self._min_prob or margin < (self._min_margin - 1e-9):
+            return _record_replan(
+                "s1_below_threshold",
+                s1_ms=s1_ms,
+                choice=choice,
+                conf=p_best,
+                margin=margin,
+                shown=len(dedup_opts),
+            )
+
+        # HIT! Zero-wait atomic commit of S1-selected pre-computed contingency option!
+        chosen = opt_by_key[choice]
+        with self._ctx_lock:
+            self._recent_mc_replans = 0
+            est_s2_s = max(chosen.gen_latency_s, self._last_s2_latency_ema_s) if chosen.gen_latency_s > 0.05 else self._last_s2_latency_ema_s
+        overhead_s = wait_drain_s + (s1_ms / 1000.0)
+        wall_saved_s = max(0.0, min(20.0, est_s2_s - overhead_s))
+
+        with self._tel_lock:
+            self._mc_rounds += 1
+            self._mc_hits += 1
+            self._mc_hit_conf_sum += p_best
+            self._mc_wall_saved_s += wall_saved_s
+            self._mc_branch_hist[chosen.scenario_label] = self._mc_branch_hist.get(chosen.scenario_label, 0) + 1
+            self._mc_samples.append(
+                {
+                    "wave_id": wave.wave_id,
+                    "hit": True,
+                    "choice": choice,
+                    "option_id": chosen.option_id,
+                    "scenario": chosen.scenario_label,
+                    "conf": round(p_best, 4),
+                    "margin": round(margin, 4),
+                    "shown": len(dedup_opts),
+                    "budget": wave.branch_budget,
+                    "s1_ms": round(s1_ms, 1),
+                    "saved_s": round(wall_saved_s, 2),
+                }
+            )
+            if len(self._mc_samples) > 10:
+                self._mc_samples = self._mc_samples[-10:]
+
+        return ContingencySelectionResult(
+            hit=True,
+            chosen_option=chosen,
+            reason="hit",
+            choice=choice,
+            confidence=p_best,
+            margin=margin,
+            s1_latency_ms=s1_ms,
+            wait_drain_s=wait_drain_s,
+            wall_saved_s=wall_saved_s,
+            n_candidates_shown=len(dedup_opts),
+            branch_budget=wave.branch_budget,
+        )
+
+    def telemetry(self) -> Dict[str, Any]:
+        with self._tel_lock:
+            avg_b = (
+                round(self._mc_branches_spawned / float(self._mc_waves_started), 2)
+                if self._mc_waves_started > 0
+                else 0.0
+            )
+            avg_s1_ms = (
+                round(self._mc_s1_latency_sum_ms / float(self._mc_s1_calls), 1)
+                if self._mc_s1_calls > 0
+                else 0.0
+            )
+            hit_rate = round(self._mc_hits / float(self._mc_rounds), 4) if self._mc_rounds > 0 else 0.0
+            avg_hit_conf = round(self._mc_hit_conf_sum / float(self._mc_hits), 4) if self._mc_hits > 0 else 0.0
+            return {
+                "mc_mode": self._mc_mode,
+                "mc_rounds": self._mc_rounds,
+                "mc_hits": self._mc_hits,
+                "mc_replans": self._mc_replans,
+                "mc_explicit_replans": self._mc_explicit_replans,
+                "mc_low_conf_fallbacks": self._mc_low_conf_fallbacks,
+                "mc_hit_rate": hit_rate,
+                "mc_avg_hit_conf": avg_hit_conf,
+                "mc_waves_started": self._mc_waves_started,
+                "mc_branches_spawned": self._mc_branches_spawned,
+                "mc_avg_branches": avg_b,
+                "mc_options_ready": self._mc_options_ready,
+                "mc_ik_rejected": self._mc_ik_rejected,
+                "mc_dedup_dropped": self._mc_dedup_dropped,
+                "mc_s1_calls": self._mc_s1_calls,
+                "mc_s1_errors": self._mc_s1_errors,
+                "mc_s1_latency_ms": avg_s1_ms,
+                "mc_wall_saved_s": round(self._mc_wall_saved_s, 3),
+                "mc_branch_hist": dict(self._mc_branch_hist),
+                "mc_samples": list(self._mc_samples[-10:]),
+            }
+
+
+__all__ = [
+    "CONTINGENCY_COLORS",
+    "CONTINGENCY_COLOR_NAMES",
+    "CONTINGENCY_SCENARIOS",
+    "ComplexityContext",
+    "ContingencyOption",
+    "ContingencyPreparer",
+    "ContingencyScenario",
+    "ContingencySelectionResult",
+    "ContingencyWave",
+    "ReadOnlyReplSnapshot",
+    "compute_rgb_change_score",
+    "compute_rgb_complexity_score",
+    "estimate_branch_budget",
+    "extract_structured_actions",
+]

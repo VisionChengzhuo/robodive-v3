@@ -169,8 +169,10 @@ def build_selection_payload(
         ik_status = str(c.get("ik_status") or "").strip()
         xyzs = c.get("targets_xyz") or []
         xyz_str = f" targets={xyzs[:2]}" if xyzs else ""
+        arm_v = str(c.get("arm") or "").strip().lower()
+        arm_str = f" [arm={arm_v}]" if arm_v in ("left", "right") else ""
         ik_str = f" {ik_status}" if ik_status else ""
-        lines.append(f"  - C{idx}: {summary}{xyz_str}{ik_str}")
+        lines.append(f"  - C{idx}: {summary}{arm_str}{xyz_str}{ik_str}")
         criteria[f"cand_{idx}"] = (
             f"Execute C{idx} ({summary[:80]}): most accurate visual target alignment, safest approach/grasp/placement."
         )
@@ -244,8 +246,10 @@ def build_in_motion_payload(
         ik_status = str(c.get("ik_status") or "").strip()
         xyzs = c.get("targets_xyz") or []
         xyz_str = f" targets={xyzs[:2]}" if xyzs else ""
+        arm_v = str(c.get("arm") or "").strip().lower()
+        arm_str = f" [arm={arm_v}]" if arm_v in ("left", "right") else ""
         ik_str = f" {ik_status}" if ik_status else ""
-        lines.append(f"  - C{idx}: {summary}{xyz_str}{ik_str}")
+        lines.append(f"  - C{idx}: {summary}{arm_str}{xyz_str}{ik_str}")
         criteria[f"switch_c{idx}"] = (
             f"Hot-swap to fresher candidate C{idx} ({summary[:80]}): clearly better visual alignment with the target than A."
         )
@@ -278,11 +282,94 @@ def build_in_motion_payload(
     }
 
 
+def build_contingency_payload(
+    task_description: str,
+    executed_action_summary: str,
+    options: Sequence[Mapping[str, Any]],
+    *,
+    overlay_rgb: Any,
+    model: str = "gemini-decision-2",
+    jpeg_quality: int = 90,
+) -> Dict[str, Any]:
+    """Construct `POST /v1beta/decisions` S1 speculative contingency multiple-choice payload.
+
+    Color legend aligned with `vision_ik.render_contingency_overlay`:
+    `A=green, B=orange, C=magenta, D=yellow, E=cyan, F=red, G=lime, H=violet` plus `none_replan`.
+    """
+    opts = list(options)[:8]
+    images = _collect_overlay_jpegs(overlay_rgb, quality=jpeg_quality)
+    view_names = ", ".join(lbl for lbl, _ in images) or "none"
+
+    lines = [
+        f"TASK: {str(task_description or 'complete manipulation task')[:360]}",
+        f"JUST EXECUTED: {str(executed_action_summary or 'robot motion')[:180]}",
+        f"LIVE POST-ACTION VIEWS ({len(images)}): {view_names}",
+        "PRE-PREPARED CONTINGENCY OPTIONS (color-coded A=green, B=orange, C=magenta, D=yellow, E=cyan, F=red, G=lime, H=violet on overlay):",
+    ]
+    criteria: Dict[str, str] = {}
+    for idx, opt in enumerate(opts):
+        oid = str(opt.get("option_id") or chr(ord("A") + idx)).strip().upper()
+        key = str(opt.get("option_key") or f"opt_{oid.lower()}").strip().lower()
+        color = str(opt.get("color_name") or "").strip()
+        sc_title = str(opt.get("scenario_title") or opt.get("scenario_label") or "").strip()
+        match_hint = str(opt.get("match_hint") or "").strip()
+        summary = str(opt.get("summary") or opt.get("code") or "")[:140].replace("\n", " ")
+        ik_status = str(opt.get("ik_status") or "").strip()
+        xyzs = opt.get("targets_xyz") or []
+        xyz_str = f" targets={xyzs[:2]}" if xyzs else ""
+        arm_v = str(opt.get("arm") or "").strip().lower()
+        arm_str = f" [arm={arm_v}]" if arm_v in ("left", "right") else ""
+        ik_str = f" {ik_status}" if ik_status else ""
+        color_str = f" ({color})" if color else ""
+        lines.append(f"  - Option {oid}{color_str} [{sc_title}]: {summary}{arm_str}{xyz_str}{ik_str}")
+        criteria[key] = (
+            f"Select Option {oid} [{sc_title}]: {match_hint} Next action: {summary[:90]}"
+        )
+    criteria["none_replan"] = (
+        "NONE of the pre-prepared options matches what actually happened in the live RGB images, "
+        "or all projected trajectories are misaligned/unsafe; reject all and trigger a fresh S2 replan."
+    )
+
+    input_parts: List[Dict[str, Any]] = [{"type": "text", "text": "\n".join(lines)}]
+    for _lbl, b64 in images:
+        input_parts.append(
+            {
+                "type": "image",
+                "mime_type": "image/jpeg",
+                "data": b64,
+                "resolution": "high",
+            }
+        )
+
+    return {
+        "model": model,
+        "input": input_parts,
+        "questions": {
+            "select_contingency": {
+                "type": "choice",
+                "instructions": (
+                    "Inspect the live post-action multi-view RGB images to see what ACTUALLY happened after the "
+                    "previous action (succeeded cleanly, slightly misaligned, grasp/contact failed, or disturbed). "
+                    "Choose the single pre-prepared Option A..H whose scenario and projected trajectory match reality "
+                    "best, or choose none_replan if none fits safely and accurately."
+                ),
+                "criteria": criteria,
+            }
+        },
+    }
+
+
 def parse_selection_response(data: Mapping[str, Any], n_cands: int, *, latency_ms: float) -> SelectionVerdict:
     answers = data.get("answers")
     if not isinstance(answers, Mapping):
         raise ValueError("Decision2 response missing 'answers'")
-    ans = answers.get("select_in_motion") or answers.get("select_idle") or next(iter(answers.values()), {}) or {}
+    ans = (
+        answers.get("select_contingency")
+        or answers.get("select_in_motion")
+        or answers.get("select_idle")
+        or next(iter(answers.values()), {})
+        or {}
+    )
     raw_probs = ans.get("probabilities") or {}
     if not isinstance(raw_probs, Mapping) or not raw_probs:
         raise ValueError("Decision2 response missing 'probabilities'")
@@ -504,10 +591,96 @@ class Decision2Client:
             return SelectionVerdict(choice="continue_active", probs={"continue_active": 1.0}, confidence=1.0, latency_ms=ms, timed_out=True, reason=type(exc).__name__)
 
 
+    async def select_contingency(
+        self,
+        task_description: str,
+        executed_action_summary: str,
+        options: Sequence[Mapping[str, Any]],
+        *,
+        overlay_rgb: Any = None,
+        timeout_s: Optional[float] = None,
+    ) -> SelectionVerdict:
+        """Fast S1 multiple-choice visual selection over pre-computed contingency options (`opt_a..opt_h` | `none_replan`)."""
+        t0 = time.perf_counter()
+        opts = list(options)[:8]
+        if not opts:
+            return SelectionVerdict(
+                choice="none_replan",
+                probs={"none_replan": 1.0},
+                confidence=1.0,
+                latency_ms=0.0,
+                reason="no_options",
+            )
+
+        if self.config.backend == "mock":
+            if self._mock_select_fn is not None:
+                res = self._mock_select_fn(task_description, opts, overlay_rgb)
+                if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
+                    return await res
+                return res
+            ms = (time.perf_counter() - t0) * 1000.0
+            first_key = str(opts[0].get("option_key") or "opt_a").strip().lower()
+            probs = {str(o.get("option_key") or f"opt_{chr(ord('a') + i)}").strip().lower(): 0.05 for i, o in enumerate(opts)}
+            probs[first_key] = 0.78
+            probs["none_replan"] = 0.08
+            return SelectionVerdict(choice=first_key, probs=probs, confidence=0.78, latency_ms=ms, reason="mock_default")
+
+        eff_to = max(0.5, float(timeout_s if timeout_s is not None else self.config.timeout_s))
+        payload = build_contingency_payload(
+            task_description,
+            executed_action_summary,
+            opts,
+            overlay_rgb=overlay_rgb,
+            model=self.config.model,
+            jpeg_quality=self.config.jpeg_quality,
+        )
+        headers = {"Content-Type": "application/json"}
+        api_key = _resolve_api_key(self.config)
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+
+        try:
+            resp = await self._post_with_retry(payload, headers, eff_to)
+            ms = (time.perf_counter() - t0) * 1000.0
+            return parse_selection_response(resp.json(), len(opts), latency_ms=ms)
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            ms = (time.perf_counter() - t0) * 1000.0
+            return SelectionVerdict(
+                choice="none_replan",
+                probs={"none_replan": 1.0},
+                confidence=1.0,
+                latency_ms=ms,
+                timed_out=True,
+                reason="TimeoutError",
+            )
+        except httpx.HTTPStatusError as exc:
+            ms = (time.perf_counter() - t0) * 1000.0
+            code = exc.response.status_code if exc.response is not None else 0
+            return SelectionVerdict(
+                choice="none_replan",
+                probs={"none_replan": 1.0},
+                confidence=1.0,
+                latency_ms=ms,
+                timed_out=True,
+                reason=f"HTTP_{code}",
+            )
+        except Exception as exc:
+            ms = (time.perf_counter() - t0) * 1000.0
+            return SelectionVerdict(
+                choice="none_replan",
+                probs={"none_replan": 1.0},
+                confidence=1.0,
+                latency_ms=ms,
+                timed_out=True,
+                reason=type(exc).__name__,
+            )
+
+
 __all__ = [
     "Decision2Client",
     "Decision2Config",
     "SelectionVerdict",
+    "build_contingency_payload",
     "build_in_motion_payload",
     "build_selection_payload",
     "parse_selection_response",
