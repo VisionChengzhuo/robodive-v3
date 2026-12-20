@@ -421,3 +421,36 @@ def test_v3_1_unified_harvest_prevents_fast_look_from_starving_slow_goto_after_c
         assert tel["ik_check_calls"] == 2
     finally:
         gw.close()
+
+
+def test_v3_1_trailing_finish_cannot_overrule_existing_perception_and_finish_does_not_inflate_consec_perc() -> None:
+    """BUG-V3.1-1 & BUG-V3.1-2: K=2, perception_order=2, Racer 1=perception, Racer 2=finish -> perception MUST win."""
+    idx = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        i = idx
+        idx += 1
+        if i == 0:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_DelayedSSE(_sse_tool("python", {"code": "robot.look()"}), delay_s=0.01))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_DelayedSSE(_sse_tool("finish", {"status": "done", "summary": "premature"}), delay_s=0.05))
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        perception_order=2,
+        action_priority_after_perc=2,
+        async_transport=httpx.MockTransport(handler),
+    )
+    try:
+        r = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 30.0)
+        assert r.calls[0]["function"]["name"] == "python"
+        assert "look()" in r.calls[0]["function"]["arguments"]
+        tel = gw.telemetry()
+        assert tel["finish_overruled"] == 1
+        assert tel["perception_turns"] == 1
+        assert tel["consec_perc_max"] == 1
+    finally:
+        gw.close()

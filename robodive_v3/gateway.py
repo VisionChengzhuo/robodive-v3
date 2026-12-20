@@ -1168,15 +1168,15 @@ class AgenticRtcGateway(Gateway):
                         perception_cands.extend(b_perc)
                         if perc_first_ts is None:
                             perc_first_ts = perception_cands[0].arrived_at
-                        if first_valid_ts is None:
-                            first_valid_ts = b_perc[0].arrived_at
                     if b_act:
                         action_cands.extend(b_act)
                         if act_first_ts is None:
                             act_first_ts = action_cands[0].arrived_at
-                        if first_valid_ts is None:
-                            first_valid_ts = b_act[0].arrived_at
+                    if first_valid_ts is None and (b_perc or b_act):
+                        first_valid_ts = min(c.arrived_at for c in (b_perc[:1] + b_act[:1]))
                     if (b_perc or b_act) and ((had_fin and not had_valid_before) or b_fin):
+                        self._finish_overruled += 1
+                    elif b_fin and (perception_cands or action_cands):
                         self._finish_overruled += 1
 
                     # Unified Harvest Pool exit logic (v3.1):
@@ -1196,7 +1196,7 @@ class AgenticRtcGateway(Gateway):
                             break
                         continue
 
-                    if b_perc:
+                    if perception_cands:
                         if eff_perc_order <= 1 or self._perception_wait_s <= 0.0 or len(perception_cands) >= eff_perc_order or not tasks:
                             break
                         continue
@@ -1244,9 +1244,8 @@ class AgenticRtcGateway(Gateway):
         if winner.kind == "action":
             self._action_turns += 1
             self._consec_perception_turns = 0
-        else:
-            if winner.kind == "perception":
-                self._perception_turns += 1
+        elif winner.kind == "perception":
+            self._perception_turns += 1
             self._consec_perception_turns += 1
             if self._consec_perception_turns > self._consec_perc_max:
                 self._consec_perc_max = self._consec_perception_turns
