@@ -419,20 +419,31 @@ class AsyncTrajectoryStreamer:
             self.clear_pending_preemption()
 
     def publish_obs(self, slot: LatestObsSlot) -> None:
-        """Called ONLY by the main thread to publish a fresh immutable observation."""
+        """Called ONLY by the main thread to publish a fresh immutable observation.
+
+        Never pairs stale previous RGB frames or camera projectors with a new `obs_ts`.
+        """
+        has_live_rgb = (
+            slot.primary_rgb is not None
+            or slot.wrist_rgb is not None
+            or slot.left_wrist_rgb is not None
+        )
         with self._obs_lock:
             prev = self._latest_obs
-            if prev is not None and (not slot.conv_wire or not slot.tools or slot.projectors is None):
+            if not has_live_rgb and prev is not None:
+                # Ignore empty-RGB slots so we never advance obs_ts over recycled stale frames
+                return
+            if prev is not None and (not slot.conv_wire or not slot.tools or not slot.task_description):
                 slot = LatestObsSlot(
                     obs_ts=slot.obs_ts,
-                    primary_rgb=slot.primary_rgb if slot.primary_rgb is not None else prev.primary_rgb,
-                    wrist_rgb=slot.wrist_rgb if slot.wrist_rgb is not None else prev.wrist_rgb,
-                    left_wrist_rgb=slot.left_wrist_rgb if slot.left_wrist_rgb is not None else prev.left_wrist_rgb,
-                    tcp_xyz=slot.tcp_xyz if slot.tcp_xyz is not None else prev.tcp_xyz,
+                    primary_rgb=slot.primary_rgb,
+                    wrist_rgb=slot.wrist_rgb,
+                    left_wrist_rgb=slot.left_wrist_rgb,
+                    tcp_xyz=slot.tcp_xyz,
                     task_description=slot.task_description or prev.task_description,
                     conv_wire=slot.conv_wire if slot.conv_wire else prev.conv_wire,
                     tools=slot.tools if slot.tools else prev.tools,
-                    projectors=slot.projectors if slot.projectors is not None else prev.projectors,
+                    projectors=slot.projectors,
                 )
             self._latest_obs = slot
         with self._hooks_lock:
@@ -467,8 +478,51 @@ class AsyncTrajectoryStreamer:
         with self._preempt_lock:
             self._pending_preempt = None
 
+    def update_active_motion(
+        self,
+        target_xyz: Tuple[float, float, float],
+        angles: Optional[Tuple[float, float, float]] = None,
+        *,
+        active_obs_ts: Optional[float] = None,
+        active_summary: str = "",
+        arm: Optional[str] = None,
+    ) -> int:
+        """Atomically update active target/angles after an in-motion switch, advancing `motion_seq` so
+        any in-flight background S1 probes evaluating the superseded target are cleanly discarded."""
+        tgt = tuple(float(x) for x in target_xyz)
+        with self._obs_lock:
+            prev_info = dict(self._active_motion_info) if self._active_motion_info else {}
+            eff_arm = arm if arm is not None else prev_info.get("arm")
+            eff_obs_ts = float(active_obs_ts) if active_obs_ts is not None else float(prev_info.get("active_obs_ts", time.monotonic()))
+            summary = active_summary or (
+                f"goto({eff_arm}, [{tgt[0]:.3f}, {tgt[1]:.3f}, {tgt[2]:.3f}])"
+                if eff_arm
+                else f"goto([{tgt[0]:.3f}, {tgt[1]:.3f}, {tgt[2]:.3f}])"
+            )
+            self._motion_seq += 1
+            new_mseq = self._motion_seq
+            prev_info.update(
+                {
+                    "active_obs_ts": eff_obs_ts,
+                    "target_xyz": tgt,
+                    "angles": tuple(float(a) for a in angles) if angles is not None else prev_info.get("angles"),
+                    "arm": eff_arm,
+                    "active_summary": summary,
+                    "motion_seq": new_mseq,
+                }
+            )
+            self._active_motion_info = prev_info
+        with self._preempt_lock:
+            self._pending_preempt = None
+            self._pending_preempt_motion_seq = new_mseq
+            self._pending_preempt_obs_ts = 0.0
+        return new_mseq
+
     def poll_preemption(self, *, clear: bool = True) -> Optional[InMotionDecision]:
-        """O(1) non-blocking poll of any preemption verdict emitted by `_bg_inflight_discrim_loop`."""
+        """O(1) non-blocking poll of any preemption verdict emitted by `_bg_inflight_discrim_loop`.
+
+        Pure read (does NOT mutate counters/pool); main thread calls `confirm_preemption(dec)` once applied.
+        """
         with self._obs_lock:
             cur_mseq = self._motion_seq
         with self._preempt_lock:
@@ -480,9 +534,38 @@ class AsyncTrajectoryStreamer:
                 return None
             if clear:
                 self._pending_preempt = None
-        if dec.action == "switch" and dec.candidate is not None:
-            self._pool.evict_up_to(dec.candidate.obs_ts)
         return dec
+
+    def confirm_preemption(self, decision: Optional[InMotionDecision]) -> None:
+        """Commit telemetry counters, early-stop streak, slow-thinking escalation, and pool eviction/clear
+        ONLY when the main thread actually applies a background `source='inflight_bg'` preemption."""
+        if decision is None or getattr(decision, "source", "") != "inflight_bg":
+            return
+        act = str(getattr(decision, "action", "continue_active") or "continue_active")
+        if act == "slow_thinking":
+            with self._tel_lock:
+                self._inflight_slow_thinking += 1
+            with self._preempt_lock:
+                self._slow_thinking_requested = True
+            self._pool.clear()
+        elif act == "early_stop":
+            escalate = False
+            with self._preempt_lock:
+                self._consec_early_stops += 1
+                if self._consec_early_stops >= self._slow_thinking_after_es:
+                    self._slow_thinking_requested = True
+                    escalate = True
+            with self._tel_lock:
+                self._in_motion_early_stops += 1
+                if escalate:
+                    self._inflight_slow_thinking += 1
+            self._pool.clear()
+        elif act == "switch":
+            with self._tel_lock:
+                self._in_motion_switches += 1
+            cand = getattr(decision, "candidate", None)
+            if cand is not None:
+                self._pool.evict_up_to(cand.obs_ts)
 
     def consume_slow_thinking_request(self) -> bool:
         """Atomically consume pending slow-thinking escalation flag for `gateway.ask()`."""
@@ -981,6 +1064,7 @@ class AsyncTrajectoryStreamer:
                 with self._obs_lock:
                     m_info = dict(self._active_motion_info) if self._active_motion_info else None
                     plan_ts = self._turn_plan_ts
+                    cur_mseq = self._motion_seq
                 if slot is None or m_info is None:
                     continue
                 if slot.primary_rgb is None and slot.wrist_rgb is None and slot.left_wrist_rgb is None:
@@ -1006,8 +1090,8 @@ class AsyncTrajectoryStreamer:
                 if not valid_cands and not self._inflight_allow_no_cand_monitor:
                     continue
 
-                cand_sig = tuple((c.obs_ts, c.created_at) for c, _ in valid_cands)
-                # Fire on first tick, OR whenever a fresher RGB frame arrived OR new candidates entered pool!
+                cand_sig = (cur_mseq,) + tuple((c.obs_ts, c.created_at) for c, _ in valid_cands)
+                # Fire on first tick, on active target switch (cur_mseq changed), or on fresher RGB / new candidates!
                 if not first_tick and slot.obs_ts <= last_checked_obs_ts and cand_sig == last_checked_cand_sig:
                     continue
                 first_tick = False
@@ -1022,7 +1106,7 @@ class AsyncTrajectoryStreamer:
                         valid_cands,
                         spawn_stop_evt,
                         hard_stop_evt,
-                        motion_seq,
+                        cur_mseq,
                     )
                 )
                 d2_tasks.add(probe_task)
@@ -1141,16 +1225,24 @@ class AsyncTrajectoryStreamer:
             source="inflight_bg",
             obs_ts=slot.obs_ts,
             between_call=False,
-            evict_on_switch=False,  # evict when main thread consumes via poll_preemption()
+            evict_on_switch=False,
+            commit_state=False,  # pure: counters/streak/pool mutate ONLY when main thread calls confirm_preemption()
         )
-        if decision.action != "continue_active":
-            with self._preempt_lock:
-                if self._pending_preempt_motion_seq == motion_seq and slot.obs_ts >= self._pending_preempt_obs_ts:
-                    # Prefer safety stops over switches if same frame
-                    cur = self._pending_preempt
-                    if cur is None or cur.action == "switch" or decision.action in ("early_stop", "slow_thinking"):
-                        self._pending_preempt = decision
-                        self._pending_preempt_obs_ts = slot.obs_ts
+        with self._preempt_lock:
+            if self._pending_preempt_motion_seq != motion_seq:
+                return
+            if slot.obs_ts < self._pending_preempt_obs_ts:
+                # Out-of-order stale probe from an older frame: discard cleanly!
+                return
+            if slot.obs_ts > self._pending_preempt_obs_ts:
+                # Newer frame ALWAYS advances watermark; newer `continue_active` clears stale older preemption!
+                self._pending_preempt_obs_ts = slot.obs_ts
+                self._pending_preempt = None if decision.action == "continue_active" else decision
+            elif decision.action != "continue_active":
+                # Same-frame tie-break: prefer safety stops over switches
+                cur = self._pending_preempt
+                if cur is None or cur.action == "switch" or decision.action in ("early_stop", "slow_thinking"):
+                    self._pending_preempt = decision
 
     def _interpret_in_motion_verdict(
         self,
@@ -1161,6 +1253,7 @@ class AsyncTrajectoryStreamer:
         obs_ts: float,
         between_call: bool = False,
         evict_on_switch: bool = True,
+        commit_state: bool = True,
     ) -> InMotionDecision:
         probs = getattr(verdict, "probs", None)
         if not isinstance(probs, Mapping):
@@ -1182,11 +1275,12 @@ class AsyncTrajectoryStreamer:
         choice = str(getattr(verdict, "choice", "continue_active") or "continue_active").strip().lower()
 
         if choice == "slow_thinking" and p_slow >= self._slow_thinking_min_prob:
-            with self._tel_lock:
-                self._inflight_slow_thinking += 1
-            with self._preempt_lock:
-                self._slow_thinking_requested = True
-            self._pool.clear()
+            if commit_state:
+                with self._tel_lock:
+                    self._inflight_slow_thinking += 1
+                with self._preempt_lock:
+                    self._slow_thinking_requested = True
+                self._pool.clear()
             return InMotionDecision(
                 action="slow_thinking",
                 prob=p_slow,
@@ -1198,16 +1292,17 @@ class AsyncTrajectoryStreamer:
 
         if choice == "early_stop" and p_stop >= self._stop_min_prob:
             escalate = False
-            with self._preempt_lock:
-                self._consec_early_stops += 1
-                if self._consec_early_stops >= self._slow_thinking_after_es:
-                    self._slow_thinking_requested = True
-                    escalate = True
-            with self._tel_lock:
-                self._in_motion_early_stops += 1
-                if escalate:
-                    self._inflight_slow_thinking += 1
-            self._pool.clear()
+            if commit_state:
+                with self._preempt_lock:
+                    self._consec_early_stops += 1
+                    if self._consec_early_stops >= self._slow_thinking_after_es:
+                        self._slow_thinking_requested = True
+                        escalate = True
+                with self._tel_lock:
+                    self._in_motion_early_stops += 1
+                    if escalate:
+                        self._inflight_slow_thinking += 1
+                self._pool.clear()
             return InMotionDecision(
                 action="early_stop",
                 prob=p_stop,
@@ -1225,13 +1320,14 @@ class AsyncTrajectoryStreamer:
             if 0 <= s_idx < len(valid_cands):
                 p_sw = _p(choice)
                 if p_sw is not None and p_sw >= self._switch_min_prob and (p_sw - p_cont) >= self._switch_margin - 1e-9:
-                    with self._tel_lock:
-                        self._in_motion_switches += 1
-                        if between_call:
-                            self._in_motion_between_call_switches += 1
                     sw_cand = valid_cands[s_idx][0]
-                    if evict_on_switch:
-                        self._pool.evict_up_to(sw_cand.obs_ts)
+                    if commit_state:
+                        with self._tel_lock:
+                            self._in_motion_switches += 1
+                            if between_call:
+                                self._in_motion_between_call_switches += 1
+                        if evict_on_switch:
+                            self._pool.evict_up_to(sw_cand.obs_ts)
                     return InMotionDecision(
                         action="switch",
                         candidate=sw_cand,

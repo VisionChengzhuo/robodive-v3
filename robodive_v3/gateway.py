@@ -31,7 +31,6 @@ _ACTION_CALL_NAMES = frozenset(
         "gripper",
         "both",
         "home",
-        "wait",
         "arc",
         "push_arc",
         "move",
@@ -47,6 +46,7 @@ _ACTION_CALL_NAMES = frozenset(
         "eef",
     }
 )
+_WAIT_CALL_NAMES = frozenset({"wait", "sleep"})
 _COMPOUND_STMT_TYPES = (
     ast.If,
     ast.For,
@@ -289,6 +289,18 @@ def _extract_arm_name(
     return None
 
 
+
+def _code_has_wait(code: str) -> bool:
+    try:
+        tree = ast.parse(str(code or "").strip())
+    except Exception:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _call_func_name(node).lower() in _WAIT_CALL_NAMES:
+            return True
+    return False
+
+
 def _analyze_python_code(
     code: str,
     history_env: Optional[Mapping[str, Any]] = None,
@@ -474,7 +486,14 @@ def classify_reply(
                 first_arm = arm_name
             all_targets.extend(targets)
         combined = "\n".join(python_codes)
-        kind = "finish" if has_finish else ("action" if any_action else "perception")
+        if has_finish:
+            kind = "finish"
+        elif any_action:
+            kind = "action"
+        elif _code_has_wait(combined):
+            kind = "wait"
+        else:
+            kind = "perception"
         return _ClassifiedReply(
             racer_idx, endpoint_url, reply, kind, combined, all_targets, first_angles, first_arm, arrived_at=arrived_at, event=ev
         )
@@ -970,8 +989,16 @@ class AgenticRtcGateway(Gateway):
             self._prefetch_headstart_merges += 1
             return None, surv
 
-        # Case A: >= prefetch_min_bok_cands fresh post-motion ACTION cands -> S1 confidence-gated Visual BoK directly!
-        if len(surv) >= 2 and self._decision2_client is not None:
+        # Case A: >= prefetch_min_bok_cands fresh post-motion ACTION cands -> S1 confidence-gated Visual BoK!
+        # NEVER bypass S1 visual verification when `prefetch_min_bok_cands >= 2`.
+        if self._decision2_client is None or len(surv) < 2:
+            if self._prefetch_min_bok_cands >= 2:
+                self._streamer.cancel_draining()
+                self._streamer.clear_pool()
+                self._prefetch_headstart_merges += 1
+                return None, surv[:1]
+            chosen = surv[0]
+        else:
             chosen = self._run_on_persistent_loop(
                 self._select_action(
                     messages,
@@ -982,13 +1009,11 @@ class AgenticRtcGateway(Gateway):
                 )
             )
             if chosen is None:
-                # S1 rejected all prefetched candidates (`none_replan`) or low confidence -> fall back to live S2!
+                # S1 rejected all prefetched candidates (`none_replan`), tie/low-confidence, or no overlay -> live S2!
                 self._prefetch_low_conf_rejects += 1
                 self._streamer.cancel_draining()
                 self._streamer.clear_pool()
                 return None, []
-        else:
-            chosen = surv[0]
 
         self._streamer.cancel_draining()
         self._streamer.clear_pool()
@@ -1020,13 +1045,19 @@ class AgenticRtcGateway(Gateway):
             last_tools_snap = self._last_tools
 
         slow_thinking_active = False
-        if self._streamer is not None and hasattr(self._streamer, "consume_slow_thinking_request"):
+        if (
+            self._streamer is not None
+            and tools
+            and tool_choice != "none"
+            and not stop()
+            and hasattr(self._streamer, "consume_slow_thinking_request")
+        ):
             try:
                 slow_thinking_active = bool(self._streamer.consume_slow_thinking_request())
             except Exception:
                 slow_thinking_active = False
 
-        if slow_thinking_active and tools and tool_choice != "none" and not stop():
+        if slow_thinking_active:
             self._turn_seq += 1
             if self._streamer is not None:
                 self._streamer.cancel_draining()
@@ -1244,10 +1275,10 @@ class AgenticRtcGateway(Gateway):
         if len(action_cands) <= 1:
             if self._action_m >= 2:
                 self._bok_skipped_insufficient_cands += 1
-            return action_cands[0]
+            return None if allow_reject_none else action_cands[0]
         if self._decision2_client is None:
             self._bok_skipped_no_client += 1
-            return _select_fallback(action_cands, self._fallback_strategy)[1]
+            return None if allow_reject_none else _select_fallback(action_cands, self._fallback_strategy)[1]
 
         try:
             overlay_meta: List[Dict[str, Any]] = []
@@ -1283,7 +1314,7 @@ class AgenticRtcGateway(Gateway):
             if overlay_rgb is None:
                 self._overlay_render_none_count += 1
                 self._bok_skipped_no_overlay += 1
-                return _select_fallback(action_cands, self._fallback_strategy)[1]
+                return None if allow_reject_none else _select_fallback(action_cands, self._fallback_strategy)[1]
 
             self._overlay_render_ok_count += 1
             if isinstance(overlay_rgb, dict) and "_overlay_meta" in overlay_rgb:
@@ -1313,6 +1344,7 @@ class AgenticRtcGateway(Gateway):
             choice_str = str(getattr(verdict, "choice", "cand_0") or "cand_0").strip().lower()
             p_c0 = _as_finite_float(probs.get("cand_0")) if isinstance(probs, Mapping) else None
             p_ch = _as_finite_float(probs.get(choice_str)) if isinstance(probs, Mapping) else None
+            p_none = _as_finite_float(probs.get("none_replan")) if isinstance(probs, Mapping) else None
             margin_v = round(p_ch - p_c0, 4) if (p_ch is not None and p_c0 is not None) else None
 
             rejected_for_replan = False
@@ -1326,6 +1358,8 @@ class AgenticRtcGateway(Gateway):
                     sel_idx, chosen = _select_fallback(action_cands, self._fallback_strategy)
             elif allow_reject_none and (
                 choice_str == "none_replan"
+                or (p_none is not None and p_none >= 0.35)
+                or sel_opt is None
                 or (min_conf_for_accept is not None and (p_ch is None or p_ch < float(min_conf_for_accept)))
             ):
                 self._action_bok_ok += 1
@@ -1366,7 +1400,7 @@ class AgenticRtcGateway(Gateway):
         except Exception as exc:
             self._action_bok_errors += 1
             self._action_bok_last_error_type = type(exc).__name__
-            return _select_fallback(action_cands, self._fallback_strategy)[1]
+            return None if allow_reject_none else _select_fallback(action_cands, self._fallback_strategy)[1]
 
     async def _cancel_losers(self, pending: set["asyncio.Task[Any]"], task_eps: Mapping["asyncio.Task[Any]", str]) -> None:
         if not pending:
@@ -1440,6 +1474,7 @@ class AgenticRtcGateway(Gateway):
 
             perception_cands: List[_ClassifiedReply] = []
             live_action_cands: List[_ClassifiedReply] = []
+            wait_cands: List[_ClassifiedReply] = []
             finish_cands: List[_ClassifiedReply] = []
             fallback_no_tool: List[_ClassifiedReply] = []
             fallback_syntax: List[_ClassifiedReply] = []
@@ -1460,7 +1495,7 @@ class AgenticRtcGateway(Gateway):
                 and self._consec_perception_turns < 2
             )
             eff_perc_order = min(live_k, self._perc_fast_order) if use_fast_perc else min(live_k, self._perception_order)
-            eff_perc_wait_s = 0.0 if use_fast_perc else self._perception_wait_s
+            eff_perc_wait_s = 0.0 if (use_fast_perc and eff_perc_order <= 1) else self._perception_wait_s
 
             try:
                 while tasks and winner is None:
@@ -1523,6 +1558,8 @@ class AgenticRtcGateway(Gateway):
                             b_perc.append(c)
                         elif c.kind == "action":
                             b_act.append(c)
+                        elif c.kind == "wait":
+                            wait_cands.append(c)
                         elif c.kind == "finish":
                             b_fin.append(c)
 
@@ -1598,6 +1635,8 @@ class AgenticRtcGateway(Gateway):
                     winner = _select_fallback(perception_cands, self._fallback_strategy)[1]
                 elif merged_actions:
                     winner = await self._select_action(messages, merged_actions, deadline=deadline)
+                elif wait_cands:
+                    winner = wait_cands[0]
                 elif finish_cands:
                     winner = finish_cands[0]
                 elif fallback_no_tool:

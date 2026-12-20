@@ -349,10 +349,15 @@ def test_v322_zero_step_tax_atomic_goto_and_all_tool_async_overlap(monkeypatch) 
             return super().dispatch(name, args, kwargs)
 
     class _StopStreamer(_SpyStreamer):
-        def evaluate_in_motion(self, *a: Any, **kw: Any) -> Any:
-            return SimpleNamespace(action="early_stop", target_xyz=None, angles=None, candidate=None)
+        _current_turn_seq = 1
+        def evaluate_in_motion(self, *a: Any, between_call: bool = False, **kw: Any) -> Any:
+            if between_call:
+                return SimpleNamespace(action="early_stop", target_xyz=None, angles=None, candidate=None)
+            return SimpleNamespace(action="continue_active", target_xyz=None, angles=None, candidate=None)
 
     stop_proxy = PreemptibleSessionProxy(_StopSess(), lambda: _StopStreamer())
-    m = stop_proxy.dispatch("goto", ([0.10, 0.0, 0.2],), {"speed": 0.05})
-    assert hasattr(m, "reached") and hasattr(m, "steps") and m.steps == 0
-    assert real_gotos == [] and len(dry_gotos) == 1
+    stop_proxy.dispatch("goto", ([0.05, 0.0, 0.2],), {"speed": 0.05})  # call 0
+    real_gotos.clear()
+    m = stop_proxy.dispatch("goto", ([0.10, 0.0, 0.2],), {"speed": 0.05})  # call 1 (between-call early_stop)
+    assert m.reached is False and m.blocked is True and m.ok is False and m.steps == 0
+    assert real_gotos == []

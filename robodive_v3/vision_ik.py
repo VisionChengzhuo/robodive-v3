@@ -161,7 +161,11 @@ def render_trajectory_overlay(
             continue
         drawn_any = True
         c_arm = str(cand.get("arm") or "").strip().lower() if isinstance(cand, Mapping) else ""
-        cand_start_uv = arm_start_uvs.get(c_arm, default_start_uv)
+        if isinstance(start_xyz_by_arm, Mapping) and c_arm in ("left", "right"):
+            # Dual-arm: never draw an arrow from the OTHER arm's TCP if this arm's TCP wasn't projected
+            cand_start_uv = arm_start_uvs.get(c_arm)
+        else:
+            cand_start_uv = arm_start_uvs.get(c_arm, default_start_uv)
         if cand_start_uv is not None and cand_start_uv not in used_start_uvs:
             used_start_uvs.append(cand_start_uv)
         chain = ([cand_start_uv] + proj_uvs) if cand_start_uv is not None else proj_uvs

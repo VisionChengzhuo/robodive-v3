@@ -153,6 +153,7 @@ def build_selection_payload(
     overlay_rgb: Any,
     model: str = "gemini-decision-2",
     jpeg_quality: int = 90,
+    include_none_replan: bool = True,
 ) -> Dict[str, Any]:
     """Construct `POST /v1beta/decisions` multi-candidate visual Best-of-K payload."""
     cands = list(candidates)[:4]
@@ -177,9 +178,10 @@ def build_selection_payload(
         criteria[f"cand_{idx}"] = (
             f"Execute C{idx} ({summary[:80]}): most accurate visual target alignment, safest approach/grasp/placement."
         )
-    criteria["none_replan"] = (
-        "ALL candidates are clearly misaligned, targeting the wrong location, or unsafe; reject all and replan."
-    )
+    if include_none_replan:
+        criteria["none_replan"] = (
+            "ALL candidates are clearly misaligned, targeting the wrong location, or unsafe; reject all and replan."
+        )
 
     input_parts: List[Dict[str, Any]] = [{"type": "text", "text": "\n".join(lines)}]
     for _lbl, b64 in images:
@@ -446,6 +448,7 @@ class Decision2Client:
         *,
         overlay_rgb: Any = None,
         timeout_s: Optional[float] = None,
+        include_none_replan: bool = True,
     ) -> SelectionVerdict:
         t0 = time.perf_counter()
         cands = list(candidates)[:4]
@@ -469,6 +472,7 @@ class Decision2Client:
             overlay_rgb=overlay_rgb,
             model=self.config.model,
             jpeg_quality=self.config.jpeg_quality,
+            include_none_replan=include_none_replan,
         )
         headers = {"Content-Type": "application/json"}
         api_key = _resolve_api_key(self.config)

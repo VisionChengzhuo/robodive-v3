@@ -230,7 +230,7 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-_MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "wait", "arc", "push_arc"})
+_MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "arc", "push_arc"})
 
 
 class _InFlightPreempt(Exception):
@@ -356,7 +356,7 @@ class PreemptibleSessionProxy:
                 task_description=str(getattr(prev, "task_description", "") or ""),
                 conv_wire=tuple(getattr(prev, "conv_wire", ()) or ()),
                 tools=tuple(getattr(prev, "tools", ()) or ()),
-                projectors=projectors if projectors else getattr(prev, "projectors", None),
+                projectors=projectors if projectors else None,
             )
             streamer.publish_obs(slot)
         except Exception:
@@ -392,7 +392,7 @@ class PreemptibleSessionProxy:
                 task_description=str(getattr(prev, "task_description", "") or ""),
                 conv_wire=tuple(getattr(prev, "conv_wire", ()) or ()),
                 tools=tuple(getattr(prev, "tools", ()) or ()),
-                projectors=projectors if projectors else getattr(prev, "projectors", None),
+                projectors=projectors if projectors else None,
             )
             streamer.publish_obs(slot)
         except Exception:
@@ -400,7 +400,13 @@ class PreemptibleSessionProxy:
         return ts
 
     @contextlib.contextmanager
-    def _mid_motion_step_hook(self, streamer: Any, arm: Optional[str]) -> Iterator[None]:
+    def _mid_motion_step_hook(
+        self,
+        streamer: Any,
+        arm: Optional[str],
+        *,
+        can_switch_fn: Optional[Callable[[], bool]] = None,
+    ) -> Iterator[None]:
         """Hook `RoboDojoSession.host.driver.transmit` (0-line `hexashell/` diff) for true mid-motion RGB sampling + O(1) preemption."""
         host = getattr(self._session, "host", None)
         driver = getattr(host, "driver", None) if host is not None else None
@@ -422,7 +428,15 @@ class PreemptibleSessionProxy:
                 last_sample_ts = self._publish_in_step_robodojo_obs(streamer, host, driver, eff_arm)
             if hasattr(streamer, "poll_preemption"):
                 preempt = streamer.poll_preemption(clear=True)
-                if preempt is not None and str(getattr(preempt, "action", "continue_active")) in ("early_stop", "slow_thinking", "switch"):
+                p_act = str(getattr(preempt, "action", "continue_active")) if preempt is not None else "continue_active"
+                if preempt is not None and p_act in ("early_stop", "slow_thinking", "switch"):
+                    # P1 #3: Never interrupt a valid move for a rejected switch (budget exhausted or IK unreachable)!
+                    if p_act == "switch":
+                        if can_switch_fn is not None and not can_switch_fn():
+                            return snap
+                        new_pt, new_ang, _new_ts = self._extract_switch_pose(preempt)
+                        if new_pt is None or not self._validate_switch_ik(new_pt, new_ang, eff_arm):
+                            return snap
                     # Lock command to current live joint angles so the arm holds pose cleanly instead of pushing on
                     try:
                         if eff_arm is not None and eff_arm in driver.now.arms:
@@ -486,11 +500,13 @@ class PreemptibleSessionProxy:
             arms = getattr(st, "arms", None) if not isinstance(st, Mapping) else st.get("arms")
             if isinstance(arms, Mapping) and arms:
                 arm_key = str(arm or "right").strip().lower()
-                ast_obj = arms.get(arm_key) or next(iter(arms.values()), None)
+                ast_obj = arms.get(arm_key)
                 if ast_obj is not None:
                     opening = float(getattr(ast_obj, "gripper", 1.0) or 0.0)
                     goal = float(getattr(ast_obj, "goal", opening) or 0.0)
                     holding = getattr(ast_obj, "holding", False)
+                    raw_w = getattr(ast_obj, "width_m", None)
+                    width_m = float(raw_w) if raw_w is not None else round(max(0.0, min(1.0, opening)) * 0.08, 4)
             else:
                 opening = float(getattr(st, "gripper", 1.0) or 0.0)
                 width_m = float(getattr(st, "width_m", 0.08) or 0.0)
@@ -554,15 +570,12 @@ class PreemptibleSessionProxy:
         target_xyz: Tuple[float, float, float],
         *,
         steps: int = 0,
-        allow_dry_run: bool = True,
+        allow_dry_run: bool = False,
     ) -> Any:
-        if allow_dry_run and steps == 0:
-            dry_args = (arm, list(tcp)) if (self._is_dual and arm is not None) else (list(tcp),)
-            try:
-                return self._session.dispatch("goto", dry_args, {"dry_run": True})
-            except Exception:
-                pass
+        """Build a genuine upstream `Move` with `reached=False, blocked=True, ok=False` so caller REPL
+        code never mistakes an early-stopped move for a completed motion."""
         ang = cur_angles if cur_angles is not None else (0.0, 0.0, 0.0)
+        err_mm = round(math.dist(tcp, target_xyz) * 1000.0, 1)
         if self._is_dual:
             try:
                 from hexashell.robot.results import Move as DualMove  # type: ignore[import]
@@ -574,7 +587,7 @@ class PreemptibleSessionProxy:
                     angles=ang,
                     target=target_xyz,
                     target_angles=ang,
-                    err_mm=round(math.dist(tcp, target_xyz) * 1000.0, 1),
+                    err_mm=err_mm,
                     err_deg=0.0,
                     steps=int(steps),
                     path="direct",
@@ -582,6 +595,26 @@ class PreemptibleSessionProxy:
                     blocked=True,
                     dropped=False,
                     skipped=max(1, int(steps == 0)),
+                    notes=["early_stopped by in-flight visual arbitration"],
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                from hexashell.benches.results import Move as SingleMove  # type: ignore[import]
+
+                return SingleMove(
+                    reached=False,
+                    moved=(steps > 0),
+                    target=target_xyz,
+                    target_angles=ang,
+                    at=tcp,
+                    angles=ang,
+                    err_mm=err_mm,
+                    err_deg=0.0,
+                    steps=int(steps),
+                    blocked=True,
+                    dry_run=False,
                     notes=["early_stopped by in-flight visual arbitration"],
                 )
             except Exception:
@@ -619,6 +652,11 @@ class PreemptibleSessionProxy:
             elif len(args) == 1 and isinstance(args[0], str):
                 arm = args[0].strip().lower()
                 xyz_raw = kwargs.get("xyz")
+            elif isinstance(kwargs.get("arm"), str):
+                if kwargs["arm"] == "both":
+                    return None
+                arm = kwargs["arm"].strip().lower()
+                xyz_raw = args[0] if len(args) >= 1 else kwargs.get("xyz")
             else:
                 return None
         else:
@@ -637,6 +675,35 @@ class PreemptibleSessionProxy:
             if all(math.isfinite(v) for v in pt):
                 return (arm, pt)
         return None
+
+    def _confirm_preempt_safe(self, streamer: Any, decision: Any) -> None:
+        if decision is not None and hasattr(streamer, "confirm_preemption"):
+            try:
+                streamer.confirm_preemption(decision)
+            except Exception:
+                pass
+
+    def _update_active_motion_safe(
+        self,
+        streamer: Any,
+        target_xyz: Tuple[float, float, float],
+        angles: Optional[Tuple[float, float, float]],
+        *,
+        active_obs_ts: float,
+        active_summary: str,
+        arm: Optional[str],
+    ) -> None:
+        if hasattr(streamer, "update_active_motion"):
+            try:
+                streamer.update_active_motion(
+                    target_xyz,
+                    angles,
+                    active_obs_ts=active_obs_ts,
+                    active_summary=active_summary,
+                    arm=arm,
+                )
+            except Exception:
+                pass
 
     def _stop_motion_safe(self, streamer: Any, *, keep_fresh: bool, drain_inflight: bool) -> None:
         try:
@@ -791,6 +858,7 @@ class PreemptibleSessionProxy:
             if hasattr(streamer, "poll_preemption"):
                 post_p = streamer.poll_preemption(clear=True)
                 if post_p is not None and str(getattr(post_p, "action", "")) in ("early_stop", "slow_thinking"):
+                    self._confirm_preempt_safe(streamer, post_p)
                     early_stopped = True
             if not early_stopped and hasattr(streamer, "reset_early_stop_streak"):
                 streamer.reset_early_stop_streak()
@@ -844,31 +912,32 @@ class PreemptibleSessionProxy:
             eff_kw = dict(kwargs)
             eff_args = args
 
-            decision = self._eval_in_motion_safe(
-                streamer,
-                eff_target,
-                cur_angles,
-                active_obs_ts=active_obs_ts,
-                arm=arm,
-                between_call=is_between_call,
-                active_summary=self._build_op_summary("goto", eff_args, eff_kw, arm, eff_target),
-            )
-            act = str(getattr(decision, "action", "continue_active") or "continue_active")
-            if act in ("early_stop", "slow_thinking"):
-                self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
-                return self._make_early_stop_move(arm, tcp, cur_angles, eff_target, steps=0)
-            if act == "switch" and switches_done < self._max_switches:
-                new_pt, new_ang, new_ts = self._extract_switch_pose(decision)
-                if new_pt is not None and self._validate_switch_ik(new_pt, new_ang, arm):
-                    eff_target = new_pt
-                    eff_kw.pop("grip", None)
-                    eff_kw.pop("xyz", None)
-                    if new_ang is not None:
-                        cur_angles = new_ang
-                        eff_kw["pitch"], eff_kw["yaw"], eff_kw["roll"] = cur_angles
-                    active_obs_ts = new_ts
-                    eff_args = (arm, list(eff_target)) if (self._is_dual and arm is not None) else (list(eff_target),)
-                    switches_done += 1
+            if is_between_call:
+                decision = self._eval_in_motion_safe(
+                    streamer,
+                    eff_target,
+                    cur_angles,
+                    active_obs_ts=active_obs_ts,
+                    arm=arm,
+                    between_call=True,
+                    active_summary=self._build_op_summary("goto", eff_args, eff_kw, arm, eff_target),
+                )
+                act = str(getattr(decision, "action", "continue_active") or "continue_active")
+                if act in ("early_stop", "slow_thinking"):
+                    self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
+                    return self._make_early_stop_move(arm, tcp, cur_angles, eff_target, steps=0)
+                if act == "switch" and switches_done < self._max_switches:
+                    new_pt, new_ang, new_ts = self._extract_switch_pose(decision)
+                    if new_pt is not None and self._validate_switch_ik(new_pt, new_ang, arm):
+                        eff_target = new_pt
+                        eff_kw.pop("grip", None)
+                        eff_kw.pop("xyz", None)
+                        if new_ang is not None:
+                            cur_angles = new_ang
+                            eff_kw["pitch"], eff_kw["yaw"], eff_kw["roll"] = cur_angles
+                        active_obs_ts = new_ts
+                        eff_args = (arm, list(eff_target)) if (self._is_dual and arm is not None) else (list(eff_target),)
+                        switches_done += 1
 
             early_stopped = False
             self._start_motion_safe(
@@ -882,7 +951,11 @@ class PreemptibleSessionProxy:
             try:
                 while not _is_session_over(self._session):
                     try:
-                        with self._mid_motion_step_hook(streamer, arm):
+                        with self._mid_motion_step_hook(
+                            streamer,
+                            arm,
+                            can_switch_fn=lambda: switches_done < self._max_switches,
+                        ):
                             res = self._session.dispatch("goto", eff_args, eff_kw)
                         if hasattr(streamer, "record_micro_chunk"):
                             streamer.record_micro_chunk()
@@ -890,6 +963,7 @@ class PreemptibleSessionProxy:
                         if hasattr(streamer, "poll_preemption"):
                             post_p = streamer.poll_preemption(clear=True)
                             if post_p is not None and str(getattr(post_p, "action", "")) in ("early_stop", "slow_thinking"):
+                                self._confirm_preempt_safe(streamer, post_p)
                                 early_stopped = True
                         if not early_stopped and hasattr(streamer, "reset_early_stop_streak"):
                             streamer.reset_early_stop_streak()
@@ -897,24 +971,37 @@ class PreemptibleSessionProxy:
                     except _InFlightPreempt as pre:
                         p_act = str(getattr(pre.decision, "action", "early_stop"))
                         cur_tcp_now = self._read_tcp_xyz(arm=arm) or tcp
-                        if p_act == "switch" and switches_done < self._max_switches:
-                            new_pt, new_ang, new_ts = self._extract_switch_pose(pre.decision)
-                            if new_pt is not None and self._validate_switch_ik(new_pt, new_ang, arm):
-                                eff_target = new_pt
-                                eff_kw.pop("grip", None)
-                                eff_kw.pop("xyz", None)
-                                if new_ang is not None:
-                                    cur_angles = new_ang
-                                    eff_kw["pitch"], eff_kw["yaw"], eff_kw["roll"] = cur_angles
-                                active_obs_ts = new_ts
-                                eff_args = (arm, list(eff_target)) if (self._is_dual and arm is not None) else (list(eff_target),)
-                                switches_done += 1
-                                self._publish_live_obs(streamer, arm=arm)
-                                continue
-                        # Early stop or slow_thinking mid-motion preemption!
+                        if p_act == "switch":
+                            if switches_done < self._max_switches:
+                                new_pt, new_ang, new_ts = self._extract_switch_pose(pre.decision)
+                                if new_pt is not None and self._validate_switch_ik(new_pt, new_ang, arm):
+                                    self._confirm_preempt_safe(streamer, pre.decision)
+                                    eff_target = new_pt
+                                    eff_kw.pop("grip", None)
+                                    eff_kw.pop("xyz", None)
+                                    if new_ang is not None:
+                                        cur_angles = new_ang
+                                        eff_kw["pitch"], eff_kw["yaw"], eff_kw["roll"] = cur_angles
+                                    active_obs_ts = new_ts
+                                    eff_args = (arm, list(eff_target)) if (self._is_dual and arm is not None) else (list(eff_target),)
+                                    switches_done += 1
+                                    self._update_active_motion_safe(
+                                        streamer,
+                                        eff_target,
+                                        cur_angles,
+                                        active_obs_ts=active_obs_ts,
+                                        active_summary=self._build_op_summary("goto", eff_args, eff_kw, arm, eff_target),
+                                        arm=arm,
+                                    )
+                                    self._publish_live_obs(streamer, arm=arm)
+                                    continue
+                            # Rejected switch must NEVER abort a valid move as early_stop!
+                            continue
+                        # Confirmed early_stop or slow_thinking mid-motion preemption!
+                        self._confirm_preempt_safe(streamer, pre.decision)
                         early_stopped = True
-                        if hasattr(streamer, "record_early_stop_saved"):
-                            rem_m = math.dist(cur_tcp_now, eff_target)
+                        rem_m = math.dist(cur_tcp_now, eff_target)
+                        if rem_m > 0.005 and hasattr(streamer, "record_early_stop_saved"):
                             est_steps_saved = max(1, int(round(rem_m / 0.01)))
                             streamer.record_early_stop_saved(steps_saved=est_steps_saved, wall_saved_s=min(5.0, rem_m * 10.0))
                         return self._make_early_stop_move(
@@ -923,9 +1010,8 @@ class PreemptibleSessionProxy:
                             cur_angles,
                             eff_target,
                             steps=pre.steps_taken,
-                            allow_dry_run=False,
                         )
-                return self._make_early_stop_move(arm, tcp, cur_angles, eff_target, steps=0, allow_dry_run=False)
+                return self._make_early_stop_move(arm, tcp, cur_angles, eff_target, steps=0)
             finally:
                 self._stop_motion_safe(streamer, keep_fresh=(not early_stopped), drain_inflight=(not early_stopped))
 
@@ -997,28 +1083,47 @@ class PreemptibleSessionProxy:
                         chunk_kw["grip"] = final_grip
                     chunk_args: tuple = (arm, wp) if (self._is_dual and arm is not None) else (wp,)
                     try:
-                        with self._mid_motion_step_hook(streamer, arm):
+                        with self._mid_motion_step_hook(
+                            streamer,
+                            arm,
+                            can_switch_fn=lambda: switches_done < self._max_switches,
+                        ):
                             last_move = self._session.dispatch("goto", chunk_args, chunk_kw)
                     except _InFlightPreempt as pre:
                         p_act = str(getattr(pre.decision, "action", "early_stop"))
                         cur_tcp_now = self._read_tcp_xyz(arm=arm) or cur_tcp
-                        if p_act == "switch" and switches_done < self._max_switches:
-                            new_pt, new_ang, new_ts = self._extract_switch_pose(pre.decision)
-                            if new_pt is not None and self._validate_switch_ik(new_pt, new_ang, arm):
-                                cur_target = new_pt
-                                if new_ang is not None:
-                                    cur_angles = new_ang
-                                active_obs_ts = new_ts
-                                final_grip = None
-                                cur_tcp = cur_tcp_now
-                                switches_done += 1
-                                switched = True
-                                self._publish_live_obs(streamer, arm=arm)
-                                break
+                        if p_act == "switch":
+                            if switches_done < self._max_switches:
+                                new_pt, new_ang, new_ts = self._extract_switch_pose(pre.decision)
+                                if new_pt is not None and self._validate_switch_ik(new_pt, new_ang, arm):
+                                    self._confirm_preempt_safe(streamer, pre.decision)
+                                    cur_target = new_pt
+                                    if new_ang is not None:
+                                        cur_angles = new_ang
+                                    active_obs_ts = new_ts
+                                    final_grip = None
+                                    cur_tcp = cur_tcp_now
+                                    switches_done += 1
+                                    switched = True
+                                    self._update_active_motion_safe(
+                                        streamer,
+                                        cur_target,
+                                        cur_angles,
+                                        active_obs_ts=active_obs_ts,
+                                        active_summary=self._build_op_summary("goto", chunk_args, chunk_kw, arm, cur_target),
+                                        arm=arm,
+                                    )
+                                    self._publish_live_obs(streamer, arm=arm)
+                                    break
+                            # Rejected switch: replan remaining trajectory to original target cleanly (never early_stop!)
+                            cur_tcp = cur_tcp_now
+                            switched = True
+                            break
+                        self._confirm_preempt_safe(streamer, pre.decision)
                         stopped = True
                         early_stopped = True
-                        if hasattr(streamer, "record_early_stop_saved"):
-                            rem_m = math.dist(cur_tcp_now, cur_target)
+                        rem_m = math.dist(cur_tcp_now, cur_target)
+                        if rem_m > 0.005 and hasattr(streamer, "record_early_stop_saved"):
                             streamer.record_early_stop_saved(
                                 steps_saved=max(1, int(round(rem_m / 0.01))),
                                 wall_saved_s=min(5.0, rem_m * 10.0),
@@ -1029,7 +1134,6 @@ class PreemptibleSessionProxy:
                             cur_angles,
                             cur_target,
                             steps=pre.steps_taken,
-                            allow_dry_run=False,
                         )
                         break
 
@@ -1054,18 +1158,29 @@ class PreemptibleSessionProxy:
                             )
                         act = str(getattr(decision, "action", "continue_active") or "continue_active")
                         if act in ("early_stop", "slow_thinking"):
+                            self._confirm_preempt_safe(streamer, decision)
                             stopped = True
                             early_stopped = True
-                            if hasattr(streamer, "record_early_stop_saved"):
-                                rem_m = math.dist(tuple(wp), cur_target)
+                            cur_tcp_now = self._read_tcp_xyz(arm=arm) or tuple(wp)  # type: ignore[assignment]
+                            rem_m = math.dist(cur_tcp_now, cur_target)
+                            if rem_m > 0.005 and hasattr(streamer, "record_early_stop_saved"):
                                 streamer.record_early_stop_saved(
                                     steps_saved=max(1, int(round(rem_m / 0.01))),
                                     wall_saved_s=min(5.0, rem_m * 10.0),
                                 )
+                            # P1 #6: Return blocked/unreached Move (NOT the intermediate completed chunk's reached=True Move!)
+                            last_move = self._make_early_stop_move(
+                                arm,
+                                cur_tcp_now,
+                                cur_angles,
+                                cur_target,
+                                steps=int(getattr(last_move, "steps", 0) or 0),
+                            )
                             break
                         if act == "switch" and switches_done < self._max_switches:
                             new_pt, new_ang, new_ts = self._extract_switch_pose(decision)
                             if new_pt is not None and self._validate_switch_ik(new_pt, new_ang, arm):
+                                self._confirm_preempt_safe(streamer, decision)
                                 cur_target = new_pt
                                 if new_ang is not None:
                                     cur_angles = new_ang
@@ -1075,6 +1190,14 @@ class PreemptibleSessionProxy:
                                 cur_tcp = new_tcp if new_tcp is not None else tuple(wp)  # type: ignore[assignment]
                                 switches_done += 1
                                 switched = True
+                                self._update_active_motion_safe(
+                                    streamer,
+                                    cur_target,
+                                    cur_angles,
+                                    active_obs_ts=active_obs_ts,
+                                    active_summary=self._build_op_summary("goto", chunk_args, chunk_kw, arm, cur_target),
+                                    arm=arm,
+                                )
                                 break
                 if switched and not stopped:
                     continue
@@ -1082,6 +1205,7 @@ class PreemptibleSessionProxy:
             if not early_stopped and hasattr(streamer, "poll_preemption"):
                 post_p = streamer.poll_preemption(clear=True)
                 if post_p is not None and str(getattr(post_p, "action", "")) in ("early_stop", "slow_thinking"):
+                    self._confirm_preempt_safe(streamer, post_p)
                     early_stopped = True
             if not early_stopped and hasattr(streamer, "reset_early_stop_streak"):
                 streamer.reset_early_stop_streak()

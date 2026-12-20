@@ -496,8 +496,8 @@ def test_v33_verifier_bug1_headstart_never_stalls_live_perception() -> None:
 
 def test_v33_verifier_bugs2_3_4_and_robodojo_dual_arm_fixes() -> None:
     """Verify @verifier Bugs #2, #3, #4 and @5kpro-eval (#12) RoboDojo dual-arm fixes."""
-    # 1. @5kpro-eval #2: home/both/wait classified as "action", NEVER fast-returned as perception!
-    for code_str in ("robot.home()", "robot.wait(10)", "robot.both(left=dict(by=(0,0,0.1)))"):
+    # 1. @5kpro-eval #2 + @verifier #17.4: home/both classified as "action"; wait() classified as "wait" (NEVER action, NEVER fast-perc!)
+    for code_str in ("robot.home()", "robot.both(left=dict(by=(0,0,0.1)))"):
         rep = Reply(
             text="",
             calls=[{"id": "c", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": code_str})}}],
@@ -505,6 +505,13 @@ def test_v33_verifier_bugs2_3_4_and_robodojo_dual_arm_fixes() -> None:
             usage={"prompt": 10, "completion": 10},
         )
         assert classify_reply(rep).kind == "action", f"{code_str} must classify as action!"
+    rep_wait = Reply(
+        text="",
+        calls=[{"id": "c", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": "robot.wait(10)"})}}],
+        finish_reason="tool_calls",
+        usage={"prompt": 10, "completion": 10},
+    )
+    assert classify_reply(rep_wait).kind == "wait", "wait() must classify as 'wait', not 'action' or 'perception'!"
 
     # 2. @5kpro-eval #4: variable arm extraction + dual-arm IK returns None when arm is unknown
     rep_var_arm = Reply(
@@ -602,7 +609,7 @@ def test_v33_verifier_bugs2_3_4_and_robodojo_dual_arm_fixes() -> None:
             return InMotionDecision(action="early_stop")
 
     proxy = PreemptibleSessionProxy(ds, lambda: _SpySt(), chunk_m=0.20, max_chunks=2)
-    for non_motion in ("find", "measure", "look", "look_crop", "to_world", "to_pixel", "state", "task", "image"):
+    for non_motion in ("find", "measure", "look", "look_crop", "to_world", "to_pixel", "state", "task", "image", "wait"):
         stops.clear()
         proxy.dispatch(non_motion, (), {})
         assert stops == [(False, False)], f"{non_motion} failed to hard-flush stale bg pool!"
@@ -771,3 +778,278 @@ def test_v33_summarize_aggregates_inflight_and_wall_saved_metrics(tmp_path) -> N
     assert row["prefetch_bok_hits"] == 4
     assert row["perc_fast_returns"] == 3
     assert row["wall_saved_s"] == 15.5
+
+
+def test_v33_gate1_p1_1_2_stale_target_watermark_and_pure_bg_probes() -> None:
+    """#17 P1 #1 & #2:
+    - update_active_motion() advances motion_seq & clears stale pending preemption so old probes are discarded.
+    - Pure bg probes never mutate counters/streak/pool before confirm_preemption().
+    - Newer continue_active (T2) clears older unapplied early_stop (T1) and blocks late T1 from overriding T2."""
+    gw = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", k=1, async_rtc_enabled=False)
+    st = AsyncTrajectoryStreamer(
+        endpoints=[],
+        api_key="dummy",
+        body_builder=gw.body,
+        pieces_factory=gw.pieces,
+        classify_fn=classify_reply,
+        history_bindings_fn=lambda _m: {},
+        run_coro_fn=gw._run_on_persistent_loop,
+        inflight_discrim_enabled=False,
+    )
+    try:
+        st.update_context(_msgs(), NATIVE_TOOLS, task_description="test", turn_seq=1)
+        t_base = time.monotonic()
+        st.start_motion(t_base + 0.1, (0.3, 0.0, 0.2))
+        assert st._pool.put(_make_fc("robot.goto([0.4, 0.0, 0.2])", turn_seq=1, obs_ts=t_base + 1.0)) is True
+
+        # 1. Pure bg interpretation (commit_state=False) does NOT mutate counters/streak/pool!
+        es_v = SelectionVerdict(choice="early_stop", probs={"early_stop": 0.90, "continue_active": 0.05}, confidence=0.90)
+        d1 = st._interpret_in_motion_verdict(es_v, [], source="inflight_bg", obs_ts=t_base + 2.0, commit_state=False)
+        assert d1.action == "early_stop"
+        assert st.telemetry()["inflight_early_stops"] == 0, "Unapplied bg probe must NOT increment early_stop counter!"
+        assert len(st._pool) == 1, "Unapplied bg probe must NOT wipe pool!"
+        assert st.consume_slow_thinking_request() is False
+
+        # Simulate out-of-order watermark: T1 early_stop arrives, then T2 continue_active clears it!
+        mseq = st._motion_seq
+        with st._preempt_lock:
+            st._pending_preempt_motion_seq = mseq
+            st._pending_preempt_obs_ts = t_base + 2.0
+            st._pending_preempt = d1
+        # Newer T2 continue_active clears older T1 early_stop!
+        with st._preempt_lock:
+            assert (t_base + 5.0) > st._pending_preempt_obs_ts
+            st._pending_preempt_obs_ts = t_base + 5.0
+            st._pending_preempt = None
+        assert st.poll_preemption(clear=False) is None
+
+        # 2. update_active_motion() updates active target, increments motion_seq, and invalidates stale pending preemption
+        with st._preempt_lock:
+            st._pending_preempt = d1
+        new_mseq = st.update_active_motion((0.45, 0.05, 0.25), (85.0, 5.0, 0.0), active_obs_ts=t_base + 6.0, active_summary="goto([0.45, 0.05, 0.25])")
+        assert new_mseq == mseq + 1
+        assert st._active_motion_info["target_xyz"] == (0.45, 0.05, 0.25)
+        assert st.poll_preemption(clear=False) is None
+
+        # 3. confirm_preemption commits counters/streak/pool-clear ONCE when actually applied!
+        st.confirm_preemption(d1)
+        assert st.telemetry()["inflight_early_stops"] == 1
+        assert len(st._pool) == 0
+    finally:
+        st.close()
+        gw.close()
+
+
+def test_v33_gate1_p1_3_rejected_switch_never_aborts_as_early_stop() -> None:
+    """#17 P1 #3: A rejected switch (IK unreachable or switch budget exhausted) must NEVER abort a valid move as early_stop."""
+
+    class _FakeDriver:
+        def __init__(self) -> None:
+            self.pair = None
+            self.rig = SimpleNamespace(arms=("left", "right"))
+            self.command = {"left": np.zeros(7), "right": np.zeros(7)}
+            self.now = SimpleNamespace(
+                arms={
+                    "left": SimpleNamespace(joints=np.zeros(7), gripper=1.0),
+                    "right": SimpleNamespace(joints=np.zeros(7), gripper=1.0),
+                }
+            )
+            self.transmits = 0
+
+        def grasp_pose(self, arm: str) -> np.ndarray:
+            m = np.eye(4)
+            m[:3, 3] = (0.0, 0.2, 0.2)
+            return m
+
+        def transmit(self, joints: Any = None) -> Any:
+            self.transmits += 1
+            return self.now
+
+        def run_goto(self, arm: str, target: List[float]) -> Any:
+            for _ in range(6):
+                self.transmit({arm: np.ones(7)})
+            return SimpleNamespace(reached=True, blocked=False, dropped=False, at=tuple(target), steps=6)
+
+    class _FakeSess:
+        cameras = ["head", "right_wrist", "left_wrist"]
+        over = False
+
+        def __init__(self) -> None:
+            self.driver = _FakeDriver()
+            self.host = SimpleNamespace(driver=self.driver, snap=SimpleNamespace(images={}), cameras_now=lambda: {})
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return SimpleNamespace(arms={"left": SimpleNamespace(at=(0.0, 0.2, 0.2)), "right": SimpleNamespace(at=(0.0, -0.2, 0.2))})
+            if name == "goto":
+                return self.driver.run_goto(args[0], args[1])
+            return None
+
+    class _BadSwitchSt:
+        _current_turn_seq = 1
+        confirmed = 0
+
+        def latest_obs(self) -> Any:
+            return None
+
+        def publish_obs(self, slot: Any) -> None:
+            pass
+
+        def start_motion(self, *a: Any, **kw: Any) -> None:
+            pass
+
+        def stop_motion(self, **kw: Any) -> None:
+            pass
+
+        def record_micro_chunk(self) -> None:
+            pass
+
+        def evaluate_in_motion(self, *a: Any, **kw: Any) -> InMotionDecision:
+            return InMotionDecision(action="continue_active")
+
+        def poll_preemption(self, *, clear: bool = True) -> InMotionDecision:
+            return InMotionDecision(action="switch", target_xyz=(9.9, 9.9, 9.9), prob=0.9, source="inflight_bg")
+
+        def confirm_preemption(self, dec: Any) -> None:
+            self.confirmed += 1
+
+        def reset_early_stop_streak(self) -> None:
+            pass
+
+    sess = _FakeSess()
+    st = _BadSwitchSt()
+    # IK rejects (9.9, 9.9, 9.9) -> move MUST finish all 6 steps uninterrupted!
+    proxy = PreemptibleSessionProxy(
+        sess,
+        lambda: st,
+        ik_check_fn=lambda xyz, ang, arm=None: {"ok": False},
+        chunk_m=0.25,
+        max_switches_per_goto=2,
+    )
+    mv = proxy.dispatch("goto", ("left", [0.15, 0.20, 0.20]), {})
+    assert mv.reached is True and sess.driver.transmits == 6 and st.confirmed == 0
+
+
+def test_v33_gate1_p1_4_5_6_7_wait_no_fast_return_prefetch_gate_early_stop_move_and_no_stale_rgb() -> None:
+    """#17 P1 #4, #5, #6, #7 + P2 #16:
+    - #4: Fast robot.wait() NEVER fast-returns ahead of slower goto() action!
+    - #5: Prefetch never bypasses Decision2 when overlay is None or Decision2 ties (below margin) -> live S2 fallback!
+    - #6: Chunk-boundary early_stop returns Move(reached=False, blocked=True, ok=False) (NOT intermediate reached=True!).
+    - #7: publish_obs() never stamps fresh obs_ts onto stale recycled RGB/projectors!
+    - #16: tool_choice='none' (compaction) never consumes slow_thinking_request!"""
+    # P1 #4: Fast wait() vs slower goto()
+    call_idx = {"n": 0}
+
+    def handler_wait(req: httpx.Request) -> httpx.Response:
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        if idx == 0:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.wait(5)"), delay_s=0.01))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.4, 0.0, 0.2])"), delay_s=0.08))
+
+    d2_tie = Decision2Client(
+        Decision2Config(url="http://mock-d2", backend="mock", timeout_s=5.0),
+        mock_select_fn=lambda _t, _c, _o: SelectionVerdict(
+            choice="cand_0",
+            probs={"cand_0": 0.45, "cand_1": 0.45, "none_replan": 0.10},
+            confidence=0.45,
+        ),
+    )
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=1,
+        action_harvest_s=0.3,
+        perc_fast_order=1,
+        async_rtc_enabled=True,
+        decision2_client=d2_tie,
+        async_transport=httpx.MockTransport(handler_wait),
+    )
+    assert gw.streamer is not None
+    try:
+        r = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "goto" in r.calls[0]["function"]["arguments"], "Fast wait() must NOT beat slower goto()!"
+
+        # P1 #5a: Prefetch with >=2 cands and no overlay -> MUST reject and run live S2!
+        gw._turn_seq = 5
+        gw.streamer._pool.put(_make_fc("robot.goto([0.41, 0.0, 0.2])", turn_seq=5))
+        gw.streamer._pool.put(_make_fc("robot.goto([0.42, 0.0, 0.2])", turn_seq=5))
+        pref, hs = gw._try_consume_prefetch(_msgs(), time.monotonic() + 10.0)
+        assert pref is None and hs == []
+        assert gw.telemetry()["prefetch_low_conf_rejects"] == 1
+
+        # P1 #5b: Prefetch with overlay but Decision2 tie (below margin) -> MUST reject and run live S2!
+        gw._render_overlay_fn = lambda _m: {"primary": np.zeros((16, 16, 3), dtype=np.uint8)}
+        gw.streamer._pool.put(_make_fc("robot.goto([0.43, 0.0, 0.2])", turn_seq=5))
+        gw.streamer._pool.put(_make_fc("robot.goto([0.44, 0.0, 0.2])", turn_seq=5))
+        pref2, hs2 = gw._try_consume_prefetch(_msgs(), time.monotonic() + 10.0)
+        assert pref2 is None and hs2 == []
+        assert gw.telemetry()["prefetch_low_conf_rejects"] == 2
+
+        # P1 #7: publish_obs with empty RGB does NOT advance obs_ts over stale frames!
+        rgb1 = np.full((8, 8, 3), 50, dtype=np.uint8)
+        gw.streamer.publish_obs(LatestObsSlot(obs_ts=100.0, primary_rgb=rgb1, projectors={"primary": lambda x: (1.0, 1.0)}))
+        gw.streamer.publish_obs(LatestObsSlot(obs_ts=200.0, primary_rgb=None, wrist_rgb=None, left_wrist_rgb=None))
+        assert gw.streamer.latest_obs().obs_ts == 100.0, "Empty RGB slot must NOT stamp fresh obs_ts on stale frames!"
+        # Fresh RGB with projectors=None must NOT inherit old projectors!
+        rgb2 = np.full((8, 8, 3), 90, dtype=np.uint8)
+        gw.streamer.publish_obs(LatestObsSlot(obs_ts=201.0, primary_rgb=rgb2, projectors=None))
+        assert gw.streamer.latest_obs().obs_ts == 201.0 and gw.streamer.latest_obs().projectors is None
+
+        # P2 #16: tool_choice="none" must NOT consume pending slow_thinking_request!
+        with gw.streamer._preempt_lock:
+            gw.streamer._slow_thinking_requested = True
+        from hexashell.runtime.llm import Gateway as BaseGateway
+
+        orig_super = BaseGateway.ask
+        BaseGateway.ask = lambda s, m, t, **k: Reply(text="summary", calls=[], finish_reason="stop", usage={"prompt": 5, "completion": 5})  # type: ignore[method-assign]
+        try:
+            gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 5.0, tool_choice="none")
+            assert gw.streamer.consume_slow_thinking_request() is True, "tool_choice='none' must preserve slow_thinking_request!"
+        finally:
+            BaseGateway.ask = orig_super  # type: ignore[method-assign]
+    finally:
+        gw.close()
+
+    # P1 #6: Chunk-boundary early_stop returns Move(reached=False, blocked=True, ok=False)
+    class _ChunkSess:
+        cameras = ["agentview", "wrist"]
+        over = False
+        tcp = [0.0, 0.0, 0.2]
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return SimpleNamespace(at=tuple(self.tcp))
+            if name == "image":
+                return np.full((16, 16, 3), 80, dtype=np.uint8)
+            if name == "goto":
+                self.tcp = list(args[0])
+                return SimpleNamespace(reached=True, ok=True, blocked=False, dropped=False, at=tuple(self.tcp), steps=10)
+            return SimpleNamespace(ok=True)
+
+    class _ChunkStopSt:
+        _current_turn_seq = 1
+
+        def latest_obs(self) -> Any:
+            return None
+
+        def publish_obs(self, slot: Any) -> None:
+            pass
+
+        def start_motion(self, *a: Any, **kw: Any) -> None:
+            pass
+
+        def stop_motion(self, **kw: Any) -> None:
+            pass
+
+        def record_micro_chunk(self) -> None:
+            pass
+
+        def evaluate_in_motion(self, *a: Any, **kw: Any) -> InMotionDecision:
+            return InMotionDecision(action="early_stop")
+
+    p_chunk = PreemptibleSessionProxy(_ChunkSess(), lambda: _ChunkStopSt(), chunk_m=0.20, max_chunks=2)
+    res_c = p_chunk.dispatch("goto", ([0.50, 0.0, 0.2],), {})
+    assert res_c.reached is False and res_c.blocked is True and res_c.ok is False and res_c.steps == 10
