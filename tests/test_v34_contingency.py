@@ -298,11 +298,16 @@ def test_v34_proxy_flushes_on_all_non_motion_ops_and_supports_dual_arm_gripper_a
     assert prep.started == ["gripper", "both"]
     assert prep.stopped == 2
 
-    # Every non-motion PUBLIC op MUST invalidate speculative contingency so stdout is never bypassed!
-    for op in ("find", "measure", "look", "to_world", "to_pixel", "state", "task", "image", "things"):
+    # Coordinate-discovery & view/wait ops MUST invalidate speculative contingency so stdout is never bypassed,
+    # while passive read-only queries (`state`/`image`/`task`/`to_pixel`/`to_world`/`camera`) preserve warm waves (#38)!
+    for op in ("find", "measure", "look", "look_crop", "things", "wait"):
         prev_inv = prep.invalidated
         proxy.dispatch(op, (), {})
-        assert prep.invalidated == prev_inv + 1, f"Non-motion op {op!r} must invalidate contingency wave!"
+        assert prep.invalidated == prev_inv + 1, f"Discovery/wait op {op!r} must invalidate contingency wave!"
+    for ro_op in ("state", "image", "task", "to_pixel", "to_world", "camera"):
+        prev_inv = prep.invalidated
+        proxy.dispatch(ro_op, (), {})
+        assert prep.invalidated == prev_inv, f"Passive read-only op {ro_op!r} must NOT nuke an active motion cell wave!"
 
 
 def test_v34_headstart_action_does_not_stall_perception_turn() -> None:
@@ -740,3 +745,172 @@ def test_v34_unified_v33_inflight_monitor_coexists_with_contingency_and_off_reco
         assert gw.contingency_preparer._active_wave is None, "In-flight early_stop must invalidate contingency wave!"
     finally:
         gw.close()
+
+
+def test_v34_cell_level_wave_reuse_multi_effort_swarm_and_base_url_resolve(tmp_path: Any) -> None:
+    """#36/#37/#38/#39 Gate-2 physics & fleet-wide fixes:
+    1) Multi-primitive cell (`goto -> gripper -> goto -> state`) spawns ONLY 1 wave (no sub-step kill/restart churn)
+       and keeps the warm wave alive across trailing `robot.state()`!
+    2) Multi-Effort Swarm (`RTC_MC_BRANCH_EFFORT=mixed`): A/B use `low`, C/D use `medium`, `max_tokens >= 2048`.
+    3) `resolve_endpoints()` parses BOTH `url` and `base_url` and deduplicates preserving order (#39).
+    4) `RTC_MC_MODE=off` (pure v3.3) drains warm in-flight bg S2 streams across short 0.1s moves (`bg_fresh > 0`, `wall_saved_s > 0`)."""
+    from robodive_v3.runner import resolve_endpoints
+
+    # 3. Verify #39 fleet-wide `base_url` parsing + deduplication
+    ep_file = tmp_path / "endpoints.json"
+    ep_file.write_text(
+        json.dumps(
+            {
+                "endpoints": [
+                    {"base_url": "http://127.0.0.1:18400/v1", "effort": "low"},
+                    {"base_url": "http://127.0.0.1:18401/v1", "effort": "medium"},
+                    {"base_url": "http://127.0.0.1:18400/v1", "effort": "xhigh"},
+                    {"url": "http://127.0.0.1:18402/v1"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    resolved = resolve_endpoints(endpoints_file=str(ep_file))
+    assert resolved == [
+        "http://127.0.0.1:18400/v1",
+        "http://127.0.0.1:18401/v1",
+        "http://127.0.0.1:18402/v1",
+    ], f"Expected deduplicated base_url+url list, got {resolved}"
+
+    seen_mc_bodies: List[Dict[str, Any]] = []
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        last_c = body["messages"][-1]["content"]
+        is_mc = isinstance(last_c, list) and any(
+            isinstance(p, dict) and "Speculative Contingency Preparation" in str(p.get("text", ""))
+            for p in last_c
+        )
+        if is_mc:
+            seen_mc_bodies.append(body)
+            txt = str(last_c[0].get("text", ""))
+            if "Option A" in txt:
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.45, 0.0, 0.30])"), delay_s=0.14))
+            if "Option B" in txt:
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.46, 0.01, 0.25])"), delay_s=0.15))
+            if "Option C" in txt:
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.38, 0.0, 0.32])"), delay_s=0.18))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.look()"), delay_s=0.18))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.40, 0.0, 0.20])\nrobot.gripper(open=False)\nrobot.goto([0.40, 0.0, 0.30])"), delay_s=0.02))
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        qs = body.get("questions", {})
+        if "select_contingency" in qs:
+            return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.88, "opt_b": 0.06, "none_replan": 0.06}}}})
+        if "select_idle" in qs:
+            return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.80, "cand_1": 0.15, "none_replan": 0.05}}}})
+        return httpx.Response(200, json={"answers": {"select_in_motion": {"probabilities": {"continue_active": 0.95, "early_stop": 0.05}}}})
+
+    d2 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        reasoning_effort="medium",
+        max_tokens=8192,
+        k=2,
+        action_m=1,
+        action_harvest_s=0.1,
+        async_rtc_enabled=True,
+        mc_mode="fixed",
+        mc_fixed_b=4,
+        decision2_client=d2,
+        render_overlay_fn=lambda _c: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+        ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+
+    class _FastCellSess:
+        over = False
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "image":
+                return np.zeros((24, 24, 3), dtype=np.uint8)
+            if name == "state":
+                return types.SimpleNamespace(at=[0.35, 0.0, 0.20])
+            time.sleep(0.03)
+            return types.SimpleNamespace(ok=True, reached=True, blocked=False, dropped=False, refused=False, at=[0.40, 0.0, 0.20], steps=3)
+
+    proxy = PreemptibleSessionProxy(_FastCellSess(), lambda: gw.streamer, contingency_getter=lambda: gw.contingency_preparer, chunk_m=0.25)
+    try:
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert gw.reasoning_effort == "medium"
+
+        # 1. Multi-primitive cell (`goto -> gripper -> goto -> state`) MUST spawn ONLY 1 wave (4 branches, NOT 12!)
+        # Even though the motions finish in ~0.09s while S2 branches take 0.14-0.18s, warm drain catches them!
+        proxy.dispatch("goto", ([0.40, 0.0, 0.20],), {})
+        proxy.dispatch("gripper", (), {"open": False})
+        proxy.dispatch("goto", ([0.40, 0.0, 0.30],), {})
+        proxy.dispatch("state", (), {})
+
+        r2 = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.45" in r2.calls[0]["function"]["arguments"]
+        tel = gw.telemetry()
+        assert tel["mc_waves_started"] == 1, f"Expected 1 cell-level wave, got {tel['mc_waves_started']}"
+        assert tel["mc_branches_spawned"] == 4
+        assert tel["mc_options_ready"] >= 2
+        assert tel["mc_s1_calls"] == 1
+        assert tel["mc_hits"] == 1
+        assert tel["mc_wall_saved_s"] > 0.0
+        assert tel["mc_branch_effort"] == "mixed"
+        assert tel["mc_branch_max_tokens"] == 2048
+        assert len(seen_mc_bodies) == 4
+        eff_by_opt = {}
+        for b in seen_mc_bodies:
+            assert int(b.get("max_tokens", 0)) == 2048
+            txt = b["messages"][-1]["content"][0]["text"]
+            for oid in ("A", "B", "C", "D"):
+                if f"Option {oid}" in txt:
+                    eff_by_opt[oid] = b.get("reasoning_effort")
+        assert eff_by_opt.get("A") == "low" and eff_by_opt.get("B") == "low"
+        assert eff_by_opt.get("C") == "medium" and eff_by_opt.get("D") == "medium"
+    finally:
+        gw.close()
+
+    # 4. Pure v3.3 (`mc_mode="off"`): short 0.06s moves + 0.14s bg S2 streams -> warm drain produces bg_fresh > 0 & wall_saved_s > 0!
+    d2_v33 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
+
+    def s2_v33_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        last_c = body["messages"][-1]["content"]
+        is_bg = isinstance(last_c, list) and any(isinstance(p, dict) and "In-Motion Live Observation" in str(p.get("text", "")) for p in last_c)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.44, 0.0, 0.24])"), delay_s=(0.14 if is_bg else 0.02)))
+
+    gw33 = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=1,
+        action_harvest_s=0.1,
+        async_rtc_enabled=True,
+        mc_mode="off",
+        prefetch_min_bok_cands=1,
+        decision2_client=d2_v33,
+        render_overlay_fn=lambda _c: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+        ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+        async_transport=httpx.MockTransport(s2_v33_handler),
+    )
+    assert gw33.streamer is not None
+    gw33.streamer._stagger_s = 0.05
+    gw33.streamer._inflight_min_elapsed_s = 0.01
+    proxy33 = PreemptibleSessionProxy(_FastCellSess(), lambda: gw33.streamer, chunk_m=0.25)
+    try:
+        gw33.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        proxy33.dispatch("goto", ([0.40, 0.0, 0.20],), {})
+        proxy33.dispatch("gripper", (), {"open": False})
+        proxy33.dispatch("state", (), {})
+        gw33.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        tel33 = gw33.telemetry()
+        assert tel33["bg_fresh_candidates"] >= 1, f"Expected warm drain bg_fresh >= 1, got {tel33['bg_fresh_candidates']}"
+        assert tel33["prefetch_hits"] >= 1
+        assert tel33["wall_saved_s"] > 0.0
+    finally:
+        gw33.close()

@@ -609,10 +609,14 @@ def test_v33_verifier_bugs2_3_4_and_robodojo_dual_arm_fixes() -> None:
             return InMotionDecision(action="early_stop")
 
     proxy = PreemptibleSessionProxy(ds, lambda: _SpySt(), chunk_m=0.20, max_chunks=2)
-    for non_motion in ("find", "measure", "look", "look_crop", "to_world", "to_pixel", "state", "task", "image", "wait"):
+    for non_motion in ("find", "measure", "look", "look_crop", "things", "wait"):
         stops.clear()
         proxy.dispatch(non_motion, (), {})
         assert stops == [(False, False)], f"{non_motion} failed to hard-flush stale bg pool!"
+    for passive_ro in ("state", "image", "task", "to_pixel", "to_world", "camera"):
+        stops.clear()
+        proxy.dispatch(passive_ro, (), {})
+        assert stops == [], f"Passive read-only {passive_ro} must preserve warm in-flight pool!"
 
     # Dual-arm gripper on left arm (call_idx=0 then call_idx=1 triggers between-call early_stop -> real Grip fields!)
     proxy.dispatch("gripper", ("left", "open"), {})

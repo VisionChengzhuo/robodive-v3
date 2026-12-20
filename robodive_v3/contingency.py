@@ -674,11 +674,14 @@ class ContingencyPreparer:
         max_b: Optional[int] = None,
         drain_s: Optional[float] = None,
         grace_s: Optional[float] = None,
+        min_ready: Optional[int] = None,
         max_option_age_s: Optional[float] = None,
         min_prob: Optional[float] = None,
         min_margin: Optional[float] = None,
         replan_veto_prob: Optional[float] = None,
         s1_timeout_s: Optional[float] = None,
+        branch_reasoning_effort: Optional[str] = None,
+        branch_max_tokens: Optional[int] = None,
         stream: bool = True,
         ca_file: Optional[str] = None,
         async_transport: Optional[httpx.AsyncBaseTransport] = None,
@@ -703,8 +706,9 @@ class ContingencyPreparer:
         self._fixed_b = max(1, min(max_scenarios, int(fixed_b if fixed_b is not None else _env_int("RTC_MC_FIXED_B", 4, minimum=1))))
         self._min_b = max(1, min(max_scenarios, int(min_b if min_b is not None else _env_int("RTC_MC_MIN_B", 2, minimum=1))))
         self._max_b = max(self._min_b, min(max_scenarios, int(max_b if max_b is not None else _env_int("RTC_MC_MAX_B", 6, minimum=1))))
-        self._drain_s = max(0.0, float(drain_s if drain_s is not None else _env_float("RTC_MC_DRAIN_S", 2.5, minimum=0.0)))
-        self._grace_s = max(0.0, float(grace_s if grace_s is not None else _env_float("RTC_MC_GRACE_S", 0.45, minimum=0.0)))
+        self._drain_s = max(0.0, float(drain_s if drain_s is not None else _env_float("RTC_MC_DRAIN_S", 5.0, minimum=0.0)))
+        self._grace_s = max(0.0, float(grace_s if grace_s is not None else _env_float("RTC_MC_GRACE_S", 0.50, minimum=0.0)))
+        self._min_ready = max(1, int(min_ready if min_ready is not None else _env_int("RTC_MC_MIN_READY", 2, minimum=1)))
         self._max_option_age_s = max(
             0.5, float(max_option_age_s if max_option_age_s is not None else _env_float("RTC_MC_MAX_AGE_S", 15.0, minimum=0.5))
         )
@@ -714,6 +718,13 @@ class ContingencyPreparer:
             0.0, min(1.0, float(replan_veto_prob if replan_veto_prob is not None else _env_float("RTC_MC_REPLAN_VETO_PROB", 0.35, minimum=0.0)))
         )
         self._s1_timeout_s = max(0.5, float(s1_timeout_s if s1_timeout_s is not None else _env_float("RTC_MC_S1_TIMEOUT_S", 5.0, minimum=0.5)))
+        # Multi-Effort Swarm (#38): default "mixed" uses low on fast nominal/offset branches (A/B/E/F)
+        # and medium on deeper recovery branches (C/D/G/H), with max_tokens >= 2048 anti-truncation floor!
+        raw_eff = branch_reasoning_effort if branch_reasoning_effort is not None else _env_str("RTC_MC_BRANCH_EFFORT", "mixed")
+        eff_str = str(raw_eff or "mixed").strip().lower()
+        self._branch_reasoning_effort = eff_str if eff_str in ("mixed", "low", "medium", "xhigh", "inherit") else "mixed"
+        raw_mt = int(branch_max_tokens if branch_max_tokens is not None else _env_int("RTC_MC_BRANCH_MAX_TOKENS", 2048, minimum=0))
+        self._branch_max_tokens = 0 if raw_mt == 0 else max(2048, raw_mt)
 
         # Conversation & execution context state
         self._ctx_lock = threading.Lock()
@@ -771,6 +782,18 @@ class ContingencyPreparer:
     @property
     def mc_mode(self) -> str:
         return self._mc_mode
+
+    def has_active_wave(self, turn_seq: Optional[int] = None) -> bool:
+        """Return True if a live or ready contingency wave already exists for the current turn (cell-level lifecycle)."""
+        if not self.enabled:
+            return False
+        with self._ctx_lock:
+            req_tseq = self._current_turn_seq if turn_seq is None else int(turn_seq)
+        with self._wave_cond:
+            w = self._active_wave
+            if w is None or w.turn_seq != req_tseq:
+                return False
+            return (w.active_inflight > 0) or bool(w.options)
 
     def update_context(
         self,
@@ -883,13 +906,14 @@ class ContingencyPreparer:
         if not self._endpoints:
             return []
         eps = list(self._endpoints)
-        if self._admission is not None and len(eps) > 1:
-            eps.sort(key=lambda u: (self._admission.waiting(u), self._admission.running(u) or 0.0))
-            return [eps[i % len(eps)] for i in range(count)]
         with self._ctx_lock:
             start = self._ep_cursor % len(eps)
             self._ep_cursor = (self._ep_cursor + 1) % len(eps)
-        return [eps[(start + i) % len(eps)] for i in range(count)]
+        # Rotate first so idle endpoints with equal (waiting, running) spread evenly across GPUs (#39/#40)
+        eps = eps[start:] + eps[:start]
+        if self._admission is not None and len(eps) > 1:
+            eps.sort(key=lambda u: (self._admission.waiting(u), self._admission.running(u) or 0.0))
+        return [eps[i % len(eps)] for i in range(count)]
 
     def start_wave(
         self,
@@ -1037,8 +1061,8 @@ class ContingencyPreparer:
             f"{exec_line}\n"
             f"LIVE TCP BEFORE COMPLETION: {tcp_str}\n"
             f"{scenario.s2_hypothesis}\n"
-            "Constraints: Emit exactly ONE executable `python` tool call (never call `finish()`). "
-            "Use pure-RGB geometry and existing coordinates cleanly."
+            "Constraints: Keep reasoning brief and focused; emit exactly ONE clean executable `python` tool call "
+            "(never call `finish()`). Use pure-RGB geometry and existing coordinates cleanly."
         )
         parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt_text}]
         for label, frame in (("primary", slot.primary_rgb), ("wrist", slot.wrist_rgb), ("left_wrist", slot.left_wrist_rgb)):
@@ -1156,7 +1180,28 @@ class ContingencyPreparer:
             if not msgs:
                 return
             tools = list(slot.tools)
-            payload = json.dumps(self._body_builder(msgs, tools, "auto"), ensure_ascii=False).encode("utf-8", "replace")
+            body = dict(self._body_builder(msgs, tools, "auto"))
+            # Multi-Effort Swarm (#38): fast low-effort on nominal/offset branches (A/B/E/F) so ready options
+            # land in ~1.2-2.0s, medium on recovery branches (C/D/G/H), always >= 2048 max_tokens (no truncation!).
+            if self._branch_reasoning_effort == "mixed":
+                branch_eff = "low" if scenario.option_id in ("A", "B", "E", "F") else "medium"
+            elif self._branch_reasoning_effort in ("low", "medium", "xhigh"):
+                branch_eff = self._branch_reasoning_effort
+            else:
+                branch_eff = ""
+            if branch_eff:
+                body["reasoning_effort"] = branch_eff
+                ctk = dict(body.get("chat_template_kwargs") or {})
+                ctk["reasoning_effort"] = branch_eff
+                body["chat_template_kwargs"] = ctk
+            if self._branch_max_tokens > 0:
+                cur_mt = body.get("max_tokens")
+                try:
+                    cur_mt_int = int(cur_mt) if cur_mt is not None else self._branch_max_tokens
+                except (TypeError, ValueError):
+                    cur_mt_int = self._branch_max_tokens
+                body["max_tokens"] = min(cur_mt_int, self._branch_max_tokens) if cur_mt_int > 0 else self._branch_max_tokens
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
             parts = self._pieces_factory()
             done = False
             if not self._stream:
@@ -1281,6 +1326,7 @@ class ContingencyPreparer:
                 return None, [], 0.0
 
             drain_deadline = min(deadline - 0.5, t_wait0 + self._drain_s)
+            min_target = min(self._min_ready, max(1, wave.total_branches))
             grace_deadline: Optional[float] = None
             while True:
                 if stop() or self._active_wave is not wave:
@@ -1291,14 +1337,9 @@ class ContingencyPreparer:
                     break
                 if n_ready >= wave.total_branches:
                     break
-                if n_ready >= 1:
+                if n_ready >= min_target:
                     if grace_deadline is None:
-                        # If only 1 option arrived so far and more branches are still in-flight,
-                        # give a slightly wider grace window so S1 sees a richer multi-option menu.
-                        eff_grace = max(self._grace_s, 0.6) if (n_ready == 1 and wave.total_branches >= 2) else self._grace_s
-                        grace_deadline = min(drain_deadline, now + eff_grace)
-                    elif n_ready >= 2:
-                        grace_deadline = min(grace_deadline, now + self._grace_s)
+                        grace_deadline = min(drain_deadline, now + self._grace_s)
                     if now >= grace_deadline:
                         break
                     rem = max(0.005, min(0.05, grace_deadline - now))
@@ -1665,6 +1706,8 @@ class ContingencyPreparer:
             avg_hit_conf = round(self._mc_hit_conf_sum / float(self._mc_hits), 4) if self._mc_hits > 0 else 0.0
             return {
                 "mc_mode": self._mc_mode,
+                "mc_branch_effort": self._branch_reasoning_effort,
+                "mc_branch_max_tokens": self._branch_max_tokens,
                 "mc_rounds": self._mc_rounds,
                 "mc_hits": self._mc_hits,
                 "mc_replans": self._mc_replans,

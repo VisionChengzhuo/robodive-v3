@@ -307,9 +307,9 @@ class AsyncTrajectoryStreamer:
             if inflight_allow_no_cand_monitor is not None
             else _env_bool("RTC_V33_INFLIGHT_NO_CAND_MONITOR", True)
         )
-        self._inflight_drain_s = max(0.0, float(inflight_drain_s)) if inflight_drain_s is not None else _env_float("RTC_V32_INFLIGHT_DRAIN_S", 2.0, minimum=0.0)
+        self._inflight_drain_s = max(0.0, float(inflight_drain_s)) if inflight_drain_s is not None else _env_float("RTC_V32_INFLIGHT_DRAIN_S", 4.0, minimum=0.0)
         self._drain_keep_n = max(1, int(drain_keep_n)) if drain_keep_n is not None else _env_int("RTC_V32_DRAIN_KEEP_N", 2, minimum=1)
-        self._inflight_min_elapsed_s = max(0.0, float(inflight_min_elapsed_s)) if inflight_min_elapsed_s is not None else _env_float("RTC_V32_INFLIGHT_MIN_ELAPSED_S", 0.5, minimum=0.0)
+        self._inflight_min_elapsed_s = max(0.0, float(inflight_min_elapsed_s)) if inflight_min_elapsed_s is not None else _env_float("RTC_V32_INFLIGHT_MIN_ELAPSED_S", 0.10, minimum=0.0)
 
         self._obs_lock = threading.Lock()
         self._latest_obs: Optional[LatestObsSlot] = None
@@ -1051,7 +1051,7 @@ class AsyncTrajectoryStreamer:
             while not spawn_stop_evt.is_set() and not hard_stop_evt.is_set():
                 # Fixed-frequency cadence: sleep first (period_s) so initial motion frame has time to advance
                 # and staggered S2/obs updates can arrive; slice into 25ms steps for instant wake on stop_motion.
-                wait_s = self._inflight_discrim_period_s
+                wait_s = min(0.15, self._inflight_discrim_period_s) if first_tick else self._inflight_discrim_period_s
                 deadline_tick = time.monotonic() + wait_s
                 while not spawn_stop_evt.is_set() and not hard_stop_evt.is_set() and time.monotonic() < deadline_tick:
                     await asyncio.sleep(min(0.025, max(0.005, deadline_tick - time.monotonic())))
@@ -1114,6 +1114,18 @@ class AsyncTrajectoryStreamer:
                     )
                 )
                 d2_tasks.add(probe_task)
+            # #38 item 3: on soft stop (e.g. end of 0.45s sub-motion), let already-in-flight S1 probes land
+            # briefly instead of cancelling 8/9 probes mid-RTT!
+            if spawn_stop_evt.is_set() and not hard_stop_evt.is_set() and d2_tasks:
+                d2_drain_dl = time.monotonic() + min(1.5, self._inflight_d2_timeout_s)
+                while d2_tasks and not hard_stop_evt.is_set() and time.monotonic() < d2_drain_dl:
+                    done_set, d2_tasks = await asyncio.wait(
+                        d2_tasks,
+                        timeout=min(0.05, max(0.005, d2_drain_dl - time.monotonic())),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done_set:
+                        continue
         finally:
             for t in list(d2_tasks):
                 if not t.done():

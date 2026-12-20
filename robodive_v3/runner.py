@@ -205,10 +205,14 @@ def resolve_endpoints(
             items = raw.get("endpoints", raw) if isinstance(raw, Mapping) else raw
             if isinstance(items, list):
                 for item in items:
-                    if isinstance(item, str) and item.strip():
-                        urls.append(item.strip())
-                    elif isinstance(item, Mapping) and item.get("url"):
-                        urls.append(str(item["url"]).strip())
+                    u = ""
+                    if isinstance(item, str):
+                        u = item.strip()
+                    elif isinstance(item, Mapping):
+                        # #39 fleet-wide fix: accept BOTH "url" and "base_url" (used by A800/5000P/Yinhe configs!)
+                        u = str(item.get("url") or item.get("base_url") or "").strip()
+                    if u and u not in urls:
+                        urls.append(u)
         except Exception:
             pass
     if not urls:
@@ -232,6 +236,9 @@ def _env_float(name: str, default: float) -> float:
 
 
 _MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "arc", "push_arc"})
+# #38 Gate-2 guardrail: passive read-only status/geometry queries do NOT discover new objects or mutate sim,
+# so they preserve warm in-flight S2/contingency waves during a motion cell (`goto(); print(robot.state())`).
+_PASSIVE_READONLY_OPS = frozenset({"state", "image", "task", "to_pixel", "to_world", "camera"})
 
 
 class _InFlightPreempt(Exception):
@@ -394,9 +401,20 @@ class PreemptibleSessionProxy:
         has_grip_arg: bool = False,
         cell_motion_count: int = 1,
         action_summary: str = "",
+        force_restart: bool = False,
     ) -> None:
         if prep is None:
             return
+        # Cell-level wave lifecycle (#36): keep warm in-flight contingency branches alive across
+        # consecutive sub-motions (e.g. goto -> gripper -> goto) in the SAME cell unless target switched!
+        if not force_restart:
+            has_fn = getattr(prep, "has_active_wave", None)
+            if callable(has_fn):
+                try:
+                    if bool(has_fn()):
+                        return
+                except Exception:
+                    pass
         try:
             ctx = prep.build_complexity_context(
                 op_name=op_name,
@@ -987,13 +1005,15 @@ class PreemptibleSessionProxy:
         if streamer is None and prep is None:
             return self._session.dispatch(name, args, kwargs)
 
-        # Wave-v3.3/v3.4: NEVER run bg streaming or keep speculative waves on ANY non-motion op (`find`/`measure`/`look`/`wait`/etc.).
-        # Hard-clear stale bg candidates so `gateway.ask()` ALWAYS sees their stdout!
+        # Wave-v3.3/v3.4 (#38): Preserve warm in-flight S2/contingency waves across passive read-only queries
+        # (`state`/`image`/`task`/`to_pixel`/`to_world`/`camera`), while ALWAYS invalidating on perception
+        # discovery ops (`find`/`measure`/`look`/`look_crop`/`things`), `wait`, or unknown ops!
         if op not in _MOTION_OPS:
-            if streamer is not None:
-                self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
-            if prep is not None:
-                prep.invalidate_wave()
+            if op not in _PASSIVE_READONLY_OPS:
+                if streamer is not None:
+                    self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
+                if prep is not None:
+                    prep.invalidate_wave()
             return self._session.dispatch(name, args, kwargs)
 
         if op != "goto":
@@ -1145,6 +1165,7 @@ class PreemptibleSessionProxy:
                                             has_grip_arg=False,
                                             cell_motion_count=call_idx + 1,
                                             action_summary=sw_sum,
+                                            force_restart=True,
                                         )
                                     continue
                             continue
@@ -1312,6 +1333,7 @@ class PreemptibleSessionProxy:
                                             has_grip_arg=False,
                                             cell_motion_count=call_idx + 1,
                                             action_summary=sw_sum,
+                                            force_restart=True,
                                         )
                                     break
                             cur_tcp = cur_tcp_now
@@ -1407,6 +1429,7 @@ class PreemptibleSessionProxy:
                                         has_grip_arg=False,
                                         cell_motion_count=call_idx + 1,
                                         action_summary=sw_sum,
+                                        force_restart=True,
                                     )
                                 break
                 if switched and not stopped:

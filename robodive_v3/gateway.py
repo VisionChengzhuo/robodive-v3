@@ -754,8 +754,8 @@ class AgenticRtcGateway(Gateway):
         self._perc_fast_returns = 0
         self._overlap_saved_s = 0.0
         self._async_rtc_enabled = bool(async_rtc_enabled) if async_rtc_enabled is not None else _env_bool("RTC_V32_ASYNC", False)
-        self._prefetch_max_age_s = max(0.1, float(prefetch_max_age_s)) if prefetch_max_age_s is not None else _env_float("RTC_V32_PREFETCH_MAX_AGE_S", 2.0, minimum=0.1)
-        self._inflight_drain_s = max(0.0, float(inflight_drain_s)) if inflight_drain_s is not None else _env_float("RTC_V32_INFLIGHT_DRAIN_S", 2.0, minimum=0.0)
+        self._prefetch_max_age_s = max(0.1, float(prefetch_max_age_s)) if prefetch_max_age_s is not None else _env_float("RTC_V32_PREFETCH_MAX_AGE_S", 5.0, minimum=0.1)
+        self._inflight_drain_s = max(0.0, float(inflight_drain_s)) if inflight_drain_s is not None else _env_float("RTC_V32_INFLIGHT_DRAIN_S", 4.0, minimum=0.0)
         self._prefetch_min_bok_cands = max(1, int(prefetch_min_bok_cands)) if prefetch_min_bok_cands is not None else _env_int("RTC_V33_PREFETCH_MIN_BOK_CANDS", 2, minimum=1)
         self._prefetch_min_conf = max(0.0, float(prefetch_min_conf)) if prefetch_min_conf is not None else _env_float("RTC_V33_PREFETCH_MIN_CONF", self._idle_min_prob, minimum=0.0)
         default_perc_fast = 2 if self._async_rtc_enabled else 0
@@ -997,12 +997,12 @@ class AgenticRtcGateway(Gateway):
 
     def _pick_race_endpoints(self, count: int) -> List[str]:
         eps = list(self._endpoints)
-        if self._admission is not None and len(eps) > 1:
-            eps.sort(key=lambda u: (self._admission.waiting(u), self._admission.running(u) or 0.0))
-            return [eps[i % len(eps)] for i in range(count)]
         start = self._endpoint_cursor % len(eps)
         self._endpoint_cursor = (self._endpoint_cursor + 1) % len(eps)
-        return [eps[(start + i) % len(eps)] for i in range(count)]
+        eps = eps[start:] + eps[:start]
+        if self._admission is not None and len(eps) > 1:
+            eps.sort(key=lambda u: (self._admission.waiting(u), self._admission.running(u) or 0.0))
+        return [eps[i % len(eps)] for i in range(count)]
 
     def _try_consume_prefetch(
         self,
