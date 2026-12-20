@@ -330,3 +330,25 @@ def test_v322_zero_step_tax_atomic_goto_and_all_tool_async_overlap(monkeypatch) 
         proxy.dispatch(op_name, (), {})
         assert ("start", None) in events, f"{op_name} did not start bg streamer"
         assert ("stop", (True, True)) in events, f"{op_name} did not drain_inflight=True"
+
+    # 4. Atomic <0.22m early_stop returns Move-compatible object (has .reached/.steps) with ZERO real goto steps!
+    real_gotos: List[Tuple[tuple, dict]] = []
+    dry_gotos: List[Tuple[tuple, dict]] = []
+
+    class _StopSess(_Sess):
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "goto":
+                if kwargs.get("dry_run"):
+                    dry_gotos.append((args, kwargs))
+                    return SimpleNamespace(ok=True, reached=False, blocked=True, at=self.tcp, angles=None, steps=0)
+                real_gotos.append((args, kwargs))
+            return super().dispatch(name, args, kwargs)
+
+    class _StopStreamer(_SpyStreamer):
+        def evaluate_in_motion(self, *a: Any, **kw: Any) -> Any:
+            return SimpleNamespace(action="early_stop", target_xyz=None, angles=None, candidate=None)
+
+    stop_proxy = PreemptibleSessionProxy(_StopSess(), lambda: _StopStreamer())
+    m = stop_proxy.dispatch("goto", ([0.10, 0.0, 0.2],), {"speed": 0.05})
+    assert hasattr(m, "reached") and hasattr(m, "steps") and m.steps == 0
+    assert real_gotos == [] and len(dry_gotos) == 1

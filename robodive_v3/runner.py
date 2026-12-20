@@ -21,6 +21,7 @@ import os
 import re
 import sys
 import time
+import types
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 from urllib.parse import urlparse
@@ -439,7 +440,11 @@ class PreemptibleSessionProxy:
             act = str(getattr(decision, "action", "continue_active") or "continue_active")
             if act == "early_stop":
                 self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
-                return self._session.dispatch("state", (), {})
+                dry_args = (arm, list(tcp)) if (self._is_dual and arm is not None) else (list(tcp),)
+                try:
+                    return self._session.dispatch("goto", dry_args, {"dry_run": True})
+                except Exception:
+                    return types.SimpleNamespace(ok=False, reached=False, blocked=True, at=tcp, angles=cur_angles, steps=0)
             if act == "switch" and self._max_switches > 0:
                 cand = getattr(decision, "candidate", None)
                 new_xyz = getattr(decision, "target_xyz", None)
