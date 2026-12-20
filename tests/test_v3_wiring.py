@@ -247,6 +247,13 @@ def test_v3_ops_defaults_and_zero_legacy_references(monkeypatch) -> None:
         assert "launch_xpl_v3.py" in sh_txt and "OPENAI_API_KEY" in sh_txt and "HEXASHELL_SAM3_URL" in sh_txt
 
 
+def test_v3_make_robodojo_policy_host_imports_real_adapter(tmp_path: Path) -> None:
+    from robodive_v3.runner import make_robodojo_policy_host
+
+    host = make_robodojo_policy_host({"result_dir": str(tmp_path), "debug": True})
+    assert hasattr(host, "reset") and hasattr(host, "update_obs") and hasattr(host, "get_action")
+
+
 def test_v3_launch_xpl_registers_model_template_contract() -> None:
     lx_path = Path("/ytech_m2v8_hdd/tcz/agentic-rtc/ops/v3/launch_xpl_v3.py")
     if lx_path.is_file():

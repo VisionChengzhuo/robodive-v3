@@ -455,7 +455,7 @@ def play_robodojo(bridge: Any, info: Dict[str, Any], cfg: Dict[str, Any], result
 def make_robodojo_policy_host(cfg: Dict[str, Any]) -> Any:
     """Create a clean XPolicyLab `PolicyHost` routing directly to `robodive_v3.runner.play_robodojo`."""
     import traceback
-    from hexashell.xpl.host import PolicyHost  # type: ignore[import]
+    from hexashell.xpl.adapter import PolicyHost  # type: ignore[import]
 
     class _RoboDiveV3PolicyHost(PolicyHost):
         def _episode(self, bridge: Any, info: Dict[str, Any]) -> None:
