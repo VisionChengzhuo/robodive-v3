@@ -108,9 +108,10 @@ def render_trajectory_overlay(
     *,
     candidates: Sequence[Mapping[str, Any]],
     start_xyz: Optional[Sequence[float]] = None,
+    start_xyz_by_arm: Optional[Mapping[str, Sequence[float]]] = None,
     max_candidates: int = 4,
 ) -> Optional[Any]:
-    """Project `start_xyz -> candidate targets` onto a pure-RGB copy; returns `None` if no point projects."""
+    """Project `start_xyz -> candidate targets` onto a pure-RGB copy (per-arm TCP on dual-arm); returns `None` if no point projects."""
     pil = _to_pil_rgb(base_rgb)
     if pil is None or _PILImageDraw is None or not candidates:
         return None
@@ -128,14 +129,24 @@ def render_trajectory_overlay(
             return (max(0.0, min(float(w - 1), u)), max(0.0, min(float(h - 1), v)))
         return None
 
-    start_uv: Optional[Tuple[float, float]] = None
-    if start_xyz is not None and len(start_xyz) >= 3:
+    def _proj_start(xyz: Optional[Sequence[float]]) -> Optional[Tuple[float, float]]:
+        if xyz is None or len(xyz) < 3:
+            return None
         try:
-            start_uv = _in_bounds(project_fn((float(start_xyz[0]), float(start_xyz[1]), float(start_xyz[2]))))
+            return _in_bounds(project_fn((float(xyz[0]), float(xyz[1]), float(xyz[2]))))
         except Exception:
-            start_uv = None
+            return None
+
+    default_start_uv = _proj_start(start_xyz)
+    arm_start_uvs: Dict[str, Tuple[float, float]] = {}
+    if isinstance(start_xyz_by_arm, Mapping):
+        for arm_k, arm_xyz in start_xyz_by_arm.items():
+            auv = _proj_start(arm_xyz)
+            if auv is not None:
+                arm_start_uvs[str(arm_k).strip().lower()] = auv
 
     drawn_any = False
+    used_start_uvs: List[Tuple[float, float]] = []
     for idx, cand in enumerate(list(candidates)[: max(1, int(max_candidates))]):
         pts = _extract_candidate_xyz(cand)
         if not pts:
@@ -149,7 +160,11 @@ def render_trajectory_overlay(
         if not proj_uvs:
             continue
         drawn_any = True
-        chain = ([start_uv] + proj_uvs) if start_uv is not None else proj_uvs
+        c_arm = str(cand.get("arm") or "").strip().lower() if isinstance(cand, Mapping) else ""
+        cand_start_uv = arm_start_uvs.get(c_arm, default_start_uv)
+        if cand_start_uv is not None and cand_start_uv not in used_start_uvs:
+            used_start_uvs.append(cand_start_uv)
+        chain = ([cand_start_uv] + proj_uvs) if cand_start_uv is not None else proj_uvs
         for p0, p1 in zip(chain, chain[1:]):
             _draw_arrow(draw, p0, p1, color)
         end_u, end_v = proj_uvs[-1]
@@ -159,8 +174,9 @@ def render_trajectory_overlay(
 
     if not drawn_any:
         return None
-    if start_uv is not None:
-        su, sv = start_uv
+    if not used_start_uvs and default_start_uv is not None:
+        used_start_uvs.append(default_start_uv)
+    for su, sv in used_start_uvs:
         draw.ellipse([(su - 4, sv - 4), (su + 4, sv + 4)], fill=(0, 220, 255), outline=(0, 0, 0), width=1)
     return img
 
@@ -260,6 +276,20 @@ def build_session_rgb_overlay_renderer(
         )
         cand_arm = next((str(c.get('arm')).strip().lower() for c in candidates if isinstance(c, Mapping) and c.get('arm')), None)
         start_xyz = _safe_tcp_xyz(arm=cand_arm)
+        start_xyz_by_arm: Optional[Dict[str, Tuple[float, float, float]]] = None
+        if dual:
+            needed_arms = {
+                str(c.get("arm")).strip().lower()
+                for c in candidates
+                if isinstance(c, Mapping) and str(c.get("arm") or "").strip().lower() in ("left", "right")
+            }
+            arm_map: Dict[str, Tuple[float, float, float]] = {}
+            for ak in sorted(needed_arms):
+                txyz = _safe_tcp_xyz(arm=ak)
+                if txyz is not None:
+                    arm_map[ak] = txyz
+            if arm_map:
+                start_xyz_by_arm = arm_map
         overlays: Dict[str, Any] = {}
         projected_primary = False
         projected_wrist = False
@@ -272,6 +302,7 @@ def build_session_rgb_overlay_renderer(
                 _make_projector(cam),
                 candidates=candidates,
                 start_xyz=start_xyz,
+                start_xyz_by_arm=start_xyz_by_arm,
                 max_candidates=min(4, len(candidates)),
             )
             if ov is not None:
@@ -334,7 +365,14 @@ def build_session_ik_checker(
                 kw["yaw"] = float(angles[1])
             if angles[2] is not None:
                 kw["roll"] = float(angles[2])
-        args: Tuple[Any, ...] = ((arm or "right"), pt) if is_dual else (pt,)
+        if is_dual:
+            eff_arm = str(arm or "").strip().lower()
+            if eff_arm not in ("left", "right"):
+                # Never silently default unknown dual-arm candidates to "right" (prevents false left-arm rejections)
+                return None
+            args: Tuple[Any, ...] = (eff_arm, pt)
+        else:
+            args = (pt,)
         try:
             move = disp("goto", args, kw)
         except Exception:
@@ -599,11 +637,161 @@ def build_session_in_motion_overlay_renderer(
 
     return _render
 
+
+
+def _wrap_camera_pixel(cam_obj: Any) -> Optional[Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]]]:
+    pixel_fn = getattr(cam_obj, "pixel", None)
+    if not callable(pixel_fn):
+        return None
+
+    def _proj(xyz: Tuple[float, float, float]) -> Optional[Tuple[float, float]]:
+        try:
+            res = pixel_fn(np.asarray((float(xyz[0]), float(xyz[1]), float(xyz[2])), dtype=float))
+        except Exception:
+            return None
+        if isinstance(res, Mapping):
+            u = res.get("u", res.get("x"))
+            v = res.get("v", res.get("y"))
+            if u is not None and v is not None:
+                return (float(u), float(v))
+            return None
+        if isinstance(res, (list, tuple, np.ndarray)) and len(res) >= 2:
+            try:
+                u, v = float(res[0]), float(res[1])
+                if math.isfinite(u) and math.isfinite(v):
+                    return (u, v)
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    return _proj
+
+
+def capture_session_camera_projectors(
+    session: Any,
+) -> Dict[str, Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]]]:
+    """Main-thread snapshot of pure-math pinhole camera projectors (`Camera.pixel`, ZERO sim IPC after capture).
+
+    Safe to pass to background in-flight visual discrimination threads on both LIBERO-Pro 2.0 and RoboDojo.
+    """
+    out: Dict[str, Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]]] = {}
+    if session is None or _is_session_over(session):
+        return out
+    host = getattr(session, "host", None)
+    if host is None:
+        return out
+
+    dual = _is_dual_arm_session(session)
+    cam_map: Sequence[Tuple[str, str]] = (
+        (("primary", "head"), ("wrist", "right_wrist"), ("left_wrist", "left_wrist"))
+        if dual
+        else (("primary", "agentview"), ("wrist", "wrist"))
+    )
+
+    # Path 1: RoboDojo RobotHost.cameras_now() (pure math from host.snap)
+    cams_now_fn = getattr(host, "cameras_now", None)
+    if callable(cams_now_fn):
+        try:
+            cams = cams_now_fn()
+            if isinstance(cams, Mapping):
+                for key, cam_name in cam_map:
+                    cobj = cams.get(cam_name)
+                    if cobj is not None:
+                        fn = _wrap_camera_pixel(cobj)
+                        if fn is not None:
+                            out[key] = fn
+                if out:
+                    return out
+        except Exception:
+            pass
+
+    # Path 2: LIBERO ArmHost._views / views() (pure Camera objects attached to DepthView)
+    views_map: Optional[Mapping[str, Any]] = None
+    cached = getattr(host, "_views", None)
+    if isinstance(cached, tuple) and len(cached) >= 2 and isinstance(cached[1], Mapping):
+        views_map = cached[1]
+    elif callable(getattr(host, "views", None)):
+        try:
+            v = host.views()
+            if isinstance(v, Mapping):
+                views_map = v
+        except Exception:
+            views_map = None
+    if isinstance(views_map, Mapping):
+        for key, cam_name in cam_map:
+            vw = views_map.get(cam_name)
+            cobj = getattr(vw, "camera", None) if vw is not None else None
+            if cobj is not None:
+                fn = _wrap_camera_pixel(cobj)
+                if fn is not None:
+                    out[key] = fn
+    return out
+
+
+def render_in_motion_overlay_from_slot(
+    slot: Any,
+    active_target_xyz: Sequence[float],
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    projectors: Optional[Mapping[str, Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]]]] = None,
+    max_candidates: int = 3,
+) -> Optional[Dict[str, Any]]:
+    """Thread-safe in-memory pure-RGB in-motion overlay from `LatestObsSlot` (ZERO simulator calls!)."""
+    if slot is None:
+        return None
+    proj_map = projectors if projectors is not None else (getattr(slot, "projectors", None) or {})
+    start_xyz = getattr(slot, "tcp_xyz", None)
+    view_frames = (
+        ("primary", getattr(slot, "primary_rgb", None)),
+        ("wrist", getattr(slot, "wrist_rgb", None)),
+        ("left_wrist", getattr(slot, "left_wrist_rgb", None)),
+    )
+    overlays: Dict[str, Any] = {}
+    projected_primary = False
+    projected_wrist = False
+    for key, rgb in view_frames:
+        if rgb is None:
+            continue
+        proj_fn = proj_map.get(key) if isinstance(proj_map, Mapping) else None
+        ov = None
+        if callable(proj_fn):
+            try:
+                ov = render_in_motion_overlay(
+                    rgb,
+                    proj_fn,
+                    active_target_xyz=active_target_xyz,
+                    candidates=candidates,
+                    start_xyz=start_xyz,
+                    max_candidates=min(3, max(1, len(candidates) if candidates else 1)),
+                )
+            except Exception:
+                ov = None
+        if ov is not None:
+            overlays[key] = ov
+            if key == "primary":
+                projected_primary = True
+            else:
+                projected_wrist = True
+        else:
+            pil_live = _to_pil_rgb(rgb)
+            overlays[key] = pil_live if pil_live is not None else rgb
+    if not overlays:
+        return None
+    overlays["_overlay_meta"] = {
+        "projected_primary": projected_primary,
+        "projected_wrist": projected_wrist,
+        "raw_only": (not projected_primary) and (not projected_wrist),
+    }
+    return overlays
+
+
 __all__ = [
     "_is_session_over",
     "build_session_ik_checker",
     "build_session_rgb_overlay_renderer",
     "build_session_in_motion_overlay_renderer",
+    "capture_session_camera_projectors",
     "render_in_motion_overlay",
+    "render_in_motion_overlay_from_slot",
     "render_trajectory_overlay",
 ]

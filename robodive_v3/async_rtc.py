@@ -1,11 +1,14 @@
-"""RoboDive v3.2 High-Frequency Staggered Async Trajectory Streamer & In-Motion Arbitration.
+"""RoboDive v3.3 High-Frequency Decoupled Async Trajectory Streamer & Fixed-Frequency In-Flight Visual Discriminator.
 
-Strictly thread-safe:
-- Main thread publishes immutable `LatestObsSlot` snapshots (pure RGB + TCP + wire messages).
-- Background thread NEVER calls any simulator API; it only streams staggered vLLM requests
-  using the latest `LatestObsSlot` and stores validated `FreshCandidate` objects in `FreshCandidatePool`.
-- Main thread calls `evaluate_in_motion(...)` between micro-chunks to trigger online Decision2
-  visual arbitration (`continue_active` / `early_stop` / `switch_c0..c2`).
+Strictly thread-safe (zero simulator calls from background threads):
+- Main thread publishes immutable `LatestObsSlot` snapshots (pure RGB + TCP + stateless pinhole projectors + wire messages).
+- Background driver runs TWO truly decoupled fixed-frequency async loops during physical motion (ZERO stop-and-wait):
+  1. `_bg_s2_stagger_loop`: dispatches S2 trajectory generation at fixed interval `stagger_s`, never waiting for S1.
+  2. `_bg_inflight_discrim_loop`: dispatches S1 (Decision2) visual arbitration at independent fixed interval
+     `inflight_discrim_period_s` (with hard per-request timeout, fallback `continue_active`), rendering pure-RGB
+     overlays in memory from `LatestObsSlot` and publishing preemption verdicts (`switch` / `early_stop` / `slow_thinking`).
+- Main thread polls `poll_preemption()` in O(1) (at mid-motion control steps on RoboDojo or at call/chunk boundaries)
+  and runs zero-step-tax between-call `evaluate_in_motion(...)` checks between consecutive motion primitives.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from PIL import Image
 
 from hexashell.runtime.llm import Reply, _whole, read_usage
 from robodive_v3.admission import LoadAdmissionController
+from robodive_v3.vision_ik import render_in_motion_overlay_from_slot
 
 
 def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
@@ -50,6 +54,13 @@ def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
         return max(minimum, int(raw))
     except ValueError:
         return max(minimum, int(default))
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
 
 
 def _encode_rgb_data_url(img: Any, *, quality: int = 88) -> Optional[str]:
@@ -85,6 +96,7 @@ class LatestObsSlot:
     task_description: str = ""
     conv_wire: Tuple[Dict[str, Any], ...] = ()
     tools: Tuple[Dict[str, Any], ...] = ()
+    projectors: Optional[Mapping[str, Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]]]] = None
 
 
 @dataclass(frozen=True)
@@ -107,9 +119,9 @@ class FreshCandidate:
 
 @dataclass(frozen=True)
 class InMotionDecision:
-    """Online visual arbitration verdict returned between micro-chunks."""
+    """Online visual arbitration verdict (`continue_active` | `switch` | `early_stop` | `slow_thinking`)."""
 
-    action: str  # "continue_active" | "early_stop" | "switch"
+    action: str  # "continue_active" | "early_stop" | "switch" | "slow_thinking"
     candidate: Optional[FreshCandidate] = None
     target_xyz: Optional[Tuple[float, float, float]] = None
     angles: Optional[Tuple[float, float, float]] = None
@@ -117,6 +129,8 @@ class InMotionDecision:
     margin: float = 0.0
     timed_out: bool = False
     reason: str = ""
+    source: str = "boundary"  # "inflight_bg" | "between_call" | "boundary"
+    obs_ts: float = 0.0
 
 
 class FreshCandidatePool:
@@ -202,7 +216,7 @@ class FreshCandidatePool:
 
 
 class AsyncTrajectoryStreamer:
-    """Staggered background trajectory generator + online Decision2 in-motion arbiter."""
+    """Decoupled fixed-frequency background S2 trajectory generator + fixed-frequency S1 in-flight visual discriminator."""
 
     def __init__(
         self,
@@ -221,7 +235,14 @@ class AsyncTrajectoryStreamer:
         switch_min_prob: Optional[float] = None,
         switch_margin: Optional[float] = None,
         stop_min_prob: Optional[float] = None,
+        slow_thinking_min_prob: Optional[float] = None,
+        slow_thinking_after_early_stops: Optional[int] = None,
         bok_timeout_s: Optional[float] = None,
+        inflight_discrim_enabled: Optional[bool] = None,
+        inflight_discrim_period_s: Optional[float] = None,
+        inflight_d2_timeout_s: Optional[float] = None,
+        inflight_d2_max_inflight: Optional[int] = None,
+        inflight_allow_no_cand_monitor: Optional[bool] = None,
         inflight_drain_s: Optional[float] = None,
         drain_keep_n: Optional[int] = None,
         inflight_min_elapsed_s: Optional[float] = None,
@@ -247,7 +268,43 @@ class AsyncTrajectoryStreamer:
         self._switch_min_prob = max(0.0, float(switch_min_prob)) if switch_min_prob is not None else _env_float("RTC_V32_SWITCH_MIN_PROB", 0.45, minimum=0.0)
         self._switch_margin = max(0.0, float(switch_margin)) if switch_margin is not None else _env_float("RTC_V32_SWITCH_MARGIN", 0.12, minimum=0.0)
         self._stop_min_prob = max(0.0, float(stop_min_prob)) if stop_min_prob is not None else _env_float("RTC_V32_STOP_MIN_PROB", 0.60, minimum=0.0)
-        self._bok_timeout_s = max(0.5, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 5.0, minimum=0.5)
+        self._slow_thinking_min_prob = (
+            max(0.0, float(slow_thinking_min_prob))
+            if slow_thinking_min_prob is not None
+            else _env_float("RTC_V33_SLOW_THINKING_MIN_PROB", 0.60, minimum=0.0)
+        )
+        self._slow_thinking_after_es = (
+            max(1, int(slow_thinking_after_early_stops))
+            if slow_thinking_after_early_stops is not None
+            else _env_int("RTC_V33_SLOW_THINKING_AFTER_ES", 2, minimum=1)
+        )
+        self._bok_timeout_s = max(0.05, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 5.0, minimum=0.05)
+        self._inflight_discrim_enabled = (
+            bool(inflight_discrim_enabled)
+            if inflight_discrim_enabled is not None
+            else _env_bool("RTC_V33_INFLIGHT_DISCRIM", True)
+        )
+        self._inflight_discrim_period_s = (
+            max(0.05, float(inflight_discrim_period_s))
+            if inflight_discrim_period_s is not None
+            else _env_float("RTC_V33_INFLIGHT_DISCRIM_PERIOD_S", 0.5, minimum=0.05)
+        )
+        # Default 2.0s works over KML/Yinhe Decision2 proxy RTT (~700-1500ms) while honoring sub-500ms (e.g. 0.25s) cleanly!
+        self._inflight_d2_timeout_s = (
+            max(0.05, float(inflight_d2_timeout_s))
+            if inflight_d2_timeout_s is not None
+            else _env_float("RTC_V33_INFLIGHT_D2_TIMEOUT_S", 2.0, minimum=0.05)
+        )
+        self._inflight_d2_max_inflight = (
+            max(1, int(inflight_d2_max_inflight))
+            if inflight_d2_max_inflight is not None
+            else _env_int("RTC_V33_INFLIGHT_D2_MAX_INFLIGHT", 3, minimum=1)
+        )
+        self._inflight_allow_no_cand_monitor = (
+            bool(inflight_allow_no_cand_monitor)
+            if inflight_allow_no_cand_monitor is not None
+            else _env_bool("RTC_V33_INFLIGHT_NO_CAND_MONITOR", True)
+        )
         self._inflight_drain_s = max(0.0, float(inflight_drain_s)) if inflight_drain_s is not None else _env_float("RTC_V32_INFLIGHT_DRAIN_S", 2.0, minimum=0.0)
         self._drain_keep_n = max(1, int(drain_keep_n)) if drain_keep_n is not None else _env_int("RTC_V32_DRAIN_KEEP_N", 2, minimum=1)
         self._inflight_min_elapsed_s = max(0.0, float(inflight_min_elapsed_s)) if inflight_min_elapsed_s is not None else _env_float("RTC_V32_INFLIGHT_MIN_ELAPSED_S", 0.5, minimum=0.0)
@@ -272,6 +329,20 @@ class AsyncTrajectoryStreamer:
         self._last_motion_turn_seq: int = -1
         self._motion_seq: int = 0
 
+        # Non-blocking preemption slot populated by `_bg_inflight_discrim_loop`
+        self._preempt_lock = threading.Lock()
+        self._pending_preempt: Optional[InMotionDecision] = None
+        self._pending_preempt_motion_seq: int = 0
+        self._pending_preempt_obs_ts: float = 0.0
+        self._slow_thinking_requested: bool = False
+        self._consec_early_stops: int = 0
+
+        # Observer hooks for downstream extensions (e.g. Track 2 `S2-Serves-S1` ContingencyPreparer)
+        self._hooks_lock = threading.Lock()
+        self._motion_start_hooks: List[Callable[[Dict[str, Any], Optional[LatestObsSlot]], None]] = []
+        self._motion_obs_hooks: List[Callable[[LatestObsSlot], None]] = []
+        self._motion_stop_hooks: List[Callable[[bool, bool], None]] = []
+
         # Non-silent telemetry counters
         self._tel_lock = threading.Lock()
         self._bg_stagger_requests = 0
@@ -279,11 +350,33 @@ class AsyncTrajectoryStreamer:
         self._in_motion_d2_checks = 0
         self._in_motion_d2_ok = 0
         self._in_motion_d2_errors = 0
+        self._inflight_discrim_bg_calls = 0
+        self._inflight_discrim_timeouts = 0
         self._in_motion_switches = 0
         self._in_motion_early_stops = 0
+        self._inflight_slow_thinking = 0
+        self._inflight_early_stop_saved = 0
+        self._inflight_early_stop_steps_saved = 0
+        self._inflight_wall_saved_s = 0.0
         self._in_motion_between_call_checks = 0
         self._in_motion_between_call_switches = 0
         self._micro_chunks_executed = 0
+
+    def register_motion_hook(
+        self,
+        *,
+        on_start: Optional[Callable[[Dict[str, Any], Optional[LatestObsSlot]], None]] = None,
+        on_obs: Optional[Callable[[LatestObsSlot], None]] = None,
+        on_stop: Optional[Callable[[bool, bool], None]] = None,
+    ) -> None:
+        """Register read-only lifecycle observer hooks (e.g. for `S2-Serves-S1` contingency prep)."""
+        with self._hooks_lock:
+            if on_start is not None:
+                self._motion_start_hooks.append(on_start)
+            if on_obs is not None:
+                self._motion_obs_hooks.append(on_obs)
+            if on_stop is not None:
+                self._motion_stop_hooks.append(on_stop)
 
     def update_context(
         self,
@@ -318,16 +411,18 @@ class AsyncTrajectoryStreamer:
                 task_description=task_description or (prev.task_description if prev is not None else ""),
                 conv_wire=cw,
                 tools=tl,
+                projectors=prev.projectors if prev is not None else None,
             )
         if turn_advanced:
             self._cancel_draining_threads(except_turn_seq=new_tseq)
             self._pool.reset_for_turn(plan_ts)
+            self.clear_pending_preemption()
 
     def publish_obs(self, slot: LatestObsSlot) -> None:
         """Called ONLY by the main thread to publish a fresh immutable observation."""
         with self._obs_lock:
             prev = self._latest_obs
-            if prev is not None and (not slot.conv_wire or not slot.tools):
+            if prev is not None and (not slot.conv_wire or not slot.tools or slot.projectors is None):
                 slot = LatestObsSlot(
                     obs_ts=slot.obs_ts,
                     primary_rgb=slot.primary_rgb if slot.primary_rgb is not None else prev.primary_rgb,
@@ -337,8 +432,16 @@ class AsyncTrajectoryStreamer:
                     task_description=slot.task_description or prev.task_description,
                     conv_wire=slot.conv_wire if slot.conv_wire else prev.conv_wire,
                     tools=slot.tools if slot.tools else prev.tools,
+                    projectors=slot.projectors if slot.projectors is not None else prev.projectors,
                 )
             self._latest_obs = slot
+        with self._hooks_lock:
+            obs_hooks = list(self._motion_obs_hooks)
+        for hk in obs_hooks:
+            try:
+                hk(slot)
+            except Exception:
+                pass
 
     def latest_obs(self) -> Optional[LatestObsSlot]:
         with self._obs_lock:
@@ -347,6 +450,50 @@ class AsyncTrajectoryStreamer:
     def record_micro_chunk(self) -> None:
         with self._tel_lock:
             self._micro_chunks_executed += 1
+
+    def record_early_stop_saved(self, *, steps_saved: int = 0, wall_saved_s: float = 0.0) -> None:
+        with self._tel_lock:
+            if steps_saved > 0:
+                self._inflight_early_stop_steps_saved += int(steps_saved)
+            if wall_saved_s > 0.0 and math.isfinite(wall_saved_s):
+                self._inflight_wall_saved_s += float(wall_saved_s)
+
+    def set_episode_success_for_early_stop_saved(self, success: bool) -> None:
+        """Set episode-level early-stop recovery count (`1` if early stop fired and episode succeeded)."""
+        with self._tel_lock:
+            self._inflight_early_stop_saved = 1 if (success and self._in_motion_early_stops > 0) else 0
+
+    def clear_pending_preemption(self) -> None:
+        with self._preempt_lock:
+            self._pending_preempt = None
+
+    def poll_preemption(self, *, clear: bool = True) -> Optional[InMotionDecision]:
+        """O(1) non-blocking poll of any preemption verdict emitted by `_bg_inflight_discrim_loop`."""
+        with self._obs_lock:
+            cur_mseq = self._motion_seq
+        with self._preempt_lock:
+            dec = self._pending_preempt
+            if dec is None:
+                return None
+            if self._pending_preempt_motion_seq != cur_mseq:
+                self._pending_preempt = None
+                return None
+            if clear:
+                self._pending_preempt = None
+        if dec.action == "switch" and dec.candidate is not None:
+            self._pool.evict_up_to(dec.candidate.obs_ts)
+        return dec
+
+    def consume_slow_thinking_request(self) -> bool:
+        """Atomically consume pending slow-thinking escalation flag for `gateway.ask()`."""
+        with self._preempt_lock:
+            req = self._slow_thinking_requested
+            self._slow_thinking_requested = False
+            return req
+
+    def reset_early_stop_streak(self) -> None:
+        with self._preempt_lock:
+            self._consec_early_stops = 0
 
     def get_fresh_candidates(
         self,
@@ -381,6 +528,18 @@ class AsyncTrajectoryStreamer:
                 "in_motion_between_call_checks": self._in_motion_between_call_checks,
                 "in_motion_between_call_switches": self._in_motion_between_call_switches,
                 "micro_chunks_executed": self._micro_chunks_executed,
+                # Canonical v3.3 fixed-frequency in-flight telemetry counters
+                "inflight_discrim_calls": self._in_motion_d2_checks,
+                "inflight_discrim_bg_calls": self._inflight_discrim_bg_calls,
+                "inflight_discrim_ok": self._in_motion_d2_ok,
+                "inflight_discrim_errors": self._in_motion_d2_errors,
+                "inflight_discrim_timeouts": self._inflight_discrim_timeouts,
+                "inflight_switches": self._in_motion_switches,
+                "inflight_early_stops": self._in_motion_early_stops,
+                "inflight_slow_thinking": self._inflight_slow_thinking,
+                "inflight_early_stop_saved": self._inflight_early_stop_saved,
+                "inflight_early_stop_steps_saved": self._inflight_early_stop_steps_saved,
+                "inflight_wall_saved_s": round(self._inflight_wall_saved_s, 3),
             }
 
     def active_inflight_count(self, *, required_turn_seq: Optional[int] = None) -> int:
@@ -467,14 +626,17 @@ class AsyncTrajectoryStreamer:
         active_target_xyz: Tuple[float, float, float],
         active_angles: Optional[Tuple[float, float, float]] = None,
         arm: Optional[str] = None,
+        *,
+        active_summary: str = "",
+        extra_meta: Optional[Mapping[str, Any]] = None,
     ) -> None:
-        """Start background staggered trajectory streaming while the robot executes micro-chunks."""
+        """Start decoupled background S2 streaming + fixed-frequency S1 in-flight visual discrimination."""
         with self._obs_lock:
             turn_seq = self._current_turn_seq
             plan_ts = self._turn_plan_ts
             same_turn = (self._last_motion_turn_seq == turn_seq and plan_ts > 0.0)
         if same_turn:
-            # Consecutive goto() in the same cell: keep hot in-flight bg streams alive to relay into this motion!
+            # Consecutive motion in the same cell: keep hot in-flight bg S2 streams alive to relay into this motion!
             self.stop_motion(keep_fresh=True, drain_inflight=True)
         else:
             self.stop_motion(keep_fresh=False, drain_inflight=False)
@@ -482,16 +644,45 @@ class AsyncTrajectoryStreamer:
                 self._pool.evict_up_to(min(plan_ts, float(active_obs_ts)))
             else:
                 self._pool.evict_up_to(float(active_obs_ts))
+
+        tgt_tuple = tuple(float(x) for x in active_target_xyz)
+        summary = active_summary or (
+            f"goto({arm}, [{tgt_tuple[0]:.3f}, {tgt_tuple[1]:.3f}, {tgt_tuple[2]:.3f}])"
+            if arm
+            else f"goto([{tgt_tuple[0]:.3f}, {tgt_tuple[1]:.3f}, {tgt_tuple[2]:.3f}])"
+        )
+        m_info: Dict[str, Any] = {
+            "active_obs_ts": float(active_obs_ts),
+            "target_xyz": tgt_tuple,
+            "angles": tuple(float(a) for a in active_angles) if active_angles is not None else None,
+            "arm": arm,
+            "active_summary": summary,
+            "turn_seq": turn_seq,
+        }
+        if extra_meta:
+            m_info.update(dict(extra_meta))
+
         with self._obs_lock:
             self._last_motion_turn_seq = turn_seq
-            self._active_motion_info = {
-                "active_obs_ts": float(active_obs_ts),
-                "target_xyz": tuple(float(x) for x in active_target_xyz),
-                "angles": tuple(float(a) for a in active_angles) if active_angles is not None else None,
-                "arm": arm,
-            }
+            self._active_motion_info = dict(m_info)
             self._motion_seq += 1
             motion_seq = self._motion_seq
+            slot_snap = self._latest_obs
+        m_info["motion_seq"] = motion_seq
+
+        with self._preempt_lock:
+            self._pending_preempt = None
+            self._pending_preempt_motion_seq = motion_seq
+            self._pending_preempt_obs_ts = 0.0
+
+        with self._hooks_lock:
+            start_hooks = list(self._motion_start_hooks)
+        for hk in start_hooks:
+            try:
+                hk(dict(m_info), slot_snap)
+            except Exception:
+                pass
+
         spawn_stop_evt = threading.Event()
         hard_stop_evt = threading.Event()
         with self._bg_lock:
@@ -501,15 +692,23 @@ class AsyncTrajectoryStreamer:
             t = threading.Thread(
                 target=self._bg_thread_main,
                 args=(spawn_stop_evt, hard_stop_evt, motion_seq, turn_seq),
-                name=f"v32-async-streamer-{motion_seq}",
+                name=f"v33-async-driver-{motion_seq}",
                 daemon=True,
             )
             self._bg_thread = t
             t.start()
 
     def stop_motion(self, *, keep_fresh: bool = True, drain_inflight: bool = True) -> None:
-        """Stop spawning new bg requests. If `drain_inflight=True` & `keep_fresh=True`, let the
-        freshest hot in-flight streams finish naturally into `FreshCandidatePool` without blocking."""
+        """Stop spawning new bg S2 & S1 requests. If `drain_inflight=True` & `keep_fresh=True`, let the
+        freshest hot in-flight S2 streams finish naturally into `FreshCandidatePool` without blocking."""
+        with self._hooks_lock:
+            stop_hooks = list(self._motion_stop_hooks)
+        for hk in stop_hooks:
+            try:
+                hk(bool(keep_fresh), bool(drain_inflight))
+            except Exception:
+                pass
+
         with self._bg_lock:
             spawn_evt = self._bg_spawn_stop_evt
             hard_evt = self._bg_hard_stop_evt
@@ -518,7 +717,6 @@ class AsyncTrajectoryStreamer:
             self._bg_spawn_stop_evt = None
             self._bg_hard_stop_evt = None
             self._bg_thread = None
-            # Prune completed draining threads
             self._draining_entries = [e for e in self._draining_entries if e[0].is_alive()]
             if keep_fresh and drain_inflight:
                 if t is not None and spawn_evt is not None and hard_evt is not None and t.is_alive():
@@ -551,6 +749,7 @@ class AsyncTrajectoryStreamer:
             self._active_motion_info = None
         if not keep_fresh:
             self._pool.clear()
+            self.clear_pending_preemption()
 
     def close(self) -> None:
         self.stop_motion(keep_fresh=False, drain_inflight=False)
@@ -620,6 +819,36 @@ class AsyncTrajectoryStreamer:
         motion_seq: int,
         turn_seq: int,
     ) -> None:
+        """Run decoupled S2 generation loop + fixed-frequency S1 visual discrimination loop concurrently."""
+        s2_task = asyncio.create_task(self._bg_s2_stagger_loop(spawn_stop_evt, hard_stop_evt, motion_seq, turn_seq))
+        discrim_task: Optional[asyncio.Task[None]] = None
+        if self._inflight_discrim_enabled and self._decision2_client is not None:
+            discrim_task = asyncio.create_task(
+                self._bg_inflight_discrim_loop(spawn_stop_evt, hard_stop_evt, motion_seq, turn_seq)
+            )
+        try:
+            if discrim_task is not None:
+                await asyncio.gather(s2_task, discrim_task, return_exceptions=True)
+            else:
+                await s2_task
+        finally:
+            for t in (s2_task, discrim_task):
+                if t is not None and not t.done():
+                    t.cancel()
+            pending = [t for t in (s2_task, discrim_task) if t is not None]
+            if pending:
+                try:
+                    await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+
+    async def _bg_s2_stagger_loop(
+        self,
+        spawn_stop_evt: threading.Event,
+        hard_stop_evt: threading.Event,
+        motion_seq: int,
+        turn_seq: int,
+    ) -> None:
         client_kwargs: Dict[str, Any] = {
             "headers": {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
             "timeout": None,
@@ -638,7 +867,6 @@ class AsyncTrajectoryStreamer:
         async with httpx.AsyncClient(**client_kwargs) as client:
             try:
                 while not spawn_stop_evt.is_set() and not hard_stop_evt.is_set():
-                    # Prune finished tasks
                     inflight = {t: ts for t, ts in inflight.items() if not t.done()}
 
                     eff_cap = self._bg_max_inflight
@@ -674,13 +902,11 @@ class AsyncTrajectoryStreamer:
                             )
                             inflight[t] = started_at
 
-                    # Sleep stagger_s in small 50ms slices so stop_motion() wakes immediately
                     deadline_sleep = time.monotonic() + self._stagger_s
                     while not spawn_stop_evt.is_set() and not hard_stop_evt.is_set() and time.monotonic() < deadline_sleep:
                         await asyncio.sleep(min(0.05, max(0.005, deadline_sleep - time.monotonic())))
 
-                # Wave-v3.2.1: On soft stop (drain_inflight=True), keep the freshest `drain_keep_n`
-                # in-flight tasks running naturally into FreshCandidatePool instead of killing them!
+                # On soft stop (drain_inflight=True), keep freshest `drain_keep_n` in-flight S2 tasks draining cleanly!
                 if spawn_stop_evt.is_set() and not hard_stop_evt.is_set():
                     inflight = {t: ts for t, ts in inflight.items() if not t.done()}
                     if len(inflight) > self._drain_keep_n:
@@ -710,12 +936,315 @@ class AsyncTrajectoryStreamer:
                         await asyncio.wait_for(asyncio.gather(*all_tasks, return_exceptions=True), timeout=1.0)
                     except asyncio.TimeoutError:
                         pass
-                # Belt-and-suspenders: purge any remaining req_id from this driver so _inflight_meta can never leak
                 if driver_req_ids:
                     with self._inflight_lock:
                         for rid in driver_req_ids:
                             self._inflight_meta.pop(rid, None)
                     self._pool.notify_all()
+
+    async def _bg_inflight_discrim_loop(
+        self,
+        spawn_stop_evt: threading.Event,
+        hard_stop_evt: threading.Event,
+        motion_seq: int,
+        turn_seq: int,
+    ) -> None:
+        """Independent fixed-frequency in-flight S1 visual discrimination loop (ZERO stop-and-wait, ZERO sim IPC)."""
+        bg_d2 = (
+            self._decision2_client.fork_for_loop()
+            if hasattr(self._decision2_client, "fork_for_loop")
+            else self._decision2_client
+        )
+        d2_tasks: set[asyncio.Task[None]] = set()
+        last_checked_obs_ts: float = -1.0
+        last_checked_cand_sig: Tuple[Tuple[float, float], ...] = ()
+        first_tick = True
+
+        try:
+            while not spawn_stop_evt.is_set() and not hard_stop_evt.is_set():
+                # Fixed-frequency cadence: sleep first (period_s) so initial motion frame has time to advance
+                # and staggered S2/obs updates can arrive; slice into 25ms steps for instant wake on stop_motion.
+                wait_s = self._inflight_discrim_period_s
+                deadline_tick = time.monotonic() + wait_s
+                while not spawn_stop_evt.is_set() and not hard_stop_evt.is_set() and time.monotonic() < deadline_tick:
+                    await asyncio.sleep(min(0.025, max(0.005, deadline_tick - time.monotonic())))
+
+                if spawn_stop_evt.is_set() or hard_stop_evt.is_set():
+                    break
+
+                # Prune finished S1 tasks
+                d2_tasks = {t for t in d2_tasks if not t.done()}
+                if len(d2_tasks) >= self._inflight_d2_max_inflight:
+                    continue
+
+                slot = self.latest_obs()
+                with self._obs_lock:
+                    m_info = dict(self._active_motion_info) if self._active_motion_info else None
+                    plan_ts = self._turn_plan_ts
+                if slot is None or m_info is None:
+                    continue
+                if slot.primary_rgb is None and slot.wrist_rgb is None and slot.left_wrist_rgb is None:
+                    continue
+
+                arm = m_info.get("arm")
+                active_obs_ts = float(m_info.get("active_obs_ts", 0.0) or 0.0)
+                eff_min_ts = min(active_obs_ts, plan_ts) if plan_ts > 0.0 else active_obs_ts
+                req_tseq = turn_seq if plan_ts > 0.0 else None
+                raw_fresh = self._pool.get_fresh(
+                    min_obs_ts=eff_min_ts,
+                    max_age_s=6.0,
+                    kind="action",
+                    required_turn_seq=req_tseq,
+                    limit=3,
+                )
+                valid_cands: List[Tuple[FreshCandidate, str]] = []
+                for c in raw_fresh:
+                    if arm is not None and c.arm is not None and c.arm != arm:
+                        continue
+                    valid_cands.append((c, ""))
+
+                if not valid_cands and not self._inflight_allow_no_cand_monitor:
+                    continue
+
+                cand_sig = tuple((c.obs_ts, c.created_at) for c, _ in valid_cands)
+                # Fire on first tick, OR whenever a fresher RGB frame arrived OR new candidates entered pool!
+                if not first_tick and slot.obs_ts <= last_checked_obs_ts and cand_sig == last_checked_cand_sig:
+                    continue
+                first_tick = False
+                last_checked_obs_ts = slot.obs_ts
+                last_checked_cand_sig = cand_sig
+
+                probe_task = asyncio.create_task(
+                    self._bg_one_discrim_probe(
+                        bg_d2,
+                        slot,
+                        m_info,
+                        valid_cands,
+                        spawn_stop_evt,
+                        hard_stop_evt,
+                        motion_seq,
+                    )
+                )
+                d2_tasks.add(probe_task)
+        finally:
+            for t in list(d2_tasks):
+                if not t.done():
+                    t.cancel()
+            if d2_tasks:
+                try:
+                    await asyncio.wait_for(asyncio.gather(*d2_tasks, return_exceptions=True), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+            if bg_d2 is not self._decision2_client and hasattr(bg_d2, "close"):
+                try:
+                    await bg_d2.close()
+                except Exception:
+                    pass
+
+    async def _bg_one_discrim_probe(
+        self,
+        bg_d2: Any,
+        slot: LatestObsSlot,
+        m_info: Dict[str, Any],
+        valid_cands: List[Tuple[FreshCandidate, str]],
+        spawn_stop_evt: threading.Event,
+        hard_stop_evt: threading.Event,
+        motion_seq: int,
+    ) -> None:
+        target_xyz = m_info.get("target_xyz") or (0.0, 0.0, 0.0)
+        arm = m_info.get("arm")
+        active_summary = str(m_info.get("active_summary") or "")
+        if not active_summary:
+            tx, ty, tz = target_xyz
+            active_summary = f"goto([{tx:.3f}, {ty:.3f}, {tz:.3f}])"
+
+        cand_metas: List[Dict[str, Any]] = []
+        d2_cands: List[Dict[str, Any]] = []
+        for idx, (c, ik_tag) in enumerate(valid_cands):
+            cand_metas.append(
+                {
+                    "candidate_id": f"cand_{idx}",
+                    "index": idx,
+                    "code": c.code,
+                    "targets_xyz": [list(xyz) for xyz in c.targets_xyz],
+                    "arm": c.arm or arm,
+                }
+            )
+            d2_cands.append(
+                {
+                    "candidate_id": f"cand_{idx}",
+                    "code": c.code,
+                    "summary": c.code.splitlines()[0][:120] if c.code else "",
+                    "targets_xyz": [list(xyz) for xyz in c.targets_xyz],
+                    "ik_status": ik_tag,
+                    "arm": c.arm or arm,
+                }
+            )
+
+        overlay_rgb = render_in_motion_overlay_from_slot(
+            slot,
+            target_xyz,
+            cand_metas,
+            projectors=slot.projectors,
+            max_candidates=3,
+        )
+        if overlay_rgb is None:
+            return
+        if isinstance(overlay_rgb, dict) and "_overlay_meta" in overlay_rgb:
+            overlay_rgb = {k: v for k, v in overlay_rgb.items() if k != "_overlay_meta"}
+
+        with self._tel_lock:
+            self._in_motion_d2_checks += 1
+            self._inflight_discrim_bg_calls += 1
+
+        try:
+            try:
+                verdict = await bg_d2.select_in_motion(
+                    slot.task_description,
+                    active_summary,
+                    d2_cands,
+                    overlay_rgb=overlay_rgb,
+                    timeout_s=self._inflight_d2_timeout_s,
+                    allow_empty_cands=self._inflight_allow_no_cand_monitor,
+                )
+            except TypeError:
+                verdict = await bg_d2.select_in_motion(
+                    slot.task_description,
+                    active_summary,
+                    d2_cands,
+                    overlay_rgb=overlay_rgb,
+                    timeout_s=self._inflight_d2_timeout_s,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            with self._tel_lock:
+                self._in_motion_d2_errors += 1
+            return
+
+        if spawn_stop_evt.is_set() or hard_stop_evt.is_set():
+            return
+
+        if bool(getattr(verdict, "timed_out", False)):
+            with self._tel_lock:
+                self._in_motion_d2_errors += 1
+                if "timeout" in str(getattr(verdict, "reason", "")).lower():
+                    self._inflight_discrim_timeouts += 1
+            return
+
+        with self._tel_lock:
+            self._in_motion_d2_ok += 1
+
+        decision = self._interpret_in_motion_verdict(
+            verdict,
+            valid_cands,
+            source="inflight_bg",
+            obs_ts=slot.obs_ts,
+            between_call=False,
+            evict_on_switch=False,  # evict when main thread consumes via poll_preemption()
+        )
+        if decision.action != "continue_active":
+            with self._preempt_lock:
+                if self._pending_preempt_motion_seq == motion_seq and slot.obs_ts >= self._pending_preempt_obs_ts:
+                    # Prefer safety stops over switches if same frame
+                    cur = self._pending_preempt
+                    if cur is None or cur.action == "switch" or decision.action in ("early_stop", "slow_thinking"):
+                        self._pending_preempt = decision
+                        self._pending_preempt_obs_ts = slot.obs_ts
+
+    def _interpret_in_motion_verdict(
+        self,
+        verdict: Any,
+        valid_cands: List[Tuple[FreshCandidate, str]],
+        *,
+        source: str,
+        obs_ts: float,
+        between_call: bool = False,
+        evict_on_switch: bool = True,
+    ) -> InMotionDecision:
+        probs = getattr(verdict, "probs", None)
+        if not isinstance(probs, Mapping):
+            return InMotionDecision(action="continue_active", reason="missing_probs", source=source, obs_ts=obs_ts)
+
+        def _p(key: str) -> Optional[float]:
+            v = probs.get(key)
+            if v is None:
+                return None
+            try:
+                fv = float(v)
+                return fv if (math.isfinite(fv) and 0.0 <= fv <= 1.0) else None
+            except (TypeError, ValueError):
+                return None
+
+        p_cont = _p("continue_active") or 0.0
+        p_stop = _p("early_stop") or 0.0
+        p_slow = _p("slow_thinking") or 0.0
+        choice = str(getattr(verdict, "choice", "continue_active") or "continue_active").strip().lower()
+
+        if choice == "slow_thinking" and p_slow >= self._slow_thinking_min_prob:
+            with self._tel_lock:
+                self._inflight_slow_thinking += 1
+            with self._preempt_lock:
+                self._slow_thinking_requested = True
+            self._pool.clear()
+            return InMotionDecision(
+                action="slow_thinking",
+                prob=p_slow,
+                margin=p_slow - p_cont,
+                reason="slow_thinking",
+                source=source,
+                obs_ts=obs_ts,
+            )
+
+        if choice == "early_stop" and p_stop >= self._stop_min_prob:
+            escalate = False
+            with self._preempt_lock:
+                self._consec_early_stops += 1
+                if self._consec_early_stops >= self._slow_thinking_after_es:
+                    self._slow_thinking_requested = True
+                    escalate = True
+            with self._tel_lock:
+                self._in_motion_early_stops += 1
+                if escalate:
+                    self._inflight_slow_thinking += 1
+            self._pool.clear()
+            return InMotionDecision(
+                action="early_stop",
+                prob=p_stop,
+                margin=p_stop - p_cont,
+                reason=("early_stop_escalate_slow" if escalate else "early_stop"),
+                source=source,
+                obs_ts=obs_ts,
+            )
+
+        if choice.startswith("switch_c"):
+            try:
+                s_idx = int(choice.replace("switch_c", "", 1))
+            except ValueError:
+                s_idx = -1
+            if 0 <= s_idx < len(valid_cands):
+                p_sw = _p(choice)
+                if p_sw is not None and p_sw >= self._switch_min_prob and (p_sw - p_cont) >= self._switch_margin - 1e-9:
+                    with self._tel_lock:
+                        self._in_motion_switches += 1
+                        if between_call:
+                            self._in_motion_between_call_switches += 1
+                    sw_cand = valid_cands[s_idx][0]
+                    if evict_on_switch:
+                        self._pool.evict_up_to(sw_cand.obs_ts)
+                    return InMotionDecision(
+                        action="switch",
+                        candidate=sw_cand,
+                        target_xyz=sw_cand.targets_xyz[0] if sw_cand.targets_xyz else None,
+                        angles=sw_cand.angles_deg,
+                        prob=p_sw,
+                        margin=p_sw - p_cont,
+                        reason=choice,
+                        source=source,
+                        obs_ts=obs_ts,
+                    )
+
+        return InMotionDecision(action="continue_active", prob=p_cont, margin=0.0, reason="continue_active", source=source, obs_ts=obs_ts)
 
     async def _bg_one_request(
         self,
@@ -835,7 +1364,9 @@ class AsyncTrajectoryStreamer:
         ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
         arm: Optional[str] = None,
         task_description: str = "",
+        active_summary: str = "",
         deadline: Optional[float] = None,
+        timeout_s: Optional[float] = None,
         between_call: bool = False,
     ) -> InMotionDecision:
         """Called on the main thread between micro-chunks or consecutive motion calls to arbitrate active `A` vs fresh `C0..C2`."""
@@ -903,6 +1434,7 @@ class AsyncTrajectoryStreamer:
                     "summary": c.code.splitlines()[0][:120] if c.code else "",
                     "targets_xyz": [list(xyz) for xyz in c.targets_xyz],
                     "ik_status": ik_tag,
+                    "arm": c.arm or arm,
                 }
             )
 
@@ -919,13 +1451,16 @@ class AsyncTrajectoryStreamer:
             overlay_rgb = {k: v for k, v in overlay_rgb.items() if k != "_overlay_meta"}
 
         tx, ty, tz = active_target_xyz
-        active_summary = f"goto([{tx:.3f}, {ty:.3f}, {tz:.3f}])"
+        eff_summary = active_summary or (
+            f"goto({arm}, [{tx:.3f}, {ty:.3f}, {tz:.3f}])" if arm else f"goto([{tx:.3f}, {ty:.3f}, {tz:.3f}])"
+        )
         slot = self.latest_obs()
         task_txt = task_description or (slot.task_description if slot else "")
+        base_to = float(timeout_s) if timeout_s is not None else self._inflight_d2_timeout_s
         eff_to = (
-            min(self._bok_timeout_s, max(0.5, deadline - time.monotonic()))
+            min(base_to, max(0.05, deadline - time.monotonic()))
             if deadline is not None
-            else self._bok_timeout_s
+            else max(0.05, base_to)
         )
 
         with self._tel_lock:
@@ -934,7 +1469,7 @@ class AsyncTrajectoryStreamer:
             verdict = self._run_coro_fn(
                 self._decision2_client.select_in_motion(
                     task_txt,
-                    active_summary,
+                    eff_summary,
                     d2_cands,
                     overlay_rgb=overlay_rgb,
                     timeout_s=eff_to,
@@ -946,68 +1481,28 @@ class AsyncTrajectoryStreamer:
             return InMotionDecision(action="continue_active", timed_out=True, reason=type(exc).__name__)
 
         if bool(getattr(verdict, "timed_out", False)):
+            reason = str(getattr(verdict, "reason", "TimeoutError"))
             with self._tel_lock:
                 self._in_motion_d2_errors += 1
+                if "timeout" in reason.lower():
+                    self._inflight_discrim_timeouts += 1
             return InMotionDecision(
                 action="continue_active",
                 timed_out=True,
-                reason=str(getattr(verdict, "reason", "TimeoutError")),
+                reason=reason,
             )
 
         with self._tel_lock:
             self._in_motion_d2_ok += 1
 
-        probs = getattr(verdict, "probs", None)
-        if not isinstance(probs, Mapping):
-            return InMotionDecision(action="continue_active", reason="missing_probs")
-
-        def _p(key: str) -> Optional[float]:
-            v = probs.get(key)
-            if v is None:
-                return None
-            try:
-                fv = float(v)
-                return fv if (math.isfinite(fv) and 0.0 <= fv <= 1.0) else None
-            except (TypeError, ValueError):
-                return None
-
-        p_cont = _p("continue_active") or 0.0
-        p_stop = _p("early_stop") or 0.0
-        choice = str(getattr(verdict, "choice", "continue_active") or "continue_active").strip().lower()
-
-        if choice == "early_stop" and p_stop >= self._stop_min_prob:
-            with self._tel_lock:
-                self._in_motion_early_stops += 1
-            # BUG-V3.2-3: Flush stale pre-abort candidates so next ask() replans cleanly from live RGB
-            self._pool.clear()
-            return InMotionDecision(action="early_stop", prob=p_stop, margin=p_stop - p_cont, reason="early_stop")
-
-        if choice.startswith("switch_c"):
-            try:
-                s_idx = int(choice.replace("switch_c", "", 1))
-            except ValueError:
-                s_idx = -1
-            if 0 <= s_idx < len(valid_cands):
-                p_sw = _p(choice)
-                if p_sw is not None and p_sw >= self._switch_min_prob and (p_sw - p_cont) >= self._switch_margin - 1e-9:
-                    with self._tel_lock:
-                        self._in_motion_switches += 1
-                        if between_call:
-                            self._in_motion_between_call_switches += 1
-                    sw_cand = valid_cands[s_idx][0]
-                    # BUG-V3.2-3: Evict switched candidate & older ones so next ask() never replays sw_cand!
-                    self._pool.evict_up_to(sw_cand.obs_ts)
-                    return InMotionDecision(
-                        action="switch",
-                        candidate=sw_cand,
-                        target_xyz=sw_cand.targets_xyz[0] if sw_cand.targets_xyz else None,
-                        angles=sw_cand.angles_deg,
-                        prob=p_sw,
-                        margin=p_sw - p_cont,
-                        reason=choice,
-                    )
-
-        return InMotionDecision(action="continue_active", prob=p_cont, margin=0.0, reason="continue_active")
+        return self._interpret_in_motion_verdict(
+            verdict,
+            valid_cands,
+            source=("between_call" if between_call else "boundary"),
+            obs_ts=(slot.obs_ts if slot is not None else time.monotonic()),
+            between_call=between_call,
+            evict_on_switch=True,
+        )
 
 
 __all__ = [
