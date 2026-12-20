@@ -311,25 +311,29 @@ def test_v322_zero_step_tax_atomic_goto_and_all_tool_async_overlap(monkeypatch) 
 
     sess = _Sess()
     proxy = PreemptibleSessionProxy(sess, lambda: _SpyStreamer())
-    assert proxy._chunk_m == 0.22 and proxy._max_chunks == 2
+    assert proxy._chunk_m == 0.20 and proxy._max_chunks == 2
 
-    # 1. Normal 0.18m (<0.22m) goto -> 1 single atomic goto call (ZERO extra step tax!) + start/stop(drain_inflight=True)
+    # 1. Normal 0.18m (<=0.20m) goto -> 1 single atomic goto call (ZERO extra step tax!) + start/stop(drain_inflight=True)
     proxy.dispatch("goto", ([0.18, 0.0, 0.2],), {"speed": 0.05})
     assert tool_calls == ["goto"]
     assert ("start", None) in events and ("stop", (True, True)) in events
 
-    # 2. Long 0.50m (>0.22m) goto -> capped at max_chunks=2 (only 1 midpoint check!)
+    # 2. Long 0.50m (>0.20m) goto -> capped at max_chunks=2 (only 1 midpoint check!)
     tool_calls.clear()
     events.clear()
     proxy.dispatch("goto", ([0.68, 0.0, 0.2],), {"speed": 0.05})
     assert tool_calls == ["goto", "goto"]
 
-    # 3. gripper / measure / find ALL trigger start_motion + stop_motion(keep_fresh=True, drain_inflight=True)!
-    for op_name in ("gripper", "measure", "find"):
+    # 3. Wave-v3.3: gripper triggers async overlap, while measure/find/look NEVER stream & clear stale pool!
+    events.clear()
+    proxy.dispatch("gripper", (), {})
+    assert ("start", None) in events, "gripper did not start bg streamer"
+    assert ("stop", (True, True)) in events, "gripper did not drain_inflight=True"
+    for op_name in ("measure", "find", "look"):
         events.clear()
         proxy.dispatch(op_name, (), {})
-        assert ("start", None) in events, f"{op_name} did not start bg streamer"
-        assert ("stop", (True, True)) in events, f"{op_name} did not drain_inflight=True"
+        assert ("start", None) not in events, f"{op_name} must NOT start bg streamer"
+        assert ("stop", (False, False)) in events, f"{op_name} must hard-clear stale pool"
 
     # 4. Atomic <0.22m early_stop returns Move-compatible object (has .reached/.steps) with ZERO real goto steps!
     real_gotos: List[Tuple[tuple, dict]] = []

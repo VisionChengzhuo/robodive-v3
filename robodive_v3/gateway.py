@@ -580,6 +580,8 @@ class AgenticRtcGateway(Gateway):
         async_rtc_enabled: Optional[bool] = None,
         prefetch_max_age_s: Optional[float] = None,
         inflight_drain_s: Optional[float] = None,
+        prefetch_min_bok_cands: Optional[int] = None,
+        perc_fast_order: Optional[int] = None,
         streamer: Optional[AsyncTrajectoryStreamer] = None,
         async_streamer: Optional[AsyncTrajectoryStreamer] = None,
     ) -> None:
@@ -675,10 +677,17 @@ class AgenticRtcGateway(Gateway):
         self._perception_turns = 0
         self._action_turns = 0
         self._prefetch_hits = 0
+        self._prefetch_bok_hits = 0
+        self._prefetch_headstart_merges = 0
+        self._prefetch_discarded_stale = 0
+        self._perc_fast_returns = 0
         self._overlap_saved_s = 0.0
         self._async_rtc_enabled = bool(async_rtc_enabled) if async_rtc_enabled is not None else _env_bool("RTC_V32_ASYNC", False)
         self._prefetch_max_age_s = max(0.1, float(prefetch_max_age_s)) if prefetch_max_age_s is not None else _env_float("RTC_V32_PREFETCH_MAX_AGE_S", 2.0, minimum=0.1)
         self._inflight_drain_s = max(0.0, float(inflight_drain_s)) if inflight_drain_s is not None else _env_float("RTC_V32_INFLIGHT_DRAIN_S", 2.0, minimum=0.0)
+        self._prefetch_min_bok_cands = max(1, int(prefetch_min_bok_cands)) if prefetch_min_bok_cands is not None else _env_int("RTC_V33_PREFETCH_MIN_BOK_CANDS", 2, minimum=1)
+        default_perc_fast = 1 if self._async_rtc_enabled else 0
+        self._perc_fast_order = max(0, int(perc_fast_order)) if perc_fast_order is not None else _env_int("RTC_V33_PERC_ORDER", default_perc_fast, minimum=0)
         self._conv_lock = threading.Lock()
         self._last_messages: Tuple[Dict[str, Any], ...] = ()
         self._last_tools: Tuple[Dict[str, Any], ...] = ()
@@ -745,6 +754,11 @@ class AgenticRtcGateway(Gateway):
             "perception_turns": self._perception_turns,
             "action_turns": self._action_turns,
             "prefetch_hits": self._prefetch_hits,
+            "prefetch_bok_hits": self._prefetch_bok_hits,
+            "prefetch_headstart_merges": self._prefetch_headstart_merges,
+            "prefetch_discarded_stale": self._prefetch_discarded_stale,
+            "perc_fast_returns": self._perc_fast_returns,
+            "d2_429_retries": int(getattr(self._decision2_client, "d2_429_retries", 0) or 0),
             "overlap_saved_s": round(self._overlap_saved_s, 3),
             **(
                 self._streamer.telemetry()
@@ -757,6 +771,8 @@ class AgenticRtcGateway(Gateway):
                     "in_motion_d2_errors": 0,
                     "in_motion_switches": 0,
                     "in_motion_early_stops": 0,
+                    "in_motion_between_call_checks": 0,
+                    "in_motion_between_call_switches": 0,
                     "micro_chunks_executed": 0,
                 }
             ),
@@ -828,12 +844,16 @@ class AgenticRtcGateway(Gateway):
         messages: list[dict],
         deadline: float,
         stop: Callable[[], bool] = lambda: False,
-    ) -> Optional[Reply]:
+    ) -> Tuple[Optional[Reply], List[_ClassifiedReply]]:
+        """Wave-v3.3 Zero-Bypass Visual BoK Prefetch / Head-Start Merge:
+        - Case A (>= prefetch_min_bok_cands fresh post-motion ACTION cands): full IK + Visual BoK -> (Reply, [])
+        - Case B (1 .. min_bok-1 fresh post-motion ACTION cands): NEVER return raw -> merge as head-start -> (None, surv)
+        - Case C (perception-only / stale / all IK-unreachable): discard -> (None, [])"""
         if self._streamer is None:
-            return None
+            return None, []
         if stop():
             self._streamer.cancel_draining()
-            return None
+            return None, []
         fresh = self._streamer.get_fresh_candidates(
             max_age_s=self._prefetch_max_age_s,
             required_turn_seq=self._turn_seq,
@@ -854,7 +874,7 @@ class AgenticRtcGateway(Gateway):
                 wait_s = max(0.0, time.monotonic() - t_wait)
         if stop() or not fresh:
             self._streamer.cancel_draining()
-            return None
+            return None, []
         # Convert fresh candidates to _ClassifiedReply for unified IK + Decision2 visual verification
         wrapped: List[_ClassifiedReply] = []
         for idx, fc in enumerate(fresh):
@@ -873,40 +893,48 @@ class AgenticRtcGateway(Gateway):
                 )
             )
         actions = [c for c in wrapped if c.kind == "action"]
-        chosen: Optional[_ClassifiedReply] = None
-        if actions:
-            # Run IK pre-screen + Decision2 visual verification when >=2 actions (or IK check for single action)
-            surv = self._run_ik_prescreen(actions)
-            # If every prefetched action was IK-unreachable, reject prefetch and fall through to live vLLM race!
-            if surv and all(isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False for c in surv):
-                self._streamer.cancel_draining()
-                self._streamer.clear_pool()
-                return None
-            if len(surv) >= 2 and self._decision2_client is not None:
-                chosen = self._run_on_persistent_loop(self._select_action(messages, surv, deadline=deadline))
-            else:
-                chosen = surv[0]
+        if not actions:
+            # Case C: perception-only bg candidates — discard cleanly (never serve blind perception!)
+            self._prefetch_discarded_stale += len(wrapped)
+            self._streamer.cancel_draining()
+            self._streamer.clear_pool()
+            return None, []
+
+        # Run IK pre-screen on prefetched action candidates
+        surv = self._run_ik_prescreen(actions)
+        if surv and all(isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False for c in surv):
+            self._prefetch_discarded_stale += len(actions)
+            self._streamer.cancel_draining()
+            self._streamer.clear_pool()
+            return None, []
+
+        if len(surv) < self._prefetch_min_bok_cands:
+            # Case B: fewer than min_bok_cands (e.g. 1 raw candidate) -> NEVER bypass Ord/BoK!
+            # Inject as head-start candidate(s) into live race harvest pool!
+            self._streamer.cancel_draining()
+            self._streamer.clear_pool()
+            self._prefetch_headstart_merges += 1
+            return None, surv
+
+        # Case A: >= prefetch_min_bok_cands fresh post-motion ACTION cands -> full Visual BoK directly!
+        if len(surv) >= 2 and self._decision2_client is not None:
+            chosen = self._run_on_persistent_loop(self._select_action(messages, surv, deadline=deadline))
         else:
-            chosen = wrapped[0]
+            chosen = surv[0]
 
         self._streamer.cancel_draining()
         self._streamer.clear_pool()
         self._prefetch_hits += 1
+        self._prefetch_bok_hits += 1
         cand_sec = float(getattr(chosen.reply, "seconds", 0.0) or 0.0)
         est_full = cand_sec if cand_sec > 0.05 else ((self._llm_race_wall_s / float(self._native_rtc_turns)) if self._native_rtc_turns > 0 else 4.0)
         self._overlap_saved_s += max(0.0, min(15.0, est_full - wait_s))
         self._native_rtc_turns += 1
-        if chosen.kind == "action":
-            self._action_turns += 1
-            self._consec_perception_turns = 0
-        elif chosen.kind == "perception":
-            self._perception_turns += 1
-            self._consec_perception_turns += 1
-            if self._consec_perception_turns > self._consec_perc_max:
-                self._consec_perc_max = self._consec_perception_turns
+        self._action_turns += 1
+        self._consec_perception_turns = 0
         if chosen.event:
             self.log(chosen.event)
-        return chosen.reply
+        return chosen.reply, []
 
     def ask(
         self,
@@ -923,8 +951,9 @@ class AgenticRtcGateway(Gateway):
             last_msgs_snap = self._last_messages
             last_tools_snap = self._last_tools
 
+        head_start_actions: List[_ClassifiedReply] = []
         if self._streamer is not None and tools and tool_choice != "none" and not stop():
-            prefetched = self._try_consume_prefetch(messages, deadline, stop=stop)
+            prefetched, head_start_actions = self._try_consume_prefetch(messages, deadline, stop=stop)
             if prefetched is not None:
                 self._turn_seq += 1
                 self._streamer.update_context(
@@ -960,7 +989,15 @@ class AgenticRtcGateway(Gateway):
         payload = json.dumps(self.body(messages, tools, tool_choice), ensure_ascii=False).encode("utf-8", "replace")
         try:
             return self._run_on_persistent_loop(
-                self._ask_parallel_async(messages, tools, payload, deadline, stop, tool_choice)
+                self._ask_parallel_async(
+                    messages,
+                    tools,
+                    payload,
+                    deadline,
+                    stop,
+                    tool_choice,
+                    head_start_actions=head_start_actions,
+                )
             )
         finally:
             self._llm_race_wall_s += max(0.0, time.monotonic() - t0)
@@ -1058,7 +1095,7 @@ class AgenticRtcGateway(Gateway):
         if not action_cands or not self._ik_prescreen_enabled or self._ik_check_fn is None:
             return action_cands
         for c in action_cands:
-            if not c.targets_xyz:
+            if not c.targets_xyz or c.ik_result is not None:
                 continue
             self._ik_check_calls += 1
             try:
@@ -1225,6 +1262,8 @@ class AgenticRtcGateway(Gateway):
         deadline: float,
         stop: Callable[[], bool],
         tool_choice: str,
+        *,
+        head_start_actions: Optional[List[_ClassifiedReply]] = None,
     ) -> Reply:
         if stop():
             raise GatewayError("stopped while waiting for the model", "stopped")
@@ -1240,7 +1279,9 @@ class AgenticRtcGateway(Gateway):
                 pass
             eff_k = max(1, min(self._k, int(self._admission.target_k())))
 
-        race_eps = self._pick_race_endpoints(eff_k)
+        hs_actions = list(head_start_actions or [])
+        live_k = max(1, eff_k - len(hs_actions))
+        race_eps = self._pick_race_endpoints(live_k)
         timeout_s = min(self.request_timeout_s, max(1.0, left - 0.5))
         history_env = _extract_history_bindings(messages)
 
@@ -1265,7 +1306,7 @@ class AgenticRtcGateway(Gateway):
                 task_eps[t] = ep_url
 
             perception_cands: List[_ClassifiedReply] = []
-            action_cands: List[_ClassifiedReply] = []
+            action_cands: List[_ClassifiedReply] = list(hs_actions)
             finish_cands: List[_ClassifiedReply] = []
             fallback_no_tool: List[_ClassifiedReply] = []
             fallback_syntax: List[_ClassifiedReply] = []
@@ -1274,12 +1315,14 @@ class AgenticRtcGateway(Gateway):
             first_valid_ts: Optional[float] = None
             fin_first_ts: Optional[float] = None
             winner: Optional[_ClassifiedReply] = None
-            eff_perc_order = min(eff_k, self._perception_order)
             action_priority_active = (
                 self._action_priority_after_perc > 0
                 and self._consec_perception_turns >= self._action_priority_after_perc
             )
             action_priority_counted = False
+            use_fast_perc = (self._perc_fast_order > 0 and not action_priority_active)
+            eff_perc_order = min(live_k, self._perc_fast_order) if use_fast_perc else min(live_k, self._perception_order)
+            eff_perc_wait_s = 0.0 if use_fast_perc else self._perception_wait_s
 
             try:
                 while tasks and winner is None:
@@ -1299,8 +1342,8 @@ class AgenticRtcGateway(Gateway):
                         if rem <= 0.0:
                             break
                         wait_to = min(wait_to, max(0.01, rem))
-                    elif perc_first_ts is not None:
-                        rem = self._perception_wait_s - (now - perc_first_ts)
+                    elif perc_first_ts is not None and not action_cands:
+                        rem = eff_perc_wait_s - (now - perc_first_ts)
                         if rem <= 0.0:
                             break
                         wait_to = min(wait_to, max(0.01, rem))
@@ -1362,7 +1405,8 @@ class AgenticRtcGateway(Gateway):
 
                     # Unified Harvest Pool exit logic (v3.1):
                     if action_priority_active and (perception_cands or action_cands):
-                        if not action_priority_counted and len(perception_cands) >= eff_perc_order and tasks:
+                        ap_thresh = min(live_k, self._perc_fast_order) if self._perc_fast_order > 0 else eff_perc_order
+                        if not action_priority_counted and len(perception_cands) >= ap_thresh and tasks:
                             self._action_priority_triggered += 1
                             action_priority_counted = True
                         # Never let fast perception cells prematurely cancel slower in-flight action cells!
@@ -1372,13 +1416,15 @@ class AgenticRtcGateway(Gateway):
                             break
                         continue
 
-                    if action_cands:
+                    if action_cands and (b_act or act_first_ts is not None):
                         if self._action_m <= 1 or self._action_harvest_s <= 0.0 or len(action_cands) >= self._action_m or not tasks:
                             break
                         continue
 
-                    if perception_cands:
-                        if eff_perc_order <= 1 or self._perception_wait_s <= 0.0 or len(perception_cands) >= eff_perc_order or not tasks:
+                    if perception_cands and not action_cands:
+                        if use_fast_perc and len(perception_cands) >= eff_perc_order:
+                            break
+                        if eff_perc_order <= 1 or eff_perc_wait_s <= 0.0 or len(perception_cands) >= eff_perc_order or not tasks:
                             break
                         continue
 
@@ -1404,6 +1450,8 @@ class AgenticRtcGateway(Gateway):
                     winner = await self._select_action(messages, action_cands, deadline=deadline)
                 elif perception_cands:
                     self._perception_fast_returns += 1
+                    if use_fast_perc:
+                        self._perc_fast_returns += 1
                     winner = _select_fallback(perception_cands, self._fallback_strategy)[1]
                 elif action_cands:
                     winner = await self._select_action(messages, action_cands, deadline=deadline)

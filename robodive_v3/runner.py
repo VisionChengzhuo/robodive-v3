@@ -253,7 +253,7 @@ class PreemptibleSessionProxy:
         self._streamer_getter = streamer_getter
         self._ik_check_fn = ik_check_fn
         self._in_motion_overlay_fn = in_motion_overlay_fn
-        self._chunk_m = max(0.02, float(chunk_m if chunk_m is not None else _env_float("RTC_V32_CHUNK_M", 0.22)))
+        self._chunk_m = max(0.02, float(chunk_m if chunk_m is not None else _env_float("RTC_V32_CHUNK_M", 0.20)))
         _env_mc = os.environ.get("RTC_V32_MAX_CHUNKS", "").strip()
         try:
             _default_mc = int(_env_mc) if _env_mc else 2
@@ -262,6 +262,8 @@ class PreemptibleSessionProxy:
         self._max_chunks = max(1, int(max_chunks if max_chunks is not None else _default_mc))
         self._max_switches = max(0, int(max_switches_per_goto))
         self._is_dual = _is_dual_arm_session(session)
+        self._cell_motion_idx = 0
+        self._cell_turn_seq = -1
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._session, name)
@@ -377,11 +379,63 @@ class PreemptibleSessionProxy:
         except TypeError:
             streamer.stop_motion(keep_fresh=keep_fresh)
 
+    def _advance_cell_motion_idx(self, streamer: Any) -> int:
+        cur_tseq = int(getattr(streamer, "_current_turn_seq", 0))
+        if cur_tseq != self._cell_turn_seq:
+            self._cell_turn_seq = cur_tseq
+            self._cell_motion_idx = 0
+        idx = self._cell_motion_idx
+        self._cell_motion_idx += 1
+        return idx
+
+    def _eval_in_motion_safe(
+        self,
+        streamer: Any,
+        target_xyz: Tuple[float, float, float],
+        cur_angles: Optional[Tuple[float, float, float]],
+        *,
+        active_obs_ts: float,
+        arm: Optional[str],
+        between_call: bool,
+    ) -> Any:
+        try:
+            return streamer.evaluate_in_motion(
+                target_xyz,
+                cur_angles,
+                active_obs_ts=active_obs_ts,
+                overlay_fn=self._in_motion_overlay_fn,
+                ik_check_fn=self._ik_check_fn,
+                arm=arm,
+                between_call=between_call,
+            )
+        except TypeError:
+            return streamer.evaluate_in_motion(
+                target_xyz,
+                cur_angles,
+                active_obs_ts=active_obs_ts,
+                overlay_fn=self._in_motion_overlay_fn,
+                ik_check_fn=self._ik_check_fn,
+                arm=arm,
+            )
+
     def _run_tool_with_async_overlap(self, name: str, args: tuple, kwargs: dict, streamer: Any) -> Any:
-        """Execute a non-chunked tool (`gripper`/`measure`/`find`/short `goto`) with zero-step-tax bg streaming."""
+        """Execute a non-chunked physical motion tool (`gripper`/unparsed `goto`) with zero-step-tax bg streaming."""
+        call_idx = self._advance_cell_motion_idx(streamer)
         tcp = self._read_tcp_xyz(arm=None)
         anchor = tcp if tcp is not None else (0.0, 0.0, 0.0)
         obs_ts = self._publish_live_obs(streamer, arm=None)
+        if call_idx >= 1:
+            decision = self._eval_in_motion_safe(
+                streamer,
+                anchor,
+                None,
+                active_obs_ts=obs_ts,
+                arm=None,
+                between_call=True,
+            )
+            if str(getattr(decision, "action", "continue_active") or "continue_active") == "early_stop":
+                self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
+                return types.SimpleNamespace(ok=False, reached=False, blocked=True, early_stopped=True, steps=0)
         streamer.start_motion(obs_ts, anchor, active_angles=None, arm=None)
         try:
             res = self._session.dispatch(name, args, kwargs)
@@ -399,8 +453,14 @@ class PreemptibleSessionProxy:
         if streamer is None:
             return self._session.dispatch(name, args, kwargs)
 
-        # Wave-v3.2.2: All-tool zero-step-tax async overlap for gripper / measure / find (SAM3 1-3s!)
-        if op in ("gripper", "measure", "find"):
+        # Wave-v3.3 Change 1: NEVER run bg streaming on stdout-producing perception tools (`find`/`measure`/`look`).
+        # Clear any stale bg candidates so `gateway.ask()` ALWAYS sees their stdout!
+        if op in ("find", "measure", "look"):
+            self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
+            return self._session.dispatch(name, args, kwargs)
+
+        # Physical motion tools ONLY (`gripper` / `goto`)
+        if op == "gripper":
             return self._run_tool_with_async_overlap(name, args, kwargs, streamer)
 
         if op != "goto":
@@ -415,9 +475,11 @@ class PreemptibleSessionProxy:
         if tcp is None:
             return self._run_tool_with_async_overlap(name, args, kwargs, streamer)
 
+        call_idx = self._advance_cell_motion_idx(streamer)
+        is_between_call = call_idx >= 1
         dist = math.dist(tcp, target_xyz)
         if dist <= self._chunk_m:
-            # Wave-v3.2.2: Atomic <0.22m goto (ZERO extra step tax!) + full bg streaming & pre-move switch/stop check!
+            # Wave-v3.3: Atomic <=chunk_m goto (ZERO extra step tax!) + between-call visual switch/stop!
             cur_angles: Optional[Tuple[float, float, float]] = None
             if all(kwargs.get(k) is not None for k in ("pitch", "yaw", "roll")):
                 try:
@@ -428,14 +490,14 @@ class PreemptibleSessionProxy:
             eff_target = target_xyz
             eff_kw = dict(kwargs)
             eff_args = args
-            # Check if FreshCandidatePool already has a fresher IK-reachable candidate from prior tool overlap
-            decision = streamer.evaluate_in_motion(
+            # Check FreshCandidatePool before call execution (zero-tax between-call visual switching)
+            decision = self._eval_in_motion_safe(
+                streamer,
                 eff_target,
                 cur_angles,
                 active_obs_ts=active_obs_ts,
-                overlay_fn=self._in_motion_overlay_fn,
-                ik_check_fn=self._ik_check_fn,
                 arm=arm,
+                between_call=is_between_call,
             )
             act = str(getattr(decision, "action", "continue_active") or "continue_active")
             if act == "early_stop":
@@ -484,6 +546,38 @@ class PreemptibleSessionProxy:
                 cur_angles = None
 
         active_obs_ts = self._publish_live_obs(streamer, arm=arm)
+        if is_between_call:
+            pre_dec = self._eval_in_motion_safe(
+                streamer,
+                target_xyz,
+                cur_angles,
+                active_obs_ts=active_obs_ts,
+                arm=arm,
+                between_call=True,
+            )
+            pre_act = str(getattr(pre_dec, "action", "continue_active") or "continue_active")
+            if pre_act == "early_stop":
+                self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
+                dry_args = (arm, list(tcp)) if (self._is_dual and arm is not None) else (list(tcp),)
+                try:
+                    return self._session.dispatch("goto", dry_args, {"dry_run": True})
+                except Exception:
+                    return types.SimpleNamespace(ok=False, reached=False, blocked=True, at=tcp, angles=cur_angles, steps=0)
+            if pre_act == "switch" and self._max_switches > 0:
+                cand = getattr(pre_dec, "candidate", None)
+                new_xyz = getattr(pre_dec, "target_xyz", None)
+                if new_xyz is None and cand is not None:
+                    c_targets = getattr(cand, "targets_xyz", None)
+                    if c_targets and len(c_targets) >= 1:
+                        new_xyz = c_targets[0]
+                if new_xyz is not None and len(new_xyz) >= 3:
+                    target_xyz = (float(new_xyz[0]), float(new_xyz[1]), float(new_xyz[2]))
+                    final_grip = None
+                    c_ang = getattr(pre_dec, "angles", None)
+                    if c_ang is None and cand is not None:
+                        c_ang = getattr(cand, "angles_deg", None)
+                    if c_ang is not None and len(c_ang) >= 3:
+                        cur_angles = (float(c_ang[0]), float(c_ang[1]), float(c_ang[2]))
         streamer.start_motion(active_obs_ts, target_xyz, active_angles=cur_angles, arm=arm)
         last_move: Any = None
         switches_done = 0

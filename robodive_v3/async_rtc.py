@@ -281,6 +281,8 @@ class AsyncTrajectoryStreamer:
         self._in_motion_d2_errors = 0
         self._in_motion_switches = 0
         self._in_motion_early_stops = 0
+        self._in_motion_between_call_checks = 0
+        self._in_motion_between_call_switches = 0
         self._micro_chunks_executed = 0
 
     def update_context(
@@ -376,6 +378,8 @@ class AsyncTrajectoryStreamer:
                 "in_motion_d2_errors": self._in_motion_d2_errors,
                 "in_motion_switches": self._in_motion_switches,
                 "in_motion_early_stops": self._in_motion_early_stops,
+                "in_motion_between_call_checks": self._in_motion_between_call_checks,
+                "in_motion_between_call_switches": self._in_motion_between_call_switches,
                 "micro_chunks_executed": self._micro_chunks_executed,
             }
 
@@ -832,8 +836,12 @@ class AsyncTrajectoryStreamer:
         arm: Optional[str] = None,
         task_description: str = "",
         deadline: Optional[float] = None,
+        between_call: bool = False,
     ) -> InMotionDecision:
-        """Called on the main thread between micro-chunks to arbitrate active `A` vs fresh `C0..C2`."""
+        """Called on the main thread between micro-chunks or consecutive motion calls to arbitrate active `A` vs fresh `C0..C2`."""
+        if between_call:
+            with self._tel_lock:
+                self._in_motion_between_call_checks += 1
         if self._decision2_client is None or overlay_fn is None:
             return InMotionDecision(action="continue_active", reason="no_client_or_overlay")
 
@@ -984,6 +992,8 @@ class AsyncTrajectoryStreamer:
                 if p_sw is not None and p_sw >= self._switch_min_prob and (p_sw - p_cont) >= self._switch_margin - 1e-9:
                     with self._tel_lock:
                         self._in_motion_switches += 1
+                        if between_call:
+                            self._in_motion_between_call_switches += 1
                     sw_cand = valid_cands[s_idx][0]
                     # BUG-V3.2-3: Evict switched candidate & older ones so next ask() never replays sw_cand!
                     self._pool.evict_up_to(sw_cand.obs_ts)

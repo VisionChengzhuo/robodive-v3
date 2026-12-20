@@ -94,6 +94,7 @@ def test_v32_staggered_background_streamer_in_motion_switch_early_stop_and_zero_
         action_harvest_s=0.5,
         async_rtc_enabled=True,
         prefetch_max_age_s=5.0,
+        prefetch_min_bok_cands=1,
         decision2_client=d2,
         ik_check_fn=lambda xyz, ang, arm=None: {"ok": True, "err_mm": 0.2, "reason": "ok"},
         ik_prescreen_enabled=True,
@@ -313,6 +314,7 @@ def test_v321_short_motion_drain_inflight_and_ask_handoff() -> None:
         async_rtc_enabled=True,
         prefetch_max_age_s=2.0,
         inflight_drain_s=1.5,
+        prefetch_min_bok_cands=1,
         async_transport=httpx.MockTransport(handler),
     )
     assert gw.streamer is not None
@@ -507,9 +509,9 @@ def test_v321_stop_aborts_drain_and_soft_stop_prune_never_leaks_inflight_meta() 
         import threading as _th
         _th.Timer(0.06, lambda: stop_flag.__setitem__("stopped", True)).start()
         t0 = time.monotonic()
-        res = gw._try_consume_prefetch(_msgs(), deadline=time.monotonic() + 10.0, stop=lambda: stop_flag["stopped"])
+        res, hs = gw._try_consume_prefetch(_msgs(), deadline=time.monotonic() + 10.0, stop=lambda: stop_flag["stopped"])
         elapsed = time.monotonic() - t0
-        assert res is None
+        assert res is None and hs == []
         assert elapsed < 0.4, f"Expected immediate stop() abort during drain, took {elapsed:.3f}s"
 
         # After cancel_draining(), _inflight_meta MUST be completely empty (zero leaked req_ids!)

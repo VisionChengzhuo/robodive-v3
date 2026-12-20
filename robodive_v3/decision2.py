@@ -11,6 +11,7 @@ import base64
 import io
 import math
 import os
+import random
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -316,6 +317,44 @@ class Decision2Client:
         self._client: Optional[httpx.AsyncClient] = None
         self._client_loop_id: Optional[int] = None
         self._proxy: Optional[str] = _resolve_proxy(config.proxy)
+        self._d2_429_retries: int = 0
+
+    @property
+    def d2_429_retries(self) -> int:
+        return self._d2_429_retries
+
+    async def _post_with_retry(self, payload: Dict[str, Any], headers: Dict[str, str], eff_to: float) -> httpx.Response:
+        """POST to Decision2 with a single jittered retry (0.35-0.65s) on HTTP 429/503 inside `eff_to` budget."""
+        deadline = time.monotonic() + float(eff_to)
+        client = self._ensure_http_client()
+        rem = max(0.1, deadline - time.monotonic())
+        resp = await asyncio.wait_for(
+            client.post(
+                self.config.url,
+                json=payload,
+                headers=headers,
+                timeout=httpx.Timeout(rem, connect=min(rem, 2.0)),
+            ),
+            timeout=rem,
+        )
+        if resp.status_code in (429, 503):
+            delay = random.uniform(0.35, 0.65)
+            rem_after = deadline - time.monotonic() - delay
+            if rem_after >= 0.25:
+                self._d2_429_retries += 1
+                await asyncio.sleep(delay)
+                rem2 = max(0.1, deadline - time.monotonic())
+                resp = await asyncio.wait_for(
+                    client.post(
+                        self.config.url,
+                        json=payload,
+                        headers=headers,
+                        timeout=httpx.Timeout(rem2, connect=min(rem2, 2.0)),
+                    ),
+                    timeout=rem2,
+                )
+        resp.raise_for_status()
+        return resp
 
     def _ensure_http_client(self) -> httpx.AsyncClient:
         try:
@@ -396,17 +435,7 @@ class Decision2Client:
             headers["x-goog-api-key"] = api_key
 
         try:
-            client = self._ensure_http_client()
-            resp = await asyncio.wait_for(
-                client.post(
-                    self.config.url,
-                    json=payload,
-                    headers=headers,
-                    timeout=httpx.Timeout(eff_to, connect=min(eff_to, 2.0)),
-                ),
-                timeout=eff_to,
-            )
-            resp.raise_for_status()
+            resp = await self._post_with_retry(payload, headers, eff_to)
             ms = (time.perf_counter() - t0) * 1000.0
             return parse_selection_response(resp.json(), len(cands), latency_ms=ms)
         except (asyncio.TimeoutError, httpx.TimeoutException):
@@ -460,17 +489,7 @@ class Decision2Client:
             headers["x-goog-api-key"] = api_key
 
         try:
-            client = self._ensure_http_client()
-            resp = await asyncio.wait_for(
-                client.post(
-                    self.config.url,
-                    json=payload,
-                    headers=headers,
-                    timeout=httpx.Timeout(eff_to, connect=min(eff_to, 2.0)),
-                ),
-                timeout=eff_to,
-            )
-            resp.raise_for_status()
+            resp = await self._post_with_retry(payload, headers, eff_to)
             ms = (time.perf_counter() - t0) * 1000.0
             return parse_selection_response(resp.json(), len(cands), latency_ms=ms)
         except (asyncio.TimeoutError, httpx.TimeoutException):
