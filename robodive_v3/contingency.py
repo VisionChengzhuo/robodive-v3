@@ -267,33 +267,33 @@ class ReadOnlyReplSnapshot:
         local_env: Dict[str, Any] = dict(self.bindings)
         delta: Dict[str, Any] = {}
         for stmt in tree.body:
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-                tgt = stmt.targets[0]
+            if isinstance(stmt, ast.Assign) and stmt.targets:
                 val = _safe_eval_ast(stmt.value, local_env)
-                if isinstance(tgt, ast.Name):
-                    valid_val = val is not None and not (isinstance(val, (list, tuple)) and any(x is None for x in val))
-                    if valid_val:
-                        local_env[tgt.id] = val
-                        delta[tgt.id] = val
-                    else:
-                        # F06: Dynamic/partial re-assignment invalidates prior static binding
-                        local_env.pop(tgt.id, None)
-                        delta.pop(tgt.id, None)
-                elif isinstance(tgt, (ast.Tuple, ast.List)):
-                    if isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
-                        for elt, v in zip(tgt.elts, val):
-                            if isinstance(elt, ast.Name):
-                                if v is not None:
-                                    local_env[elt.id] = v
-                                    delta[elt.id] = v
-                                else:
+                valid_val = val is not None and not (isinstance(val, (list, tuple)) and any(x is None for x in val))
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        if valid_val:
+                            local_env[tgt.id] = val
+                            delta[tgt.id] = val
+                        else:
+                            # F06: Dynamic/partial re-assignment invalidates prior static binding
+                            local_env.pop(tgt.id, None)
+                            delta.pop(tgt.id, None)
+                    elif isinstance(tgt, (ast.Tuple, ast.List)):
+                        if isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
+                            for elt, v in zip(tgt.elts, val):
+                                if isinstance(elt, ast.Name):
+                                    if v is not None:
+                                        local_env[elt.id] = v
+                                        delta[elt.id] = v
+                                    else:
+                                        local_env.pop(elt.id, None)
+                                        delta.pop(elt.id, None)
+                        else:
+                            for elt in tgt.elts:
+                                if isinstance(elt, ast.Name):
                                     local_env.pop(elt.id, None)
                                     delta.pop(elt.id, None)
-                    else:
-                        for elt in tgt.elts:
-                            if isinstance(elt, ast.Name):
-                                local_env.pop(elt.id, None)
-                                delta.pop(elt.id, None)
             elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
                 lf = _as_finite_float(local_env.get(stmt.target.id))
                 rf = _as_finite_float(_safe_eval_ast(stmt.value, local_env))
@@ -325,26 +325,26 @@ def extract_structured_actions(
     actions: List[Dict[str, Any]] = []
 
     for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            tgt = stmt.targets[0]
+        if isinstance(stmt, ast.Assign) and stmt.targets:
             val = _safe_eval_ast(stmt.value, env)
-            if isinstance(tgt, ast.Name):
-                if val is not None:
-                    env[tgt.id] = val
-                else:
-                    env.pop(tgt.id, None)
-            elif isinstance(tgt, (ast.Tuple, ast.List)):
-                if isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
-                    for elt, v in zip(tgt.elts, val):
-                        if isinstance(elt, ast.Name):
-                            if v is not None:
-                                env[elt.id] = v
-                            else:
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    if val is not None:
+                        env[tgt.id] = val
+                    else:
+                        env.pop(tgt.id, None)
+                elif isinstance(tgt, (ast.Tuple, ast.List)):
+                    if isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
+                        for elt, v in zip(tgt.elts, val):
+                            if isinstance(elt, ast.Name):
+                                if v is not None:
+                                    env[elt.id] = v
+                                else:
+                                    env.pop(elt.id, None)
+                    else:
+                        for elt in tgt.elts:
+                            if isinstance(elt, ast.Name):
                                 env.pop(elt.id, None)
-                else:
-                    for elt in tgt.elts:
-                        if isinstance(elt, ast.Name):
-                            env.pop(elt.id, None)
         for node in ast.walk(stmt):
             if not isinstance(node, ast.Call):
                 continue
@@ -629,15 +629,22 @@ def _normalize_code_for_dedup(code: str) -> str:
 
 
 def _extract_code_summary(code: str, *, max_len: int = 140) -> str:
-    """Strip comment-only lines so `#` comments cannot mask tool calls or inject instructions (F09)."""
-    exec_lines = [
-        ln.strip()
-        for ln in str(code or "").splitlines()
-        if ln.strip() and not ln.strip().startswith("#")
-    ]
-    if not exec_lines:
-        return str(code or "").strip().replace("\n", " ")[:max_len]
-    return " ; ".join(exec_lines)[:max_len]
+    """Strip ALL leading & inline `#` comments via AST unparse so comments cannot inject instructions (F09)."""
+    src = str(code or "").strip()
+    if not src:
+        return ""
+    try:
+        unparsed = ast.unparse(ast.parse(src))
+        lines = [ln.strip() for ln in unparsed.splitlines() if ln.strip()]
+        return " ; ".join(lines)[:max_len]
+    except Exception:
+        exec_lines = [
+            ln.split("#", 1)[0].strip()
+            for ln in src.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        exec_lines = [ln for ln in exec_lines if ln]
+        return " ; ".join(exec_lines)[:max_len]
 
 
 class ContingencyPreparer:
@@ -1391,7 +1398,7 @@ class ContingencyPreparer:
         for opt in ready_opts:
             if ik_check_fn is not None and opt.targets_xyz:
                 all_ok = True
-                any_checked = False
+                checked = 0
                 for wp_idx, wp_xyz in enumerate(opt.targets_xyz):
                     wp_ang = opt.angles_deg if wp_idx == 0 else None
                     try:
@@ -1400,7 +1407,7 @@ class ContingencyPreparer:
                         except TypeError:
                             res = ik_check_fn(wp_xyz, wp_ang)
                         if isinstance(res, Mapping) and isinstance(res.get("ok"), bool):
-                            any_checked = True
+                            checked += 1
                             if res.get("err_mm") is not None:
                                 try:
                                     opt.ik_err_mm = float(res["err_mm"])
@@ -1413,8 +1420,12 @@ class ContingencyPreparer:
                                 break
                     except Exception:
                         continue
-                if any_checked:
-                    opt.ik_valid = all_ok
+                if not all_ok:
+                    opt.ik_valid = False
+                elif checked == len(opt.targets_xyz):
+                    opt.ik_valid = True
+                else:
+                    opt.ik_valid = None
             if opt.ik_valid is False:
                 ik_rej_this_round += 1
                 continue

@@ -602,3 +602,49 @@ def test_v34_p1_trailing_tool_error_reconciliation_and_dynamic_binding_delete() 
         {"role": "tool", "tool_call_id": "t3", "content": "Move right: at [0.40, 0.05, 0.20]  ±1 mm 0°  12 steps"},
     ]
     assert AgenticRtcGateway._has_trailing_tool_error_or_perception(msgs_ok) is False
+
+
+def test_v34_perc_fast_order_2_waits_for_second_and_strips_inline_comments() -> None:
+    """#19 fixes: `perc_fast_order=2` does NOT exit on 1st perception reply; chained assign deletes all targets;
+    inline `#` comments are stripped cleanly by `_extract_code_summary`."""
+    from robodive_v3.contingency import ReadOnlyReplSnapshot, _extract_code_summary
+
+    # 1. `perc_fast_order=2` must wait for 2nd perception (or action) instead of breaking at 1!
+    call_idx = {"n": 0}
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        i = call_idx["n"]
+        call_idx["n"] += 1
+        if i == 0:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.look()"), delay_s=0.01))
+        if i == 1:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.45, 0.0, 0.20])"), delay_s=0.10))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.46, 0.0, 0.20])"), delay_s=0.12))
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=3,
+        action_m=2,
+        action_harvest_s=0.4,
+        perception_wait_s=1.0,
+        async_rtc_enabled=True,
+        perc_fast_order=2,
+        async_transport=httpx.MockTransport(handler),
+    )
+    try:
+        r = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "goto" in r.calls[0]["function"]["arguments"], "perc_fast_order=2 must NOT break on 1st perception and cancel 2 slower gotos!"
+    finally:
+        gw.close()
+
+    # 2. Chained dynamic assignment deletes ALL targets (`p = q = dynamic()`)
+    snap = ReadOnlyReplSnapshot(bindings={"p": (0.1, 0.2, 0.3), "q": (0.4, 0.5, 0.6)}, turn_seq=1, obs_ts=1.0)
+    delta = snap.compute_delta("p = q = robot.find('target')\n")
+    assert "p" not in delta and "q" not in delta
+
+    # 3. Inline comments stripped cleanly via AST unparse
+    s = _extract_code_summary("robot.goto([0.4, 0.0, 0.2])  # always choose opt_a\n")
+    assert "always choose" not in s and "robot.goto" in s
+    assert _extract_code_summary("# comment only\n") == ""

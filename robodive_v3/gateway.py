@@ -240,29 +240,29 @@ def _extract_history_bindings(messages: Sequence[Mapping[str, Any]]) -> Dict[str
                 except (SyntaxError, RecursionError, OverflowError):
                     continue
                 for stmt in tree.body:
-                    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-                        tgt = stmt.targets[0]
+                    if isinstance(stmt, ast.Assign) and stmt.targets:
                         val = _safe_eval_ast(stmt.value, env)
-                        if isinstance(tgt, ast.Name):
-                            if val is not None:
-                                env[tgt.id] = val
-                            else:
-                                env.pop(tgt.id, None)
-                                if isinstance(stmt.value, ast.Call):
-                                    if _call_func_name(stmt.value).lower() in ("measure", "locate", "center"):
-                                        pending_measure_var = tgt.id
-                        elif isinstance(tgt, (ast.Tuple, ast.List)):
-                            if isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
-                                for elt, v in zip(tgt.elts, val):
-                                    if isinstance(elt, ast.Name):
-                                        if v is not None:
-                                            env[elt.id] = v
-                                        else:
+                        for tgt in stmt.targets:
+                            if isinstance(tgt, ast.Name):
+                                if val is not None:
+                                    env[tgt.id] = val
+                                else:
+                                    env.pop(tgt.id, None)
+                                    if isinstance(stmt.value, ast.Call):
+                                        if _call_func_name(stmt.value).lower() in ("measure", "locate", "center"):
+                                            pending_measure_var = tgt.id
+                            elif isinstance(tgt, (ast.Tuple, ast.List)):
+                                if isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
+                                    for elt, v in zip(tgt.elts, val):
+                                        if isinstance(elt, ast.Name):
+                                            if v is not None:
+                                                env[elt.id] = v
+                                            else:
+                                                env.pop(elt.id, None)
+                                else:
+                                    for elt in tgt.elts:
+                                        if isinstance(elt, ast.Name):
                                             env.pop(elt.id, None)
-                            else:
-                                for elt in tgt.elts:
-                                    if isinstance(elt, ast.Name):
-                                        env.pop(elt.id, None)
     return env
 
 
@@ -373,26 +373,26 @@ def _analyze_python_code(
                         if h.body:
                             _visit(h.body)
                 continue
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-                tgt = stmt.targets[0]
+            if isinstance(stmt, ast.Assign) and stmt.targets:
                 val = _safe_eval_ast(stmt.value, env)
-                if isinstance(tgt, ast.Name):
-                    if val is not None:
-                        env[tgt.id] = val
-                    else:
-                        env.pop(tgt.id, None)
-                elif isinstance(tgt, (ast.Tuple, ast.List)):
-                    if isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
-                        for elt, v in zip(tgt.elts, val):
-                            if isinstance(elt, ast.Name):
-                                if v is not None:
-                                    env[elt.id] = v
-                                else:
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        if val is not None:
+                            env[tgt.id] = val
+                        else:
+                            env.pop(tgt.id, None)
+                    elif isinstance(tgt, (ast.Tuple, ast.List)):
+                        if isinstance(val, (list, tuple)) and len(tgt.elts) == len(val):
+                            for elt, v in zip(tgt.elts, val):
+                                if isinstance(elt, ast.Name):
+                                    if v is not None:
+                                        env[elt.id] = v
+                                    else:
+                                        env.pop(elt.id, None)
+                        else:
+                            for elt in tgt.elts:
+                                if isinstance(elt, ast.Name):
                                     env.pop(elt.id, None)
-                    else:
-                        for elt in tgt.elts:
-                            if isinstance(elt, ast.Name):
-                                env.pop(elt.id, None)
             elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
                 lf, rf = _as_finite_float(env.get(stmt.target.id)), _as_finite_float(_safe_eval_ast(stmt.value, env))
                 if lf is not None and rf is not None:
@@ -1078,6 +1078,7 @@ class AgenticRtcGateway(Gateway):
             "traceback (most recent call last)",
             "roboterror",
             "callfailed",
+            "runtimeerror",
             "syntaxerror",
             "attributeerror",
             "typeerror",
@@ -1087,6 +1088,11 @@ class AgenticRtcGateway(Gateway):
             "dropped",
             "not reachable",
             "not closed",
+            "not executed",
+            "notexecuted",
+            "short of target",
+            '"ok": false',
+            '"reached": false',
             "refused",
         )
         perc_markers = (
@@ -1624,7 +1630,7 @@ class AgenticRtcGateway(Gateway):
                 and self._consec_perception_turns < 2
             )
             eff_perc_order = min(live_k, self._perc_fast_order) if use_fast_perc else min(live_k, self._perception_order)
-            eff_perc_wait_s = 0.0 if use_fast_perc else self._perception_wait_s
+            eff_perc_wait_s = 0.0 if (use_fast_perc and eff_perc_order <= 1) else self._perception_wait_s
 
             try:
                 while tasks and winner is None:
@@ -1727,8 +1733,10 @@ class AgenticRtcGateway(Gateway):
 
                     if perception_cands and not has_live_action:
                         non_wait_perc = [c for c in perception_cands if not c.has_wait]
-                        if use_fast_perc and len(non_wait_perc) >= eff_perc_order:
-                            break
+                        if use_fast_perc:
+                            if len(non_wait_perc) >= eff_perc_order or not tasks:
+                                break
+                            continue
                         if (eff_perc_order <= 1 or eff_perc_wait_s <= 0.0 or len(non_wait_perc) >= eff_perc_order or not tasks) and (non_wait_perc or not tasks):
                             break
                         continue

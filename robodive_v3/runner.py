@@ -388,6 +388,8 @@ class PreemptibleSessionProxy:
             exc_raised
             or early_stopped
             or (res is None)
+            or (getattr(res, "ok", None) is False)
+            or bool(getattr(res, "early_stopped", False))
             or bool(getattr(res, "blocked", False))
             or bool(getattr(res, "dropped", False))
             or bool(getattr(res, "refused", False))
