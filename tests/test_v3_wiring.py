@@ -262,3 +262,11 @@ def test_v3_launch_xpl_registers_model_template_contract() -> None:
         assert "mod.Model = Model" in src
         for meth in ("def reset(", "def update_obs(", "def get_action(", "def on_trial_end("):
             assert meth in src, f"Missing {meth} on XPolicyLab Model"
+
+import pytest as _pytest_v361
+
+
+@_pytest_v361.fixture(autouse=True)
+def _disable_v361_smart_k1_for_legacy_2msg_tests(monkeypatch):
+    """Legacy v3.0-v3.3 unit tests use synthetic 2-message [system, user] fixtures to test K>1 racing."""
+    monkeypatch.setenv("RTC_V361_SMART_K1", "0")

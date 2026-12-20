@@ -519,3 +519,11 @@ def test_v321_stop_aborts_drain_and_soft_stop_prune_never_leaks_inflight_meta() 
         assert not gw.streamer.has_hot_inflight(min_elapsed_s=0.0)
     finally:
         gw.close()
+
+import pytest as _pytest_v361
+
+
+@_pytest_v361.fixture(autouse=True)
+def _disable_v361_smart_k1_for_legacy_2msg_tests(monkeypatch):
+    """Legacy v3.0-v3.3 unit tests use synthetic 2-message [system, user] fixtures to test K>1 racing."""
+    monkeypatch.setenv("RTC_V361_SMART_K1", "0")

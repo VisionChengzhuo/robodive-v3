@@ -628,14 +628,81 @@ def _reasoning_depth_key(c: _ClassifiedReply) -> Tuple[int, int, int, float]:
     usage = c.reply.usage or {}
     try:
         reas_tok = int(usage.get("reasoning", 0) or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         reas_tok = 0
     reas_chars = len(str(c.reply.reasoning or "").strip())
     try:
         comp_tok = int(usage.get("completion", 0) or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         comp_tok = 0
     return (reas_tok, reas_chars, comp_tok, -c.arrived_at)
+
+
+def _classify_prev_turn_kind(messages: Sequence[Mapping[str, Any]]) -> str:
+    """Task-agnostic classification of the most recent assistant REPL tool turn for Smart K=1 routing (#257/#259).
+
+    Returns one of: `"start"`, `"action"`, `"measure"`, `"to_world"`, `"find_only"`, `"look_only"`, `"other_perc"`.
+    """
+    last_codes: List[str] = []
+    found_assistant_tool = False
+    for m in reversed(messages):
+        if m.get("role") != "assistant":
+            continue
+        tcs = m.get("tool_calls")
+        if not isinstance(tcs, list) or not tcs:
+            continue
+        for tc in tcs:
+            if not isinstance(tc, Mapping):
+                continue
+            fn = tc.get("function") or {}
+            if not isinstance(fn, Mapping):
+                continue
+            name = str(fn.get("name") or "").strip().lower()
+            if name != "python":
+                continue
+            found_assistant_tool = True
+            raw_args = fn.get("arguments")
+            try:
+                parsed = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args if isinstance(raw_args, Mapping) else {})
+            except Exception:
+                return "action"  # fail-safe: keep K=3 on unparseable prior turn
+            code = str(parsed.get("code") or "").strip() if isinstance(parsed, Mapping) else ""
+            if code:
+                last_codes.append(code)
+        if found_assistant_tool:
+            break
+
+    if not found_assistant_tool:
+        return "start"
+    if not last_codes:
+        return "other_perc"
+
+    called_names: set[str] = set()
+    for code in last_codes:
+        ok, has_action, _targets, _ang, _arm = _analyze_python_code(code)
+        if not ok:
+            return "action"  # fail-safe: keep K=3 after syntax error
+        if has_action:
+            return "action"
+        try:
+            tree = ast.parse(code)
+        except (SyntaxError, RecursionError, OverflowError):
+            return "action"
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                cname = _call_func_name(node).lower()
+                if cname:
+                    called_names.add(cname)
+
+    if "measure" in called_names:
+        return "measure"
+    if "to_world" in called_names or "to_pixel" in called_names:
+        return "to_world"
+    if "find" in called_names:
+        return "find_only"
+    if "look" in called_names or "look_crop" in called_names:
+        return "look_only"
+    return "other_perc"
 
 
 def _select_fallback(cands: Sequence[_ClassifiedReply], strategy: str = "deepest_reas") -> Tuple[int, _ClassifiedReply]:
@@ -723,6 +790,7 @@ class AgenticRtcGateway(Gateway):
         hetero_race_enabled: Optional[bool] = None,
         compaction_effort: Optional[str] = None,
         compaction_max_tokens: Optional[int] = None,
+        smart_k1_enabled: Optional[bool] = None,
     ) -> None:
         super().__init__(
             base_url,
@@ -748,9 +816,14 @@ class AgenticRtcGateway(Gateway):
         self._endpoints: List[str] = eps or [self.url]
         self._endpoint_cursor: int = 0
 
-        # #237/#238/#239 v3.6 defaults: K=3, M=3, no shallow cancel (harvest=8.0s, perc_order=K, perc_wait=6.0s),
-        # deepest_reas anchor (cand_0), and high-conviction BoK overrule gate (margin=0.30, min_prob=0.65)!
+        # #237/#238/#239/#259 v3.6.1 defaults: Smart K=1 on pre-perc turns + K=3/M=3, exact median-of-3 perc harvest
+        # (PERC_ORDER=2, PERC_WAIT=3.0s), NO_SHALLOW_CANCEL=1 (ACTION_HARVEST=6.0s, deepest_reas cand_0, BoK 0.30/0.65)!
         self._no_shallow_cancel = _env_bool("RTC_V36_NO_SHALLOW_CANCEL", True)
+        self._smart_k1_enabled = (
+            bool(smart_k1_enabled)
+            if smart_k1_enabled is not None
+            else _env_bool("RTC_V361_SMART_K1", True)
+        )
         self._hetero_race_enabled = (
             bool(hetero_race_enabled)
             if hetero_race_enabled is not None
@@ -766,14 +839,26 @@ class AgenticRtcGateway(Gateway):
         self._max_tokens_cap = _env_int("RTC_V35_MAX_TOKENS_CAP", 4096, minimum=0)
         default_k = 3
         self._k = max(1, int(k)) if k is not None else _env_int("RTC_NATIVE_K", default_k, minimum=1)
-        default_m = 3 if self._no_shallow_cancel else 4
+        default_m = 3
         self._action_m = max(1, int(action_m)) if action_m is not None else _env_int("RTC_NATIVE_ACTION_M", default_m, minimum=1)
-        default_harvest = 8.0 if self._no_shallow_cancel else 3.5
-        self._action_harvest_s = max(0.0, float(action_harvest_s)) if action_harvest_s is not None else _env_float("RTC_NATIVE_ACTION_HARVEST_S", default_harvest, minimum=0.0)
-        default_perc_order = self._k if self._no_shallow_cancel else 2
-        self._perception_order = max(1, int(perception_order)) if perception_order is not None else _env_int("RTC_NATIVE_PERCEPTION_ORDER", default_perc_order, minimum=1)
-        default_perc_wait = 6.0 if self._no_shallow_cancel else 4.0
-        self._perception_wait_s = max(0.0, float(perception_wait_s)) if perception_wait_s is not None else _env_float("RTC_NATIVE_PERCEPTION_WAIT_S", default_perc_wait, minimum=0.0)
+        if action_harvest_s is not None:
+            self._action_harvest_s = max(0.0, float(action_harvest_s))
+        elif os.environ.get("RTC_V33_ACTION_HARVEST_S", "").strip():
+            self._action_harvest_s = _env_float("RTC_V33_ACTION_HARVEST_S", 6.0, minimum=0.0)
+        else:
+            self._action_harvest_s = _env_float("RTC_NATIVE_ACTION_HARVEST_S", 6.0, minimum=0.0)
+        if perception_order is not None:
+            self._perception_order = max(1, int(perception_order))
+        elif os.environ.get("RTC_V33_PERC_ORDER", "").strip():
+            self._perception_order = _env_int("RTC_V33_PERC_ORDER", 2, minimum=1)
+        else:
+            self._perception_order = _env_int("RTC_NATIVE_PERCEPTION_ORDER", 2, minimum=1)
+        if perception_wait_s is not None:
+            self._perception_wait_s = max(0.0, float(perception_wait_s))
+        elif os.environ.get("RTC_V33_PERC_WAIT_S", "").strip():
+            self._perception_wait_s = _env_float("RTC_V33_PERC_WAIT_S", 3.0, minimum=0.0)
+        else:
+            self._perception_wait_s = _env_float("RTC_NATIVE_PERCEPTION_WAIT_S", 3.0, minimum=0.0)
         self._action_priority_after_perc = (
             max(0, int(action_priority_after_perc))
             if action_priority_after_perc is not None
@@ -858,6 +943,7 @@ class AgenticRtcGateway(Gateway):
         self._compaction_guard_applied = 0
         self._ctx_overflow_retries = 0
         self._mc_bok_reuse_merges = 0
+        self._smart_k1_turns = 0
         self._conv_lock = threading.Lock()
         self._last_messages: Tuple[Dict[str, Any], ...] = ()
         self._last_tools: Tuple[Dict[str, Any], ...] = ()
@@ -998,6 +1084,7 @@ class AgenticRtcGateway(Gateway):
             "ctx_overflow_retries": self._ctx_overflow_retries,
             "hetero_race_enabled": self._hetero_race_enabled,
             "mc_bok_reuse_merges": self._mc_bok_reuse_merges,
+            "smart_k1_turns": self._smart_k1_turns,
             "overlap_saved_s": round(self._overlap_saved_s, 3),
             "wall_saved_s": round(
                 self._overlap_saved_s
@@ -2207,6 +2294,22 @@ class AgenticRtcGateway(Gateway):
                 pass
             eff_k = max(1, min(self._k, int(self._admission.target_k())))
 
+        action_priority_active = (
+            self._action_priority_after_perc > 0
+            and self._consec_perception_turns >= self._action_priority_after_perc
+        )
+        # #257/#259 v3.6.1 Smart Unbiased K=1: dispatch 1 unbiased medium call on read-only pre-perc turns
+        # (`start`, `find_only`, `other_perc`) when action_priority is inactive and no MC reuse is pending!
+        if (
+            self._smart_k1_enabled
+            and eff_k > 1
+            and not action_priority_active
+            and not head_start_actions
+            and _classify_prev_turn_kind(messages) in ("start", "find_only", "other_perc")
+        ):
+            eff_k = 1
+            self._smart_k1_turns += 1
+
         # #79 P1-3: Cap combined head-start actions to max(0, eff_k - 2) so >= 2 fresh live racers ALWAYS run!
         hs_actions = list(head_start_actions or [])[: max(0, eff_k - 2)]
         live_k = max(1, eff_k - len(hs_actions))
@@ -2248,10 +2351,6 @@ class AgenticRtcGateway(Gateway):
             first_valid_ts: Optional[float] = None
             fin_first_ts: Optional[float] = None
             winner: Optional[_ClassifiedReply] = None
-            action_priority_active = (
-                self._action_priority_after_perc > 0
-                and self._consec_perception_turns >= self._action_priority_after_perc
-            )
             action_priority_counted = False
             # Fast-perc speeds up read-only turns (find/measure), but auto-disables after 2 consec perc turns to prevent starvation
             use_fast_perc = (

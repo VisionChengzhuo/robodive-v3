@@ -454,3 +454,11 @@ def test_v3_1_trailing_finish_cannot_overrule_existing_perception_and_finish_doe
         assert tel["consec_perc_max"] == 1
     finally:
         gw.close()
+
+import pytest as _pytest_v361
+
+
+@_pytest_v361.fixture(autouse=True)
+def _disable_v361_smart_k1_for_legacy_2msg_tests(monkeypatch):
+    """Legacy v3.0-v3.3 unit tests use synthetic 2-message [system, user] fixtures to test K>1 racing."""
+    monkeypatch.setenv("RTC_V361_SMART_K1", "0")

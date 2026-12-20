@@ -1151,3 +1151,11 @@ def test_v33_gate1_final_kw_arm_switch_and_include_none_replan() -> None:
         assert seen_flags == [True, False], f"Expected [True, False], got {seen_flags}"
     finally:
         gw.close()
+
+import pytest as _pytest_v361
+
+
+@_pytest_v361.fixture(autouse=True)
+def _disable_v361_smart_k1_for_legacy_2msg_tests(monkeypatch):
+    """Legacy v3.0-v3.3 unit tests use synthetic 2-message [system, user] fixtures to test K>1 racing."""
+    monkeypatch.setenv("RTC_V361_SMART_K1", "0")

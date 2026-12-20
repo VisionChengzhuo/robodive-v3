@@ -51,6 +51,7 @@ from robodive_v3.gateway import (
     _call_func_name,
     _extract_arm_name,
     _extract_history_bindings,
+    _normalize_chat_url,
     _safe_eval_ast,
     classify_reply,
 )
@@ -996,6 +997,55 @@ def _violates_holding_safety(
     return False
 
 
+def _resolve_mc_endpoints(default_endpoints: Sequence[str]) -> Tuple[List[str], bool]:
+    """Resolve optional `V3_MC_API_BASES` dedicated MC endpoints (falling back to `default_endpoints`)."""
+    raw = os.environ.get("V3_MC_API_BASES", "").strip()
+    if raw:
+        mc_eps: List[str] = []
+        for tok in re.split(r"[\s,;]+", raw):
+            u = _normalize_chat_url(tok)
+            if u and u not in mc_eps:
+                mc_eps.append(u)
+        if mc_eps:
+            return mc_eps, True
+    return list(default_endpoints), False
+
+
+def _is_contact_or_descent_motion(
+    active_actions: Sequence[Mapping[str, Any]],
+    ctx: ComplexityContext,
+) -> bool:
+    """Strictly task-agnostic generic API check for whether Turn t-1 executed a contact/grasp or downward approach.
+
+    Used by v3.6.1 (#255/#259) to gate `opt_C` (`contact_failure_retry`): NEVER spawn contact-failure retry
+    on open-gripper horizontal transit, lift, or release moves!
+    """
+    has_open_only = False
+    for a in active_actions:
+        fn = a.get("fn")
+        if fn == "gripper":
+            gcmd = a.get("grip_cmd")
+            if gcmd == "close":
+                return True
+            if gcmd == "open":
+                has_open_only = True
+        elif fn == "goto":
+            if a.get("grip_cmd") == "close":
+                return True
+            by_xyz = a.get("by_xyz")
+            if isinstance(by_xyz, (list, tuple)) and len(by_xyz) >= 3:
+                try:
+                    if float(by_xyz[2]) <= -0.015:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+    if float(ctx.delta_z_m) <= -0.015:
+        return True
+    if str(ctx.op_name or "").strip().lower() == "gripper" and not has_open_only and not active_actions:
+        return True
+    return False
+
+
 class ContingencyPreparer:
     """Parallel speculative contingency S2 generator + fast S1 multiple-choice coordinator.
 
@@ -1028,6 +1078,7 @@ class ContingencyPreparer:
         min_prob: Optional[float] = None,
         non_nominal_min_prob: Optional[float] = None,
         min_margin: Optional[float] = None,
+        non_nominal_min_margin: Optional[float] = None,
         replan_veto_prob: Optional[float] = None,
         s1_timeout_s: Optional[float] = None,
         branch_reasoning_effort: Optional[str] = None,
@@ -1037,7 +1088,7 @@ class ContingencyPreparer:
         ca_file: Optional[str] = None,
         async_transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
-        self._endpoints = list(endpoints)
+        self._endpoints, self._dedicated_mc_endpoints = _resolve_mc_endpoints(endpoints)
         self._api_key = api_key
         self._body_builder = body_builder
         self._pieces_factory = pieces_factory
@@ -1056,17 +1107,26 @@ class ContingencyPreparer:
         max_scenarios = len(CONTINGENCY_SCENARIOS)
         self._fixed_b = max(1, min(max_scenarios, int(fixed_b if fixed_b is not None else _env_int("RTC_MC_FIXED_B", 4, minimum=1))))
         self._min_b = max(1, min(max_scenarios, int(min_b if min_b is not None else _env_int("RTC_MC_MIN_B", 2, minimum=1))))
-        # #73: Avoid vLLM pileup on <=3-endpoint pools (default max_b=4) while allowing 6 on 4+-endpoint pools (env overrides cleanly).
-        default_max_b = 4 if (0 < len(self._endpoints) <= 3) else 6
-        self._max_b = max(self._min_b, min(max_scenarios, int(max_b if max_b is not None else _env_int("RTC_MC_MAX_B", default_max_b, minimum=1))))
+        # #255/#259 v3.6.1: Lean high-completion default max_b=3 (RTC_MC_MAX_BRANCHES / RTC_MC_MAX_B overridable).
+        raw_max_b_env = os.environ.get("RTC_MC_MAX_BRANCHES", "").strip() or os.environ.get("RTC_MC_MAX_B", "").strip()
+        if max_b is not None:
+            eff_max_b = int(max_b)
+        elif raw_max_b_env:
+            try:
+                eff_max_b = int(raw_max_b_env)
+            except ValueError:
+                eff_max_b = 3
+        else:
+            eff_max_b = 3
+        self._max_b = max(self._min_b, min(max_scenarios, eff_max_b))
         self._drain_s = max(0.0, float(drain_s if drain_s is not None else _env_float("RTC_MC_DRAIN_S", 3.5, minimum=0.0)))
         self._grace_s = max(0.0, float(grace_s if grace_s is not None else _env_float("RTC_MC_GRACE_S", 0.50, minimum=0.0)))
         self._min_ready = max(1, int(min_ready if min_ready is not None else _env_int("RTC_MC_MIN_READY", 2, minimum=1)))
         self._max_option_age_s = max(
             0.5, float(max_option_age_s if max_option_age_s is not None else _env_float("RTC_MC_MAX_AGE_S", 15.0, minimum=0.5))
         )
-        # #237/#239 v3.6 high-conviction S1 hit gate: 0.68 min_prob & 0.25 min_margin (non-nominal low-effort >= 0.72)!
-        self._min_prob = max(0.0, min(1.0, float(min_prob if min_prob is not None else _env_float("RTC_MC_MIN_PROB", 0.68, minimum=0.0))))
+        # #255/#259 v3.6.1 calibrated S1 hit gate: nominal opt_A (0.62/0.22) vs stricter non-nominal opt_B/C/D (0.72/0.30)!
+        self._min_prob = max(0.0, min(1.0, float(min_prob if min_prob is not None else _env_float("RTC_MC_MIN_PROB", 0.62, minimum=0.0))))
         self._non_nominal_min_prob = max(
             0.0,
             min(
@@ -1078,7 +1138,18 @@ class ContingencyPreparer:
                 ),
             ),
         )
-        self._min_margin = max(0.0, min(1.0, float(min_margin if min_margin is not None else _env_float("RTC_MC_MIN_MARGIN", 0.25, minimum=0.0))))
+        self._min_margin = max(0.0, min(1.0, float(min_margin if min_margin is not None else _env_float("RTC_MC_MIN_MARGIN", 0.22, minimum=0.0))))
+        self._non_nominal_min_margin = max(
+            0.0,
+            min(
+                1.0,
+                float(
+                    non_nominal_min_margin
+                    if non_nominal_min_margin is not None
+                    else _env_float("RTC_MC_NON_NOMINAL_MIN_MARGIN", 0.30, minimum=0.0)
+                ),
+            ),
+        )
         self._replan_veto_prob = max(
             0.0, min(1.0, float(replan_veto_prob if replan_veto_prob is not None else _env_float("RTC_MC_REPLAN_VETO_PROB", 0.45, minimum=0.0)))
         )
@@ -1266,7 +1337,7 @@ class ContingencyPreparer:
         )
 
     def _admission_cap(self) -> Optional[int]:
-        if self._admission is None:
+        if self._admission is None or self._dedicated_mc_endpoints:
             return None
         # Only throttle contingency width when vLLM queue is genuinely SATURATED
         if getattr(self._admission, "level", "") == LEVEL_SATURATED:
@@ -1282,7 +1353,7 @@ class ContingencyPreparer:
             self._ep_cursor = (self._ep_cursor + 1) % len(eps)
         # Rotate first so idle endpoints with equal (waiting, running) spread evenly across GPUs (#39/#40)
         eps = eps[start:] + eps[:start]
-        if self._admission is not None and len(eps) > 1:
+        if self._admission is not None and not self._dedicated_mc_endpoints and len(eps) > 1:
             eps.sort(key=lambda u: (self._admission.waiting(u), self._admission.running(u) or 0.0))
         return [eps[i % len(eps)] for i in range(count)]
 
@@ -1310,18 +1381,51 @@ class ContingencyPreparer:
         if not conv_wire or not tools or not self._endpoints:
             return 0
 
+        repl_snapshot = ReadOnlyReplSnapshot.from_messages(conv_wire, turn_seq=turn_seq, obs_ts=slot.obs_ts)
+        if active_code:
+            active_delta = repl_snapshot.compute_delta(active_code)
+            if active_delta:
+                merged_bindings = dict(repl_snapshot.bindings)
+                merged_bindings.update(active_delta)
+                repl_snapshot = ReadOnlyReplSnapshot(bindings=merged_bindings, turn_seq=turn_seq, obs_ts=slot.obs_ts)
+        active_actions = extract_structured_actions(active_code, history_env=repl_snapshot.bindings) if active_code else ()
+
+        adm_cap = self._admission_cap()
         budget, meta = estimate_branch_budget(
             ctx,
             mode=self._mc_mode,
             fixed_b=self._fixed_b,
             min_b=self._min_b,
             max_b=self._max_b,
-            admission_cap=self._admission_cap(),
+            admission_cap=adm_cap,
         )
         if budget <= 0:
             return 0
 
-        scenarios = CONTINGENCY_SCENARIOS[:budget]
+        if self._mc_mode == "adaptive":
+            # #255/#259 v3.6.1 Lean High-Completion Scenario Selection:
+            # Always include opt_A (nominal_success) + opt_B (minor_misalignment).
+            # Include opt_C (contact_failure_retry) ONLY on contact/grasp or downward approach!
+            # Allow opt_D (disturbance_relocalize) ONLY when complexity is high (score >= 4) AND max_b >= 4.
+            contact_or_descent = _is_contact_or_descent_motion(active_actions, ctx)
+            score = int(meta.get("score", 0))
+            eff_cap = min(self._max_b, int(adm_cap)) if (adm_cap is not None and adm_cap > 0) else self._max_b
+            eff_budget = min(eff_cap, max(budget, 3)) if (contact_or_descent and eff_cap >= 3) else budget
+            chosen_sc: List[ContingencyScenario] = list(CONTINGENCY_SCENARIOS[: min(2, eff_budget)])
+            if eff_budget >= 3 and contact_or_descent:
+                chosen_sc.append(CONTINGENCY_SCENARIOS[2])  # opt_C: contact_failure_retry
+            if eff_budget >= 4 and self._max_b >= 4 and score >= 4:
+                chosen_sc.append(CONTINGENCY_SCENARIOS[3])  # opt_D: disturbance_relocalize
+            if eff_budget >= 5 and self._max_b >= 5:
+                for extra_sc in CONTINGENCY_SCENARIOS[4:]:
+                    if len(chosen_sc) >= eff_budget:
+                        break
+                    chosen_sc.append(extra_sc)
+            scenarios = tuple(chosen_sc)
+            budget = len(scenarios)
+        else:
+            scenarios = CONTINGENCY_SCENARIOS[:budget]
+
         ep_urls = self._pick_endpoints(len(scenarios))
         eff_slot = LatestObsSlot(
             obs_ts=slot.obs_ts,
@@ -1333,16 +1437,7 @@ class ContingencyPreparer:
             conv_wire=conv_wire,
             tools=tools,
         )
-        repl_snapshot = ReadOnlyReplSnapshot.from_messages(conv_wire, turn_seq=turn_seq, obs_ts=slot.obs_ts)
-        if active_code:
-            active_delta = repl_snapshot.compute_delta(active_code)
-            if active_delta:
-                merged_bindings = dict(repl_snapshot.bindings)
-                merged_bindings.update(active_delta)
-                repl_snapshot = ReadOnlyReplSnapshot(bindings=merged_bindings, turn_seq=turn_seq, obs_ts=slot.obs_ts)
         hard_stop_evt = threading.Event()
-
-        active_actions = extract_structured_actions(active_code, history_env=repl_snapshot.bindings) if active_code else ()
         with self._wave_cond:
             self._wave_seq += 1
             wave_id = self._wave_seq
@@ -1604,12 +1699,12 @@ class ContingencyPreparer:
                 return
             tools = list(slot.tools)
             body = dict(self._body_builder(msgs, tools, "auto"))
-            # Multi-Effort Swarm (#38/#86): configurable `nominal_effort` (default medium) on Option A,
-            # fast low-effort on offset branches (B/E/F), medium on recovery branches (C/D/G/H), >= 2048 max_tokens!
+            # Multi-Effort Swarm (#38/#86/#259): medium on opt_A (nominal_effort), opt_B, opt_C, opt_D
+            # for full reasoning quality; fast low-effort only on high-fanout lateral branches (E/F), >= 2048 max_tokens!
             if self._branch_reasoning_effort == "mixed":
                 if scenario.option_id == "A":
                     branch_eff = self._nominal_effort
-                elif scenario.option_id in ("B", "E", "F"):
+                elif scenario.option_id in ("E", "F"):
                     branch_eff = "low"
                 else:
                     branch_eff = "medium"
@@ -2206,12 +2301,10 @@ class ContingencyPreparer:
                 shown=len(dedup_opts),
             )
         chosen_cand = opt_by_key[choice]
-        eff_min_prob = (
-            max(self._min_prob, self._non_nominal_min_prob)
-            if (chosen_cand.scenario_label != "nominal_success" and chosen_cand.branch_effort == "low")
-            else self._min_prob
-        )
-        if p_best < eff_min_prob or margin < (self._min_margin - 1e-9):
+        is_nominal = chosen_cand.scenario_label == "nominal_success"
+        eff_min_prob = self._min_prob if is_nominal else max(self._min_prob, self._non_nominal_min_prob)
+        eff_min_margin = self._min_margin if is_nominal else max(self._min_margin, self._non_nominal_min_margin)
+        if p_best < eff_min_prob or margin < (eff_min_margin - 1e-9):
             return _record_replan(
                 "s1_below_threshold",
                 s1_ms=s1_ms,
