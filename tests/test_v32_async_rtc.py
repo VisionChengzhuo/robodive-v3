@@ -273,3 +273,178 @@ def test_v32_pool_monotonic_watermark_rejects_late_stale_inflight_put() -> None:
     fresh = FreshCandidate(obs_ts=10.5, created_at=10.6, reply=Reply("", [], "tool_calls", {}), kind="action", code="robot.goto([0.5,0.1,0.2])")
     assert pool.put(fresh) is True
     assert len(pool) == 1
+
+
+def test_v321_short_motion_drain_inflight_and_ask_handoff() -> None:
+    """Short motion (0.12s < 0.28s LLM latency): stop_motion(drain_inflight=True) keeps hot
+    in-flight bg streams alive so ask() drains them with bg_fresh_candidates>=1, prefetch_hits>=1,
+    overlap_saved_s>0, and zero extra live vLLM requests!"""
+    req_counts = {"live": 0, "bg": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        msgs = body.get("messages") or []
+        last_content = msgs[-1].get("content") if msgs else ""
+        is_bg = isinstance(last_content, list) and any(
+            isinstance(p, dict) and "[In-Motion Live Observation" in str(p.get("text", ""))
+            for p in last_content
+        )
+        if is_bg:
+            req_counts["bg"] += 1
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_FastSSE(_sse_goto([0.44, 0.08, 0.20]), delay_s=0.28),
+            )
+        req_counts["live"] += 1
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_FastSSE(_sse_goto([0.50, 0.10, 0.22]), delay_s=0.01),
+        )
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=2,
+        action_harvest_s=0.2,
+        async_rtc_enabled=True,
+        prefetch_max_age_s=2.0,
+        inflight_drain_s=1.5,
+        async_transport=httpx.MockTransport(handler),
+    )
+    assert gw.streamer is not None
+    gw.streamer._stagger_s = 0.08
+    gw.streamer._inflight_min_elapsed_s = 0.05
+
+    try:
+        # Turn 1: live ask() pushes conv_wire + turn_seq=1
+        r1 = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.5" in r1.calls[0]["function"]["arguments"]
+        live_after_turn1 = req_counts["live"]
+        assert live_after_turn1 >= 1
+
+        # Simulate short 0.12s goto() (< 0.28s LLM latency): publish obs & start motion
+        t_obs = time.monotonic() + 0.001
+        gw.streamer.publish_obs(
+            LatestObsSlot(
+                obs_ts=t_obs,
+                primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8),
+                tcp_xyz=(0.30, 0.0, 0.20),
+                task_description="pick the cream cheese",
+            )
+        )
+        gw.streamer.start_motion(active_obs_ts=t_obs, active_target_xyz=(0.50, 0.10, 0.22))
+        time.sleep(0.12)
+        # Motion ends BEFORE 0.28s vLLM finishes -> soft stop drains hot in-flight streams!
+        gw.streamer.stop_motion(keep_fresh=True, drain_inflight=True)
+        assert gw.streamer.telemetry()["bg_fresh_candidates"] == 0
+        assert gw.streamer.has_hot_inflight(required_turn_seq=gw._turn_seq, min_elapsed_s=0.05)
+
+        # Turn 2: ask() waits for the already-hot in-flight bg stream instead of starting from scratch!
+        r2 = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.44" in r2.calls[0]["function"]["arguments"]
+        assert req_counts["live"] == live_after_turn1, f"Expected zero extra live requests on prefetch drain hit, got {req_counts}"
+        tel = gw.telemetry()
+        assert tel["bg_stagger_requests"] >= 1
+        assert tel["bg_fresh_candidates"] >= 1
+        assert tel["prefetch_hits"] >= 1
+        assert tel["overlap_saved_s"] > 0.0
+    finally:
+        gw.close()
+
+
+def test_v321_consecutive_goto_relay_triggers_in_motion_switch_and_early_stop_cancels() -> None:
+    """Consecutive goto(above) -> goto(down) within the same cell relays hot bg stream from goto(above)
+    into goto(down)'s evaluate_in_motion(), triggering in_motion_d2_ok>=1 & in_motion_switches>=1.
+    Also verifies stop_motion(keep_fresh=False, drain_inflight=False) hard-cancels on early_stop."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        msgs = body.get("messages") or []
+        last_content = msgs[-1].get("content") if msgs else ""
+        is_bg = isinstance(last_content, list) and any(
+            isinstance(p, dict) and "[In-Motion Live Observation" in str(p.get("text", ""))
+            for p in last_content
+        )
+        if is_bg:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_FastSSE(_sse_goto([0.41, -0.05, 0.14]), delay_s=0.22),
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_FastSSE(_sse_goto([0.50, 0.10, 0.30]), delay_s=0.01),
+        )
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"answers": {"select_in_motion": {"probabilities": {"continue_active": 0.12, "early_stop": 0.0, "switch_c0": 0.88}}}},
+        )
+
+    d2 = Decision2Client(
+        Decision2Config(url="http://mock-d2/v1/decisions", backend="decision2", timeout_s=5.0),
+        transport=httpx.MockTransport(d2_handler),
+    )
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=2,
+        action_harvest_s=0.2,
+        async_rtc_enabled=True,
+        decision2_client=d2,
+        async_transport=httpx.MockTransport(handler),
+    )
+    assert gw.streamer is not None
+    gw.streamer._stagger_s = 0.08
+
+    try:
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+
+        # Motion 1: goto(above) lasts only 0.10s (< 0.22s bg latency), stops with drain_inflight=True
+        t1 = time.monotonic() + 0.001
+        gw.streamer.publish_obs(
+            LatestObsSlot(obs_ts=t1, primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.3, 0.0, 0.3))
+        )
+        gw.streamer.start_motion(active_obs_ts=t1, active_target_xyz=(0.50, 0.10, 0.30))
+        time.sleep(0.10)
+        gw.streamer.stop_motion(keep_fresh=True, drain_inflight=True)
+
+        # Motion 2: consecutive goto(down) in the SAME cell (same turn_seq)
+        t2 = time.monotonic() + 0.001
+        gw.streamer.publish_obs(
+            LatestObsSlot(obs_ts=t2, primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.50, 0.10, 0.30))
+        )
+        gw.streamer.start_motion(active_obs_ts=t2, active_target_xyz=(0.50, 0.10, 0.15))
+
+        # Wait until goto(above)'s relayed bg request finishes midway through goto(down)
+        dec = None
+        for _ in range(30):
+            time.sleep(0.03)
+            dec = gw.streamer.evaluate_in_motion(
+                (0.50, 0.10, 0.15),
+                active_obs_ts=t2,
+                overlay_fn=lambda active_xyz, cands, arm=None: np.zeros((16, 16, 3), dtype=np.uint8),
+            )
+            if dec.action == "switch":
+                break
+        assert dec is not None and dec.action == "switch", f"Expected relayed in-motion switch, got {dec}"
+        assert dec.target_xyz == (0.41, -0.05, 0.14)
+        tel = gw.streamer.telemetry()
+        assert tel["in_motion_d2_checks"] >= 1
+        assert tel["in_motion_d2_ok"] >= 1
+        assert tel["in_motion_switches"] >= 1
+
+        # Hard cancel (early_stop path) must clear pool and stop draining cleanly
+        gw.streamer.stop_motion(keep_fresh=False, drain_inflight=False)
+        assert len(gw.streamer.get_fresh_candidates(max_age_s=10.0)) == 0
+        assert gw.streamer.active_inflight_count() == 0
+    finally:
+        gw.close()

@@ -579,6 +579,7 @@ class AgenticRtcGateway(Gateway):
         async_transport: Optional[httpx.AsyncBaseTransport] = None,
         async_rtc_enabled: Optional[bool] = None,
         prefetch_max_age_s: Optional[float] = None,
+        inflight_drain_s: Optional[float] = None,
         streamer: Optional[AsyncTrajectoryStreamer] = None,
         async_streamer: Optional[AsyncTrajectoryStreamer] = None,
     ) -> None:
@@ -677,6 +678,7 @@ class AgenticRtcGateway(Gateway):
         self._overlap_saved_s = 0.0
         self._async_rtc_enabled = bool(async_rtc_enabled) if async_rtc_enabled is not None else _env_bool("RTC_V32_ASYNC", False)
         self._prefetch_max_age_s = max(0.1, float(prefetch_max_age_s)) if prefetch_max_age_s is not None else _env_float("RTC_V32_PREFETCH_MAX_AGE_S", 2.0, minimum=0.1)
+        self._inflight_drain_s = max(0.0, float(inflight_drain_s)) if inflight_drain_s is not None else _env_float("RTC_V32_INFLIGHT_DRAIN_S", 2.0, minimum=0.0)
         self._conv_lock = threading.Lock()
         self._last_messages: Tuple[Dict[str, Any], ...] = ()
         self._last_tools: Tuple[Dict[str, Any], ...] = ()
@@ -696,6 +698,7 @@ class AgenticRtcGateway(Gateway):
                 decision2_client=self._decision2_client,
                 admission=self._admission,
                 bok_timeout_s=self._bok_timeout_s,
+                inflight_drain_s=self._inflight_drain_s,
                 stream=self.stream,
                 ca_file=self._ca_file,
                 async_transport=self._async_transport,
@@ -828,7 +831,20 @@ class AgenticRtcGateway(Gateway):
             required_turn_seq=self._turn_seq,
             limit=3,
         )
+        wait_s = 0.0
+        if not fresh and self._inflight_drain_s > 0.0:
+            drain_budget = min(self._inflight_drain_s, max(0.0, deadline - time.monotonic() - 1.0))
+            if drain_budget > 0.0 and self._streamer.has_hot_inflight(required_turn_seq=self._turn_seq):
+                t_wait = time.monotonic()
+                fresh = self._streamer.wait_for_fresh_candidates(
+                    timeout_s=drain_budget,
+                    max_age_s=self._prefetch_max_age_s,
+                    required_turn_seq=self._turn_seq,
+                    limit=3,
+                )
+                wait_s = max(0.0, time.monotonic() - t_wait)
         if not fresh:
+            self._streamer.cancel_draining()
             return None
         # Convert fresh candidates to _ClassifiedReply for unified IK + Decision2 visual verification
         wrapped: List[_ClassifiedReply] = []
@@ -844,7 +860,7 @@ class AgenticRtcGateway(Gateway):
                     angles_deg=fc.angles_deg,
                     arm=fc.arm,
                     arrived_at=fc.created_at,
-                    event={"kind": "request", "attempt": 1, "status": 200, "seconds": 0.0, "usage": fc.reply.usage or {}, "native_rtc": True, "prefetch_hit": True},
+                    event={"kind": "request", "attempt": 1, "status": 200, "seconds": round(wait_s, 3), "usage": fc.reply.usage or {}, "native_rtc": True, "prefetch_hit": True, "prefetch_wait_s": round(wait_s, 3)},
                 )
             )
         actions = [c for c in wrapped if c.kind == "action"]
@@ -854,6 +870,7 @@ class AgenticRtcGateway(Gateway):
             surv = self._run_ik_prescreen(actions)
             # If every prefetched action was IK-unreachable, reject prefetch and fall through to live vLLM race!
             if surv and all(isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False for c in surv):
+                self._streamer.cancel_draining()
                 self._streamer.clear_pool()
                 return None
             if len(surv) >= 2 and self._decision2_client is not None:
@@ -863,10 +880,12 @@ class AgenticRtcGateway(Gateway):
         else:
             chosen = wrapped[0]
 
+        self._streamer.cancel_draining()
         self._streamer.clear_pool()
         self._prefetch_hits += 1
-        est_saved = (self._llm_race_wall_s / float(self._native_rtc_turns)) if self._native_rtc_turns > 0 else 4.0
-        self._overlap_saved_s += max(0.5, min(15.0, est_saved))
+        cand_sec = float(getattr(chosen.reply, "seconds", 0.0) or 0.0)
+        est_full = cand_sec if cand_sec > 0.05 else ((self._llm_race_wall_s / float(self._native_rtc_turns)) if self._native_rtc_turns > 0 else 4.0)
+        self._overlap_saved_s += max(0.0, min(15.0, est_full - wait_s))
         self._native_rtc_turns += 1
         if chosen.kind == "action":
             self._action_turns += 1
@@ -910,6 +929,7 @@ class AgenticRtcGateway(Gateway):
         self._turn_seq += 1
         if self._streamer is not None:
             # BUG-V3.2-1: Immediately push conv_wire/tools + new turn_seq into streamer so bg thread fires!
+            self._streamer.cancel_draining()
             self._streamer.clear_pool()
             self._streamer.update_context(
                 last_msgs_snap,
