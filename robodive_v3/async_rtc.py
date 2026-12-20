@@ -512,10 +512,10 @@ class AsyncTrajectoryStreamer:
                 }
             )
             self._active_motion_info = prev_info
-        with self._preempt_lock:
-            self._pending_preempt = None
-            self._pending_preempt_motion_seq = new_mseq
-            self._pending_preempt_obs_ts = 0.0
+            with self._preempt_lock:
+                self._pending_preempt = None
+                self._pending_preempt_motion_seq = new_mseq
+                self._pending_preempt_obs_ts = 0.0
         return new_mseq
 
     def poll_preemption(self, *, clear: bool = True) -> Optional[InMotionDecision]:

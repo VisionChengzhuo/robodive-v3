@@ -932,6 +932,7 @@ class PreemptibleSessionProxy:
                         eff_target = new_pt
                         eff_kw.pop("grip", None)
                         eff_kw.pop("xyz", None)
+                        eff_kw.pop("arm", None)
                         if new_ang is not None:
                             cur_angles = new_ang
                             eff_kw["pitch"], eff_kw["yaw"], eff_kw["roll"] = cur_angles
@@ -979,6 +980,7 @@ class PreemptibleSessionProxy:
                                     eff_target = new_pt
                                     eff_kw.pop("grip", None)
                                     eff_kw.pop("xyz", None)
+                                    eff_kw.pop("arm", None)
                                     if new_ang is not None:
                                         cur_angles = new_ang
                                         eff_kw["pitch"], eff_kw["yaw"], eff_kw["roll"] = cur_angles
@@ -1019,6 +1021,7 @@ class PreemptibleSessionProxy:
         base_kw = dict(kwargs)
         final_grip = base_kw.pop("grip", None)
         base_kw.pop("xyz", None)
+        base_kw.pop("arm", None)
         cur_angles = None
         if all(base_kw.get(k) is not None for k in ("pitch", "yaw", "roll")):
             try:

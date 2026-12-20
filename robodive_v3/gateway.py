@@ -1329,12 +1329,22 @@ class AgenticRtcGateway(Gateway):
 
             self._action_bok_calls += 1
             t_d2 = time.monotonic()
-            verdict = await self._decision2_client.select_best_idle(
-                _extract_task(messages),
-                d2_cands,
-                overlay_rgb=overlay_rgb,
-                timeout_s=(min(self._bok_timeout_s, max(0.5, deadline - time.monotonic())) if deadline is not None else self._bok_timeout_s),
-            )
+            eff_bok_to = min(self._bok_timeout_s, max(0.5, deadline - time.monotonic())) if deadline is not None else self._bok_timeout_s
+            try:
+                verdict = await self._decision2_client.select_best_idle(
+                    _extract_task(messages),
+                    d2_cands,
+                    overlay_rgb=overlay_rgb,
+                    timeout_s=eff_bok_to,
+                    include_none_replan=allow_reject_none,
+                )
+            except TypeError:
+                verdict = await self._decision2_client.select_best_idle(
+                    _extract_task(messages),
+                    d2_cands,
+                    overlay_rgb=overlay_rgb,
+                    timeout_s=eff_bok_to,
+                )
             d2_ms = round(max(0.0, (time.monotonic() - t_d2) * 1000.0), 1)
             timed_out = bool(getattr(verdict, "timed_out", False))
             sel_opt, overruled = _select_action_unbiased(

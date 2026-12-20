@@ -1053,3 +1053,97 @@ def test_v33_gate1_p1_4_5_6_7_wait_no_fast_return_prefetch_gate_early_stop_move_
     p_chunk = PreemptibleSessionProxy(_ChunkSess(), lambda: _ChunkStopSt(), chunk_m=0.20, max_chunks=2)
     res_c = p_chunk.dispatch("goto", ([0.50, 0.0, 0.2],), {})
     assert res_c.reached is False and res_c.blocked is True and res_c.ok is False and res_c.steps == 10
+
+
+def test_v33_gate1_final_kw_arm_switch_and_include_none_replan() -> None:
+    """#23: keyword goto(arm='left', xyz=...) drops 'arm' kwarg on switch; live BoK sends include_none_replan=False while prefetch sends True."""
+    # 1. Keyword arm="left" switch never passes duplicate arm kwarg
+    dispatched: List[Tuple[tuple, dict]] = []
+
+    class _KwDualSess:
+        cameras = ["head", "right_wrist", "left_wrist"]
+        over = False
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return SimpleNamespace(arms={"left": SimpleNamespace(at=(0.0, 0.2, 0.2)), "right": SimpleNamespace(at=(0.0, -0.2, 0.2))})
+            if name == "image":
+                return np.full((16, 16, 3), 80, dtype=np.uint8)
+            if name == "goto":
+                dispatched.append((args, dict(kwargs)))
+                return SimpleNamespace(reached=True, ok=True, blocked=False, dropped=False, at=(0.12, 0.22, 0.22), steps=2)
+            return SimpleNamespace(ok=True)
+
+    class _KwSwSt:
+        _current_turn_seq = 1
+
+        def latest_obs(self) -> Any:
+            return None
+
+        def publish_obs(self, slot: Any) -> None:
+            pass
+
+        def start_motion(self, *a: Any, **kw: Any) -> None:
+            pass
+
+        def stop_motion(self, **kw: Any) -> None:
+            pass
+
+        def record_micro_chunk(self) -> None:
+            pass
+
+        def reset_early_stop_streak(self) -> None:
+            pass
+
+        def evaluate_in_motion(self, *a: Any, between_call: bool = False, **kw: Any) -> InMotionDecision:
+            if between_call:
+                return InMotionDecision(action="switch", target_xyz=(0.12, 0.22, 0.22), obs_ts=5.0)
+            return InMotionDecision(action="continue_active")
+
+    p_kw = PreemptibleSessionProxy(_KwDualSess(), lambda: _KwSwSt(), chunk_m=0.20, max_chunks=2)
+    p_kw.dispatch("goto", (), {"arm": "left", "xyz": [0.05, 0.2, 0.2]})
+    dispatched.clear()
+    p_kw.dispatch("goto", (), {"arm": "left", "xyz": [0.10, 0.2, 0.2]})
+    assert len(dispatched) == 1
+    assert dispatched[0][0] == ("left", [0.12, 0.22, 0.22])
+    assert "arm" not in dispatched[0][1] and "xyz" not in dispatched[0][1]
+
+    # 2. include_none_replan forwarded as False on live BoK and True on prefetch BoK
+    seen_flags: List[bool] = []
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        criteria = body["questions"]["select_idle"]["criteria"]
+        seen_flags.append("none_replan" in criteria)
+        return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.2, "cand_1": 0.8}}}})
+
+    d2 = Decision2Client(
+        Decision2Config(url="http://mock-d2/v1/decisions", backend="decision2", timeout_s=5.0),
+        transport=httpx.MockTransport(d2_handler),
+    )
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=2,
+        action_harvest_s=0.3,
+        async_rtc_enabled=True,
+        decision2_client=d2,
+        render_overlay_fn=lambda _m: {"primary": np.zeros((16, 16, 3), dtype=np.uint8)},
+        async_transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.4, 0.0, 0.2])"), delay_s=0.01))
+        ),
+    )
+    assert gw.streamer is not None
+    try:
+        # Prefetch BoK -> include_none_replan=True
+        gw._turn_seq = 1
+        gw.streamer._pool.put(_make_fc("robot.goto([0.41, 0.0, 0.2])", turn_seq=1))
+        gw.streamer._pool.put(_make_fc("robot.goto([0.42, 0.0, 0.2])", turn_seq=1))
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        # Live BoK -> include_none_replan=False
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert seen_flags == [True, False], f"Expected [True, False], got {seen_flags}"
+    finally:
+        gw.close()
