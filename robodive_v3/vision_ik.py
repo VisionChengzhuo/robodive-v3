@@ -1,0 +1,387 @@
+"""Pure-RGB multi-view trajectory projection overlay + read-only `dry_run=True` IK pre-screen for `robodive_v3`.
+
+Strict invariants:
+- 100% pure RGB + calibrated `Camera.pixel` (`session.dispatch("to_pixel", (xyz, cam), {})`).
+- ZERO depth, ZERO simulator object ground truth, ZERO upstream `hexashell/` modifications.
+- IK checker uses strictly read-only `dry_run=True` (`armserver.py:214-230`, `robocoliseum/motion.py:1669-1871`).
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+try:
+    from PIL import Image as _PILImage
+    from PIL import ImageDraw as _PILImageDraw
+except Exception:  # pragma: no cover
+    _PILImage = None  # type: ignore[assignment]
+    _PILImageDraw = None  # type: ignore[assignment]
+
+_CANDIDATE_COLORS: Tuple[Tuple[int, int, int], ...] = (
+    (40, 220, 90),    # C0: green
+    (255, 165, 30),   # C1: orange
+    (220, 60, 220),   # C2: magenta
+    (250, 230, 50),   # C3: yellow
+)
+
+
+def _is_session_over(session: Any) -> bool:
+    """Safely check `session.over` whether it is a boolean property/attribute or a callable method."""
+    raw = getattr(session, "over", False)
+    if callable(raw):
+        try:
+            return bool(raw())
+        except Exception:
+            return False
+    return bool(raw)
+
+
+def _to_pil_rgb(frame: Any) -> Optional[Any]:
+    if frame is None or _PILImage is None:
+        return None
+    if isinstance(frame, _PILImage.Image):
+        return frame.convert("RGB")
+    if isinstance(frame, np.ndarray):
+        arr = np.asarray(frame)
+        if arr.ndim == 2:
+            arr = np.stack([arr, arr, arr], axis=-1)
+        if arr.ndim != 3 or arr.shape[2] < 3:
+            return None
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr * 255.0 if float(np.max(arr)) <= 1.0 else arr, 0, 255).astype(np.uint8)
+        return _PILImage.fromarray(arr[:, :, :3], mode="RGB")
+    return None
+
+
+def _is_dual_arm_session(session: Any) -> bool:
+    cams_attr = getattr(session, "cameras", None)
+    cam_names: List[str] = []
+    if isinstance(cams_attr, Mapping):
+        cam_names = [str(k) for k in cams_attr.keys()]
+    elif isinstance(cams_attr, (list, tuple, set)):
+        cam_names = [str(k) for k in cams_attr]
+    if any(c in cam_names for c in ("head", "right_wrist", "left_wrist")):
+        return True
+    cls_name = type(session).__name__.lower()
+    return ("robodojo" in cls_name) or ("coliseum" in cls_name) or bool(getattr(session, "two_hands", False))
+
+
+def _extract_candidate_xyz(cand: Any) -> List[Tuple[float, float, float]]:
+    pts: List[Tuple[float, float, float]] = []
+    if not isinstance(cand, Mapping):
+        return pts
+    raw = cand.get("targets_xyz") or cand.get("waypoints") or cand.get("targets")
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        for item in raw:
+            if isinstance(item, (list, tuple, np.ndarray)) and len(item) >= 3:
+                try:
+                    x, y, z = float(item[0]), float(item[1]), float(item[2])
+                    if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+                        pts.append((x, y, z))
+                except (TypeError, ValueError):
+                    continue
+    return pts
+
+
+def _draw_arrow(draw: Any, p0: Tuple[float, float], p1: Tuple[float, float], color: Tuple[int, int, int]) -> None:
+    x0, y0 = p0
+    x1, y1 = p1
+    draw.line([(x0, y0), (x1, y1)], fill=color, width=3)
+    dx, dy = x1 - x0, y1 - y0
+    length = math.hypot(dx, dy)
+    if length >= 6.0:
+        ux, uy = dx / length, dy / length
+        ah = min(10.0, length * 0.35)
+        aw = ah * 0.55
+        bx, by = x1 - ux * ah, y1 - uy * ah
+        left = (bx - uy * aw, by + ux * aw)
+        right = (bx + uy * aw, by - ux * aw)
+        draw.polygon([(x1, y1), left, right], fill=color)
+
+
+def render_trajectory_overlay(
+    base_rgb: Any,
+    project_fn: Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]],
+    *,
+    candidates: Sequence[Mapping[str, Any]],
+    start_xyz: Optional[Sequence[float]] = None,
+    max_candidates: int = 4,
+) -> Optional[Any]:
+    """Project `start_xyz -> candidate targets` onto a pure-RGB copy; returns `None` if no point projects."""
+    pil = _to_pil_rgb(base_rgb)
+    if pil is None or _PILImageDraw is None or not candidates:
+        return None
+    img = pil.copy()
+    w, h = img.size
+    draw = _PILImageDraw.Draw(img)
+
+    def _in_bounds(uv: Optional[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
+        if uv is None:
+            return None
+        u, v = float(uv[0]), float(uv[1])
+        if not (math.isfinite(u) and math.isfinite(v)):
+            return None
+        if -0.1 * w <= u <= 1.1 * w and -0.1 * h <= v <= 1.1 * h:
+            return (max(0.0, min(float(w - 1), u)), max(0.0, min(float(h - 1), v)))
+        return None
+
+    start_uv: Optional[Tuple[float, float]] = None
+    if start_xyz is not None and len(start_xyz) >= 3:
+        try:
+            start_uv = _in_bounds(project_fn((float(start_xyz[0]), float(start_xyz[1]), float(start_xyz[2]))))
+        except Exception:
+            start_uv = None
+
+    drawn_any = False
+    for idx, cand in enumerate(list(candidates)[: max(1, int(max_candidates))]):
+        pts = _extract_candidate_xyz(cand)
+        if not pts:
+            continue
+        color = _CANDIDATE_COLORS[idx % len(_CANDIDATE_COLORS)]
+        proj_uvs: List[Tuple[float, float]] = []
+        for xyz in pts:
+            uv = _in_bounds(project_fn(xyz))
+            if uv is not None:
+                proj_uvs.append(uv)
+        if not proj_uvs:
+            continue
+        drawn_any = True
+        chain = ([start_uv] + proj_uvs) if start_uv is not None else proj_uvs
+        for p0, p1 in zip(chain, chain[1:]):
+            _draw_arrow(draw, p0, p1, color)
+        end_u, end_v = proj_uvs[-1]
+        r = 5
+        draw.ellipse([(end_u - r, end_v - r), (end_u + r, end_v + r)], fill=color, outline=(0, 0, 0), width=1)
+        draw.text((min(w - 22, end_u + 6), max(2, end_v - 10)), f"C{idx}", fill=color)
+
+    if not drawn_any:
+        return None
+    if start_uv is not None:
+        su, sv = start_uv
+        draw.ellipse([(su - 4, sv - 4), (su + 4, sv + 4)], fill=(0, 220, 255), outline=(0, 0, 0), width=1)
+    return img
+
+
+def build_session_rgb_overlay_renderer(
+    session: Any,
+) -> Callable[[Sequence[Mapping[str, Any]]], Optional[Dict[str, Any]]]:
+    """Build a pure-RGB multi-view `TCP -> target` overlay renderer for `AgenticRtcGateway.render_overlay_fn`."""
+
+    def _safe_image(cam: str) -> Any:
+        if _is_session_over(session):
+            return None
+        disp = getattr(session, "dispatch", None)
+        if callable(disp):
+            try:
+                img = disp("image", (cam,), {})
+                if img is not None:
+                    return img
+            except Exception:
+                pass
+        fn = getattr(session, "image", None)
+        if callable(fn):
+            try:
+                return fn(cam)
+            except Exception:
+                return None
+        return None
+
+    def _safe_tcp_xyz() -> Optional[Tuple[float, float, float]]:
+        if _is_session_over(session):
+            return None
+        disp = getattr(session, "dispatch", None)
+        if not callable(disp):
+            return None
+        try:
+            st = disp("state", (), {})
+        except Exception:
+            return None
+        if st is None:
+            return None
+        at = getattr(st, "at", None) if not isinstance(st, Mapping) else st.get("at")
+        if at is None:
+            arms = getattr(st, "arms", None) if not isinstance(st, Mapping) else st.get("arms")
+            if isinstance(arms, Mapping):
+                arm_st = arms.get("right") or next(iter(arms.values()), None)
+                if arm_st is not None:
+                    at = getattr(arm_st, "at", None) if not isinstance(arm_st, Mapping) else arm_st.get("at")
+        if isinstance(at, (list, tuple)) and len(at) >= 3:
+            try:
+                return (float(at[0]), float(at[1]), float(at[2]))
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _make_projector(cam: str) -> Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]]:
+        disp = getattr(session, "dispatch", None)
+        to_pixel_fn = getattr(session, "to_pixel", None)
+
+        def _parse_px(res: Any) -> Optional[Tuple[float, float]]:
+            if isinstance(res, Mapping):
+                u = res.get("u", res.get("x"))
+                v = res.get("v", res.get("y"))
+                if u is not None and v is not None:
+                    return (float(u), float(v))
+            elif isinstance(res, (list, tuple)) and len(res) >= 2:
+                return (float(res[0]), float(res[1]))
+            return None
+
+        def _project(xyz: Tuple[float, float, float]) -> Optional[Tuple[float, float]]:
+            pt = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
+            if callable(disp) and not _is_session_over(session):
+                try:
+                    px = _parse_px(disp("to_pixel", (pt, cam), {}))
+                    if px is not None:
+                        return px
+                except Exception:
+                    pass
+            if callable(to_pixel_fn):
+                try:
+                    return _parse_px(to_pixel_fn(cam, [pt[0], pt[1], pt[2]]))
+                except Exception:
+                    return None
+            return None
+
+        return _project
+
+    def _render(candidates: Sequence[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not candidates:
+            return None
+        dual = _is_dual_arm_session(session)
+        view_specs: List[Tuple[str, str]] = (
+            [("primary", "head"), ("wrist", "right_wrist"), ("left_wrist", "left_wrist")]
+            if dual
+            else [("primary", "agentview"), ("wrist", "wrist")]
+        )
+        start_xyz = _safe_tcp_xyz()
+        overlays: Dict[str, Any] = {}
+        projected_primary = False
+        projected_wrist = False
+        for key, cam in view_specs:
+            rgb = _safe_image(cam)
+            if rgb is None:
+                continue
+            ov = render_trajectory_overlay(
+                rgb,
+                _make_projector(cam),
+                candidates=candidates,
+                start_xyz=start_xyz,
+                max_candidates=min(4, len(candidates)),
+            )
+            if ov is not None:
+                overlays[key] = ov
+                if key == "primary":
+                    projected_primary = True
+                else:
+                    projected_wrist = True
+            else:
+                pil_live = _to_pil_rgb(rgb)
+                overlays[key] = pil_live if pil_live is not None else rgb
+        if not overlays:
+            return None
+        raw_only = (not projected_primary) and (not projected_wrist)
+        if projected_primary:
+            _render.projected_primary_count += 1
+        if projected_wrist:
+            _render.projected_wrist_count += 1
+        if raw_only:
+            _render.raw_only_count += 1
+            _render.fallback_raw_rgb_count += 1
+        overlays["_overlay_meta"] = {
+            "projected_primary": projected_primary,
+            "projected_wrist": projected_wrist,
+            "raw_only": raw_only,
+        }
+        return overlays
+
+    _render.projected_primary_count = 0
+    _render.projected_wrist_count = 0
+    _render.raw_only_count = 0
+    _render.fallback_raw_rgb_count = 0
+    return _render
+
+
+def build_session_ik_checker(
+    session: Any,
+) -> Optional[Callable[..., Optional[Dict[str, Any]]]]:
+    """Build a strictly read-only pure-kinematics IK checker via `dispatch("goto", ..., {"dry_run": True})`."""
+    disp = getattr(session, "dispatch", None)
+    if not callable(disp):
+        return None
+    is_dual = _is_dual_arm_session(session)
+
+    def _check_ik(
+        target_xyz: Sequence[float],
+        angles: Optional[Sequence[float]] = None,
+        arm: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if _is_session_over(session):
+            return None
+        if not isinstance(target_xyz, (list, tuple)) or len(target_xyz) < 3:
+            return None
+        pt = [float(target_xyz[0]), float(target_xyz[1]), float(target_xyz[2])]
+        kw: Dict[str, Any] = {"dry_run": True}
+        if isinstance(angles, (list, tuple)) and len(angles) >= 3:
+            if angles[0] is not None:
+                kw["pitch"] = float(angles[0])
+            if angles[1] is not None:
+                kw["yaw"] = float(angles[1])
+            if angles[2] is not None:
+                kw["roll"] = float(angles[2])
+        args: Tuple[Any, ...] = ((arm or "right"), pt) if is_dual else (pt,)
+        try:
+            move = disp("goto", args, kw)
+        except Exception:
+            return None
+        if move is None:
+            return None
+        ok: Optional[bool] = None
+        reach: Any = None
+        if isinstance(move, Mapping):
+            reach = move.get("reach")
+            if isinstance(reach, Mapping) and "ok" in reach:
+                ok = bool(reach["ok"])
+            elif "reached" in move:
+                ok = bool(move["reached"])
+            elif "ok" in move:
+                ok = bool(move["ok"])
+        else:
+            reach = getattr(move, "reach", None)
+            if isinstance(reach, Mapping) and "ok" in reach:
+                ok = bool(reach["ok"])
+            elif hasattr(move, "reached"):
+                ok = bool(getattr(move, "reached"))
+        if ok is None:
+            return None
+        err_mm: Optional[float] = None
+        src_map = reach if isinstance(reach, Mapping) else (move if isinstance(move, Mapping) else None)
+        if isinstance(src_map, Mapping):
+            for k in ("err_mm", "pos_err_mm", "error_mm"):
+                if src_map.get(k) is not None:
+                    try:
+                        err_mm = float(src_map[k])
+                    except (TypeError, ValueError):
+                        pass
+                    break
+        reason = ""
+        if isinstance(reach, Mapping) and reach.get("why"):
+            reason = str(reach["why"])[:120]
+        elif isinstance(move, Mapping) and move.get("why"):
+            reason = str(move["why"])[:120]
+        elif not ok:
+            notes = move.get("notes") if isinstance(move, Mapping) else getattr(move, "notes", "")
+            reason = str(notes or str(move))[:120]
+        return {"ok": ok, "err_mm": err_mm, "reason": reason}
+
+    return _check_ik
+
+
+__all__ = [
+    "_is_session_over",
+    "build_session_ik_checker",
+    "build_session_rgb_overlay_renderer",
+    "render_trajectory_overlay",
+]
