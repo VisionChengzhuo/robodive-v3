@@ -596,18 +596,19 @@ def _resolve_local_model_hint(config: Decision2Config) -> str:
     local_eps = set(_resolve_local_api_bases(config))
     mc_eps = set(_parse_url_list(os.environ.get("V3_MC_API_BASES", "")))
     mc_model = os.environ.get("V3_MC_MODEL", "").strip()
-    # #472 P1-03: Inherit V3_MC_MODEL ONLY when ALL local endpoints belong to V3_MC_API_BASES!
-    if mc_model and local_eps and mc_eps and local_eps.issubset(mc_eps):
-        return "" if mc_model.lower() == "auto" else mc_model
-
     main_eps = set(_parse_url_list(os.environ.get("V3_API_BASES", "")))
     if config.local_fallback_bases:
         main_eps.update(u for u in (_normalize_local_chat_url(raw) for raw in config.local_fallback_bases) if u)
-    # Inherit main S2 model ONLY when ALL local endpoints belong to main_eps; on dedicated OR mixed
-    # main+MC pools, return "" so LocalVLMDecisionClient auto-discovers per-endpoint via `/v1/models`!
-    if local_eps and main_eps and not local_eps.issubset(main_eps):
-        return ""
-    if local_eps and mc_eps and not main_eps and not local_eps.issubset(mc_eps):
+
+    # #472 P1-03 / #475 P1-1: Strict subset model inheritance — NEVER leak main `V3_MODEL` onto dedicated/MC S1!
+    in_mc = bool(local_eps and mc_eps and local_eps.issubset(mc_eps))
+    in_main = bool(local_eps and main_eps and local_eps.issubset(main_eps))
+    if in_mc:
+        if mc_model:
+            return "" if mc_model.lower() == "auto" else mc_model
+        if not in_main:
+            return ""
+    if local_eps and not in_main:
         return ""
 
     for env_k in ("V3_MODEL", "OPENAI_MODEL"):

@@ -1376,6 +1376,26 @@ def _has_invalid_robot_api_usage(code: str) -> Optional[str]:
                     return f"invalid_move_attr:{sub.value.id}.holding"
         return None
 
+    def _bind_target(target: ast.AST, rhs: Optional[ast.AST], src_mv: set[str], dst_mv: set[str]) -> None:
+        if isinstance(target, ast.Name):
+            if _rhs_is_move(rhs, src_mv):
+                dst_mv.add(target.id)
+            else:
+                dst_mv.discard(target.id)
+            return
+        if (
+            isinstance(target, (ast.Tuple, ast.List))
+            and isinstance(rhs, (ast.Tuple, ast.List))
+            and len(target.elts) == len(rhs.elts)
+            and not any(isinstance(e, ast.Starred) for e in target.elts)
+            and not any(isinstance(e, ast.Starred) for e in rhs.elts)
+        ):
+            for t_elt, r_elt in zip(target.elts, rhs.elts):
+                _bind_target(t_elt, r_elt, src_mv, dst_mv)
+            return
+        for nm in _collect_target_names(target):
+            dst_mv.discard(nm)
+
     def _walk_stmts(stmts: Sequence[ast.stmt], cur_move_vars: set[str]) -> Tuple[Optional[str], set[str]]:
         mv = set(cur_move_vars)
         for stmt in stmts:
@@ -1403,27 +1423,12 @@ def _has_invalid_robot_api_usage(code: str) -> Optional[str]:
                 return err, mv
 
             if isinstance(stmt, ast.Assign):
-                is_mv = _rhs_is_move(stmt.value, mv)
+                prev_mv = set(mv)
                 for tgt in stmt.targets:
-                    if isinstance(tgt, ast.Name):
-                        if is_mv:
-                            mv.add(tgt.id)
-                        else:
-                            mv.discard(tgt.id)
-                    else:
-                        for nm in _collect_target_names(tgt):
-                            mv.discard(nm)
+                    _bind_target(tgt, stmt.value, prev_mv, mv)
             elif isinstance(stmt, ast.AnnAssign):
                 if stmt.value is not None:
-                    is_mv = _rhs_is_move(stmt.value, mv)
-                    if isinstance(stmt.target, ast.Name):
-                        if is_mv:
-                            mv.add(stmt.target.id)
-                        else:
-                            mv.discard(stmt.target.id)
-                    else:
-                        for nm in _collect_target_names(stmt.target):
-                            mv.discard(nm)
+                    _bind_target(stmt.target, stmt.value, set(mv), mv)
             elif isinstance(stmt, ast.If):
                 err_b, mv_b = _walk_stmts(stmt.body, mv)
                 if err_b:

@@ -4200,6 +4200,13 @@ def test_v38_dedicated_mc_model_and_hybrid_local_s1_routing(monkeypatch: Any) ->
     monkeypatch.delenv("V3_MC_MODEL", raising=False)
     assert _resolve_local_model_hint(cfg_fb) == ""
 
+    # #475 P1-1: Even when main_eps is empty, dedicated MC/local endpoints without V3_MC_MODEL must NOT fall through to V3_MODEL!
+    monkeypatch.delenv("V3_API_BASES", raising=False)
+    cfg_no_main = Decision2Config(local_fallback_bases=(), local_fallback_model="sensenova-roborosi-27b")
+    assert _resolve_local_model_hint(cfg_no_main) == ""
+    monkeypatch.delenv("V3_MC_API_BASES", raising=False)
+    assert _resolve_local_model_hint(cfg_no_main) == ""
+
     # Explicit DECISION2_LOCAL_MODEL always takes precedence
     monkeypatch.setenv("DECISION2_LOCAL_MODEL", "explicit-local-9b")
     assert _resolve_local_model_hint(cfg_fb) == "explicit-local-9b"
@@ -4302,6 +4309,11 @@ def test_v38_static_ast_api_guard_rejects_r0_slips_with_zero_false_positives() -
     assert _has_invalid_robot_api_usage("m = robot.goto((0.5, 0.1, 0.25))\nr = m\nif r.holding:\n    pass") == "invalid_move_attr:r.holding"
     assert _has_invalid_robot_api_usage("m: object = robot.goto((0.5, 0.1, 0.25))\nprint(m.holding)") == "invalid_move_attr:m.holding"
     assert _has_invalid_robot_api_usage("if True:\n    m = robot.goto((0.5, 0.1, 0.25))\nelse:\n    pass\nprint(m.holding)") == "invalid_move_attr:m.holding"
+    # #475 P1-2: Tuple/list unpacking preserves per-element Move bindings (and handles swaps accurately)
+    assert _has_invalid_robot_api_usage("m, = (robot.goto((0.5, 0.1, 0.25)),)\nprint(m.holding)") == "invalid_move_attr:m.holding"
+    assert _has_invalid_robot_api_usage("m, g = robot.goto((0.5, 0.1, 0.25)), robot.gripper('close')\nprint(m.holding)") == "invalid_move_attr:m.holding"
+    assert _has_invalid_robot_api_usage("m, g = robot.goto((0.5, 0.1, 0.25)), robot.gripper('close')\nm, g = g, m\nprint(g.holding)") == "invalid_move_attr:g.holding"
+    assert _has_invalid_robot_api_usage("m, g = robot.goto((0.5, 0.1, 0.25)), robot.gripper('close')\nprint(g.holding)") is None
     assert _has_invalid_robot_api_usage("robot.gripper(0.4)") is not None
     assert _has_invalid_robot_api_usage("robot.gripper(open=0.4)") is not None
 
