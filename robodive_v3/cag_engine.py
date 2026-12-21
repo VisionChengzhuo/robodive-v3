@@ -732,6 +732,7 @@ class CAGCandidate:
     kind: str
     actions: List[Dict[str, Any]] = field(default_factory=list)
     rgb_ts: float = 0.0
+    used_synthetic_no_rgb: bool = False
     arms_tcp_at_spawn: Optional[Dict[str, Tuple[float, float, float]]] = None
     active_target_tcp: Optional[Tuple[float, float, float]] = None
     ik_verified: bool = False
@@ -1316,9 +1317,13 @@ class CandidatePool:
             if (now - c.done_ts) > self._cfg.ttl_s:
                 evicted_pairs.append((c, "ttl_expired"))
                 continue
-            # v3.9.1 (#697/#701): Active-turn contingency_* branches are conditioned on the executing action cell
-            # completing (within ttl_s), so exempt them from obs_too_old while matching current turn_seq (>0)!
-            active_turn_contingency = (not c.is_fresh) and c.turn_seq > 0 and (c.turn_seq == live_snap.turn_seq)
+            # v3.9.1 (P1-03): Restrict obs_too_old exemption STRICTLY to synthetic no-RGB active-turn contingency slots!
+            active_turn_contingency = (
+                bool(c.used_synthetic_no_rgb)
+                and (not c.is_fresh)
+                and c.turn_seq > 0
+                and (c.turn_seq == live_snap.turn_seq)
+            )
             if not active_turn_contingency:
                 if c.rgb_ts > 0.0 and (now - c.rgb_ts) > self._cfg.max_obs_age_s:
                     evicted_pairs.append((c, "obs_too_old"))
@@ -1402,14 +1407,22 @@ class CandidatePool:
 
             targets_valid = True
             for act in goto_acts:
-                a_arm = str(act.get("arm") or "").strip().lower() or None
-                arm_key = a_arm if a_arm in ("left", "right") else "_default"
+                raw_arm = act.get("arm")
+                a_arm: Optional[str] = None
+                if raw_arm is not None and str(raw_arm).strip():
+                    norm_arm = str(raw_arm).strip().lower()
+                    if norm_arm not in ("left", "right"):
+                        targets_valid = False
+                        break
+                    a_arm = norm_arm
+                arm_key = a_arm if a_arm is not None else "_default"
                 txyz = act.get("target_xyz")
                 eff_xyz: Optional[Tuple[float, float, float]] = None
                 if _is_finite_xyz(txyz):
                     eff_xyz = (float(txyz[0]), float(txyz[1]), float(txyz[2]))
                 elif act.get("has_by") and _is_finite_xyz(act.get("by_xyz")):
-                    base_pt = cur_tcp_by_arm.get(arm_key) or cur_tcp_by_arm.get("_default")
+                    # P1-01: When a_arm is explicitly specified, NEVER fall back to "_default" — fail closed if missing!
+                    base_pt = cur_tcp_by_arm.get(a_arm) if a_arm is not None else cur_tcp_by_arm.get("_default")
                     if base_pt is not None:
                         by = act["by_xyz"]
                         cand_pt = (base_pt[0] + float(by[0]), base_pt[1] + float(by[1]), base_pt[2] + float(by[2]))
@@ -1419,16 +1432,30 @@ class CandidatePool:
                     targets_valid = False
                     break
                 cur_tcp_by_arm[arm_key] = eff_xyz
+                # P1-02: Fail closed if ANY explicitly provided orientation component is non-numeric or non-finite!
                 angles_arg: Optional[Tuple[Optional[float], Optional[float], Optional[float]]] = None
                 if any(act.get(k) is not None for k in ("pitch", "yaw", "roll")):
-                    try:
-                        p_v = float(act["pitch"]) if act.get("pitch") is not None else None
-                        y_v = float(act["yaw"]) if act.get("yaw") is not None else None
-                        r_v = float(act["roll"]) if act.get("roll") is not None else None
-                        if all(v is None or math.isfinite(v) for v in (p_v, y_v, r_v)):
-                            angles_arg = (p_v, y_v, r_v)
-                    except (TypeError, ValueError):
-                        angles_arg = None
+                    parsed_ang: List[Optional[float]] = []
+                    for k in ("pitch", "yaw", "roll"):
+                        raw_v = act.get(k)
+                        if raw_v is None:
+                            parsed_ang.append(None)
+                        else:
+                            if isinstance(raw_v, bool):
+                                targets_valid = False
+                                break
+                            try:
+                                fv = float(raw_v)
+                            except (TypeError, ValueError):
+                                targets_valid = False
+                                break
+                            if not math.isfinite(fv):
+                                targets_valid = False
+                                break
+                            parsed_ang.append(fv)
+                    if not targets_valid:
+                        break
+                    angles_arg = (parsed_ang[0], parsed_ang[1], parsed_ang[2])
                 resolved_targets.append((eff_xyz, angles_arg, a_arm))
 
             if not targets_valid:
@@ -1535,7 +1562,8 @@ class CandidatePool:
             if found is None:
                 return None
             active_turn_cont = (
-                (not found.is_fresh)
+                bool(found.used_synthetic_no_rgb)
+                and (not found.is_fresh)
                 and found.turn_seq > 0
                 and (current_turn_seq is not None)
                 and (found.turn_seq == int(current_turn_seq))
@@ -2203,13 +2231,13 @@ class ContinuousS2Scheduler:
 
     def _build_slot_messages(self, snap: LiveObsSnapshot, slot: SlotSpec) -> List[Dict[str, Any]]:
         """Share verbatim `conv_wire` prefix (90%+ KV cache hit) + synthetic Turn-(t-1) + compact live-obs tail."""
-        msgs, _used_rgb_ts = self._build_slot_messages_with_rgb_ts(snap, slot)
+        msgs, _used_rgb_ts, _syn_no_rgb = self._build_slot_messages_with_rgb_ts(snap, slot)
         return msgs
 
     def _build_slot_messages_with_rgb_ts(
         self, snap: LiveObsSnapshot, slot: SlotSpec
-    ) -> Tuple[List[Dict[str, Any]], float]:
-        """Build S2 prompt messages excluding expired cameras (P1-NEW-04), returning `(msgs, min_included_cam_ts)`."""
+    ) -> Tuple[List[Dict[str, Any]], float, bool]:
+        """Build S2 prompt messages excluding expired cameras, returning `(msgs, min_included_cam_ts, used_synthetic_no_rgb)`."""
         msgs: List[Dict[str, Any]] = [copy.deepcopy(dict(m)) for m in snap.conv_wire]
         tool_name = _extract_primary_tool_name(snap.tools)
 
@@ -2317,6 +2345,7 @@ class ContinuousS2Scheduler:
                     parts.append({"type": "text", "text": f"[live_{label}_rgb]"})
                     parts.append({"type": "image_url", "image_url": {"url": data_url}})
         used_rgb_ts = min(included_cam_ts) if included_cam_ts else 0.0
+        used_synthetic_no_rgb = bool(injected_synthetic and (not attach_live_rgb) and (not included_cam_ts))
         if msgs and str(msgs[-1].get("role") or "").strip().lower() == "user":
             tail_u = dict(msgs[-1])
             prev_c = tail_u.get("content")
@@ -2329,7 +2358,7 @@ class ContinuousS2Scheduler:
             msgs[-1] = tail_u
         else:
             msgs.append({"role": "user", "content": parts})
-        return msgs, used_rgb_ts
+        return msgs, used_rgb_ts, used_synthetic_no_rgb
 
     async def _stream_slot_http(
         self,
@@ -2341,8 +2370,8 @@ class ContinuousS2Scheduler:
         model_name: str,
         api_key: str,
         tool_name: str,
-    ) -> Tuple[Optional[float], List[str], List[str], Dict[int, Dict[str, str]], Optional[str], Dict[str, Any], bool, float]:
-        msgs, used_rgb_ts = self._build_slot_messages_with_rgb_ts(snap, slot)
+    ) -> Tuple[Optional[float], List[str], List[str], Dict[int, Dict[str, str]], Optional[str], Dict[str, Any], bool, float, bool]:
+        msgs, used_rgb_ts, used_synthetic_no_rgb = self._build_slot_messages_with_rgb_ts(snap, slot)
         payload: Dict[str, Any] = {
             "model": model_name,
             "messages": msgs,
@@ -2552,7 +2581,7 @@ class ContinuousS2Scheduler:
                         break
                 if (not saw_done) and sse_buf:
                     _process_sse_line(bytes(sse_buf))
-        return t_first_tok, content_parts, reasoning_parts, tc_acc, finish_reason, raw_usage, saw_done, used_rgb_ts
+        return t_first_tok, content_parts, reasoning_parts, tc_acc, finish_reason, raw_usage, saw_done, used_rgb_ts, used_synthetic_no_rgb
 
     async def _run_slot_request(
         self,
@@ -2588,6 +2617,7 @@ class ContinuousS2Scheduler:
                 raw_usage,
                 saw_done,
                 used_rgb_ts,
+                used_synthetic_no_rgb,
             ) = await asyncio.wait_for(
                 self._stream_slot_http(client, rec, slot, snap, ep_url, model_name, api_key, tool_name),
                 timeout=self._cfg.request_timeout_s,
@@ -2684,6 +2714,7 @@ class ContinuousS2Scheduler:
                 done_ts=done_ts,
                 obs_ts=snap.obs_ts,
                 rgb_ts=used_rgb_ts,
+                used_synthetic_no_rgb=used_synthetic_no_rgb,
                 expected_tcp=exp_tcp,
                 tcp_at_spawn=snap.tcp_xyz,
                 arms_tcp_at_spawn=(dict(snap.arms_tcp) if snap.arms_tcp else None),

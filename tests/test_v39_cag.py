@@ -840,7 +840,7 @@ def test_cag_astra_round2_fixes() -> None:
     eng_cam.scheduler.update_conversation_context(_make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1)
     eng_cam.scheduler.publish_live_obs(wrist_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=now_t - 20.0)
     s_fresh = eng_cam.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=now_t)
-    msgs_cam, used_ts = eng_cam.scheduler._build_slot_messages_with_rgb_ts(s_fresh, DEFAULT_SLOT_MATRIX[1])
+    msgs_cam, used_ts, _syn_no_rgb = eng_cam.scheduler._build_slot_messages_with_rgb_ts(s_fresh, DEFAULT_SLOT_MATRIX[1])
     tail_parts = msgs_cam[-1]["content"]
     part_texts = [p.get("text", "") for p in tail_parts if isinstance(p, dict)]
     assert "[live_primary_rgb]" in part_texts
@@ -964,6 +964,7 @@ def test_v391_real_vision_ik_live_pause_and_anti_replay() -> None:
         obs_ts=time.monotonic() - 30.0,
     )
     c_cont.turn_seq = 2
+    c_cont.used_synthetic_no_rgb = True
     assert eng.pool.admit(c_abs)[0] is True
     assert eng.pool.admit(c_rel)[0] is True
     assert eng.pool.admit(c_cont)[0] is True
