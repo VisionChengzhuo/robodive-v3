@@ -491,22 +491,30 @@ def _derive_expected_holding(
     active_actions: Sequence[Mapping[str, Any]],
     arms_holding_at_spawn: Optional[Mapping[str, Optional[bool]]] = None,
     *,
+    holding_at_spawn: Optional[bool] = None,
     branch_type: Optional[str] = None,
 ) -> Tuple[Optional[bool], Optional[Dict[str, bool]]]:
-    """Derive expected post-cell holding state STRICTLY for planned grasps (`close`: `False -> True`).
+    """Derive expected post-cell holding state STRICTLY for monotonic planned grasps (`open* -> close+`).
 
-    Safety invariants (P0-01 / P1-02):
+    Safety invariants (P0-01 / P1-02 / v3.9.2.1):
     - ONLY enabled for `contingency_nominal` and `live_fresh_*` (NEVER `contingency_recovery`/`misalign`).
-    - NEVER relaxes `open` (`True -> False`) releases without execution receipts (prevents accidental drops
-      from disguising themselves as planned releases!).
-    - Fail-closed on ANY unresolved gripper command, unknown arm name, mixed explicit/unqualified arm
-      addressing, or any `open` command anywhere in `active_actions` -> returns `(None, None)`.
+    - Allows leading approach `open` (`goto(..., grip='open')` / `gripper('open')`) ONLY when:
+      (1) followed monotonically by `close` (`open* -> close+`, NEVER `close -> open` and NEVER ending in `open`), AND
+      (2) target arm(s) (or global holding when unqualified) had `holding_at_spawn is False` (NEVER already `True`,
+          so an unexpected drop during `open` or failed re-grasp while holding can NEVER pass!).
+    - Fail-closed on ANY unresolved gripper command, unknown arm name, mixed explicit/unqualified arm addressing,
+      any `close -> open` transition, any touched arm ending in `open`, or non-False spawn holding on leading `open`.
     """
     if branch_type is not None and branch_type not in _EXPECTED_HOLDING_ELIGIBLE_BRANCHES:
         return None, None
 
-    arm_updates: Dict[str, bool] = {}
-    has_unqualified_close = False
+    arm_state: Dict[str, bool] = {}
+    arm_saw_open: Set[str] = set()
+    has_explicit_arm = False
+    has_unqualified_arm = False
+    unqual_state: Optional[bool] = None
+    unqual_saw_open = False
+
     for act in active_actions or ():
         if not isinstance(act, Mapping):
             continue
@@ -520,28 +528,58 @@ def _derive_expected_holding(
         if not is_grip_action:
             continue
         grip_cmd = str(act.get("grip_cmd") or "").strip().lower()
-        # Fail-closed: reject unresolved gripper commands AND any release (`open`)!
-        if grip_cmd != "close":
+        if grip_cmd not in ("close", "open"):
             return None, None
         raw_arm = act.get("arm")
         arm_str = str(raw_arm).strip().lower() if raw_arm is not None else ""
         if arm_str not in ("", "left", "right", "both"):
             return None, None
-        if arm_str in ("left", "right"):
-            arm_updates[arm_str] = True
-        elif arm_str == "both":
-            arm_updates["left"] = True
-            arm_updates["right"] = True
+        is_close = grip_cmd == "close"
+        if arm_str in ("left", "right", "both"):
+            has_explicit_arm = True
+            if has_unqualified_arm:
+                return None, None
+            targets = ("left", "right") if arm_str == "both" else (arm_str,)
+            for t_arm in targets:
+                if not is_close:
+                    # Strictly monotonic open* -> close+ ONLY: reject any close -> open!
+                    if arm_state.get(t_arm) is True:
+                        return None, None
+                    arm_saw_open.add(t_arm)
+                    arm_state[t_arm] = False
+                else:
+                    arm_state[t_arm] = True
         else:
-            has_unqualified_close = True
-        # Fail-closed on mixed explicit-arm + unqualified-arm addressing
-        if arm_updates and has_unqualified_close:
-            return None, None
+            has_unqualified_arm = True
+            if has_explicit_arm:
+                return None, None
+            if not is_close:
+                if unqual_state is True:
+                    return None, None
+                unqual_saw_open = True
+                unqual_state = False
+            else:
+                unqual_state = True
 
-    if arm_updates:
-        return True, dict(arm_updates)
-    if has_unqualified_close:
+    if arm_state:
+        if not all(v is True for v in arm_state.values()):
+            return None, None
+        if arm_saw_open:
+            if not arms_holding_at_spawn:
+                return None, None
+            for t_arm in arm_saw_open:
+                if arms_holding_at_spawn.get(t_arm) is not False:
+                    return None, None
+        return True, dict(arm_state)
+
+    if unqual_state is True:
+        if unqual_saw_open:
+            if holding_at_spawn is not False:
+                return None, None
+            if arms_holding_at_spawn and any(v is not False for v in arms_holding_at_spawn.values()):
+                return None, None
         return True, None
+
     return None, None
 
 
@@ -2669,7 +2707,10 @@ class ContinuousS2Scheduler:
                     }
                 )
                 exp_h, exp_arms_h = _derive_expected_holding(
-                    snap.active_actions, snap.arms_holding, branch_type=slot.branch_type
+                    snap.active_actions,
+                    snap.arms_holding,
+                    holding_at_spawn=snap.holding,
+                    branch_type=slot.branch_type,
                 )
                 steps_summary, n_phys_steps = _format_active_steps_summary(snap.active_actions, exp_h, exp_arms_h)
                 if not slot.branch_type.startswith("live_fresh"):
@@ -3127,7 +3168,10 @@ class ContinuousS2Scheduler:
             actions = list(extract_structured_actions(code)) if code else []
             exp_tcp = _extract_first_goto_xyz(actions)
             exp_holding, exp_arms_holding = _derive_expected_holding(
-                snap.active_actions, snap.arms_holding, branch_type=slot.branch_type
+                snap.active_actions,
+                snap.arms_holding,
+                holding_at_spawn=snap.holding,
+                branch_type=slot.branch_type,
             )
 
             cand = CAGCandidate(

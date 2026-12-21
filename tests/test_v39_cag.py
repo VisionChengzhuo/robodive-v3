@@ -1134,6 +1134,54 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
         [{"fn": "gripper", "arm": "right", "grip_cmd": "close"}, {"fn": "gripper", "arm": "right", "grip_cmd": "open"}]
     ) == (None, None)
 
+    # v3.9.2.1 (#747/#748/#749): Monotonic open* -> close+ from holding_at_spawn is False!
+    pick_open_close = extract_structured_actions(
+        "r = robot.goto((0.59, 0.24, 0.04), pitch=90, yaw=0, roll=0, grip='open')\n"
+        "g = robot.gripper('close')\n"
+        "if g.holding:\n"
+        "    robot.goto((0.59, 0.24, 0.16), pitch=90, yaw=0, roll=0, grip='close')\n"
+    )
+    # 1a. open* -> close+ from holding_at_spawn=False -> expected_holding=True!
+    assert _derive_expected_holding(pick_open_close, holding_at_spawn=False, branch_type="contingency_nominal") == (True, None)
+    assert _derive_expected_holding(pick_open_close, holding_at_spawn=False, branch_type="live_fresh_fast") == (True, None)
+    # 1b. open* -> close+ from holding_at_spawn=True or None -> fail-closed (None, None)!
+    assert _derive_expected_holding(pick_open_close, holding_at_spawn=True, branch_type="contingency_nominal") == (None, None)
+    assert _derive_expected_holding(pick_open_close, holding_at_spawn=None, branch_type="contingency_nominal") == (None, None)
+    # 1c. Dual-arm open* -> close+ on right while left is already holding -> right is False so allowed; right=True -> fail-closed!
+    dual_pick = extract_structured_actions(
+        "robot.goto('right', (0.2, -0.1, 0.08), grip='open')\nrobot.gripper('right', 'close')\n"
+    )
+    assert _derive_expected_holding(dual_pick, {"left": True, "right": False}, holding_at_spawn=True, branch_type="live_fresh_fast") == (True, {"right": True})
+    assert _derive_expected_holding(dual_pick, {"left": False, "right": True}, holding_at_spawn=True, branch_type="live_fresh_fast") == (None, None)
+    assert _derive_expected_holding(dual_pick, None, holding_at_spawn=False, branch_type="live_fresh_fast") == (None, None)
+    # 1d. Non-monotonic close -> open -> close, close -> open, or open alone -> ALL fail-closed (None, None)!
+    assert _derive_expected_holding(
+        [{"fn": "gripper", "grip_cmd": "close"}, {"fn": "goto", "grip_cmd": "open"}, {"fn": "gripper", "grip_cmd": "close"}],
+        holding_at_spawn=False,
+    ) == (None, None)
+    assert _derive_expected_holding(
+        [{"fn": "gripper", "grip_cmd": "close"}, {"fn": "goto", "grip_cmd": "open"}],
+        holding_at_spawn=False,
+    ) == (None, None)
+    assert _derive_expected_holding([{"fn": "goto", "grip_cmd": "open"}], holding_at_spawn=False) == (None, None)
+    # 1e. End-to-end commit check: post-grasp contingency_nominal from open* -> close+ commits when live_holding=True, evicted when False!
+    tl_oc = CAGTimelineLogger()
+    pool_oc = CandidatePool(CAGConfig(enabled=True), tl_oc)
+    sched_oc = ContinuousS2Scheduler(CAGConfig(enabled=True), pool_oc, tl_oc, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    s_oc = sched_oc.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.59, 0.24, 0.16), holding=True)
+    eh_oc, eah_oc = _derive_expected_holding(pick_open_close, holding_at_spawn=False, branch_type="contingency_nominal")
+    c_oc_ok = _make_cand("oc_commit_ok", "robot.goto((0.72, 0.20, 0.16), grip='close')", branch_type="contingency_nominal", scenario_label="nominal_success", holding_at_spawn=False, obs_epoch=s_oc.obs_epoch)
+    c_oc_ok.expected_holding, c_oc_ok.expected_arms_holding = eh_oc, eah_oc
+    pool_oc.admit(c_oc_ok)
+    got_oc, _ = sched_oc.atomic_consume_candidate("oc_commit_ok", expected_hard_epoch=s_oc.hard_epoch, expected_obs_epoch=s_oc.obs_epoch)
+    assert got_oc is not None and got_oc.req_id == "oc_commit_ok"
+    s_oc_miss = sched_oc.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.59, 0.24, 0.16), holding=False)
+    c_oc_miss = _make_cand("oc_commit_miss", "robot.goto((0.72, 0.20, 0.16), grip='close')", branch_type="contingency_nominal", scenario_label="nominal_success", holding_at_spawn=False, obs_epoch=s_oc_miss.obs_epoch)
+    c_oc_miss.expected_holding, c_oc_miss.expected_arms_holding = eh_oc, eah_oc
+    pool_oc.admit(c_oc_miss)
+    got_miss, _ = sched_oc.atomic_consume_candidate("oc_commit_miss", expected_hard_epoch=s_oc_miss.hard_epoch, expected_obs_epoch=s_oc_miss.obs_epoch)
+    assert got_miss is None and pool_oc.size() == 0
+
     # 2. P1-03: Multi-step synthetic Turn-(t-1) phrasing & bounds (max 8 steps / 512B; live_fresh says IN-FLIGHT planned, NOT completed!)
     cfg = CAGConfig(enabled=True)
     tl = CAGTimelineLogger()
