@@ -213,6 +213,18 @@ def _sanitize_url(url: str) -> str:
         return ""
 
 
+def _normalize_chat_completions_url(ep_url: str) -> str:
+    """Normalize endpoint URL to a single `/chat/completions` path without double-appending."""
+    base = str(ep_url or "").strip().rstrip("/")
+    if not base:
+        return ""
+    if base.endswith("/chat/completions"):
+        return base
+    if base.endswith("/v1"):
+        return base + "/chat/completions"
+    return base + "/v1/chat/completions"
+
+
 def _url_origin(url: str) -> Tuple[str, str, Optional[int]]:
     parts = urllib.parse.urlsplit(str(url or "").strip())
     scheme = parts.scheme.lower()
@@ -1618,7 +1630,9 @@ class ContinuousS2Scheduler:
                 is_in_motion=prev.is_in_motion,
             )
             self._live_snap = snap
-            self._context_invalidated = False
+            # Pause speculative spawns during pure perception/finish cells (guaranteed to hard-invalidate 4ms later!)
+            raw_act = str(active_code or "").strip()
+            self._context_invalidated = bool(raw_act and _classify_code_kind(raw_act) != "action")
         self._notify_loop()
         return snap
 
@@ -2152,9 +2166,10 @@ class ContinuousS2Scheduler:
         if not slot.enable_thinking:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         elif slot.reasoning_effort:
+            payload["reasoning_effort"] = slot.reasoning_effort
             payload["chat_template_kwargs"] = {"reasoning_effort": slot.reasoning_effort}
 
-        url = ep_url.rstrip("/") + "/chat/completions"
+        url = _normalize_chat_completions_url(ep_url)
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",

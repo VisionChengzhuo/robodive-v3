@@ -865,6 +865,52 @@ def test_cag_astra_round2_fixes() -> None:
     assert res_dl.hit is False and res_dl.decision == "deadline_expired"
 
 
+def test_cag_chat_completions_url_normalization_and_perception_pause() -> None:
+    """Gate-2 regression test: endpoints already ending in /v1/chat/completions never double-append; perception cells pause spawns."""
+    from robodive_v3.cag_engine import _normalize_chat_completions_url
+
+    assert _normalize_chat_completions_url("http://10.0.0.1:18400/v1/chat/completions") == "http://10.0.0.1:18400/v1/chat/completions"
+    assert _normalize_chat_completions_url("http://10.0.0.1:18400/v1/chat/completions/") == "http://10.0.0.1:18400/v1/chat/completions"
+    assert _normalize_chat_completions_url("http://10.0.0.1:18400/v1") == "http://10.0.0.1:18400/v1/chat/completions"
+    assert _normalize_chat_completions_url("http://10.0.0.1:18400") == "http://10.0.0.1:18400/v1/chat/completions"
+
+    seen_urls: List[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        code = "# TRIGGER: ok\nrobot.goto([0.10, 0.05, 0.22], pitch=85, yaw=0, roll=0)"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse_tool_response(code))
+
+    cfg = CAGConfig(enabled=True, concurrency=1, stagger_s=0.05)
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:18400/v1/chat/completions"],
+        model="27b",
+        api_key="k",
+        async_transport=httpx.MockTransport(handler),
+    )
+    try:
+        # Pure perception cell pauses spawns (zero wasted 4ms cancel churn)
+        eng.scheduler.update_conversation_context(
+            _make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1, active_code="robot.find('block')"
+        )
+        eng.scheduler.arm()
+        time.sleep(0.12)
+        assert eng.telemetry()["cag_spawned"] == 0
+
+        # Action cell unpauses and hits exact /v1/chat/completions (NO double suffix!)
+        eng.scheduler.update_conversation_context(
+            _make_conv_wire(), _SAMPLE_TOOLS, turn_seq=2, active_code="robot.goto([0.1, 0.05, 0.28])"
+        )
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and eng.pool.size() < 1:
+            time.sleep(0.03)
+        assert eng.pool.size() >= 1
+        assert seen_urls and all(u == "http://127.0.0.1:18400/v1/chat/completions" for u in seen_urls)
+    finally:
+        eng.close()
+
+
 def test_cag_credential_isolation_and_no_redirects() -> None:
     """Dedicated fast-nominal endpoints NEVER inherit main api_key; slot 3/4 stay on primary 27B; 3xx rejected."""
     cfg = CAGConfig(
