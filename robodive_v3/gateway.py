@@ -793,6 +793,7 @@ class AgenticRtcGateway(Gateway):
         compaction_effort: Optional[str] = None,
         compaction_max_tokens: Optional[int] = None,
         smart_k1_enabled: Optional[bool] = None,
+        turn1_deep_anchor: Optional[bool] = None,
     ) -> None:
         super().__init__(
             base_url,
@@ -825,6 +826,13 @@ class AgenticRtcGateway(Gateway):
             bool(smart_k1_enabled)
             if smart_k1_enabled is not None
             else _env_bool("RTC_V361_SMART_K1", True)
+        )
+        # #431/#433 v3.7.3 Turn-1 Deep-CoT Anti-Lock-In: exempt Turn 1 ("start", _native_rtc_turns == 0)
+        # from SMART_K1=1, race up to 3 Turn-1 candidates, and pick deepest reasoning to prevent episode-long shallow-CoT lock-in!
+        self._turn1_deep_anchor = (
+            bool(turn1_deep_anchor)
+            if turn1_deep_anchor is not None
+            else _env_bool("RTC_V373_TURN1_DEEP_ANCHOR", True)
         )
         self._hetero_race_enabled = (
             bool(hetero_race_enabled)
@@ -871,8 +879,9 @@ class AgenticRtcGateway(Gateway):
         if self._fallback_strategy not in ("fastest", "median_reas", "deepest_reas"):
             self._fallback_strategy = "deepest_reas"
         self._terminal_consensus_window_s = max(0.0, float(terminal_consensus_window_s)) if terminal_consensus_window_s is not None else _env_float("RTC_TERMINAL_CONSENSUS_WINDOW_S", 6.0, minimum=0.0)
-        self._idle_margin = max(0.0, float(idle_margin)) if idle_margin is not None else _env_float("RTC_BEST_OF_K_IDLE_MARGIN", 0.30, minimum=0.0)
-        self._idle_min_prob = max(0.0, float(idle_min_prob)) if idle_min_prob is not None else _env_float("RTC_BEST_OF_K_IDLE_MIN_PROB", 0.65, minimum=0.0)
+        # #431/#433 v3.7.3 4-choice calibrated Local-S1 BoK defaults (0.25 / 0.60, env-overridable)
+        self._idle_margin = max(0.0, float(idle_margin)) if idle_margin is not None else _env_float("RTC_BEST_OF_K_IDLE_MARGIN", 0.25, minimum=0.0)
+        self._idle_min_prob = max(0.0, float(idle_min_prob)) if idle_min_prob is not None else _env_float("RTC_BEST_OF_K_IDLE_MIN_PROB", 0.60, minimum=0.0)
         self._bok_timeout_s = max(0.5, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 10.0, minimum=0.5)
 
         self._admission = admission
@@ -946,6 +955,7 @@ class AgenticRtcGateway(Gateway):
         self._ctx_overflow_retries = 0
         self._mc_bok_reuse_merges = 0
         self._smart_k1_turns = 0
+        self._turn1_deep_anchor_reas_tok = 0
         self._conv_lock = threading.Lock()
         self._last_messages: Tuple[Dict[str, Any], ...] = ()
         self._last_tools: Tuple[Dict[str, Any], ...] = ()
@@ -1096,6 +1106,8 @@ class AgenticRtcGateway(Gateway):
             "hetero_race_enabled": self._hetero_race_enabled,
             "mc_bok_reuse_merges": self._mc_bok_reuse_merges,
             "smart_k1_turns": self._smart_k1_turns,
+            "turn1_deep_anchor": self._turn1_deep_anchor,
+            "turn1_deep_anchor_reas_tok": self._turn1_deep_anchor_reas_tok,
             "overlap_saved_s": round(self._overlap_saved_s, 3),
             "wall_saved_s": round(
                 self._overlap_saved_s
@@ -2315,10 +2327,19 @@ class AgenticRtcGateway(Gateway):
             self._action_priority_after_perc > 0
             and self._consec_perception_turns >= self._action_priority_after_perc
         )
-        # #257/#259/#262 v3.6.1 Smart Unbiased K=1: dispatch 1 unbiased medium call on genuine Turn 1 (`start` with
-        # `_native_rtc_turns == 0`, NEVER post-compaction!) or read-only `find_only`/`other_perc` turns!
+        # #257/#259/#262/#433 Smart Unbiased K=1 + Turn-1 Deep-CoT Anchor:
+        # When `RTC_V373_TURN1_DEEP_ANCHOR=1` (default), exempt genuine Turn 1 (`start` with `_native_rtc_turns == 0`)
+        # from SMART_K1=1, cap Turn-1 racers to `min(max(eff_k, 1), 3)`, wait for all Turn-1 racers up to `perc_wait_s`,
+        # and anchor the episode with the deepest-reasoned Turn-1 reply (keeping SMART_K1=1 on turn >= 2 `find_only`/`other_perc`).
         prev_kind = _classify_prev_turn_kind(messages)
-        smart_k1_eligible = (prev_kind == "start" and self._native_rtc_turns == 0) or prev_kind in ("find_only", "other_perc")
+        is_turn1_anchor = self._turn1_deep_anchor and self._native_rtc_turns == 0 and prev_kind == "start"
+        if is_turn1_anchor:
+            eff_k = min(max(eff_k, 1), 3)
+            smart_k1_eligible = False
+        elif self._turn1_deep_anchor:
+            smart_k1_eligible = prev_kind in ("find_only", "other_perc")
+        else:
+            smart_k1_eligible = (prev_kind == "start" and self._native_rtc_turns == 0) or prev_kind in ("find_only", "other_perc")
         if (
             self._smart_k1_enabled
             and eff_k > 1
@@ -2372,13 +2393,19 @@ class AgenticRtcGateway(Gateway):
             winner: Optional[_ClassifiedReply] = None
             action_priority_counted = False
             # Fast-perc speeds up read-only turns (find/measure), but auto-disables after 2 consec perc turns to prevent starvation
-            use_fast_perc = (
-                self._perc_fast_order > 0
-                and not action_priority_active
-                and self._consec_perception_turns < 2
-            )
-            eff_perc_order = min(live_k, self._perc_fast_order) if use_fast_perc else min(live_k, self._perception_order)
-            eff_perc_wait_s = self._perc_fast_wait_s if (use_fast_perc and eff_perc_order <= 1) else self._perception_wait_s
+            # and on Turn 1 when Turn-1 Deep-CoT Anchor is enabled (wait for all `live_k` Turn-1 racers up to `perc_wait_s`).
+            if is_turn1_anchor:
+                use_fast_perc = False
+                eff_perc_order = live_k
+                eff_perc_wait_s = self._perception_wait_s
+            else:
+                use_fast_perc = (
+                    self._perc_fast_order > 0
+                    and not action_priority_active
+                    and self._consec_perception_turns < 2
+                )
+                eff_perc_order = min(live_k, self._perc_fast_order) if use_fast_perc else min(live_k, self._perception_order)
+                eff_perc_wait_s = self._perc_fast_wait_s if (use_fast_perc and eff_perc_order <= 1) else self._perception_wait_s
 
             try:
                 while tasks and winner is None:
@@ -2521,7 +2548,7 @@ class AgenticRtcGateway(Gateway):
             #    (IK-ok, reasoning_tokens, reasoning_chars, completion_tokens) descending BEFORE BoK so `cand_0` is ALWAYS
             #    the deepest-reasoned anchor (>= Baseline depth), and Decision2 only overrules it on high visual conviction!
             live_surv = self._run_ik_prescreen(list(live_action_cands)) if live_action_cands else []
-            if self._fallback_strategy == "deepest_reas" and len(live_surv) > 1:
+            if (self._fallback_strategy == "deepest_reas" or is_turn1_anchor) and len(live_surv) > 1:
                 live_surv.sort(
                     key=lambda c: (
                         1 if (isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is True) else 0,
@@ -2543,7 +2570,8 @@ class AgenticRtcGateway(Gateway):
                     self._perception_fast_returns += 1
                     if use_fast_perc:
                         self._perc_fast_returns += 1
-                    winner = _select_fallback(perception_cands, self._fallback_strategy)[1]
+                    perc_fb_strat = "deepest_reas" if is_turn1_anchor else self._fallback_strategy
+                    winner = _select_fallback(perception_cands, perc_fb_strat)[1]
                 elif live_action_cands:
                     if any(bool(c.event.get("mc_bok_reused")) for c in merged_actions):
                         self._mc_bok_reuse_merges += 1
@@ -2562,8 +2590,18 @@ class AgenticRtcGateway(Gateway):
             self._native_rtc_turns += 1
             self._total_prompt_tokens += int((reply.usage or {}).get("prompt", 0) or 0)
             self._total_completion_tokens += int((reply.usage or {}).get("completion", 0) or 0)
+            if is_turn1_anchor:
+                _ru = reply.usage or {}
+                try:
+                    _rt = int(_ru.get("reasoning", 0) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    _rt = 0
+                self._turn1_deep_anchor_reas_tok = _rt if _rt > 0 else (len(str(reply.reasoning or "").strip()) // 4)
             return reply
 
+        if is_turn1_anchor:
+            _rt, _rc, _ct, _ = _reasoning_depth_key(winner)
+            self._turn1_deep_anchor_reas_tok = _rt if _rt > 0 else (_rc // 4)
         self._native_rtc_turns += 1
         if winner.kind == "action":
             self._action_turns += 1

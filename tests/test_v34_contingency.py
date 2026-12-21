@@ -338,6 +338,7 @@ def test_v34_headstart_action_does_not_stall_perception_turn() -> None:
         perc_fast_order=1,
         async_transport=httpx.MockTransport(handler),
         smart_k1_enabled=False,
+        turn1_deep_anchor=False,
     )
     assert gw.streamer is not None
     try:
@@ -1166,7 +1167,7 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
     assert gw_c._k == 3 and gw_c._action_m == 3 and gw_c._action_harvest_s == 6.0
     assert gw_c._hetero_race_enabled is False and gw_c._perc_fast_order == 2 and gw_c._perception_order == 2
     assert gw_c._perception_wait_s == 3.0 and gw_c._smart_k1_enabled is True
-    assert gw_c._fallback_strategy == "deepest_reas" and gw_c._idle_margin == 0.30 and gw_c._idle_min_prob == 0.65
+    assert gw_c._fallback_strategy == "deepest_reas" and gw_c._idle_margin == 0.25 and gw_c._idle_min_prob == 0.60
 
     orig_super = BaseGateway.ask
     BaseGateway.ask = _fake_super_ask  # type: ignore[method-assign]
@@ -1241,6 +1242,7 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
         perception_wait_s=0.5,
         async_transport=httpx.MockTransport(hetero_s2_handler),
         smart_k1_enabled=False,
+        turn1_deep_anchor=False,
     )
     try:
         # Turn 1 (consec_perc=0 < 2): low racer returns perception fast; verify 1x low + 2x medium dispatched!
@@ -2386,6 +2388,7 @@ def test_v361_smart_k1_dispatch_and_telemetry(monkeypatch) -> None:
 
     monkeypatch.delenv("RTC_V361_SMART_K1", raising=False)
     monkeypatch.delenv("RTC_NATIVE_K", raising=False)
+    monkeypatch.setenv("RTC_V373_TURN1_DEEP_ANCHOR", "0")
 
     assert _classify_prev_turn_kind(_msgs()) == "start"
     assert _classify_prev_turn_kind(_msgs_with_prev("robot.find('target')")) == "find_only"
@@ -3860,3 +3863,118 @@ def test_v372_holding_suppresses_contact_retry_and_prompt_gripper_hygiene() -> N
         prep.close()
         loop.close()
         base_gw.close()
+
+
+def test_v373_turn1_deep_anchor_exempts_start_and_keeps_turn2_smart_k1(monkeypatch: Any) -> None:
+    """v3.7.3 (#431/#433): Turn-1 Deep-CoT Anchor (default True) exempts Turn 1 (`start`, `_native_rtc_turns == 0`)
+    from `SMART_K1=1`, dispatches `eff_k = min(max(k, 1), 3)` (=3 when k=5), waits for all 3 Turn-1 racers
+    (overriding `PERC_ORDER=2` and `fallback_strategy='fastest'`), picks the deepest-reasoned reply, logs
+    `turn1_deep_anchor_reas_tok`, and keeps `SMART_K1=1` active on turn >= 2 `find_only`/`other_perc` turns."""
+    for env_k in ("RTC_V373_TURN1_DEEP_ANCHOR", "RTC_V361_SMART_K1", "RTC_NATIVE_K", "RTC_V33_PERC_ORDER"):
+        monkeypatch.delenv(env_k, raising=False)
+
+    def _sse_reas(reasoning: str, code: str, *, reas_tok: int) -> List[str]:
+        args = json.dumps({"code": code})
+        return [
+            f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'reasoning_content': reasoning}}]})}\n\n",
+            f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_0', 'type': 'function', 'function': {'name': 'python', 'arguments': args}}]}}]})}\n\n",
+            f"data: {json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}], 'usage': {'prompt_tokens': 100, 'completion_tokens': reas_tok + 12, 'completion_tokens_details': {'reasoning_tokens': reas_tok}}})}\n\n",
+            "data: [DONE]\n\n",
+        ]
+
+    turn_reqs = {"n": 0, "phase": "t1"}
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        idx = turn_reqs["n"]
+        turn_reqs["n"] += 1
+        if turn_reqs["phase"] == "t1":
+            if idx == 0:
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_reas("short", "robot.look('shallow_1')", reas_tok=12), delay_s=0.01))
+            if idx == 1:
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_reas("medium reasoning " * 3, "robot.look('mid_2')", reas_tok=38), delay_s=0.03))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_reas("thorough scene layout plan " * 15, "robot.look('deep_anchor_3')", reas_tok=185), delay_s=0.10))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_reas("followup", "robot.find('target')", reas_tok=60), delay_s=0.01))
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=5,
+        perception_order=2,
+        perc_fast_order=2,
+        perception_wait_s=2.0,
+        fallback_strategy="fastest",
+        async_rtc_enabled=True,
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    try:
+        # Turn 1 (`start`, _native_rtc_turns == 0): MUST run exactly 3 racers (min(5, 3)), wait for all 3, pick deepest!
+        r1 = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert turn_reqs["n"] == 3, f"Turn-1 Deep Anchor must dispatch min(max(k,1),3)=3 racers, got {turn_reqs['n']}"
+        assert "deep_anchor_3" in r1.calls[0]["function"]["arguments"], f"Turn-1 must pick deepest racer, got {r1.calls}"
+        tel1 = gw.telemetry()
+        assert tel1["smart_k1_turns"] == 0
+        assert tel1["turn1_deep_anchor"] is True
+        assert tel1["turn1_deep_anchor_reas_tok"] >= 100
+
+        # Turn >= 2: `find_only` and `other_perc` MUST still use SMART_K1=1 (`1` call each)!
+        turn_reqs["phase"] = "later"
+        for m in (_msgs_with_prev("robot.find('x')"), _msgs_with_prev("robot.state()")):
+            before = turn_reqs["n"]
+            gw.ask(m, NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+            assert (turn_reqs["n"] - before) == 1
+        assert gw.telemetry()["smart_k1_turns"] == 2
+
+        # Turn >= 2: `look_only` resumes full K=5!
+        before_k5 = turn_reqs["n"]
+        gw.ask(_msgs_with_prev("robot.look('all')"), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert (turn_reqs["n"] - before_k5) == 5
+    finally:
+        gw.close()
+
+
+def test_v373_calibrated_4choice_bok_defaults_025_060(monkeypatch: Any) -> None:
+    """v3.7.3 (#431/#433): Default 4-choice calibrated BoK gate (`IDLE_MARGIN=0.25, IDLE_MIN_PROB=0.60`)
+    unblocks real `#431` Local S1 visual corrections (`cand_2 p=0.74 vs cand_0 p=0.13`) while keeping
+    `<0.60` low-prob and `<0.25` narrow-margin calls safely anchored to `cand_0`."""
+    from robodive_v3.decision2 import SelectionVerdict
+    from robodive_v3.gateway import _select_action_unbiased
+
+    monkeypatch.delenv("RTC_BEST_OF_K_IDLE_MARGIN", raising=False)
+    monkeypatch.delenv("RTC_BEST_OF_K_IDLE_MIN_PROB", raising=False)
+    gw = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b")
+    try:
+        assert gw._idle_margin == 0.25
+        assert gw._idle_min_prob == 0.60
+
+        # 1. Real `#431` blocked correction: cand_2 p=0.74 vs cand_0 p=0.13 (margin=0.61) -> OVERRULE!
+        v_strong = SelectionVerdict(
+            choice="cand_2",
+            probs={"cand_0": 0.13, "cand_1": 0.08, "cand_2": 0.74, "cand_3": 0.05},
+            confidence=0.74,
+            latency_ms=130.0,
+        )
+        idx1, ovr1 = _select_action_unbiased(v_strong, 4, idle_margin=gw._idle_margin, idle_min_prob=gw._idle_min_prob)
+        assert idx1 == 2 and ovr1 is True
+
+        # 2. Below min_prob (< 0.60): cand_1 p=0.58 vs cand_0 p=0.20 -> BLOCKED (stay on cand_0)!
+        v_low_p = SelectionVerdict(
+            choice="cand_1",
+            probs={"cand_0": 0.20, "cand_1": 0.58, "cand_2": 0.12, "cand_3": 0.10},
+            confidence=0.58,
+            latency_ms=130.0,
+        )
+        idx2, ovr2 = _select_action_unbiased(v_low_p, 4, idle_margin=gw._idle_margin, idle_min_prob=gw._idle_min_prob)
+        assert idx2 is None and ovr2 is False
+
+        # 3. Below margin (< 0.25): cand_1 p=0.61 vs cand_0 p=0.39 (margin=0.22) -> BLOCKED!
+        v_low_m = SelectionVerdict(
+            choice="cand_1",
+            probs={"cand_0": 0.39, "cand_1": 0.61},
+            confidence=0.61,
+            latency_ms=130.0,
+        )
+        idx3, ovr3 = _select_action_unbiased(v_low_m, 2, idle_margin=gw._idle_margin, idle_min_prob=gw._idle_min_prob)
+        assert idx3 is None and ovr3 is False
+    finally:
+        gw.close()

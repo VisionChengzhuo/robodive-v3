@@ -395,3 +395,4 @@ import pytest as _pytest_v361
 def _disable_v361_smart_k1_for_legacy_2msg_tests(monkeypatch):
     """Legacy v3.0-v3.3 unit tests use synthetic 2-message [system, user] fixtures to test K>1 racing."""
     monkeypatch.setenv("RTC_V361_SMART_K1", "0")
+    monkeypatch.setenv("RTC_V373_TURN1_DEEP_ANCHOR", "0")
