@@ -1,81 +1,102 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 410" width="980" height="410">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 490" width="1120" height="490" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
   <defs>
-    <style>
-      .bg { fill: #ffffff; }
-      .title { font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
-      .sub { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #475569; }
-      .box-title { font: 700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
-      .box-txt { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #334155; }
-      .badge { font: 700 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #ffffff; }
-      .arrow-lbl { font: 600 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #334155; }
-    </style>
-    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
     </marker>
-    <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#059669"/>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
     </marker>
-    <marker id="arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#db2777"/>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
     </marker>
   </defs>
 
-  <rect class="bg" x="0" y="0" width="980" height="410" rx="14" stroke="#e2e8f0" stroke-width="1.5"/>
-  <text class="title" x="28" y="34">RoboDive v3 (Agentic RTC) — S2-Serves-S1 Decoupled Architecture</text>
-  <text class="sub" x="28" y="54">Non-invasive layer (robodive_v3/) on unmodified Apache-2.0 HexaShell (0 diff) · Pure RGB (depth=False) · Lossless BF16</text>
+  <rect width="1120" height="490" rx="16" fill="url(#bg)"/>
 
-  <!-- System 2 Live Planner -->
-  <rect x="28" y="76" width="290" height="128" rx="12" fill="#eef2ff" stroke="#6366f1" stroke-width="2"/>
-  <rect x="40" y="88" width="110" height="20" rx="10" fill="#4f46e5"/>
-  <text class="badge" x="95" y="102" text-anchor="middle">SYSTEM 2 · LIVE</text>
-  <text class="box-title" x="40" y="127">SenseNova-RoboRSI-27B (BF16)</text>
-  <text class="box-txt" x="40" y="146">• K=5 DeepBoK parallel race (M=3 harvest)</text>
-  <text class="box-txt" x="40" y="164">• Turn-1 Deep-CoT Anchor (&gt;=50 reas tok)</text>
-  <text class="box-txt" x="40" y="182">• FastPerc on read-only turns (2–3s)</text>
-  <text class="box-txt" x="40" y="196" style="fill:#4f46e5;font-weight:600">gateway.py · mm_cache=4GB · 68–80 tok/s</text>
+  <!-- Title -->
+  <text x="36" y="42" fill="#f8fafc" font-size="22" font-weight="700">RoboDive v3 · Continuous Asynchronous Generation (CAG) Architecture</text>
+  <text x="36" y="66" fill="#94a3b8" font-size="13">Three Decoupled Clocks (S2 Continuous Staggered Generation || S1 Visual Discrimination || S0 Physical Execution) · Zero Edits to Upstream HexaShell</text>
 
-  <!-- Async MC Pool -->
-  <rect x="352" y="76" width="300" height="128" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
-  <rect x="364" y="88" width="150" height="20" rx="10" fill="#059669"/>
-  <text class="badge" x="439" y="102" text-anchor="middle">S2-SERVES-S1 · ASYNC MC</text>
-  <text class="box-title" x="364" y="127">Speculative Multiple-Choice (B=2..3)</text>
-  <text class="box-txt" x="364" y="146">• Early-Launch on reply commit (0.2–0.5s MTP)</text>
-  <text class="box-txt" x="364" y="164">• Opt A: nominal_success | B: misalign | C: retry</text>
-  <text class="box-txt" x="364" y="182">• #TRIGGER contract + IK + AST + spatial dedup</text>
-  <text class="box-txt" x="364" y="196" style="fill:#047857;font-weight:600">contingency.py · runs in parallel with motion</text>
+  <!-- Clock 1: Continuous Staggered S2 -->
+  <rect x="36" y="92" width="330" height="270" rx="12" fill="#0b1220" stroke="#38bdf8" stroke-width="1.8"/>
+  <rect x="36" y="92" width="330" height="34" rx="12" fill="#0369a1"/>
+  <text x="52" y="114" fill="#f8fafc" font-size="14" font-weight="700">Clock 1 · Continuous Staggered S2</text>
+  <text x="52" y="144" fill="#bae6fd" font-size="12">4–5 Concurrent Rolling Slots (Δt_stagger = 0.35s)</text>
 
-  <!-- System 1 Local VLM Discriminator -->
-  <rect x="686" y="76" width="266" height="128" rx="12" fill="#fdf2f8" stroke="#ec4899" stroke-width="2"/>
-  <rect x="698" y="88" width="142" height="20" rx="10" fill="#db2777"/>
-  <text class="badge" x="769" y="102" text-anchor="middle">SYSTEM 1 · VISUAL S1</text>
-  <text class="box-title" x="698" y="127">Embodied Local VLM S1 (81–285ms)</text>
-  <text class="box-txt" x="698" y="146">• 1-token logprobs softmax (no thinking)</text>
-  <text class="box-txt" x="698" y="164">• Multi-view RGB + 3D trajectory overlays</text>
-  <text class="box-txt" x="698" y="182">• Picks {A, B, C, Replan} · 99.96–100% OK</text>
-  <text class="box-txt" x="698" y="196" style="fill:#be185d;font-weight:600">decision2.py · vision_ik.py · $0 cloud cost</text>
+  <rect x="52" y="156" width="298" height="36" rx="7" fill="#064e3b" stroke="#34d399" stroke-width="1.4"/>
+  <text x="64" y="172" fill="#ecfdf5" font-size="12" font-weight="700">Slot 0 · contingency_nominal (NoThink)</text>
+  <text x="64" y="186" fill="#a7f3d0" font-size="11">Fastest (~1.0s) · Next-stage continuation</text>
 
-  <!-- System 0 Robot / HexaShell Runtime -->
-  <rect x="28" y="256" width="924" height="126" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="2"/>
-  <rect x="40" y="268" width="206" height="20" rx="10" fill="#d97706"/>
-  <text class="badge" x="143" y="282" text-anchor="middle">SYSTEM 0 · UNMODIFIED HEXASHELL</text>
-  <text class="box-title" x="40" y="308">PreemptibleSessionProxy &amp; Physical Robot Execution (runner.py · async_rtc.py)</text>
-  <text class="box-txt" x="40" y="328">• Atomic confirm_motion_started(turn_seq) binds live physical motion to the active speculative MC wave</text>
-  <text class="box-txt" x="40" y="346">• On MC Hit: dispatches S1-selected option in 0.21–0.84s, skipping an entire 6–16s Live S2 turn (max_consec_hits=1 safety cap)</text>
-  <text class="box-txt" x="40" y="364">• On Miss / Replan / High-Risk Anomaly: falls back cleanly to Fresh-RGB Embodied 27B BF16 Live S2 with zero drift</text>
+  <rect x="52" y="200" width="298" height="36" rx="7" fill="#172554" stroke="#60a5fa" stroke-width="1.2"/>
+  <text x="64" y="216" fill="#eff6ff" font-size="12" font-weight="700">Slot 1 · live_fresh_fast (NoThink + Live RGB)</text>
+  <text x="64" y="230" fill="#bfdbfe" font-size="11">Latest in-motion RGB · Real-time adaptation</text>
 
-  <!-- Arrows -->
-  <path d="M 318 140 L 348 140" stroke="#059669" stroke-width="2.2" marker-end="url(#arr-g)"/>
-  <text class="arrow-lbl" x="333" y="132" text-anchor="middle" style="fill:#059669">Early</text>
+  <rect x="52" y="244" width="298" height="36" rx="7" fill="#1e293b" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="64" y="260" fill="#f1f5f9" font-size="12" font-weight="700">Slot 2 · contingency_misalign (NoThink)</text>
+  <text x="64" y="274" fill="#cbd5e1" font-size="11">Micro-drift &amp; contact-offset recovery branch</text>
 
-  <path d="M 652 140 L 682 140" stroke="#db2777" stroke-width="2.2" marker-end="url(#arr-p)"/>
-  <text class="arrow-lbl" x="667" y="132" text-anchor="middle" style="fill:#db2777">Pool</text>
+  <rect x="52" y="288" width="298" height="36" rx="7" fill="#1e293b" stroke="#64748b" stroke-width="1.2"/>
+  <text x="64" y="304" fill="#f1f5f9" font-size="12" font-weight="700">Slot 3 · live_fresh_deep (Think + Live RGB)</text>
+  <text x="64" y="318" fill="#cbd5e1" font-size="11">Deep multi-step replanning · Long-horizon safety</text>
 
-  <path d="M 173 204 L 173 252" stroke="#475569" stroke-width="2" marker-end="url(#arr)"/>
-  <text class="arrow-lbl" x="181" y="233">BoK action (miss/replan)</text>
+  <text x="52" y="348" fill="#38bdf8" font-size="12" font-weight="600">Measured Δt_supply = 0.54–0.71s &lt; T_cover (1.16s)</text>
 
-  <path d="M 502 256 L 502 208" stroke="#059669" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-g)"/>
-  <text class="arrow-lbl" x="510" y="233" style="fill:#047857">confirm_motion_started</text>
+  <!-- Rolling CandidatePool -->
+  <rect x="412" y="92" width="256" height="270" rx="12" fill="#0b1220" stroke="#34d399" stroke-width="1.8"/>
+  <rect x="412" y="92" width="256" height="34" rx="12" fill="#047857"/>
+  <text x="428" y="114" fill="#f8fafc" font-size="14" font-weight="700">Rolling CandidatePool</text>
 
-  <path d="M 819 204 L 819 252" stroke="#db2777" stroke-width="2.2" marker-end="url(#arr-p)"/>
-  <text class="arrow-lbl" x="811" y="233" text-anchor="end" style="fill:#be185d">MC Hit (0.21–0.28s!)</text>
+  <text x="428" y="148" fill="#a7f3d0" font-size="12" font-weight="700">Pre-Admission Safety Gates</text>
+  <text x="428" y="168" fill="#e2e8f0" font-size="12">• Kinematic IK Reachability Check</text>
+  <text x="428" y="188" fill="#e2e8f0" font-size="12">• Static AST Robot-API Hygiene</text>
+  <text x="428" y="208" fill="#e2e8f0" font-size="12">• 3D Spatial Dedup (&lt;1.5cm / 10°)</text>
+  <text x="428" y="228" fill="#e2e8f0" font-size="12">• Stale-Replay &amp; Perception Filter</text>
+
+  <line x1="428" y1="244" x2="652" y2="244" stroke="#334155" stroke-width="1"/>
+  <text x="428" y="266" fill="#a7f3d0" font-size="12" font-weight="700">Atomic Commit Guards</text>
+  <text x="428" y="286" fill="#e2e8f0" font-size="12">• TTL &amp; Obs-Epoch Freshness</text>
+  <text x="428" y="306" fill="#e2e8f0" font-size="12">• Arm-Aware Holding Drop Guard</text>
+  <text x="428" y="326" fill="#e2e8f0" font-size="12">• Authoritative TCP Drift Re-Check</text>
+  <text x="428" y="348" fill="#34d399" font-size="12" font-weight="600">71–87% Admission · 0 Anomalies</text>
+
+  <!-- Clock 2: S1 Visual Discriminator -->
+  <rect x="714" y="92" width="370" height="122" rx="12" fill="#0b1220" stroke="#c084fc" stroke-width="1.8"/>
+  <rect x="714" y="92" width="370" height="34" rx="12" fill="#7e22ce"/>
+  <text x="730" y="114" fill="#f8fafc" font-size="14" font-weight="700">Clock 2 · S1 Visual Discriminator (81–285ms)</text>
+  <text x="730" y="146" fill="#f3e8ff" font-size="12">• Live Pure-RGB + 3D Projected Trajectory Overlays</text>
+  <text x="730" y="166" fill="#e2e8f0" font-size="12">• Single-Token Logprobs Softmax: {Opt A..D, Replan}</text>
+  <text x="730" y="186" fill="#e2e8f0" font-size="12">• 3-Tier Confidence Gate (Nominal / Live-Fresh / Recovery)</text>
+  <text x="730" y="204" fill="#d8b4fe" font-size="12" font-weight="600">Local Embodied 27B ($0 Cloud) or Cloud Decision S1</text>
+
+  <!-- Clock 3: S0 Preemptible Physical Execution -->
+  <rect x="714" y="236" width="370" height="126" rx="12" fill="#0b1220" stroke="#fbbf24" stroke-width="1.8"/>
+  <rect x="714" y="236" width="370" height="34" rx="12" fill="#b45309"/>
+  <text x="730" y="258" fill="#f8fafc" font-size="14" font-weight="700">Clock 3 · S0 Continuous Physical Execution</text>
+  <text x="730" y="290" fill="#fef3c7" font-size="12">• Seamless Handoff into Unmodified HexaShell Runtime</text>
+  <text x="730" y="310" fill="#e2e8f0" font-size="12">• Consecutive CAG Chaining (Up to 5 Back-to-Back Hits!)</text>
+  <text x="730" y="330" fill="#e2e8f0" font-size="12">• Instant Live-S2 DeepBoK Fallback on Replan / Drift</text>
+  <text x="730" y="350" fill="#fbbf24" font-size="12" font-weight="600">Live RGB + TCP + Gripper State Broadcast @ Motion Steps</text>
+
+  <!-- Connecting Arrows -->
+  <line x1="366" y1="226" x2="408" y2="226" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#arr-blue)"/>
+  <line x1="668" y1="154" x2="710" y2="154" stroke="#34d399" stroke-width="2.5" marker-end="url(#arr-green)"/>
+  <line x1="899" y1="214" x2="899" y2="232" stroke="#c084fc" stroke-width="2.5" marker-end="url(#arr-purple)"/>
+
+  <!-- Live Feedback Loop Banner at Bottom -->
+  <path d="M 899 362 L 899 404 L 200 404 L 200 366" fill="none" stroke="#fbbf24" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <rect x="330" y="388" width="460" height="30" rx="15" fill="#1e293b" stroke="#fbbf24" stroke-width="1.3"/>
+  <text x="560" y="408" fill="#fef3c7" font-size="12" font-weight="600" text-anchor="middle">Live Pure-RGB Frames + TCP + Holding Feedback (Clock 3 → Clock 1 &amp; Pool)</text>
+
+  <!-- Footer Strip -->
+  <rect x="36" y="436" width="1048" height="36" rx="8" fill="#0b1220" stroke="#334155" stroke-width="1"/>
+  <text x="560" y="459" fill="#cbd5e1" font-size="12.5" text-anchor="middle">
+    Verified on SenseNova-RoboRSI-27B (Lossless BF16, Pure RGB, 0 HexaShell Diff): Coverage Ratio 1.39×–2.21× · Motion Gap p50 = 2ms (RoboDojo) · 112/112 Tests Passing
+  </text>
 </svg>

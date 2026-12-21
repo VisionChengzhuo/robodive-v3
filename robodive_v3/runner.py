@@ -339,6 +339,7 @@ class PreemptibleSessionProxy:
         streamer_getter: Callable[[], Any],
         *,
         contingency_getter: Optional[Callable[[], Any]] = None,
+        cag_getter: Optional[Callable[[], Any]] = None,
         ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
         in_motion_overlay_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
         chunk_m: Optional[float] = None,
@@ -350,6 +351,7 @@ class PreemptibleSessionProxy:
         self._session = session
         self._streamer_getter = streamer_getter
         self._contingency_getter = contingency_getter
+        self._cag_getter = cag_getter
         self._ik_check_fn = ik_check_fn
         self._in_motion_overlay_fn = in_motion_overlay_fn
         raw_cm = float(chunk_m) if chunk_m is not None else _env_float("RTC_V32_CHUNK_M", 0.0)
@@ -411,7 +413,150 @@ class PreemptibleSessionProxy:
                 return None
         return None
 
-    def _sample_live_slot(self, streamer: Any, arm: Optional[str] = None) -> Tuple[float, Any]:
+    def _get_cag(self) -> Any:
+        if self._cag_getter is None:
+            return None
+        try:
+            cag = self._cag_getter()
+            return cag if (cag is not None and getattr(cag, "enabled", False)) else None
+        except Exception:
+            return None
+
+    def _read_holding_and_arms(
+        self, arm: Optional[str] = None
+    ) -> Tuple[Optional[bool], Optional[Dict[str, Optional[bool]]], Optional[Dict[str, Tuple[float, float, float]]]]:
+        st = self._read_state_obj()
+        if st is None:
+            return None, None, None
+        holding: Optional[bool] = None
+        arms_holding: Dict[str, Optional[bool]] = {}
+        arms_tcp: Dict[str, Tuple[float, float, float]] = {}
+        arms = getattr(st, "arms", None) if not isinstance(st, Mapping) else st.get("arms")
+        if isinstance(arms, Mapping) and arms:
+            for ak, av in arms.items():
+                if av is None:
+                    continue
+                h_val = getattr(av, "holding", None) if not isinstance(av, Mapping) else av.get("holding")
+                if isinstance(h_val, bool):
+                    arms_holding[str(ak)] = h_val
+                at = getattr(av, "at", None) if not isinstance(av, Mapping) else av.get("at")
+                if isinstance(at, (list, tuple)) and len(at) >= 3:
+                    try:
+                        arms_tcp[str(ak)] = (float(at[0]), float(at[1]), float(at[2]))
+                    except (TypeError, ValueError):
+                        pass
+            arm_key = str(arm or "").strip().lower()
+            if arm_key in arms_holding:
+                holding = arms_holding[arm_key]
+            elif "right" in arms_holding:
+                holding = arms_holding["right"]
+            elif arms_holding:
+                holding = next(iter(arms_holding.values()))
+        else:
+            h_val = getattr(st, "holding", None) if not isinstance(st, Mapping) else st.get("holding")
+            if isinstance(h_val, bool):
+                holding = h_val
+        return holding, (arms_holding or None), (arms_tcp or None)
+
+    def _publish_cag_obs(
+        self,
+        cag: Any,
+        *,
+        ts: float,
+        p_rgb: Any,
+        w_rgb: Any,
+        lw_rgb: Any,
+        tcp: Optional[Tuple[float, float, float]],
+        projectors: Optional[Dict[str, Any]],
+        arm: Optional[str] = None,
+        motion_seq: Optional[int] = None,
+        active_summary: Optional[str] = None,
+        is_in_motion: Optional[bool] = None,
+    ) -> None:
+        if cag is None:
+            return
+        try:
+            holding, arms_holding, arms_tcp = self._read_holding_and_arms(arm=arm)
+            cag.scheduler.publish_live_obs(
+                primary_rgb=p_rgb,
+                wrist_rgb=w_rgb,
+                left_wrist_rgb=lw_rgb,
+                projectors=projectors if projectors else None,
+                tcp_xyz=tcp,
+                arms_tcp=arms_tcp,
+                holding=holding,
+                arms_holding=arms_holding,
+                motion_seq=motion_seq,
+                active_summary=active_summary,
+                is_in_motion=is_in_motion,
+                obs_ts=ts,
+            )
+        except Exception:
+            pass
+
+    def _finalize_cag_motion(
+        self,
+        cag: Any,
+        *,
+        op: str,
+        arm: Optional[str],
+        m_seq: int,
+        m_cell_idx: int,
+        m_turn_seq: int,
+        m_source: str,
+        t_start: float,
+        res: Any,
+        early_stopped: bool,
+        exc_raised: bool,
+    ) -> None:
+        if cag is None:
+            return
+        t_end = time.monotonic()
+        if not exc_raised and not _is_session_over(self._session):
+            self._sample_live_slot(None, arm=arm, motion_seq=m_seq, is_in_motion=False)
+        if exc_raised or early_stopped:
+            try:
+                cag.on_motion_exception("early_stop" if early_stopped else ("episode_end" if _is_session_over(self._session) else "motion_exception"))
+            except Exception:
+                pass
+        elif _is_recoverable_partial_move(res, early_stopped=early_stopped, exc_raised=exc_raised):
+            try:
+                cag.on_partial_move()
+            except Exception:
+                pass
+        try:
+            steps = int(getattr(res, "steps", 0) or 0) if res is not None else 0
+            reached = getattr(res, "reached", None) if res is not None else None
+            blocked = getattr(res, "blocked", None) if res is not None else None
+            holding_after = getattr(res, "holding", None) if res is not None else None
+            if holding_after is None and not exc_raised and not _is_session_over(self._session):
+                holding_after = self._read_holding_and_arms(arm=arm)[0]
+            cag.timeline.log_s0(
+                event="motion",
+                cell_idx=m_cell_idx,
+                turn_seq=m_turn_seq,
+                motion_seq=m_seq,
+                op=op,
+                t_start=t_start,
+                t_end=t_end,
+                steps=steps,
+                source=m_source,
+                reached=reached if isinstance(reached, bool) else None,
+                blocked=blocked if isinstance(blocked, bool) else None,
+                holding_after=holding_after if isinstance(holding_after, bool) else None,
+            )
+        except Exception:
+            pass
+
+    def _sample_live_slot(
+        self,
+        streamer: Any,
+        arm: Optional[str] = None,
+        *,
+        motion_seq: Optional[int] = None,
+        active_summary: Optional[str] = None,
+        is_in_motion: Optional[bool] = None,
+    ) -> Tuple[float, Any]:
         """Sample live pure-RGB frames + TCP + stateless pinhole projectors on main thread and return `(ts, slot)`."""
         ts = time.monotonic()
         from .async_rtc import LatestObsSlot
@@ -455,6 +600,21 @@ class PreemptibleSessionProxy:
                 streamer.publish_obs(slot)
             except Exception:
                 pass
+        cag = self._get_cag()
+        if cag is not None:
+            self._publish_cag_obs(
+                cag,
+                ts=ts,
+                p_rgb=p_rgb,
+                w_rgb=w_rgb,
+                lw_rgb=lw_rgb,
+                tcp=tcp,
+                projectors=projectors if projectors else None,
+                arm=arm,
+                motion_seq=motion_seq,
+                active_summary=active_summary,
+                is_in_motion=is_in_motion,
+            )
         return ts, slot
 
     def _publish_live_obs(self, streamer: Any, arm: Optional[str] = None) -> float:
@@ -617,7 +777,21 @@ class PreemptibleSessionProxy:
                 tools=tuple(getattr(prev, "tools", ()) or ()),
                 projectors=projectors if projectors else None,
             )
-            streamer.publish_obs(slot)
+            if streamer is not None:
+                streamer.publish_obs(slot)
+            cag = self._get_cag()
+            if cag is not None:
+                self._publish_cag_obs(
+                    cag,
+                    ts=ts,
+                    p_rgb=slot.primary_rgb,
+                    w_rgb=slot.wrist_rgb,
+                    lw_rgb=slot.left_wrist_rgb,
+                    tcp=tcp,
+                    projectors=projectors if projectors else None,
+                    arm=arm,
+                    is_in_motion=True,
+                )
         except Exception:
             pass
         return ts
@@ -649,7 +823,7 @@ class PreemptibleSessionProxy:
             now = time.monotonic()
             if (now - last_sample_ts) >= self._inflight_sample_period_s:
                 last_sample_ts = self._publish_in_step_robodojo_obs(streamer, host, driver, eff_arm)
-            if hasattr(streamer, "poll_preemption"):
+            if streamer is not None and hasattr(streamer, "poll_preemption"):
                 preempt = streamer.poll_preemption(clear=True)
                 p_act = str(getattr(preempt, "action", "continue_active")) if preempt is not None else "continue_active"
                 if preempt is not None and p_act in ("early_stop", "slow_thinking", "switch"):
@@ -1058,15 +1232,28 @@ class PreemptibleSessionProxy:
         cand_ts = float(getattr(cand, "obs_ts", 0.0) or getattr(decision, "obs_ts", 0.0) or time.monotonic())
         return pt, ang, cand_ts
 
-    def _run_tool_with_async_overlap(self, name: str, args: tuple, kwargs: dict, streamer: Any, prep: Any = None) -> Any:
-        """Execute a non-chunked physical motion tool (`gripper`/`home`/`both`/unparsed `goto`) with async + contingency overlap."""
+    def _run_tool_with_async_overlap(
+        self, name: str, args: tuple, kwargs: dict, streamer: Any, prep: Any = None, cag: Any = None
+    ) -> Any:
+        """Execute a non-chunked physical motion tool (`gripper`/`home`/`both`/unparsed `goto`) with async + contingency + CAG overlap."""
         op = str(name or "").strip().lower()
         arm = self._extract_op_arm(op, args, kwargs)
-        call_idx = self._advance_cell_motion_idx(streamer if streamer is not None else prep)
+        call_idx = self._advance_cell_motion_idx(streamer if streamer is not None else (prep if prep is not None else cag))
         tcp = self._read_tcp_xyz(arm=arm)
         anchor = tcp if tcp is not None else (0.0, 0.0, 0.0)
         summary = self._build_op_summary(op, args, kwargs, arm, anchor if op == "goto" else None)
-        obs_ts, slot = self._sample_live_slot(streamer, arm=arm)
+        m_t0 = time.monotonic()
+        m_seq = m_cell_idx = m_turn_seq = 0
+        m_source = ""
+        if cag is not None:
+            m_seq, m_cell_idx, m_turn_seq, m_source = cag.next_motion_seq()
+        obs_ts, slot = self._sample_live_slot(
+            streamer,
+            arm=arm,
+            motion_seq=(m_seq if cag is not None else None),
+            active_summary=(summary if cag is not None else None),
+            is_in_motion=(True if cag is not None else None),
+        )
         if streamer is not None and call_idx >= 1:
             decision = self._eval_in_motion_safe(
                 streamer,
@@ -1117,6 +1304,19 @@ class PreemptibleSessionProxy:
             exc_raised = True
             raise
         finally:
+            self._finalize_cag_motion(
+                cag,
+                op=op,
+                arm=arm,
+                m_seq=m_seq,
+                m_cell_idx=m_cell_idx,
+                m_turn_seq=m_turn_seq,
+                m_source=m_source,
+                t_start=m_t0,
+                res=res,
+                early_stopped=early_stopped,
+                exc_raised=exc_raised,
+            )
             self._finalize_contingency_motion(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
             if streamer is not None:
                 keep = (not early_stopped) and (not exc_raised)
@@ -1129,7 +1329,8 @@ class PreemptibleSessionProxy:
 
         streamer = self._streamer_getter()
         prep = self._get_contingency()
-        if streamer is None and prep is None:
+        cag = self._get_cag()
+        if streamer is None and prep is None and cag is None:
             return self._session.dispatch(name, args, kwargs)
 
         # Wave-v3.3/v3.4 (#38/#42/#52/#53):
@@ -1140,7 +1341,7 @@ class PreemptibleSessionProxy:
         #    `look_crop`/`to_world`/`to_pixel`/`things`), `wait`, and failed `look()` ALWAYS reset `_cell_motion_idx` & hard-flush!
         if op not in _MOTION_OPS:
             if op == "look" and not any(kwargs.get(k) for k in ("crop", "zoom", "marks", "masks", "grid")):
-                owner = streamer if streamer is not None else prep
+                owner = streamer if streamer is not None else (prep if prep is not None else cag)
                 cur_tseq = int(getattr(owner, "_current_turn_seq", 0))
                 prep_tseq = int(getattr(prep, "_current_turn_seq", cur_tseq)) if prep is not None else cur_tseq
                 has_pm_fn = getattr(prep, "has_partial_move_wave", None) if prep is not None else None
@@ -1159,8 +1360,10 @@ class PreemptibleSessionProxy:
                             self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
                         if prep is not None:
                             prep.invalidate_wave()
+                        if cag is not None:
+                            cag.on_motion_exception("look_exception")
                         raise
-                    if streamer is not None:
+                    if streamer is not None or cag is not None:
                         self._publish_live_obs(streamer, arm=None)
                     return res_look
             if op not in _PASSIVE_READONLY_OPS:
@@ -1170,21 +1373,28 @@ class PreemptibleSessionProxy:
                     self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
                 if prep is not None:
                     prep.invalidate_wave()
-            return self._session.dispatch(name, args, kwargs)
+                if cag is not None:
+                    cag.on_non_motion_op(op)
+            try:
+                return self._session.dispatch(name, args, kwargs)
+            except BaseException:
+                if cag is not None:
+                    cag.on_motion_exception("passive_op_exc")
+                raise
 
         if op != "goto":
-            return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep)
+            return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep, cag=cag)
 
         parsed = self._parse_goto_target(args, kwargs)
         if parsed is None:
-            return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep)
+            return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep, cag=cag)
         arm, target_xyz = parsed
 
         tcp = self._read_tcp_xyz(arm=arm)
         if tcp is None:
-            return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep)
+            return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep, cag=cag)
 
-        call_idx = self._advance_cell_motion_idx(streamer if streamer is not None else prep)
+        call_idx = self._advance_cell_motion_idx(streamer if streamer is not None else (prep if prep is not None else cag))
         is_between_call = call_idx >= 1
         switches_done = 0
         dist = math.dist(tcp, target_xyz)
@@ -1240,6 +1450,12 @@ class PreemptibleSessionProxy:
             exc_raised = False
             res = None
             act_summary = self._build_op_summary("goto", eff_args, eff_kw, arm, eff_target)
+            m_t0 = time.monotonic()
+            m_seq = m_cell_idx = m_turn_seq = 0
+            m_source = ""
+            if cag is not None:
+                m_seq, m_cell_idx, m_turn_seq, m_source = cag.next_motion_seq()
+                self._sample_live_slot(None, arm=arm, motion_seq=m_seq, active_summary=act_summary, is_in_motion=True)
             if prep is not None:
                 self._start_contingency_wave(
                     prep,
@@ -1263,7 +1479,7 @@ class PreemptibleSessionProxy:
             try:
                 while not _is_session_over(self._session):
                     try:
-                        if streamer is not None:
+                        if streamer is not None or cag is not None:
                             with self._mid_motion_step_hook(
                                 streamer,
                                 arm,
@@ -1346,6 +1562,19 @@ class PreemptibleSessionProxy:
                 exc_raised = True
                 raise
             finally:
+                self._finalize_cag_motion(
+                    cag,
+                    op="goto",
+                    arm=arm,
+                    m_seq=m_seq,
+                    m_cell_idx=m_cell_idx,
+                    m_turn_seq=m_turn_seq,
+                    m_source=m_source,
+                    t_start=m_t0,
+                    res=res,
+                    early_stopped=early_stopped,
+                    exc_raised=exc_raised,
+                )
                 self._finalize_contingency_motion(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
                 if streamer is not None:
                     keep = (not early_stopped) and (not exc_raised)
@@ -1413,6 +1642,12 @@ class PreemptibleSessionProxy:
                 arm=arm,
                 active_summary=chunk_summary,
             )
+        m_t0 = time.monotonic()
+        m_seq = m_cell_idx = m_turn_seq = 0
+        m_source = ""
+        if cag is not None:
+            m_seq, m_cell_idx, m_turn_seq, m_source = cag.next_motion_seq()
+            self._sample_live_slot(None, arm=arm, motion_seq=m_seq, active_summary=chunk_summary, is_in_motion=True)
         last_move: Any = None
         early_stopped = False
         exc_raised = False
@@ -1438,7 +1673,7 @@ class PreemptibleSessionProxy:
                         chunk_kw["grip"] = final_grip
                     chunk_args: tuple = (arm, wp) if (self._is_dual and arm is not None) else (wp,)
                     try:
-                        if streamer is not None:
+                        if streamer is not None or cag is not None:
                             with self._mid_motion_step_hook(
                                 streamer,
                                 arm,
@@ -1596,6 +1831,19 @@ class PreemptibleSessionProxy:
             exc_raised = True
             raise
         finally:
+            self._finalize_cag_motion(
+                cag,
+                op="goto",
+                arm=arm,
+                m_seq=m_seq,
+                m_cell_idx=m_cell_idx,
+                m_turn_seq=m_turn_seq,
+                m_source=m_source,
+                t_start=m_t0,
+                res=last_move,
+                early_stopped=early_stopped,
+                exc_raised=exc_raised,
+            )
             self._finalize_contingency_motion(prep, last_move, early_stopped=early_stopped, exc_raised=exc_raised)
             if streamer is not None:
                 keep = (not early_stopped) and (not exc_raised)
@@ -1725,11 +1973,14 @@ def run_episode(
     from hexashell.runtime.episode import Episode  # type: ignore[import]
 
     eff_mode = str(mode or "v3").strip().lower()
-    if eff_mode not in ("baseline", "v3", "v3_async", "v3_contingency"):
-        raise ValueError(f"Unsupported mode={mode!r}; expected 'baseline', 'v3', 'v3_async', or 'v3_contingency'")
+    if eff_mode not in ("baseline", "v3", "v3_async", "v3_contingency", "v3_cag"):
+        raise ValueError(
+            f"Unsupported mode={mode!r}; expected 'baseline', 'v3', 'v3_async', 'v3_contingency', or 'v3_cag'"
+        )
+    use_cag = (eff_mode == "v3_cag") or (eff_mode != "baseline" and _env_bool("RTC_CAG_ENABLED", False))
     env_mc = os.environ.get("RTC_MC_MODE", "").strip().lower()
     # F19: Explicit RTC_MC_MODE=off overrides even `--mode v3_contingency` for clean ablations
-    if env_mc == "off":
+    if env_mc == "off" or use_cag:
         use_contingency = False
         eff_mc_mode = "off"
     else:
@@ -1832,10 +2083,12 @@ def run_episode(
             d2_init_error = type(exc).__name__
 
     overlay_fn = build_session_rgb_overlay_renderer(session)
-    contingency_overlay_fn = build_session_contingency_overlay_renderer(session) if use_contingency else None
+    contingency_overlay_fn = (
+        build_session_contingency_overlay_renderer(session) if (use_contingency or use_cag) else None
+    )
     in_motion_overlay_fn = build_session_in_motion_overlay_renderer(session) if use_async_rtc else None
     ik_check_fn = build_session_ik_checker(session)
-    state_reader_fn = _build_session_state_reader(session) if (use_async_rtc or use_contingency) else None
+    state_reader_fn = _build_session_state_reader(session) if (use_async_rtc or use_contingency or use_cag) else None
     created_gateways: List[AgenticRtcGateway] = []
     ep_session: Any = (
         PreemptibleSessionProxy(
@@ -1846,10 +2099,15 @@ def run_episode(
                 if use_contingency
                 else None
             ),
+            cag_getter=(
+                (lambda: (getattr(created_gateways[-1], "cag_engine", None) if created_gateways else None))
+                if use_cag
+                else None
+            ),
             ik_check_fn=ik_check_fn,
             in_motion_overlay_fn=in_motion_overlay_fn,
         )
-        if (use_async_rtc or use_contingency)
+        if (use_async_rtc or use_contingency or use_cag)
         else session
     )
 
@@ -1890,6 +2148,7 @@ def run_episode(
             ik_check_fn=ik_check_fn,
             async_rtc_enabled=use_async_rtc,
             mc_mode=eff_mc_mode,
+            cag_enabled=use_cag,
             result_dir=Path(result_dir),
             async_transport=async_transport,
             **extra_kwargs,
@@ -1918,9 +2177,20 @@ def run_episode(
                     st_obj.set_episode_success_for_early_stop_saved(ep_success)
                 except Exception:
                     pass
+            cag_obj = getattr(gw, "cag_engine", None)
+            if cag_obj is not None and hasattr(cag_obj, "close"):
+                try:
+                    cag_obj.close()
+                except Exception:
+                    pass
             if ep_dir is not None and hasattr(gw, "write_telemetry"):
                 try:
                     gw.write_telemetry(ep_dir)
+                except Exception:
+                    pass
+            if hasattr(gw, "close"):
+                try:
+                    gw.close()
                 except Exception:
                     pass
         if d2_client is not None and hasattr(d2_client, "close"):
@@ -1939,7 +2209,11 @@ def run_episode(
         turns_done = max(turns_done, int(getattr(created_gateways[-1], "_native_rtc_turns", 0) or 0))
     res_end, res_err = _read_result_status(ep_dir)
     return {
-        "mode": ("v3_contingency" if use_contingency else ("v3_async" if use_async_rtc else "v3")),
+        "mode": (
+            "v3_cag"
+            if use_cag
+            else ("v3_contingency" if use_contingency else ("v3_async" if use_async_rtc else "v3"))
+        ),
         "wall_s": round(max(0.0, time.monotonic() - t0), 3),
         "turns": turns_done,
         "end": res_end,
@@ -1961,7 +2235,7 @@ def play_robodojo(bridge: Any, info: Dict[str, Any], cfg: Dict[str, Any], result
     if not getattr(settings, "sam3_url", "") and os.environ.get("HEXASHELL_SAM3_URL"):
         settings.sam3_url = os.environ["HEXASHELL_SAM3_URL"]
     mode = str(cfg.get("mode") or os.environ.get("V3_MODE") or "v3").strip().lower()
-    if mode not in ("baseline", "v3", "v3_async", "v3_contingency"):
+    if mode not in ("baseline", "v3", "v3_async", "v3_contingency", "v3_cag"):
         mode = "baseline" if mode == "sync_baseline" else "v3"
     return run_episode(
         RoboDojoSession(bridge, info),
@@ -1995,7 +2269,7 @@ def make_robodojo_policy_host(cfg: Dict[str, Any]) -> Any:
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m robodive_v3.runner", description="RoboDive v3 unified runner (baseline | v3)")
     ap.add_argument("--bench", default="liberopro2", choices=("liberopro2",))
-    ap.add_argument("--mode", default="v3", choices=("baseline", "v3", "v3_async", "v3_contingency"))
+    ap.add_argument("--mode", default="v3", choices=("baseline", "v3", "v3_async", "v3_contingency", "v3_cag"))
     ap.add_argument("--task", required=True)
     ap.add_argument("--seed", type=int, required=True)
     ap.add_argument("--out", required=True)

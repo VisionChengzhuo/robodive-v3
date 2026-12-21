@@ -1,14 +1,14 @@
 <h1 align="center">RoboDive v3（Agentic RTC）</h1>
 
 <p align="center">
-  <strong>基于 Apache-2.0 HexaShell 非侵入构建的实时异步分块与「S2 服务于 S1」预判控制框架</strong>
+  <strong>基于 Apache-2.0 HexaShell 非侵入构建的持续异步生成（CAG）与「S2 服务于 S1」三时钟解耦控制框架</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_上游-0_行改动-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/视觉输入-纯_RGB_(无深度)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/单元测试-93_项全通过-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/单元测试-112_项全通过-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -37,8 +37,11 @@
   - **快慢异构路由与高置信度门控**：支持将异步预判路由至独立 MTP 投机加速快引擎（如带原生无损 `qwen3_5_mtp` 的 `Qwen3.5-9B`，`199–521 ms`），并支持按需配置部分到位保活与非顺利分支置信度门槛。
 - **System 1 — 纯开源本地 VLM 视觉判别器（`robodive_v3/decision2.py`、`robodive_v3/vision_ik.py`）**
   - **单 Token Logprobs Softmax**：结合最新多视角纯 RGB 画面与彩色 3D 轨迹投影叠加图（`max_tokens=1, logprobs=20, enable_thinking=False`），在 **`81–285 ms`** 内从 `{Opt A, Opt B, Opt C, 重规划}` 中秒选，超过 **`6,500`** 次真实调用成功率 **`99.96–100%`**，零云端费用、零限流。
+- **持续异步生成（CAG）— 三时钟彻底解耦流水线（`robodive_v3/cag_engine.py`）**
+  - 彻底解耦 **时钟 1（S2 持续错峰并发生成）**、**时钟 2（S1 视觉判别与采纳）** 与 **时钟 3（S0 机械臂连续物理执行）**：持续并发运行 `4–5` 路错峰 `S2` 槽位（`Δt_stagger = 0.35s`，同时覆盖 `contingency_nominal`、`live_fresh_fast`、`contingency_misalign` 与 `live_fresh_deep`），依据最新纯 RGB 画面与机械臂状态滚动刷新 `CandidatePool`。
+  - 实测有效供给间隔 **`Δt_supply = 0.54–0.71s < 物理动作覆盖时间 (1.16s)`**（`coverage_ratio = 1.39×–2.21×`），配合提交时刻原子级防掉落、TCP 漂移与逆运动学 IK 守卫（超过 `4,800` 路实测槽 `0` 异常），实现最高 **连续 `5` 次 CAG 无缝衔接** 且零实时 S2 停等。
 - **System 0 — 抢占式执行运行时（`robodive_v3/runner.py`、`robodive_v3/async_rtc.py`、`robodive_v3/admission.py`）**
-  - 预判命中时在 **`0.21–0.84s`** 内直接下发下一段物理动作，跳过整轮 `6–16s` 实时 S2；配合连续命中上限（`max_consec_hits=1`）与异常秒退机制，在提速同时杜绝开环漂移。
+  - 选中 CAG / 预判候选后直接下发至未修改的 HexaShell 运行时（本地 S1 `0.21–0.84s` 交接；双臂宏动作中位动作间隙仅 **`2 ms`**），异常或重规划瞬间平滑回退至最新画面实时 S2。
 
 ---
 
@@ -48,8 +51,8 @@
   <img src="assets/robodive_v3_timeline.svg" alt="原生 HexaShell 与 RoboDive v3 真实执行时间轴对比" width="100%">
 </p>
 
-- **物理操控段无缝衔接**：在 LIBERO-Pro 2.0 预判命中步上，动作间隙由串行 `6–15s` 压降至 **`0.21–0.24s`**（异构快 MC + 本地 `27B` S1）或 **`0.84–1.40s`**（全链路纯 `27B`）；在双臂长视野 RoboDojo（`cover_blocks`）上，命中步间隙由 `10–16s` 压降至 **`1.69–1.96s`**（主要受云端 S1 RTT 限制），单局 `6` 次命中直接省下 `43.7s`。
-- **透明耗时拆解**：整局墙钟仍包含 ① 起手 1 次首轮深度规划（`12–15s`）、② 抓前纯感知定位（`2–3s`/轮），以及 ③ 由 `max_consec_hits=1` 防漂移安全阀插入的周期性 S2 校准轮（`4–6s`）。
+- **真实多泳道持续并发流水线**：4 路错峰 `S2` 槽位（`Slot 0..3`）与机器人物理运动深度重叠，有效供给间隔仅 **`0.54–0.71s`**（官方 `96` 局 LIBERO 持续 `coverage_ratio = 1.67×`，双臂 RoboDojo 达 **`1.69×`**）。
+- **连续无缝执行实测**：在 `libero_goal_t6`（`79.4s` 胜局）中实现 **连续 `5` 次 CAG 无缝命中**，`13.6s` 内零停等串联 `6` 段物理运动（本地 `27B` S1 仅 `277 ms`、零云端费用）；在双臂 RoboDojo `stack_blocks`（历史最快 **`174.1s`** 胜局，提速 `1.85×`）中，中位动作间隙压降至 **`2 ms`**（`50–60%` 衔接 `<0.5s`）。
 
 ---
 
@@ -87,8 +90,10 @@
 | **官方 `96` 局分层**（A800） | RoboDive v3（本地 `27B` S1，`K=5`） | 24.0% (23/96) | -3.1pp（`Static +8.2pp`） | 230.6s `[140.5s]` | 1.26× / 1.56× | `778/778` S1；MC 省 `313.7s` |
 | **官方 `96` 局分层**（A800） | RoboDive v3（异构快 MC + 本地 `27B` S1） | 24.0% (23/96) | -3.1pp（`BASE 50.0%`） | **201.7s `[134.8s]`** | **1.44× / 1.62×** | `918/918` S1；**`51.6%` MC 就绪 (`1.55s`)**；`49` 命中省 `342.0s`；BoK `+2.4pp` |
 | **官方 `96` 局分层**（A800，8 卡） | **RoboDive v3（全链路纯具身 `27B` S2+MC+S1）** | **25.0% (24/96)** | **-2.1pp**（**`Dynamic 28.2%`**） | **206.3s `[145.9s]`** | **1.41× / 1.50×** | `869/869` S1；**`65` 命中省 `433.5s`**；**`nom_only 39.1% (+14.1pp)`**；**BoK `+12.9pp`** |
+| **官方 `96` 局分层**（A800，8 卡） | **RoboDive v3（CAG 持续异步生成，纯具身 `27B BF16`）** | **24.0% (23/96)** | -3.1pp（**`Static +8.2pp`**） | **200.5s `[131.6s]`** | **1.45× / 1.66×** | **`coverage_ratio 1.67×`**；**`79` 次 CAG 命中省 `437.2s`**；零精度拖累（`24.0%` vs `23.9%`）；`843/843` S1 |
 | **配对 `24` 局**（A800） | HexaShell（原生串行基线） | 20.8% (5/24) | — | 217.9s | 1.00× | 同卡配对基线 |
 | **配对 `24` 局**（A800） | **RoboDive v3（异构快 MC + 本地 `27B` S1）** | **33.3% (8/24)** | **+12.5pp** | **187.4s `[127.2s]`** | **1.16×** | `227/227` S1；`10` 命中省 `74.7s`；`$0` 云端成本 |
+| **配对 `24` 局**（A800） | **RoboDive v3（CAG 持续异步生成，纯具身 `27B BF16`）** | **29.2% (7/24)** | **+8.4pp** | **202.0s `[157.5s]`** | **1.08×** | 全四套件获胜；**`HITS>0: 40.0% (+18.6pp)`**；`178/178` S1；`0` 异常 |
 | **配对 `24` 局**（L20X） | HexaShell（原生串行基线） | 20.8% (5/24) | — | 318.6s | 1.00× | 同卡配对基线 |
 | **配对 `24` 局**（L20X） | **RoboDive v3（无损 BF16 `27B` + 本地 `27B` S1）** | **25.0% (6/24)** | **+4.2pp** | **200.1s `[103.4s]`** | **1.59× / 3.08×** | `219/219` S1 (`133ms`)；`15` 命中省 `109.6s` |
 
@@ -124,6 +129,7 @@
 │   ├── robodive_v3_architecture.svg  # S2 / 异步 MC / 本地 S1 / System-0 解耦架构图
 │   └── robodive_v3_timeline.svg      # 原生 HexaShell 与 RoboDive v3 真实执行时间轴对比图
 ├── robodive_v3/                      # RoboDive v3 Agentic RTC 主体（上游零改动）
+│   ├── cag_engine.py                 # 持续异步生成 CAG（三时钟调度、滚动候选池、原子安全守卫）
 │   ├── contingency.py                # S2-服务-S1 异步多路预判、PartialKeep 与 AST API 守卫
 │   ├── decision2.py                  # LocalVLMDecisionClient（纯开源 81-285ms 本地 S1）与云端客户端
 │   ├── gateway.py                    # DeepBoK 并发赛跑、首轮深度锚定、快感知与提前起飞 MC
@@ -131,7 +137,7 @@
 │   ├── async_rtc.py                  # 异步 RTC 运行时与候选生命周期管理
 │   ├── vision_ik.py                  # 多视角纯 RGB 3D 轨迹投影叠加与 IK 预检
 │   └── admission.py                  # 请求准入与预算控制
-├── tests/                            # 单元与回归测试集（93 项 RoboDive v3 测试全通过）
+├── tests/                            # 单元与回归测试集（112 项 RoboDive v3 测试全通过（含 CAG 并发与安全回归套件））
 ├── hexashell/                        # 未修改的上游 HexaShell（Apache-2.0，0 diff）
 ├── robodive_v2/                      # 保留的 RoboDive v2 基线模块
 ├── README.md                         # 英文 README
@@ -173,6 +179,10 @@ vllm serve /path/to/Qwen3.5-9B \
 
 | 环境变量 | 默认值 | 作用 |
 |---|---|---|
+| `RTC_CAG_ENABLED` | `0` | 设为 `1` 开启持续异步生成 CAG（三时钟解耦流水线） |
+| `CAG_CONCURRENCY` / `CAG_STAGGER_S` | `4` / `0.35` | 并发错峰 `S2` 槽位数与错峰发车间隔（秒） |
+| `CAG_JOIN_WAIT_S` / `CAG_REPLAN_JOIN_WAIT_S` | `2.0` / `1.5` | 在途候选聚合等待预算（FastJoin 推荐 `1.0` / `0.0` 进一步降墙钟） |
+| `CAG_MACRO_CHUNK` | `0` | 设为 `1` 允许在双臂长视野任务中输出连续多原语宏动作块 |
 | `RTC_MC_MODE` | `off` | 设为 `adaptive` 开启 S2-服务-S1 异步多路预判 |
 | `RTC_MC_EARLY_LAUNCH` | `0` | 设为 `1` 在动作返回瞬间提前起飞异步 MC |
 | `RTC_V38_FAST_PERC` | `0` | 设为 `1` 对非首轮纯感知走低延迟快通道 |

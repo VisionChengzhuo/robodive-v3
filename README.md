@@ -1,14 +1,14 @@
 <h1 align="center">RoboDive v3 (Agentic RTC)</h1>
 
 <p align="center">
-  <strong>Real-Time Chunking &amp; S2-Serves-S1 Speculative Contingency Harness Built Cleanly on Apache-2.0 HexaShell</strong>
+  <strong>Continuous Asynchronous Generation (CAG) &amp; Decoupled S2-Serves-S1 Control Harness Built Cleanly on Apache-2.0 HexaShell</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_Upstream-0_Lines_Diff-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/Observation-Pure_RGB_(No_Depth)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/Tests-93_Passing-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-112_Passing-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -37,8 +37,11 @@ Standard turn-based robot coding agents freeze the robot for `6–16s` on every 
   - **Disjoint Fast-Slow Serving & Partial-Move Recovery**: Supports routing speculative branch generation to a dedicated fast MTP-accelerated endpoint (e.g., `Qwen3.5-9B` with lossless `qwen3_5_mtp`, `199–521 ms`), optional wave preservation on partial physical moves (`RTC_MC_KEEP_ON_PARTIAL_MOVE`), and configurable confidence thresholds for non-nominal recovery branches.
 - **System 1 — Open-Source Local VLM Visual Discriminator (`robodive_v3/decision2.py`, `robodive_v3/vision_ik.py`)**
   - **Single-Token Logprobs Softmax**: Evaluates fresh multi-view pure-RGB frames overlaid with colored 3D projected end-effector trajectories (`max_tokens=1, logprobs=20, enable_thinking=False`) to select `{Opt A, Opt B, Opt C, Replan}` in **`81–285 ms`** at `$0` cloud cost and **`99.96–100%`** reliability across `>6,500` live calls.
+- **Continuous Asynchronous Generation (CAG) — Three-Clock Decoupled Pipeline (`robodive_v3/cag_engine.py`)**
+  - Fully decouples **Clock 1 (Continuous Staggered `S2`)**, **Clock 2 (`S1` Visual Discrimination)**, and **Clock 3 (`S0` Physical Execution)**: runs `4–5` staggered concurrent `S2` requests (`Δt_stagger = 0.35s`, covering `contingency_nominal`, `live_fresh_fast`, `contingency_misalign`, and `live_fresh_deep`) continuously updating a rolling `CandidatePool` from live pure-RGB frames and robot state.
+  - Achieves effective supply intervals **`Δt_supply = 0.54–0.71s < T_action_cover (1.16s)`** (`coverage_ratio = 1.39×–2.21×`) with atomic commit-time holding-drop, TCP-drift, and kinematic-IK guards (`0` anomalies across `>4,800` live slots), enabling up to **5 consecutive seamless CAG transitions** with zero live-`S2` fallback.
 - **System 0 — Preemptible Session Runtime (`robodive_v3/runner.py`, `robodive_v3/async_rtc.py`, `robodive_v3/admission.py`)**
-  - Dispatches S1-selected speculative options directly into the unmodified HexaShell runtime in **`0.21–0.84s`** (bypassing an entire `6–16s` live `S2` turn), with a consecutive-hit safety cap (`max_consec_hits=1`) and instant fallback to fresh-RGB live `S2` on mismatches or anomalies.
+  - Dispatches S1-selected CAG / speculative options directly into the unmodified HexaShell runtime (`0.21–0.84s` local S1; **`2 ms`** median intra-motion gap on dual-arm macro-chunks), with instant fallback to fresh-RGB live `S2` on replans or state changes.
 
 ---
 
@@ -48,8 +51,8 @@ Standard turn-based robot coding agents freeze the robot for `6–16s` on every 
   <img src="assets/robodive_v3_timeline.svg" alt="Measured Execution Timelines: Native HexaShell vs RoboDive v3" width="100%">
 </p>
 
-- **Manipulation-Phase Seamlessness**: On speculative hits in LIBERO-Pro 2.0, inter-turn robot pauses drop from `6–15s` to **`0.21–0.24s`** (hybrid fast-MC + local `27B` S1) or **`0.84–1.40s`** (pure `27B` S2+MC+S1). On long-horizon dual-arm RoboDojo (`cover_blocks`), hit gaps drop from `10–16s` to **`1.69–1.96s`** (bound by cloud S1 RTT), with `6` hits saving `43.7s` in a single episode.
-- **Transparent Bottleneck Accounting**: Full-episode wall time still includes (1) one-time Turn-1 deep scene planning (`12–15s`), (2) read-only perception turns before grasping (`2–3s`/turn), and (3) a periodic calibration turn (`4–6s`) enforced by `max_consec_hits=1` to prevent open-loop drift.
+- **Continuous Multi-Swimlane Pipeline (Real GPU Traces)**: Four staggered `S2` slots (`Slot 0..3`) overlap continuously with physical robot motion, delivering candidates every **`0.54–0.71s`** (`coverage_ratio = 1.67×` across `96` official LIBERO episodes; **`1.69×`** on dual-arm RoboDojo).
+- **Seamless Consecutive Execution**: In `libero_goal_t6` (`79.4s` WIN), **`5` consecutive CAG hits** chain `6` physical motions back-to-back in `13.6s` with zero live-`S2` fallbacks (`277 ms` local `27B` S1, `$0` cloud). On dual-arm RoboDojo `stack_blocks` (all-time fastest **`174.1s`** WIN, `1.85×` faster), median inter-motion gap drops to **`2 ms`** (`50–60%` of transitions `<0.5s`).
 
 ---
 
@@ -88,8 +91,10 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 | **Official 96-Ep Stratified** (A800) | RoboDive v3 (Local 27B S1, `K=5`) | 24.0% (23/96) | -3.1pp (`Static +8.2pp`) | 230.6s `[140.5s]` | 1.26× / 1.56× | `778/778` S1; `313.7s` MC saved |
 | **Official 96-Ep Stratified** (A800) | RoboDive v3 (Hybrid Fast-MC + Local 27B S1) | 24.0% (23/96) | -3.1pp (`BASE 50.0%`) | **201.7s `[134.8s]`** | **1.44× / 1.62×** | `918/918` S1; **`51.6%` MC ready (`1.55s`)**; `49` hits (`342.0s`); BoK `+2.4pp` |
 | **Official 96-Ep Stratified** (A800, 8 GPUs) | **RoboDive v3 (Pure Embodied 27B S2+MC+S1)** | **25.0% (24/96)** | **-2.1pp** (**`Dynamic 28.2%`**) | **206.3s `[145.9s]`** | **1.41× / 1.50×** | `869/869` S1; **`65` hits (`433.5s`)**; **`nom_only 39.1% (+14.1pp)`**; **BoK `+12.9pp`** |
+| **Official 96-Ep Stratified** (A800, 8 GPUs) | **RoboDive v3 (CAG Continuous Async, Pure 27B BF16)** | **24.0% (23/96)** | -3.1pp (**`Static +8.2pp`**) | **200.5s `[131.6s]`** | **1.45× / 1.66×** | **`coverage_ratio 1.67×`**; **`79` CAG hits (`437.2s`)**; `0` accuracy drag (`24.0%` vs `23.9%`); `843/843` S1 |
 | **Paired 24-Ep** (A800) | HexaShell (Native Serial Baseline) | 20.8% (5/24) | — | 217.9s | 1.00× | Same-hardware paired baseline |
 | **Paired 24-Ep** (A800) | **RoboDive v3 (Hybrid Fast-MC + Local 27B S1)** | **33.3% (8/24)** | **+12.5pp** | **187.4s `[127.2s]`** | **1.16×** | `227/227` S1; `10` hits (`74.7s`); `$0` cloud |
+| **Paired 24-Ep** (A800) | **RoboDive v3 (CAG Continuous Async, Pure 27B BF16)** | **29.2% (7/24)** | **+8.4pp** | **202.0s `[157.5s]`** | **1.08×** | All 4 suites won; **`HITS>0: 40.0% (+18.6pp)`**; `178/178` S1; `0` anomalies |
 | **Paired 24-Ep** (L20X) | HexaShell (Native Serial Baseline) | 20.8% (5/24) | — | 318.6s | 1.00× | Same-hardware paired baseline |
 | **Paired 24-Ep** (L20X) | **RoboDive v3 (Lossless BF16 27B + Local 27B S1)** | **25.0% (6/24)** | **+4.2pp** | **200.1s `[103.4s]`** | **1.59× / 3.08×** | `219/219` S1 (`133ms`); `15` hits (`109.6s`) |
 
@@ -125,6 +130,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 │   ├── robodive_v3_architecture.svg  # Decoupled S2 / Async MC / Local S1 / System-0 architecture diagram
 │   └── robodive_v3_timeline.svg      # Real measured Native HexaShell vs. RoboDive v3 execution timeline
 ├── robodive_v3/                      # RoboDive v3 Agentic RTC harness (zero edits to upstream)
+│   ├── cag_engine.py                 # Continuous Asynchronous Generation (3-clock scheduler, rolling pool, atomic guards)
 │   ├── contingency.py                # S2-Serves-S1 speculative multiple-choice manager, PartialKeep & AST guard
 │   ├── decision2.py                  # LocalVLMDecisionClient (open-source 81-285ms S1) & cloud S1 client
 │   ├── gateway.py                    # DeepBoK K-way race, Turn-1 Deep Anchor, Fast Perception & Early-Launch MC
@@ -132,7 +138,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 │   ├── async_rtc.py                  # Async RTC runtime & candidate lifecycle management
 │   ├── vision_ik.py                  # Multi-view pure-RGB 3D trajectory overlay projection & IK checks
 │   └── admission.py                  # Request admission & budget controls
-├── tests/                            # Unit & regression test suite (93 RoboDive v3 tests passing)
+├── tests/                            # Unit & regression test suite (112 RoboDive v3 tests passing (incl. CAG concurrency & safety suite))
 ├── hexashell/                        # Unmodified upstream HexaShell (Apache-2.0, 0 diff)
 ├── robodive_v2/                      # Preserved RoboDive v2 baseline modules
 ├── README.md                         # English README (this file)
@@ -174,6 +180,10 @@ vllm serve /path/to/Qwen3.5-9B \
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `RTC_CAG_ENABLED` | `0` | Set `1` to enable Continuous Asynchronous Generation (3-clock decoupled pipeline) |
+| `CAG_CONCURRENCY` / `CAG_STAGGER_S` | `4` / `0.35` | Number of concurrent staggered `S2` slots and stagger interval (seconds) |
+| `CAG_JOIN_WAIT_S` / `CAG_REPLAN_JOIN_WAIT_S` | `2.0` / `1.5` | In-flight join wait budget (FastJoin: `1.0` / `0.0` for lower wall latency) |
+| `CAG_MACRO_CHUNK` | `0` | Set `1` to allow multi-primitive macro-blocks on long-horizon dual-arm tasks |
 | `RTC_MC_MODE` | `off` | Set `adaptive` to enable S2-Serves-S1 speculative multiple-choice |
 | `RTC_MC_EARLY_LAUNCH` | `0` | Set `1` to launch speculative MC immediately at action reply commit |
 | `RTC_V38_FAST_PERC` | `0` | Set `1` to fast-path non-Turn-1 read-only perception turns |
