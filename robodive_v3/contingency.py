@@ -1386,13 +1386,24 @@ def _has_invalid_robot_api_usage(code: str) -> Optional[str]:
         if (
             isinstance(target, (ast.Tuple, ast.List))
             and isinstance(rhs, (ast.Tuple, ast.List))
-            and len(target.elts) == len(rhs.elts)
-            and not any(isinstance(e, ast.Starred) for e in target.elts)
             and not any(isinstance(e, ast.Starred) for e in rhs.elts)
         ):
-            for t_elt, r_elt in zip(target.elts, rhs.elts):
-                _bind_target(t_elt, r_elt, src_mv, dst_mv)
-            return
+            star_idxs = [i for i, e in enumerate(target.elts) if isinstance(e, ast.Starred)]
+            if not star_idxs and len(target.elts) == len(rhs.elts):
+                for t_elt, r_elt in zip(target.elts, rhs.elts):
+                    _bind_target(t_elt, r_elt, src_mv, dst_mv)
+                return
+            if len(star_idxs) == 1 and len(rhs.elts) >= len(target.elts) - 1:
+                s = star_idxs[0]
+                for t_elt, r_elt in zip(target.elts[:s], rhs.elts[:s]):
+                    _bind_target(t_elt, r_elt, src_mv, dst_mv)
+                for nm in _collect_target_names(target.elts[s]):
+                    dst_mv.discard(nm)
+                n_suf = len(target.elts) - s - 1
+                if n_suf > 0:
+                    for t_elt, r_elt in zip(target.elts[s + 1 :], rhs.elts[len(rhs.elts) - n_suf :]):
+                        _bind_target(t_elt, r_elt, src_mv, dst_mv)
+                return
         for nm in _collect_target_names(target):
             dst_mv.discard(nm)
 
