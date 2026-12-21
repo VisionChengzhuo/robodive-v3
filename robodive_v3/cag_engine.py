@@ -40,7 +40,7 @@ import stat
 import threading
 import time
 import urllib.parse
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 import httpx
 import numpy as np
@@ -335,14 +335,16 @@ def _extract_allowed_tool_names(tools: Sequence[Mapping[str, Any]]) -> Set[str]:
 
 
 def _extract_primary_tool_name(tools: Sequence[Mapping[str, Any]]) -> str:
+    allowed = _extract_allowed_tool_names(tools)
     for t in tools:
         fn = t.get("function") if isinstance(t, Mapping) else None
-        if isinstance(fn, Mapping):
-            nm = str(fn.get("name") or "").strip()
-            if nm:
-                return nm
-        nm = str(t.get("name") or "").strip() if isinstance(t, Mapping) else ""
-        if nm:
+        nm = str(fn.get("name") or "").strip() if isinstance(fn, Mapping) else (str(t.get("name") or "").strip() if isinstance(t, Mapping) else "")
+        if nm and nm in allowed and nm in _DEFAULT_ALLOWED_TOOL_NAMES:
+            return nm
+    for t in tools:
+        fn = t.get("function") if isinstance(t, Mapping) else None
+        nm = str(fn.get("name") or "").strip() if isinstance(fn, Mapping) else (str(t.get("name") or "").strip() if isinstance(t, Mapping) else "")
+        if nm and nm in allowed:
             return nm
     return "python"
 
@@ -390,10 +392,15 @@ def _extract_all_codes_from_reply(
                 return [], False
             codes.append(code)
         return codes, True
-    # Text fallback (fenced or unfenced) MUST still respect explicit empty allowed_tool_names!
-    if not eff_allowed:
+    # P1-04: Text fallback (fenced or unfenced) MUST require an authorized Python-code tool name
+    # AND enforce _MAX_TOOL_CALL_ARGS_BYTES BEFORE splitting or AST parsing!
+    if not (eff_allowed & _DEFAULT_ALLOWED_TOOL_NAMES):
         return [], False
     txt = str(getattr(reply, "text", "") or "").strip()
+    if not txt:
+        return [], True
+    if len(txt.encode("utf-8", "replace")) > _MAX_TOOL_CALL_ARGS_BYTES:
+        return [], False
     if "```" in txt:
         parts = txt.split("```")
         if len(parts) >= 3:
@@ -404,16 +411,11 @@ def _extract_all_codes_from_reply(
                 blk = blk[2:]
             blk = blk.strip()
             if blk:
-                if len(blk.encode("utf-8", "replace")) > _MAX_TOOL_CALL_ARGS_BYTES:
-                    return [], False
                 return [blk], True
     # v3.9.2 (#716/#717/#721): Under enable_thinking=False, 27B frequently emits clean unfenced Python
-    # (`# TRIGGER: ...\nrobot.goto(...)`) directly in reply.text in 1.0-1.2s; accept ONLY if bounded & valid AST action!
-    if txt:
-        if len(txt.encode("utf-8", "replace")) > _MAX_TOOL_CALL_ARGS_BYTES:
-            return [], False
-        if _classify_code_kind(txt) == "action":
-            return [txt], True
+    # (`# TRIGGER: ...\nrobot.goto(...)`) directly in reply.text in 1.0-1.2s; accept ONLY if valid AST action!
+    if _classify_code_kind(txt) == "action":
+        return [txt], True
     return [], True
 
 
@@ -478,52 +480,66 @@ def _extract_first_goto_xyz(actions: Sequence[Mapping[str, Any]]) -> Optional[Tu
     return None
 
 
+_EXPECTED_HOLDING_ELIGIBLE_BRANCHES: FrozenSet[str] = frozenset(
+    {"contingency_nominal", "live_fresh_fast", "live_fresh_deep"}
+)
+
+
 def _derive_expected_holding(
     active_actions: Sequence[Mapping[str, Any]],
     arms_holding_at_spawn: Optional[Mapping[str, Optional[bool]]] = None,
+    *,
+    branch_type: Optional[str] = None,
 ) -> Tuple[Optional[bool], Optional[Dict[str, bool]]]:
-    """Derive expected post-cell holding state (global & per-arm) from Turn-(t-1) `active_actions`.
+    """Derive expected post-cell holding state STRICTLY for planned grasps (`close`: `False -> True`).
 
-    Returns `(None, None)` when no explicit grasp/release (`grip_cmd` in `{'close', 'open'}`) occurs.
-    Arm-aware and fail-closed: untouched arms are omitted from `expected_arms_holding` so they remain
-    strictly checked against `arms_holding_at_spawn`.
+    Safety invariants (P0-01 / P1-02):
+    - ONLY enabled for `contingency_nominal` and `live_fresh_*` (NEVER `contingency_recovery`/`misalign`).
+    - NEVER relaxes `open` (`True -> False`) releases without execution receipts (prevents accidental drops
+      from disguising themselves as planned releases!).
+    - Fail-closed on ANY unresolved gripper command, unknown arm name, mixed explicit/unqualified arm
+      addressing, or any `open` command anywhere in `active_actions` -> returns `(None, None)`.
     """
+    if branch_type is not None and branch_type not in _EXPECTED_HOLDING_ELIGIBLE_BRANCHES:
+        return None, None
+
     arm_updates: Dict[str, bool] = {}
-    global_update: Optional[bool] = None
+    has_unqualified_close = False
     for act in active_actions or ():
         if not isinstance(act, Mapping):
             continue
-        grip_cmd = str(act.get("grip_cmd") or "").strip().lower()
-        if grip_cmd not in ("close", "open"):
+        fn = str(act.get("fn") or "").strip().lower()
+        is_grip_action = (
+            fn == "gripper"
+            or ("grip" in act)
+            or ("open" in act)
+            or ("grip_cmd" in act)
+        )
+        if not is_grip_action:
             continue
-        val = grip_cmd == "close"
-        raw_arm = str(act.get("arm") or "").strip().lower()
-        if raw_arm in ("left", "right"):
-            arm_updates[raw_arm] = val
-        elif raw_arm == "both":
-            arm_updates["left"] = val
-            arm_updates["right"] = val
+        grip_cmd = str(act.get("grip_cmd") or "").strip().lower()
+        # Fail-closed: reject unresolved gripper commands AND any release (`open`)!
+        if grip_cmd != "close":
+            return None, None
+        raw_arm = act.get("arm")
+        arm_str = str(raw_arm).strip().lower() if raw_arm is not None else ""
+        if arm_str not in ("", "left", "right", "both"):
+            return None, None
+        if arm_str in ("left", "right"):
+            arm_updates[arm_str] = True
+        elif arm_str == "both":
+            arm_updates["left"] = True
+            arm_updates["right"] = True
         else:
-            global_update = val
+            has_unqualified_close = True
+        # Fail-closed on mixed explicit-arm + unqualified-arm addressing
+        if arm_updates and has_unqualified_close:
+            return None, None
 
     if arm_updates:
-        exp_arms = dict(arm_updates)
-        sim_arms: Dict[str, Optional[bool]] = dict(arms_holding_at_spawn) if arms_holding_at_spawn else {}
-        sim_arms.update(arm_updates)
-        if (
-            (arms_holding_at_spawn or len(sim_arms) >= 2)
-            and sim_arms
-            and all(isinstance(v, bool) for v in sim_arms.values())
-        ):
-            exp_global: Optional[bool] = any(bool(v) for v in sim_arms.values())
-        elif any(bool(v) for v in arm_updates.values()):
-            exp_global = True
-        else:
-            # Single-arm release without knowing the other arm's state -> fail-closed on global
-            exp_global = None
-        return exp_global, exp_arms
-    if global_update is not None:
-        return global_update, None
+        return True, dict(arm_updates)
+    if has_unqualified_close:
+        return True, None
     return None, None
 
 
@@ -531,16 +547,24 @@ def _format_active_steps_summary(
     active_actions: Sequence[Mapping[str, Any]],
     expected_holding: Optional[bool],
     expected_arms_holding: Optional[Mapping[str, bool]],
+    *,
+    max_steps: int = 8,
+    max_bytes: int = 512,
 ) -> Tuple[str, int]:
-    """Format an ordered summary of ALL physical steps in Turn-(t-1) so multi-step macro-blocks never replay."""
+    """Format a bounded, canonical summary of physical steps in Turn-(t-1) (P1-03: canonical arms, max 8 steps / 512B)."""
     step_strs: List[str] = []
+    total_phys = 0
     for act in active_actions or ():
         if not isinstance(act, Mapping):
             continue
         fn = str(act.get("fn") or "").strip().lower()
         if fn not in ("goto", "gripper", "both", "home"):
             continue
-        arm = str(act.get("arm") or "").strip().lower()
+        total_phys += 1
+        if len(step_strs) >= max_steps:
+            continue
+        raw_arm = str(act.get("arm") or "").strip().lower()
+        arm = raw_arm if raw_arm in ("left", "right", "both") else ""
         arm_prefix = f"{arm}, " if arm else ""
         if fn == "goto":
             txyz = act.get("target_xyz")
@@ -555,19 +579,25 @@ def _format_active_steps_summary(
             gbit = f", grip='{gcmd}'" if gcmd in ("close", "open") else ""
             step_strs.append(f"goto({arm_prefix}{loc}{gbit})")
         elif fn == "gripper":
-            gcmd = str(act.get("grip_cmd") or "").strip().lower() or "?"
-            step_strs.append(f"gripper({arm_prefix}'{gcmd}')")
+            gcmd = str(act.get("grip_cmd") or "").strip().lower()
+            glabel = f"'{gcmd}'" if gcmd in ("close", "open") else "'?'"
+            step_strs.append(f"gripper({arm_prefix}{glabel})")
         else:
             step_strs.append(f"{fn}({arm})" if arm else f"{fn}()")
     if not step_strs:
         return "", 0
     seq_txt = " -> ".join(f"step {i}: {s}" for i, s in enumerate(step_strs, 1))
+    if total_phys > len(step_strs):
+        seq_txt += f" -> ... (+{total_phys - len(step_strs)} more)"
     if expected_arms_holding:
         arm_h_txt = ", ".join(f"{k}={v}" for k, v in sorted(expected_arms_holding.items()))
         seq_txt += f" [expected_arms_holding: {arm_h_txt}]"
     elif expected_holding is not None:
         seq_txt += f" [expected_holding={expected_holding}]"
-    return seq_txt, len(step_strs)
+    raw_b = seq_txt.encode("utf-8", "replace")
+    if len(raw_b) > max_bytes:
+        seq_txt = raw_b[: max(0, max_bytes - 3)].decode("utf-8", "ignore") + "..."
+    return seq_txt, total_phys
 
 
 def _last_assistant_code(conv_wire: Sequence[Mapping[str, Any]]) -> str:
@@ -1247,26 +1277,32 @@ class CandidatePool:
         live_holding: Optional[bool],
         live_arms_holding: Optional[Mapping[str, Optional[bool]]],
     ) -> bool:
-        """Arm-aware, fail-closed holding consistency guard (#721/#722):
-        Allows planned grasp/release transitions (`expected_holding` / `expected_arms_holding`) derived from
-        Turn-(t-1) `active_actions`, while strictly evicting failed grasps, missed releases, and unexpected slips!"""
+        """Arm-aware, fail-closed holding consistency guard (P0-01 / P1-01):
+        Allows planned grasp transitions (`expected_holding=True` / `expected_arms_holding={arm: True}`),
+        while strictly failing closed on missing arm/global observations, failed grasps, untouched-arm flips,
+        and ANY unexpected drop (`True -> False`)!"""
         exp_arms = cand.expected_arms_holding or {}
-        if live_arms_holding:
-            for arm_k, cur_v in live_arms_holding.items():
+        spawn_arms = cand.arms_holding_at_spawn or {}
+        required_arms = set(exp_arms.keys()) | {k for k, v in spawn_arms.items() if v is not None}
+        if required_arms:
+            if not live_arms_holding:
+                return True
+            for arm_k in required_arms:
+                cur_v = live_arms_holding.get(arm_k)
                 if cur_v is None:
-                    continue
+                    return True
                 if arm_k in exp_arms:
                     if cur_v != exp_arms[arm_k]:
                         return True
-                elif cand.arms_holding_at_spawn:
-                    prev_v = cand.arms_holding_at_spawn.get(arm_k)
+                else:
+                    prev_v = spawn_arms.get(arm_k)
                     if prev_v is not None and cur_v != prev_v:
                         return True
-        if live_holding is not None:
-            if cand.expected_holding is not None:
-                if live_holding != cand.expected_holding:
-                    return True
-            elif cand.holding_at_spawn is not None and live_holding != cand.holding_at_spawn:
+        if cand.expected_holding is not None:
+            if live_holding is None or live_holding != cand.expected_holding:
+                return True
+        elif cand.holding_at_spawn is not None:
+            if live_holding is not None and live_holding != cand.holding_at_spawn:
                 return True
         return False
 
@@ -1676,8 +1712,11 @@ class CandidatePool:
         current_turn_seq: Optional[int] = None,
         deadline: Optional[float] = None,
         now: Optional[float] = None,
+        live_holding: Optional[bool] = None,
+        live_arms_holding: Optional[Mapping[str, Optional[bool]]] = None,
+        check_holding: bool = False,
     ) -> Optional[CAGCandidate]:
-        """Atomically re-verify deadline, presence, hard_epoch, TTL, and RGB age INSIDE `_lock` before returning a hit."""
+        """Atomically re-verify deadline, presence, hard_epoch, TTL, RGB age, and holding INSIDE `_lock` before returning a hit."""
         evicted_reason: Optional[str] = None
         found: Optional[CAGCandidate] = None
         with self._lock:
@@ -1697,6 +1736,7 @@ class CandidatePool:
                 and (current_turn_seq is not None)
                 and (found.turn_seq == int(current_turn_seq))
             )
+            do_holding_check = check_holding or (live_holding is not None) or (live_arms_holding is not None)
             if expected_hard_epoch is not None and found.hard_epoch != expected_hard_epoch:
                 evicted_reason = "hard_epoch_mismatch"
             elif (ts - found.done_ts) > self._cfg.ttl_s:
@@ -1705,6 +1745,8 @@ class CandidatePool:
                 evicted_reason = "obs_too_old"
             elif (not active_turn_cont) and found.obs_ts > 0.0 and (ts - found.obs_ts) > self._cfg.max_obs_age_s:
                 evicted_reason = "obs_too_old"
+            elif do_holding_check and found.is_fresh and self._holding_flipped(found, live_holding, live_arms_holding):
+                evicted_reason = "holding_flipped"
         if evicted_reason is not None:
             self._record_evict(found, evicted_reason)
             return None
@@ -2401,7 +2443,9 @@ class ContinuousS2Scheduler:
                         ],
                     }
                 )
-                exp_h, exp_arms_h = _derive_expected_holding(snap.active_actions, snap.arms_holding)
+                exp_h, exp_arms_h = _derive_expected_holding(
+                    snap.active_actions, snap.arms_holding, branch_type=slot.branch_type
+                )
                 steps_summary, n_phys_steps = _format_active_steps_summary(snap.active_actions, exp_h, exp_arms_h)
                 if not slot.branch_type.startswith("live_fresh"):
                     syn_scen = ContingencyScenario(
@@ -2418,23 +2462,25 @@ class ContinuousS2Scheduler:
                         snap.active_actions,
                         snap.tcp_xyz,
                     )
-                    # v3.9.2 (#722): Explicitly list ALL steps of multi-step macro-blocks on nominal_success
-                    # so S0 never replays step 2 (gripper) or step 3 (lift)!
-                    if slot.scenario_label == "nominal_success" and steps_summary:
+                    # v3.9.2 (#722 / P1-03): Hypothetical completion phrasing strictly on nominal_success!
+                    if slot.scenario_label == "nominal_success" and n_phys_steps > 0 and steps_summary:
                         status_txt += (
-                            f"\nCompleted ALL {n_phys_steps} step(s) in this cell: {steps_summary}. "
+                            f"\nHypothetical nominal completion of ALL {n_phys_steps} step(s) in this cell: {steps_summary}. "
                             f"Do NOT repeat ANY step above (including intermediate gripper or lift calls); "
                             f"emit ONLY the NEXT stage after step {n_phys_steps}."
                         )
                 else:
-                    steps_clause = (
-                        f" Completed sequence before your call: {steps_summary}." if steps_summary else ""
-                    )
-                    status_txt = (
-                        f"EXECUTING/COMPLETING (ALL {max(1, n_phys_steps)} step(s) in this cell finish before your next call): "
-                        f"{snap.active_summary or _extract_code_summary(raw_code)}.{steps_clause} "
-                        f"Do NOT repeat any goto/gripper from this cell; emit ONLY the NEXT distinct physical action."
-                    )
+                    # P1-03: On live_fresh_*, label steps strictly as planned in-flight (never claim conditional steps already ran)!
+                    if n_phys_steps > 0 and steps_summary:
+                        status_txt = (
+                            f"IN-FLIGHT (currently executing cell, planned steps: {steps_summary}). "
+                            f"Verify the actual physical state from the latest live RGB frames below and emit ONLY the NEXT distinct physical action."
+                        )
+                    else:
+                        status_txt = (
+                            f"IN-FLIGHT (currently executing cell: {snap.active_summary or _extract_code_summary(raw_code)}). "
+                            f"Verify the actual physical state from the latest live RGB frames below and emit ONLY the NEXT distinct physical action."
+                        )
                 msgs.append(
                     {
                         "role": "tool",
@@ -2855,7 +2901,9 @@ class ContinuousS2Scheduler:
             trigger, has_trigger = _extract_visual_trigger(code)
             actions = list(extract_structured_actions(code)) if code else []
             exp_tcp = _extract_first_goto_xyz(actions)
-            exp_holding, exp_arms_holding = _derive_expected_holding(snap.active_actions, snap.arms_holding)
+            exp_holding, exp_arms_holding = _derive_expected_holding(
+                snap.active_actions, snap.arms_holding, branch_type=slot.branch_type
+            )
 
             cand = CAGCandidate(
                 req_id=rec.req_id,
@@ -3438,18 +3486,26 @@ class ContinuousS1Consumer:
         # 4. Evaluate S1 verdict
         if choice in opt_by_key:
             chosen = opt_by_key[choice]
-            if chosen.is_non_nominal_contingency:
-                req_prob = self._cfg.non_nominal_min_prob
-                req_margin = self._cfg.non_nominal_min_margin
+            if chosen.branch_type == "contingency_nominal":
+                req_prob = self._cfg.min_prob
+                req_margin = self._cfg.min_margin
             elif chosen.is_fresh:
                 req_prob = self._cfg.live_fresh_min_prob
                 req_margin = self._cfg.live_fresh_min_margin
             else:
-                req_prob = self._cfg.min_prob
-                req_margin = self._cfg.min_margin
+                # Fail-closed: non-nominal contingencies AND any unknown branch_type use strictest NomGate!
+                req_prob = self._cfg.non_nominal_min_prob
+                req_margin = self._cfg.non_nominal_min_margin
             if conf >= req_prob and margin >= req_margin:
-                # P1-11 & NEW-01: Re-verify stop(), hard_epoch, caller deadline, presence, and TTL atomically INSIDE consume()!
+                # P1-11 & NEW-01 & P1-05: Re-verify stop(), hard_epoch, caller deadline, presence, TTL, and holding atomically INSIDE consume()!
                 live_after = self._scheduler.latest_snapshot()
+                eff_hold = live_after.holding
+                eff_arms_hold = live_after.arms_holding
+                if live_after.obs_epoch == snap.obs_epoch and post_state_info:
+                    if isinstance(post_state_info.get("holding"), bool):
+                        eff_hold = post_state_info.get("holding")
+                    if isinstance(post_state_info.get("arms_holding"), Mapping):
+                        eff_arms_hold = dict(post_state_info["arms_holding"])
                 consumed = (
                     None
                     if (stop() or live_after.hard_epoch != snap.hard_epoch)
@@ -3458,6 +3514,9 @@ class ContinuousS1Consumer:
                         expected_hard_epoch=live_after.hard_epoch,
                         current_turn_seq=live_after.turn_seq,
                         deadline=deadline,
+                        live_holding=eff_hold,
+                        live_arms_holding=eff_arms_hold,
+                        check_holding=True,
                     )
                 )
                 if consumed is None:

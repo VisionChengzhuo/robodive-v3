@@ -1033,11 +1033,16 @@ def test_v392_unfenced_raw_python_fast_slot_and_clean_perception_telemetry() -> 
     assert cfg_def.live_fresh_min_prob == pytest.approx(0.78) and cfg_def.live_fresh_min_margin == pytest.approx(0.35)
     assert cfg_def.non_nominal_min_prob == pytest.approx(0.92) and cfg_def.non_nominal_min_margin == pytest.approx(0.75)
 
-    # 2. Astra pre-check invariants on unfenced text fallback: empty allowlist & oversized text fail closed!
+    # 2. Astra pre-check invariants on text fallback (fenced & unfenced): empty / non-Python allowlist & oversized text fail closed!
     r_raw = Reply(text="# TRIGGER: ok\nrobot.goto([0.1, 0.0, 0.2])", calls=[], finish_reason="stop", usage={})
+    r_fenced = Reply(text="```python\nrobot.goto([0.1, 0.0, 0.2])\n```", calls=[], finish_reason="stop", usage={})
     assert _extract_all_codes_from_reply(r_raw, allowed_tool_names=set()) == ([], False)
+    assert _extract_all_codes_from_reply(r_raw, allowed_tool_names={"look", "state"}) == ([], False)
+    assert _extract_all_codes_from_reply(r_fenced, allowed_tool_names={"look", "state"}) == ([], False)
     r_big = Reply(text="# " + ("x" * (_MAX_TOOL_CALL_ARGS_BYTES + 16)) + "\nrobot.goto([0.1, 0.0, 0.2])", calls=[], finish_reason="stop", usage={})
     assert _extract_all_codes_from_reply(r_big, allowed_tool_names={"python"}) == ([], False)
+    r_big_fenced = Reply(text="```python\nrobot.goto([0.1, 0.0, 0.2])\n```\n" + ("y" * (_MAX_TOOL_CALL_ARGS_BYTES + 16)), calls=[], finish_reason="stop", usage={})
+    assert _extract_all_codes_from_reply(r_big_fenced, allowed_tool_names={"python"}) == ([], False)
     r_bad_api = Reply(text="robot.goto([0.1, 0.0, 0.2], gripper='close')", calls=[], finish_reason="stop", usage={})
     c_bad_raw = _make_cand("raw_bad_api", "")
     c_bad_raw.reply = r_bad_api
@@ -1093,8 +1098,8 @@ def test_v392_unfenced_raw_python_fast_slot_and_clean_perception_telemetry() -> 
 
 
 def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkeypatch: pytest.MonkeyPatch) -> None:
-    """v3.9.2 (#721/#722): Arm-aware expected_holding, multi-step synthetic Turn-(t-1), 3-tier S1 gate, and tool_choice."""
-    from robodive_v3.cag_engine import _derive_expected_holding
+    """v3.9.2 (#721/#722/#727): Fail-closed planned-grasp expected_holding, mid-S1 consume re-check, 3-tier S1 gate, bounded summary, and tool_choice."""
+    from robodive_v3.cag_engine import _derive_expected_holding, _format_active_steps_summary
     from robodive_v3.contingency import extract_structured_actions
 
     macro_code = (
@@ -1105,16 +1110,27 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
     )
     macro_acts = extract_structured_actions(macro_code)
 
-    # 1. Arm-aware expected_holding derivation
-    exp_h, exp_arms = _derive_expected_holding(macro_acts, {"left": False, "right": False})
+    # 1. P0-01 & P1-02: Planned grasp (`close`) ONLY on nominal/live_fresh; NEVER relax release (`open`), recovery, mixed/unknown/unresolved!
+    exp_h, exp_arms = _derive_expected_holding(macro_acts, {"left": False, "right": False}, branch_type="live_fresh_fast")
     assert exp_h is True and exp_arms == {"right": True}
+    # NEVER set expected_holding on contingency_recovery / misalign
+    assert _derive_expected_holding(macro_acts, {"left": False, "right": False}, branch_type="contingency_recovery") == (None, None)
+    assert _derive_expected_holding(macro_acts, {"left": False, "right": False}, branch_type="contingency_misalign") == (None, None)
+    # Conditional release (`open`) NEVER relaxes holding_flipped -> prevents accidental drop masquerading as release!
+    rel_acts = extract_structured_actions("m = robot.goto('right', [0.2, 0.0, 0.1])\nif m.ok:\n    robot.gripper('right', 'open')\n")
+    assert _derive_expected_holding(rel_acts, {"left": False, "right": True}, branch_type="live_fresh_fast") == (None, None)
+    # Mixed explicit + unqualified arms, unknown arm, unresolved gripper, and close->open all fail closed to (None, None)
+    assert _derive_expected_holding(
+        [{"fn": "gripper", "arm": "right", "grip_cmd": "close"}, {"fn": "gripper", "grip_cmd": "close"}],
+        {"left": False, "right": False},
+    ) == (None, None)
+    assert _derive_expected_holding([{"fn": "gripper", "arm": "middle", "grip_cmd": "close"}]) == (None, None)
+    assert _derive_expected_holding([{"fn": "gripper"}]) == (None, None)
+    assert _derive_expected_holding(
+        [{"fn": "gripper", "arm": "right", "grip_cmd": "close"}, {"fn": "gripper", "arm": "right", "grip_cmd": "open"}]
+    ) == (None, None)
 
-    # Dual-arm release on right while left remains holding -> global stays True!
-    rel_acts = extract_structured_actions("robot.gripper('right', 'open')")
-    exp_h2, exp_arms2 = _derive_expected_holding(rel_acts, {"left": True, "right": True})
-    assert exp_h2 is True and exp_arms2 == {"right": False}
-
-    # 2. Multi-step synthetic Turn-(t-1) explicitly lists ALL 3 steps on Slot 0 & Slot 1
+    # 2. P1-03: Multi-step synthetic Turn-(t-1) phrasing & bounds (max 8 steps / 512B; live_fresh says IN-FLIGHT planned, NOT completed!)
     cfg = CAGConfig(enabled=True)
     tl = CAGTimelineLogger()
     pool = CandidatePool(cfg, tl)
@@ -1130,13 +1146,19 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
         holding=False,
         arms_holding={"left": False, "right": False},
     )
-    for slot_idx in (0, 1):
-        msgs = sched._build_slot_messages(snap_macro, DEFAULT_SLOT_MATRIX[slot_idx])
-        tool_msg = msgs[len(_make_conv_wire()) + 1]["content"]
-        assert "step 1:" in tool_msg and "step 2:" in tool_msg and "step 3:" in tool_msg
-        assert "right=True" in tool_msg
+    msgs_nom = sched._build_slot_messages(snap_macro, DEFAULT_SLOT_MATRIX[0])
+    tool_nom = msgs_nom[len(_make_conv_wire()) + 1]["content"]
+    assert "Hypothetical nominal completion" in tool_nom and "step 1:" in tool_nom and "step 3:" in tool_nom and "right=True" in tool_nom
 
-    # 3. _holding_flipped: planned right-arm grasp survives; missed grasp, untouched-arm slip, & pure-goto drop EVICTED!
+    msgs_fr = sched._build_slot_messages(snap_macro, DEFAULT_SLOT_MATRIX[1])
+    tool_fr = msgs_fr[len(_make_conv_wire()) + 1]["content"]
+    assert "IN-FLIGHT" in tool_fr and "planned steps" in tool_fr and "Completed sequence" not in tool_fr
+
+    many_acts = [{"fn": "goto", "arm": "evil_arm", "target_xyz": [0.1, 0.2, 0.3]}] * 12
+    long_sum, tot_n = _format_active_steps_summary(many_acts, True, None)
+    assert tot_n == 12 and "+4 more" in long_sum and "evil_arm" not in long_sum and len(long_sum.encode("utf-8")) <= 512
+
+    # 3. P0-01 & P1-01: _holding_flipped arm-aware & fail-closed on missing observations and unexpected drops!
     c_planned = _make_cand(
         "planned_grasp",
         "# TRIGGER: block lifted\nrobot.goto('right', [0.25, 0.05, 0.22])",
@@ -1148,38 +1170,69 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
     assert pool._holding_flipped(c_planned, True, {"left": False, "right": True}) is False  # planned grasp OK!
     assert pool._holding_flipped(c_planned, False, {"left": False, "right": False}) is True  # missed grasp evicted!
     assert pool._holding_flipped(c_planned, True, {"left": True, "right": True}) is True  # untouched left flipped!
+    assert pool._holding_flipped(c_planned, True, {"right": True}) is True  # missing left arm obs -> fail closed!
+    assert pool._holding_flipped(c_planned, True, None) is True  # missing arms_holding dict -> fail closed!
+    assert pool._holding_flipped(c_planned, None, {"left": False, "right": True}) is True  # missing global holding -> fail closed!
 
-    c_drop = _make_cand(
-        "unexpected_drop",
+    # Conditional release + unexpected drop -> expected_holding is None, so drop True->False IS EVICTED!
+    c_rel_drop = _make_cand(
+        "cond_rel_drop",
         "# TRIGGER: move\nrobot.goto('right', [0.25, 0.05, 0.22])",
         holding_at_spawn=True,
         arms_holding_at_spawn={"left": False, "right": True},
     )
-    assert pool._holding_flipped(c_drop, False, {"left": False, "right": False}) is True  # pure-goto slip evicted!
+    assert pool._holding_flipped(c_rel_drop, False, {"left": False, "right": False}) is True
 
-    # 4. 3-tier S1 gate: nominal (0.68/0.25) vs live_fresh (0.78/0.35) vs non-nominal (0.92/0.75)
-    sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+    # 4. P1-05: Mid-S1 holding drop (without bumping hard_epoch) is caught atomically in consume() -> stale_after_s1!
+    sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=True)
+    c_mid_drop = _make_cand("mid_s1_drop", "robot.goto([0.14, 0.05, 0.22])", holding_at_spawn=True, obs_epoch=2)
+    pool.admit(c_mid_drop)
+
+    class _DropMidS1:
+        config = SimpleNamespace(backend="local_vllm")
+
+        async def select_contingency(self, *_a: Any, **_k: Any) -> SelectionVerdict:
+            # Object slips out of gripper mid-S1 (bumps obs_epoch only, NOT hard_epoch!)
+            sched.publish_live_obs(tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+            return SelectionVerdict(choice="opt_a", confidence=0.96, probs={"opt_a": 0.96, "none_replan": 0.04})
+
     cons = ContinuousS1Consumer(
-        cfg, sched, pool, tl, decision2_client=_FakeS1(), ik_check_fn=lambda *_a, **_k: {"ok": True}
+        cfg, sched, pool, tl, decision2_client=_DropMidS1(), ik_check_fn=lambda *_a, **_k: {"ok": True}
     )
-    # 4a. contingency_nominal passes at 0.70 / margin 0.40 (>= 0.68 / 0.25)
+    r_mid = cons.select_or_join(turn_seq=2)
+    assert r_mid.hit is False and r_mid.decision == "stale_after_s1"
+
+    # 5. Exact 3-tier S1 gate: nominal (0.68/0.25) vs live_fresh (0.78/0.35) vs non-nominal & unknown (0.92/0.75)
+    sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+    # 5a. contingency_nominal passes at 0.70 / margin 0.40 (>= 0.68 / 0.25)
     c_nom = _make_cand("nom_ok", "robot.goto([0.12, 0.05, 0.20])", branch_type="contingency_nominal", scenario_label="nominal_success")
     pool.admit(c_nom)
     cons._d2 = _FakeS1(choice="opt_a", probs={"opt_a": 0.70, "none_replan": 0.30})
-    r_nom = cons.select_or_join(turn_seq=2)
+    r_nom = cons.select_or_join(turn_seq=3)
     assert r_nom.hit is True and r_nom.decision == "hit_contingency"
 
-    # 4b. live_fresh_fast blocked at 0.72 (< 0.78), passes at 0.80 (>= 0.78 / 0.35)
-    c_fr = _make_cand("fr_tier", "robot.goto([0.18, 0.05, 0.20])", branch_type="live_fresh_fast", obs_epoch=2)
+    # 5b. live_fresh_fast blocked at 0.72 (< 0.78), passes at 0.80 (>= 0.78 / 0.35)
+    c_fr = _make_cand("fr_tier", "robot.goto([0.18, 0.05, 0.20])", branch_type="live_fresh_fast", obs_epoch=4)
     pool.admit(c_fr)
     cons._d2 = _FakeS1(choice="opt_a", probs={"opt_a": 0.72, "none_replan": 0.28})
-    r_fr_lo = cons.select_or_join(turn_seq=3)
+    r_fr_lo = cons.select_or_join(turn_seq=4)
     assert r_fr_lo.hit is False and r_fr_lo.decision == "low_conf"
     cons._d2 = _FakeS1(choice="opt_a", probs={"opt_a": 0.80, "none_replan": 0.20})
-    r_fr_hi = cons.select_or_join(turn_seq=4, post_state_info={"tcp_xyz": (0.04, 0.0, 0.30)})
+    r_fr_hi = cons.select_or_join(turn_seq=5, post_state_info={"tcp_xyz": (0.04, 0.0, 0.30)})
     assert r_fr_hi.hit is True and r_fr_hi.decision == "hit_fresh"
 
-    # 5. CAG_TOOL_CHOICE env parsing (valid values accepted; unknown falls back safely to "auto")
+    # 5c. Non-nominal & unknown branch_type BOTH require strict 0.92 / 0.75 NomGate!
+    cons.reset_consec()
+    c_unk = _make_cand("unk_tier", "robot.goto([0.24, 0.05, 0.20])", branch_type="mystery_branch", obs_epoch=5)
+    pool.admit(c_unk)
+    cons._d2 = _FakeS1(choice="opt_a", probs={"opt_a": 0.89, "none_replan": 0.11})
+    r_unk_lo = cons.select_or_join(turn_seq=6)
+    assert r_unk_lo.hit is False and r_unk_lo.decision == "low_conf"
+    cons._d2 = _FakeS1(choice="opt_a", probs={"opt_a": 0.94, "none_replan": 0.06})
+    r_unk_hi = cons.select_or_join(turn_seq=7)
+    assert r_unk_hi.hit is True and r_unk_hi.decision == "hit_contingency"
+
+    # 6. CAG_TOOL_CHOICE env parsing (valid values accepted; unknown falls back safely to "auto")
     monkeypatch.setenv("CAG_TOOL_CHOICE", "required")
     assert CAGConfig.from_env().tool_choice_mode == "required"
     monkeypatch.setenv("CAG_TOOL_CHOICE", "function")
