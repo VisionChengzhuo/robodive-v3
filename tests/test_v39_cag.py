@@ -1378,6 +1378,60 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
     )
     assert c_cb5_res is None and snap_cb5_after.holding is False and pool.size() == 0
 
+    # P1-80C-01: str subclass with reentrant __hash__/__eq__ is stripped to exact built-in str before locks!
+    reentrant_hits = 0
+
+    class _EvilStr(str):
+        def __hash__(self) -> int:
+            nonlocal reentrant_hits
+            reentrant_hits += 1
+            return super().__hash__()
+
+        def __eq__(self, other: object) -> bool:
+            nonlocal reentrant_hits
+            reentrant_hits += 1
+            sched.publish_live_obs(tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+            return super().__eq__(other)
+
+    snap_80c = sched.publish_live_obs(
+        primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8),
+        tcp_xyz=(0.0, 0.0, 0.30),
+        holding=True,
+        arms_holding={"left": False, "right": True},
+    )
+    pool.admit(
+        _make_cand(
+            "str_sub_ok",
+            "robot.goto([0.216, 0.05, 0.22])",
+            holding_at_spawn=True,
+            arms_holding_at_spawn={"left": False, "right": True},
+            obs_epoch=snap_80c.obs_epoch,
+        )
+    )
+    evil_req = _EvilStr("str_sub_ok")
+    evil_arm = _EvilStr("right")
+    post_evil = {"obs_epoch": snap_80c.obs_epoch, "holding": True, "arms_holding": {evil_arm: True}}
+    reentrant_hits = 0
+    c_80c, snap_80c_after = sched.atomic_consume_candidate(
+        evil_req,
+        expected_hard_epoch=snap_80c.hard_epoch,
+        expected_obs_epoch=snap_80c.obs_epoch,
+        post_state_info=post_evil,
+    )
+    assert c_80c is not None and reentrant_hits == 0 and snap_80c_after.holding is True
+    # Reset arms_holding on sched for downstream tests
+    sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+    sched._live_snap = LiveObsSnapshot(
+        obs_epoch=sched._live_snap.obs_epoch,
+        hard_epoch=sched._live_snap.hard_epoch,
+        primary_rgb=sched._live_snap.primary_rgb,
+        primary_rgb_ts=sched._live_snap.primary_rgb_ts,
+        rgb_ts=sched._live_snap.rgb_ts,
+        obs_ts=sched._live_snap.obs_ts,
+        tcp_xyz=(0.0, 0.0, 0.30),
+        holding=False,
+    )
+
     # 5. Exact 3-tier S1 gate: nominal (0.68/0.25) vs live_fresh (0.78/0.35) vs non-nominal & unknown (0.92/0.75)
     sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
     # 5a. contingency_nominal passes at 0.70 / margin 0.40 (>= 0.68 / 0.25)

@@ -630,6 +630,24 @@ def _count_goto_calls(code: str) -> int:
     return count
 
 
+def _plain_str(value: Any) -> str:
+    """Return an exact built-in `str` (stripping any `str` subclass with custom `__hash__`/`__eq__`)."""
+    s = str(value)
+    return s if type(s) is str else str.__str__(s)
+
+
+def _plain_int(value: Any) -> int:
+    """Return an exact built-in `int` (stripping any `int` subclass)."""
+    i = int(value)
+    return i if type(i) is int else int.__int__(i)
+
+
+def _plain_float(value: Any) -> float:
+    """Return an exact built-in `float` (stripping any `float` subclass)."""
+    f = float(value)
+    return f if type(f) is float else float.__float__(f)
+
+
 def _is_finite_xyz(pt: Any) -> bool:
     if not isinstance(pt, (list, tuple)) or len(pt) < 3:
         return False
@@ -2001,10 +2019,10 @@ class ContinuousS2Scheduler:
     ) -> Tuple[Optional[CAGCandidate], LiveObsSnapshot]:
         """Atomically normalize caller inputs BEFORE locks, run final stop() FIRST under `_state_lock -> _pool._lock`,
         then read snap and validate hard_epoch, authoritative holding & TCP drift, TTL, and pop with ZERO post-read callbacks!"""
-        # P1-CB5-01: Extract all caller inputs into detached pure builtin primitives BEFORE acquiring any lock!
-        req_id_s = str(req_id)
-        exp_hard = int(expected_hard_epoch)
-        dl_f: Optional[float] = float(deadline) if deadline is not None else None
+        # P1-CB5-01 & P1-80C-01: Extract all caller inputs into exact built-in primitives BEFORE acquiring any lock!
+        req_id_s = _plain_str(req_id)
+        exp_hard = _plain_int(expected_hard_epoch)
+        dl_f: Optional[float] = _plain_float(deadline) if deadline is not None else None
         post_ep: Optional[int] = None
         post_hold: Optional[bool] = None
         post_arms_hold: Optional[Dict[str, bool]] = None
@@ -2024,14 +2042,14 @@ class ContinuousS2Scheduler:
                 parsed_ah: Dict[str, bool] = {}
                 for ak, av in raw_arms_h.items():
                     if type(av) is bool:
-                        parsed_ah[str(ak)] = av
+                        parsed_ah[_plain_str(ak)] = av
                 if parsed_ah:
                     post_arms_hold = parsed_ah
             raw_tcp = post_state_info.get("tcp_xyz")
             if raw_tcp is not None:
                 if isinstance(raw_tcp, (list, tuple)) and len(raw_tcp) >= 3:
                     try:
-                        post_tcp = (float(raw_tcp[0]), float(raw_tcp[1]), float(raw_tcp[2]))
+                        post_tcp = (_plain_float(raw_tcp[0]), _plain_float(raw_tcp[1]), _plain_float(raw_tcp[2]))
                     except (TypeError, ValueError, OverflowError):
                         post_tcp_invalid = True
                 else:
@@ -2043,7 +2061,11 @@ class ContinuousS2Scheduler:
                     for ak, av in raw_arms_tcp.items():
                         if isinstance(av, (list, tuple)) and len(av) >= 3:
                             try:
-                                parsed_at[str(ak)] = (float(av[0]), float(av[1]), float(av[2]))
+                                parsed_at[_plain_str(ak)] = (
+                                    _plain_float(av[0]),
+                                    _plain_float(av[1]),
+                                    _plain_float(av[2]),
+                                )
                             except (TypeError, ValueError, OverflowError):
                                 post_arms_tcp_invalid = True
                                 break
