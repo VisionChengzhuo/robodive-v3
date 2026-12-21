@@ -98,6 +98,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 | **HexaShell (Native Serial Baseline)** | 17.6% (6/34) | — | 1,116.8s | 1.00× | — |
 | RoboDive v3 (Local 27B S1 + Async MC) | 14.7% (5/34) | -2.9pp | 963.6s `[539.2s]` | 1.16× / 2.07× | `1,265/1,265` (100%) Local S1; `117` hits (`1,366.6s` saved) |
 | **RoboDive v3 (Cloud S1, Lossless BF16 + Async MC)** | **20.6% (7/34)** | **+3.0pp** | **878.3s `[552.2s]`** | **1.27× / 2.02×** | `123` hits (`34.7%` hit rate, **`1,143.0s` saved**); **7/7 wins used MC hits** |
+| **RoboDive v3 (Cloud S1, Lossless BF16 + 2-Step Chain + NomGate)** | **20.6% (7/34)** | **+3.0pp** | **861.8s `[492.3s]`** | **1.30× / 2.27×** | `106` hits (`929.3s` saved); **all-time fastest success wall (`492.3s`)** |
 | **RoboDive v3 (Cloud S1, Fast-Profile)** | **20.6% (7/34)** | **+3.0pp** | **740.9s `[535.5s]`** | **1.51× / 2.09×** | `187` hits (`806.0s` saved) |
 
 ### 4. Serving Latency Profile & Empirical Design Findings
