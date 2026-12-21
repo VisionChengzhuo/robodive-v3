@@ -1013,6 +1013,7 @@ class AgenticRtcGateway(Gateway):
             else {
                 "mc_mode": "off",
                 "mc_fast_budget": False,
+                "mc_disable_thinking": False,
                 "mc_rounds": 0,
                 "mc_hits": 0,
                 "mc_replans": 0,

@@ -3544,3 +3544,107 @@ def test_v37_fast_budget_default_live_bok_isolation_and_telemetry(monkeypatch: A
     )
     assert p_leg._fast_budget is False and p_leg._branch_reasoning_effort == "mixed" and p_leg._branch_max_tokens == 2048
     p_leg.close()
+
+
+def test_v371_mc_disable_thinking_opt_in_and_live_isolation(monkeypatch: Any) -> None:
+    """v3.7.1 (#362): Verify `RTC_MC_DISABLE_THINKING` defaults to False (absent from chat_template_kwargs),
+    and when set to 1 attaches `chat_template_kwargs={'enable_thinking': False}` (without conflicting reasoning_effort)
+    ONLY on MC contingency branch requests — never touching live DeepBoK S2 requests — and exposes `mc_disable_thinking`."""
+    for env_k in ("RTC_MC_DISABLE_THINKING", "RTC_MC_FAST_BUDGET", "RTC_MC_BRANCH_EFFORT", "RTC_MC_MAX_TOKENS"):
+        monkeypatch.delenv(env_k, raising=False)
+
+    def _run_once(disable_env: Optional[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+        if disable_env is None:
+            monkeypatch.delenv("RTC_MC_DISABLE_THINKING", raising=False)
+        else:
+            monkeypatch.setenv("RTC_MC_DISABLE_THINKING", disable_env)
+        live_reqs: List[Dict[str, Any]] = []
+        mc_reqs: List[Dict[str, Any]] = []
+
+        def s2_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            last_c = body["messages"][-1]["content"]
+            is_mc = isinstance(last_c, list) and any(
+                isinstance(p, dict) and "Speculative Contingency Preparation" in str(p.get("text", ""))
+                for p in last_c
+            )
+            if is_mc:
+                mc_reqs.append(body)
+                txt = str(last_c[0].get("text", ""))
+                code = (
+                    "# TRIGGER: target reached\nrobot.goto([0.52, 0.0, 0.30])"
+                    if "Option A" in txt
+                    else "# TRIGGER: slight offset\nrobot.goto([0.46, 0.04, 0.24])"
+                )
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(code), delay_s=0.01))
+            live_reqs.append(body)
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_FastSSE(_sse_code("robot.goto([0.40, 0.0, 0.20])"), delay_s=0.01),
+            )
+
+        def d2_handler(req: httpx.Request) -> httpx.Response:
+            qs = json.loads(req.content.decode("utf-8")).get("questions", {})
+            if "select_contingency" in qs:
+                return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.88, "opt_b": 0.07, "none_replan": 0.05}}}})
+            return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.85, "cand_1": 0.10, "none_replan": 0.05}}}})
+
+        d2 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
+        gw = AgenticRtcGateway(
+            "http://ep0:18400/v1",
+            "dummy",
+            "sensenova-roborosi-27b",
+            reasoning_effort="medium",
+            max_tokens=8192,
+            k=2,
+            action_m=1,
+            action_harvest_s=0.1,
+            async_rtc_enabled=True,
+            mc_mode="fixed",
+            mc_fixed_b=2,
+            smart_k1_enabled=False,
+            decision2_client=d2,
+            render_overlay_fn=lambda _c: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+            ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+            async_transport=httpx.MockTransport(s2_handler),
+        )
+
+        class _Sess:
+            over = False
+
+            def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+                if name == "image":
+                    return np.zeros((24, 24, 3), dtype=np.uint8)
+                if name == "state":
+                    return types.SimpleNamespace(at=[0.40, 0.0, 0.20])
+                time.sleep(0.02)
+                return types.SimpleNamespace(ok=True, reached=True, blocked=False, dropped=False, refused=False, at=[0.40, 0.0, 0.20], steps=3)
+
+        proxy = PreemptibleSessionProxy(_Sess(), lambda: gw.streamer, contingency_getter=lambda: gw.contingency_preparer, chunk_m=0.0)
+        try:
+            gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+            proxy.dispatch("goto", ([0.40, 0.0, 0.20],), {})
+            gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+            return live_reqs, mc_reqs, gw.telemetry()
+        finally:
+            gw.close()
+
+    # 1. Unset default (False): enable_thinking absent on BOTH live S2 and MC branches!
+    live0, mc0, tel0 = _run_once(None)
+    assert tel0["mc_disable_thinking"] is False
+    assert live0 and all("enable_thinking" not in (b.get("chat_template_kwargs") or {}) for b in live0)
+    assert len(mc0) == 2 and all("enable_thinking" not in (b.get("chat_template_kwargs") or {}) for b in mc0)
+    assert all(b.get("reasoning_effort") == "low" for b in mc0)
+
+    # 2. Opt-in 1: enable_thinking=False ONLY on MC branches (reasoning_effort stripped to avoid conflict); live S2 untouched!
+    live1, mc1, tel1 = _run_once("1")
+    assert tel1["mc_disable_thinking"] is True
+    assert live1 and all(
+        b.get("reasoning_effort") == "medium" and "enable_thinking" not in (b.get("chat_template_kwargs") or {})
+        for b in live1
+    )
+    assert len(mc1) == 2
+    for mb in mc1:
+        assert mb.get("chat_template_kwargs") == {"enable_thinking": False}
+        assert "reasoning_effort" not in mb

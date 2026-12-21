@@ -1359,6 +1359,7 @@ class ContingencyPreparer:
         nominal_effort: Optional[str] = None,
         branch_max_tokens: Optional[int] = None,
         fast_budget: Optional[bool] = None,
+        disable_thinking: Optional[bool] = None,
         stream: bool = True,
         ca_file: Optional[str] = None,
         async_transport: Optional[httpx.AsyncBaseTransport] = None,
@@ -1457,6 +1458,13 @@ class ContingencyPreparer:
             raw_mt = default_mt
         mt_floor = 256 if self._fast_budget else 2048
         self._branch_max_tokens = 0 if raw_mt == 0 else max(mt_floor, raw_mt)
+        # v3.7.1 (#362): Opt-in no-think MC branches (`RTC_MC_DISABLE_THINKING`, default 0 -> zero change to v3.7).
+        # Applies ONLY to MC contingency branch requests (never touches live K=3/K=5 DeepBoK!).
+        self._disable_thinking: bool = (
+            bool(disable_thinking)
+            if disable_thinking is not None
+            else _env_bool("RTC_MC_DISABLE_THINKING", False)
+        )
 
         # Conversation & execution context state
         self._ctx_lock = threading.Lock()
@@ -2019,7 +2027,14 @@ class ContingencyPreparer:
                 branch_eff = self._branch_reasoning_effort
             else:
                 branch_eff = ""
-            if branch_eff:
+            if self._disable_thinking:
+                body.pop("reasoning_effort", None)
+                ctk = dict(body.get("chat_template_kwargs") or {})
+                ctk.pop("reasoning_effort", None)
+                ctk["enable_thinking"] = False
+                body["chat_template_kwargs"] = ctk
+                branch_eff = "none"
+            elif branch_eff:
                 body["reasoning_effort"] = branch_eff
                 ctk = dict(body.get("chat_template_kwargs") or {})
                 ctk["reasoning_effort"] = branch_eff
@@ -2720,6 +2735,7 @@ class ContingencyPreparer:
             return {
                 "mc_mode": self._mc_mode,
                 "mc_fast_budget": self._fast_budget,
+                "mc_disable_thinking": self._disable_thinking,
                 "mc_branch_effort": self._branch_reasoning_effort,
                 "mc_branch_max_tokens": self._branch_max_tokens,
                 "mc_rounds": self._mc_rounds,
