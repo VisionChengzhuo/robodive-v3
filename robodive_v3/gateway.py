@@ -1012,6 +1012,7 @@ class AgenticRtcGateway(Gateway):
             if self._contingency_preparer is not None
             else {
                 "mc_mode": "off",
+                "mc_fast_budget": False,
                 "mc_rounds": 0,
                 "mc_hits": 0,
                 "mc_replans": 0,
@@ -1023,8 +1024,12 @@ class AgenticRtcGateway(Gateway):
                 "mc_branches_spawned": 0,
                 "mc_avg_branches": 0.0,
                 "mc_options_ready": 0,
+                "mc_options_with_trigger": 0,
+                "mc_completion_rate": 0.0,
+                "mc_branch_latency_ms": 0.0,
                 "mc_ik_rejected": 0,
                 "mc_dedup_dropped": 0,
+                "mc_spatial_dedup_dropped": 0,
                 "mc_replay_rejected": 0,
                 "mc_holding_vetoed": 0,
                 "mc_s1_calls": 0,

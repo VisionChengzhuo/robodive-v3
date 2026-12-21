@@ -106,6 +106,17 @@ def _env_str(name: str, default: str) -> str:
     return raw if raw else default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return bool(default)
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return bool(default)
+
+
 @dataclass(frozen=True)
 class ContingencyScenario:
     """Task-agnostic general robotic manipulation post-action outcome hypothesis."""
@@ -123,53 +134,53 @@ CONTINGENCY_SCENARIOS: Tuple[ContingencyScenario, ...] = (
         option_id="A",
         scenario_label="nominal_success",
         color_name="green",
-        title="Nominal Success -> Advance Next Stage",
+        title="Nominal Success -> Next Phase Transition",
         s2_hypothesis=(
-            "OUTCOME A (Nominal Success): Assume the currently executing motion/gripper action completes cleanly "
-            "and accurately (target reached, grasp secure, or placement stable). Emit the single best immediate "
-            "next-stage `python` tool call to advance the manipulation sequence (e.g., grasp/lift, transport, "
-            "place, or release). Do NOT repeat the already-succeeded step."
+            "OUTCOME A (Nominal Success -> Next Phase Transition): Assume the currently executing motion/gripper "
+            "action completed cleanly and accurately (target reached, grasp secure, or placement stable). Commit "
+            "immediately to the NEXT distinct manipulation phase (e.g., close/open gripper, lift clear, transport "
+            "toward the goal pose, or advance to the next subgoal). Do NOT repeat the current pose or emit a tiny hover."
         ),
-        s1_match_hint="Current action succeeded cleanly; execute this immediate next-stage step.",
+        s1_match_hint="Current action succeeded cleanly; advance immediately to the next manipulation phase.",
     ),
     ContingencyScenario(
         option_id="B",
         scenario_label="minor_misalignment",
         color_name="orange",
-        title="Minor Misalignment -> Fine Re-Alignment",
+        title="Minor Misalignment -> Corrective Micro-Adjustment",
         s2_hypothesis=(
-            "OUTCOME B (Minor Misalignment / Offset): Assume the currently executing motion finishes slightly "
-            "off-target (small residual positional/rotational offset, short reach, or slight overshoot relative "
-            "to the intended contact/placement zone). Emit a single `python` tool call performing a small, "
-            "careful corrective re-alignment or fine re-approach."
+            "OUTCOME B (Minor Misalignment -> Distinct Corrective Micro-Adjustment): Assume the currently executing "
+            "action landed slightly off-target (2-4 cm lateral/depth offset or minor orientation tilt relative to "
+            "the intended contact/placement alignment). Emit a DISTINCT corrective micro-adjustment (`by=` offset "
+            "or shifted target >= 2 cm away from the nominal next phase) to align cleanly before committing."
         ),
-        s1_match_hint="End-effector or workpiece is slightly misaligned/short/overshot; apply this fine correction.",
+        s1_match_hint="End-effector or workpiece landed 2-4 cm off-target or slightly tilted; apply this fine corrective shift.",
     ),
     ContingencyScenario(
         option_id="C",
         scenario_label="contact_failure_retry",
         color_name="magenta",
-        title="Failure / Slip -> Safe Retract & Retry",
+        title="Contact / Grasp Failure -> Vertical Retract & Retry",
         s2_hypothesis=(
-            "OUTCOME C (Failure / Slip / Incomplete Contact): Assume the currently executing grasp, contact, "
-            "or placement failed (empty grasp, workpiece slipped, contact blocked, or motion fell short). "
-            "Emit a single `python` tool call that safely retracts/opens as needed and retries cleanly "
-            "instead of blindly proceeding to the next stage."
+            "OUTCOME C (Contact / Grasp Failure -> Vertical Retract & Safe Re-Approach): Assume the contact, grasp, "
+            "or insertion failed or slipped (empty closure, blocked contact, or missed engagement). Emit a safe "
+            "vertical retract (+5 to +8 cm in +Z) and clean re-approach instead of advancing blindly — NEVER open "
+            "or release the gripper if a workpiece is currently held!"
         ),
-        s1_match_hint="Grasp missed, object slipped, or contact failed; safely retract and retry.",
+        s1_match_hint="Contact or grasp failed/slipped; vertically retract (+5..8 cm) and safely re-approach without dropping a held workpiece.",
     ),
     ContingencyScenario(
         option_id="D",
         scenario_label="disturbance_relocalize",
         color_name="yellow",
-        title="Disturbance / Displacement -> Back-Off & Re-Localize",
+        title="Major Disturbance -> Safe Back-Off & Re-Localize",
         s2_hypothesis=(
-            "OUTCOME D (Unexpected Disturbance / Displacement): Assume an unexpected physical disturbance "
-            "occurred (workpiece tipped, rolled, shifted significantly, or workspace layout changed). "
-            "Emit a single `python` tool call that safely backs off to a clear vantage point and/or performs "
-            "fresh visual re-localization (`look` / `find` / `measure`) to re-assess the scene."
+            "OUTCOME D (Major Disturbance / Displacement -> Safe Back-Off & Re-Localize): Assume the workpiece "
+            "shifted, tipped, rolled, or workspace layout changed significantly during execution. Emit a safe "
+            "back-off to clear vantage height (+8 to +12 cm) and re-localize or re-stage cleanly — NEVER open "
+            "or release a currently held workpiece!"
         ),
-        s1_match_hint="Unexpected shift, tip-over, or disturbance occurred; back off and re-localize visually.",
+        s1_match_hint="Workpiece shifted, tipped, or disturbed significantly; back off safely to clear vantage height and re-localize.",
     ),
     ContingencyScenario(
         option_id="E",
@@ -623,6 +634,8 @@ class ContingencyOption:
     wave_id: int = 0
     reasoning_tokens: int = 0
     branch_effort: str = ""
+    visual_trigger: str = ""
+    has_explicit_trigger: bool = False
 
 
 @dataclass
@@ -660,6 +673,182 @@ class ContingencySelectionResult:
     n_candidates_shown: int = 0
     branch_budget: int = 0
     fallback_action_options: Tuple[ContingencyOption, ...] = ()
+
+
+_TRIGGER_COMMENT_RE = re.compile(r"^\s*#\s*TRIGGER\s*:\s*(.+?)\s*$", re.IGNORECASE)
+
+
+def _sanitize_single_line(text: str, *, max_len: int = 160) -> str:
+    cleaned = "".join(ch if ord(ch) >= 32 else " " for ch in str(text or ""))
+    return re.sub(r"\s+", " ", cleaned).strip()[:max_len]
+
+
+def _extract_visual_trigger(
+    code: str,
+    *,
+    fallback: str = "",
+    max_len: int = 160,
+) -> Tuple[str, bool]:
+    """Parse leading `# TRIGGER: <observable RGB condition>` from MC branch code (v3.7).
+
+    Only scans leading blank/comment lines before the first executable statement so inline comments
+    or string literals are never misparsed. Always sanitizes to a single line capped at `max_len`.
+    Returns `(trigger_text, has_explicit_trigger)`.
+    """
+    src = str(code or "")
+    for raw_line in src.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("#"):
+            break
+        m = _TRIGGER_COMMENT_RE.match(raw_line)
+        if m:
+            val = _sanitize_single_line(m.group(1), max_len=max_len)
+            if val:
+                return val, True
+    return _sanitize_single_line(fallback, max_len=max_len), False
+
+
+def _option_spatial_signature(
+    opt: ContingencyOption,
+    *,
+    post_tcp: Optional[Tuple[float, float, float]] = None,
+    post_arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]] = None,
+) -> Optional[Tuple[str, str, Tuple[float, float, float], Tuple[float, float, float], Tuple[str, ...]]]:
+    """Extract `(frame, arm_key, primary_xyz, final_xyz, grip_seq)` for pairwise spatial deduplication (v3.7).
+
+    Returns `None` when the option has no spatial motion, uses unparseable dynamic motion (`both`/`goto(var)`),
+    or mixes unresolvable frames — failing open (never falsely dropping distinct options).
+    """
+    acts = [a for a in (opt.extracted_actions or ()) if a.get("fn") != "look"]
+    grip_cmds: List[str] = []
+    pts: List[Tuple[float, float, float]] = []
+    frame: Optional[str] = None
+    arms_seen: List[str] = []
+
+    if acts:
+        cur_by_arm: Dict[str, Optional[Tuple[float, float, float]]] = {}
+        for a in acts:
+            fn = a.get("fn")
+            raw_arm = str(a.get("arm") or opt.arm or "").strip().lower()
+            arm_k = raw_arm if raw_arm in ("left", "right") else "__default__"
+            if fn == "both":
+                return None
+            if fn == "gripper":
+                gcmd = a.get("grip_cmd")
+                if isinstance(gcmd, str) and gcmd:
+                    grip_cmds.append(gcmd)
+                arms_seen.append(arm_k)
+            elif fn == "goto":
+                arms_seen.append(arm_k)
+                gcmd = a.get("grip_cmd")
+                if isinstance(gcmd, str) and gcmd:
+                    grip_cmds.append(gcmd)
+                if a.get("target_xyz"):
+                    try:
+                        pt = (
+                            float(a["target_xyz"][0]),
+                            float(a["target_xyz"][1]),
+                            float(a["target_xyz"][2]),
+                        )
+                    except (TypeError, ValueError, OverflowError, IndexError):
+                        return None
+                    if not all(math.isfinite(v) for v in pt):
+                        return None
+                    if frame == "rel":
+                        return None
+                    frame = "abs"
+                    cur_by_arm[arm_k] = pt
+                    pts.append(pt)
+                elif isinstance(a.get("by_xyz"), (list, tuple)) and len(a["by_xyz"]) >= 3:
+                    try:
+                        dx, dy, dz = float(a["by_xyz"][0]), float(a["by_xyz"][1]), float(a["by_xyz"][2])
+                    except (TypeError, ValueError, OverflowError):
+                        return None
+                    if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
+                        return None
+                    if arm_k not in cur_by_arm:
+                        base_pt: Optional[Tuple[float, float, float]] = None
+                        if post_arms_tcp:
+                            base_pt = post_arms_tcp.get(arm_k) if arm_k in post_arms_tcp else None
+                        elif arm_k == "__default__":
+                            base_pt = post_tcp
+                        if base_pt is not None:
+                            if frame == "rel":
+                                return None
+                            frame = "abs"
+                            cur_by_arm[arm_k] = base_pt
+                        else:
+                            if frame == "abs":
+                                return None
+                            frame = "rel"
+                            cur_by_arm[arm_k] = (0.0, 0.0, 0.0)
+                    cp = cur_by_arm[arm_k]
+                    if cp is None:
+                        return None
+                    nxt = (cp[0] + dx, cp[1] + dy, cp[2] + dz)
+                    if not all(math.isfinite(v) for v in nxt):
+                        return None
+                    cur_by_arm[arm_k] = nxt
+                    pts.append(nxt)
+                else:
+                    # Unparseable dynamic goto(var) or goto(by=var) -> fail open!
+                    return None
+    elif opt.targets_xyz:
+        frame = "abs"
+        raw_arm = str(opt.arm or "").strip().lower()
+        arms_seen.append(raw_arm if raw_arm in ("left", "right") else "__default__")
+        for p in opt.targets_xyz:
+            try:
+                pt = (float(p[0]), float(p[1]), float(p[2]))
+            except (TypeError, ValueError, OverflowError, IndexError):
+                return None
+            if not all(math.isfinite(v) for v in pt):
+                return None
+            pts.append(pt)
+
+    if not pts or frame is None:
+        return None
+    unique_arms = set(arms_seen)
+    if len(unique_arms) > 1:
+        # Multi-arm sequence -> fail open
+        return None
+    arm_key = next(iter(unique_arms), "__default__")
+    return (frame, arm_key, pts[0], pts[-1], tuple(grip_cmds))
+
+
+def _dedupe_spatially_overlapping_options(
+    options: Sequence[ContingencyOption],
+    *,
+    post_tcp: Optional[Tuple[float, float, float]] = None,
+    post_arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]] = None,
+    min_dist_m: float = 0.015,
+) -> Tuple[List[ContingencyOption], int]:
+    """Drop lower-priority options whose predicted endpoints are `< min_dist_m` (1.5cm) from a kept option
+    on the same arm with identical gripper commands, preserving priority order (`A > B > C > D`) (v3.7)."""
+    kept: List[ContingencyOption] = []
+    kept_sigs: List[Tuple[str, str, Tuple[float, float, float], Tuple[float, float, float], Tuple[str, ...]]] = []
+    dropped = 0
+    for opt in options:
+        sig = _option_spatial_signature(opt, post_tcp=post_tcp, post_arms_tcp=post_arms_tcp)
+        if sig is None:
+            kept.append(opt)
+            continue
+        frame, arm_k, p_first, p_last, grips = sig
+        is_dup = False
+        for k_frame, k_arm, k_first, k_last, k_grips in kept_sigs:
+            if k_frame != frame or k_arm != arm_k or k_grips != grips:
+                continue
+            if math.dist(p_first, k_first) < min_dist_m and math.dist(p_last, k_last) < min_dist_m:
+                is_dup = True
+                break
+        if is_dup:
+            dropped += 1
+        else:
+            kept.append(opt)
+            kept_sigs.append(sig)
+    return kept, dropped
 
 
 def _normalize_code_for_dedup(code: str) -> str:
@@ -1090,6 +1279,7 @@ class ContingencyPreparer:
         branch_reasoning_effort: Optional[str] = None,
         nominal_effort: Optional[str] = None,
         branch_max_tokens: Optional[int] = None,
+        fast_budget: Optional[bool] = None,
         stream: bool = True,
         ca_file: Optional[str] = None,
         async_transport: Optional[httpx.AsyncBaseTransport] = None,
@@ -1160,17 +1350,34 @@ class ContingencyPreparer:
             0.0, min(1.0, float(replan_veto_prob if replan_veto_prob is not None else _env_float("RTC_MC_REPLAN_VETO_PROB", 0.45, minimum=0.0)))
         )
         self._s1_timeout_s = max(0.5, float(s1_timeout_s if s1_timeout_s is not None else _env_float("RTC_MC_S1_TIMEOUT_S", 7.0, minimum=0.5)))
-        # Multi-Effort Swarm (#38/#86): default "mixed" uses configurable `nominal_effort` (default "medium")
-        # on Option A (`nominal_success`) for full reasoning quality, "low" on fast offset branches (B/E/F),
-        # and "medium" on recovery branches (C/D/G/H), always with max_tokens >= 2048 anti-truncation floor!
-        raw_eff = branch_reasoning_effort if branch_reasoning_effort is not None else _env_str("RTC_MC_BRANCH_EFFORT", "mixed")
-        eff_str = str(raw_eff or "mixed").strip().lower()
-        self._branch_reasoning_effort = eff_str if eff_str in ("mixed", "low", "medium", "xhigh", "inherit") else "mixed"
+        # v3.7 (#341): Fast-Arrival Concise MC Budget (`RTC_MC_FAST_BUDGET=1`, default True):
+        # MC branches run with `low` effort + `max_tokens=640` (concise continuation reusing already-measured REPL vars)
+        # so MC branches finish in ~1.2-2.2s instead of 6-8s while main live K=3 DeepBoK stays at full medium/4096!
+        # Setting `RTC_MC_FAST_BUDGET=0` preserves legacy Multi-Effort Swarm (`mixed` / `2048` anti-truncation floor).
+        self._fast_budget: bool = bool(fast_budget) if fast_budget is not None else _env_bool("RTC_MC_FAST_BUDGET", True)
+        default_eff = "low" if self._fast_budget else "mixed"
+        if branch_reasoning_effort is not None:
+            raw_eff = branch_reasoning_effort
+        elif os.environ.get("RTC_MC_BRANCH_EFFORT", "").strip():
+            raw_eff = _env_str("RTC_MC_BRANCH_EFFORT", default_eff)
+        else:
+            raw_eff = default_eff
+        eff_str = str(raw_eff or default_eff).strip().lower()
+        self._branch_reasoning_effort = eff_str if eff_str in ("mixed", "low", "medium", "xhigh", "inherit") else default_eff
         raw_nom_eff = nominal_effort if nominal_effort is not None else _env_str("RTC_MC_NOMINAL_EFFORT", "medium")
         nom_str = str(raw_nom_eff or "medium").strip().lower()
         self._nominal_effort = nom_str if nom_str in ("low", "medium", "xhigh") else "medium"
-        raw_mt = int(branch_max_tokens if branch_max_tokens is not None else _env_int("RTC_MC_BRANCH_MAX_TOKENS", 2048, minimum=0))
-        self._branch_max_tokens = 0 if raw_mt == 0 else max(2048, raw_mt)
+        default_mt = 640 if self._fast_budget else 2048
+        if branch_max_tokens is not None:
+            raw_mt = int(branch_max_tokens)
+        elif os.environ.get("RTC_MC_MAX_TOKENS", "").strip():
+            raw_mt = _env_int("RTC_MC_MAX_TOKENS", default_mt, minimum=0)
+        elif os.environ.get("RTC_MC_BRANCH_MAX_TOKENS", "").strip():
+            raw_mt = _env_int("RTC_MC_BRANCH_MAX_TOKENS", default_mt, minimum=0)
+        else:
+            raw_mt = default_mt
+        mt_floor = 256 if self._fast_budget else 2048
+        self._branch_max_tokens = 0 if raw_mt == 0 else max(mt_floor, raw_mt)
 
         # Conversation & execution context state
         self._ctx_lock = threading.Lock()
@@ -1209,13 +1416,16 @@ class ContingencyPreparer:
         self._mc_waves_started: int = 0
         self._mc_branches_spawned: int = 0
         self._mc_options_ready: int = 0
+        self._mc_options_with_trigger: int = 0
         self._mc_ik_rejected: int = 0
         self._mc_dedup_dropped: int = 0
+        self._mc_spatial_dedup_dropped: int = 0
         self._mc_replay_rejected: int = 0
         self._mc_holding_vetoed: int = 0
         self._mc_s1_errors: int = 0
         self._mc_s1_latency_sum_ms: float = 0.0
         self._mc_s1_calls: int = 0
+        self._mc_branch_latencies_ms: List[float] = []
         self._mc_wall_saved_s: float = 0.0
         self._mc_prompt_tokens: int = 0
         self._mc_completion_tokens: int = 0
@@ -1564,19 +1774,31 @@ class ContingencyPreparer:
         exec_line = f"CURRENTLY EXECUTING ACTION: {action_summary}"
         if code_snippet:
             exec_line += f" | CELL: {code_snippet}"
+        trigger_contract = (
+            "Start your Python code block with a 1-line observable RGB verification comment: "
+            "`# TRIGGER: <concise observable post-motion RGB condition that makes this option the right next step>`."
+        )
+        fast_hint = (
+            " Keep it concise (1-line `# TRIGGER:` comment + 1-3 executable lines directly reusing already-measured "
+            "REPL variables; avoid verbose prose)."
+            if self._fast_budget
+            else ""
+        )
         if injected_synthetic:
             closing_instr = (
                 "CRITICAL: The python cell above ALREADY EXECUTED with the simulated tool outcome above. "
                 "Post-action camera views are being captured live as the motion completes and will be visually "
                 "verified by the fast S1 selector before execution. Emit ONLY the NEXT physical action `python` "
                 "tool call (e.g. `goto`/`gripper`) — NEVER repeat the executed move/grasp, NEVER emit read-only "
-                "`look()`/`state()` checks, and NEVER call `finish()`."
+                "`look()`/`state()` checks, and NEVER call `finish()`. "
+                f"{trigger_contract}{fast_hint}"
             )
         else:
             closing_instr = (
                 "Constraints: Assume the currently executing action completes with the outcome above. "
                 "Emit ONLY the NEXT executable `python` tool call (never repeat the executing action and never call `finish()`). "
-                "Keep reasoning focused and use pure-RGB geometry cleanly."
+                "Keep reasoning focused and use pure-RGB geometry cleanly. "
+                f"{trigger_contract}{fast_hint}"
             )
         prompt_text = (
             f"[Speculative Contingency Preparation | Option {scenario.option_id} ({scenario.scenario_label})]\n"
@@ -1730,7 +1952,8 @@ class ContingencyPreparer:
                 except (TypeError, ValueError):
                     cur_mt_int = self._branch_max_tokens
                 eff_mt = min(cur_mt_int, self._branch_max_tokens) if cur_mt_int > 0 else self._branch_max_tokens
-                body["max_tokens"] = max(2048, eff_mt)
+                mt_floor = 256 if self._fast_budget else 2048
+                body["max_tokens"] = max(mt_floor, eff_mt)
             payload = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
             parts = self._pieces_factory()
             done = False
@@ -1804,6 +2027,10 @@ class ContingencyPreparer:
             if hard_stop_evt.is_set():
                 return
 
+            v_trigger, has_trigger = _extract_visual_trigger(
+                cls.code,
+                fallback=f"{scenario.title}: {scenario.s1_match_hint}",
+            )
             opt = ContingencyOption(
                 option_id=scenario.option_id,
                 scenario_label=scenario.scenario_label,
@@ -1826,12 +2053,20 @@ class ContingencyPreparer:
                 wave_id=wave.wave_id,
                 reasoning_tokens=int((usage or {}).get("reasoning", 0) or len(str(reply.reasoning or "")) // 4),
                 branch_effort=branch_eff,
+                visual_trigger=v_trigger,
+                has_explicit_trigger=has_trigger,
             )
             with self._wave_cond:
                 if self._active_wave is wave and not hard_stop_evt.is_set():
                     wave.options[scenario.option_id] = opt
                     with self._tel_lock:
                         self._mc_options_ready += 1
+                        if has_trigger:
+                            self._mc_options_with_trigger += 1
+                        if math.isfinite(gen_s) and gen_s >= 0.0:
+                            self._mc_branch_latencies_ms.append(gen_s * 1000.0)
+                            if len(self._mc_branch_latencies_ms) > 512:
+                                self._mc_branch_latencies_ms = self._mc_branch_latencies_ms[-512:]
                     self._wave_cond.notify_all()
         except asyncio.CancelledError:
             raise
@@ -2091,21 +2326,29 @@ class ContingencyPreparer:
         if not valid_opts:
             return _record_replan("all_ik_unreachable")
 
-        # 2. Deduplicate identical code so S1 doesn't split probability mass across identical options
-        dedup_opts: List[ContingencyOption] = []
+        # 2. Deduplicate identical code + pairwise spatially overlapping options (<1.5cm & identical gripper, A>B>C>D)
+        code_dedup_opts: List[ContingencyOption] = []
         seen_norm: set[str] = set()
-        dedup_dropped = 0
+        code_dedup_dropped = 0
         for opt in valid_opts:
             norm = _normalize_code_for_dedup(opt.code)
             if norm and norm in seen_norm:
-                dedup_dropped += 1
+                code_dedup_dropped += 1
                 continue
             if norm:
                 seen_norm.add(norm)
-            dedup_opts.append(opt)
-        if dedup_dropped > 0:
+            code_dedup_opts.append(opt)
+        dedup_opts, spatial_dedup_dropped = _dedupe_spatially_overlapping_options(
+            code_dedup_opts,
+            post_tcp=post_tcp,
+            post_arms_tcp=post_arms_tcp,
+            min_dist_m=0.015,
+        )
+        total_dedup_dropped = code_dedup_dropped + spatial_dedup_dropped
+        if total_dedup_dropped > 0:
             with self._tel_lock:
-                self._mc_dedup_dropped += dedup_dropped
+                self._mc_dedup_dropped += total_dedup_dropped
+                self._mc_spatial_dedup_dropped += spatial_dedup_dropped
 
         if self._decision2_client is None or overlay_fn is None:
             return _record_replan("no_s1_or_overlay", shown=len(dedup_opts))
@@ -2168,6 +2411,7 @@ class ContingencyPreparer:
                     "scenario_title": opt.scenario_title,
                     "color_name": opt.color_name,
                     "match_hint": hint,
+                    "visual_trigger": opt.visual_trigger or (f"{opt.scenario_title}: {hint}" if hint else opt.scenario_title),
                     "code": opt.code,
                     "summary": _extract_code_summary(opt.code, max_len=140),
                     "targets_xyz": proj_targets,
@@ -2381,8 +2625,21 @@ class ContingencyPreparer:
             )
             hit_rate = round(self._mc_hits / float(self._mc_rounds), 4) if self._mc_rounds > 0 else 0.0
             avg_hit_conf = round(self._mc_hit_conf_sum / float(self._mc_hits), 4) if self._mc_hits > 0 else 0.0
+            if self._mc_branch_latencies_ms:
+                sl = sorted(self._mc_branch_latencies_ms)
+                mid = len(sl) // 2
+                p50_ms = sl[mid] if (len(sl) % 2 == 1) else 0.5 * (sl[mid - 1] + sl[mid])
+                branch_p50_ms = round(p50_ms, 1)
+            else:
+                branch_p50_ms = 0.0
+            completion_rate = (
+                round(self._mc_options_ready / float(self._mc_branches_spawned), 4)
+                if self._mc_branches_spawned > 0
+                else 0.0
+            )
             return {
                 "mc_mode": self._mc_mode,
+                "mc_fast_budget": self._fast_budget,
                 "mc_branch_effort": self._branch_reasoning_effort,
                 "mc_branch_max_tokens": self._branch_max_tokens,
                 "mc_rounds": self._mc_rounds,
@@ -2396,8 +2653,12 @@ class ContingencyPreparer:
                 "mc_branches_spawned": self._mc_branches_spawned,
                 "mc_avg_branches": avg_b,
                 "mc_options_ready": self._mc_options_ready,
+                "mc_options_with_trigger": self._mc_options_with_trigger,
+                "mc_completion_rate": completion_rate,
+                "mc_branch_latency_ms": branch_p50_ms,
                 "mc_ik_rejected": self._mc_ik_rejected,
                 "mc_dedup_dropped": self._mc_dedup_dropped,
+                "mc_spatial_dedup_dropped": self._mc_spatial_dedup_dropped,
                 "mc_replay_rejected": self._mc_replay_rejected,
                 "mc_holding_vetoed": self._mc_holding_vetoed,
                 "mc_s1_calls": self._mc_s1_calls,

@@ -467,6 +467,8 @@ def build_contingency_payload(
         color = str(opt.get("color_name") or "").strip()
         sc_title = str(opt.get("scenario_title") or opt.get("scenario_label") or "").strip()
         match_hint = str(opt.get("match_hint") or "").strip()
+        raw_vt = "".join(ch if ord(ch) >= 32 else " " for ch in str(opt.get("visual_trigger") or ""))
+        visual_trigger = re.sub(r"\s+", " ", raw_vt).strip()[:160]
         summary = str(opt.get("summary") or opt.get("code") or "")[:140].replace("\n", " ")
         ik_status = str(opt.get("ik_status") or "").strip()
         xyzs = opt.get("targets_xyz") or []
@@ -475,9 +477,11 @@ def build_contingency_payload(
         arm_str = f" [arm={arm_v}]" if arm_v in ("left", "right") else ""
         ik_str = f" {ik_status}" if ik_status else ""
         color_str = f" ({color})" if color else ""
-        lines.append(f"  - Option {oid}{color_str} [{sc_title}]: {summary}{arm_str}{xyz_str}{ik_str}")
+        vt_line_str = f" | Visual Trigger: {visual_trigger}" if visual_trigger else ""
+        lines.append(f"  - Option {oid}{color_str} [{sc_title}]: {summary}{arm_str}{xyz_str}{ik_str}{vt_line_str}")
+        crit_desc = f"Visual Trigger: {visual_trigger}." if visual_trigger else match_hint
         criteria[key] = (
-            f"Select Option {oid} [{sc_title}]: {match_hint} Next action: {summary[:90]}"
+            f"Select Option {oid} [{sc_title}]: {crit_desc} Next action: {summary[:90]}"
         )
     criteria["none_replan"] = (
         "NONE of the pre-prepared options matches what actually happened in the live RGB images, "
@@ -1028,6 +1032,8 @@ class LocalVLMDecisionClient:
             color = str(opt.get("color_name") or "").strip()
             sc_title = str(opt.get("scenario_title") or opt.get("scenario_label") or "").strip()
             match_hint = str(opt.get("match_hint") or "").strip()
+            raw_vt = "".join(ch if ord(ch) >= 32 else " " for ch in str(opt.get("visual_trigger") or ""))
+            visual_trigger = re.sub(r"\s+", " ", raw_vt).strip()[:160]
             summary = str(opt.get("summary") or opt.get("code") or "")[:140].replace("\n", " ")
             ik_status = str(opt.get("ik_status") or "").strip()
             xyzs = opt.get("targets_xyz") or []
@@ -1036,13 +1042,18 @@ class LocalVLMDecisionClient:
             arm_str = f" [arm={arm_v}]" if arm_v in ("left", "right") else ""
             ik_str = f" {ik_status}" if ik_status else ""
             color_str = f" ({color})" if color else ""
-            hint_str = f" — {match_hint}" if match_hint else ""
-            lines.append(f"  {oid}: Option {oid}{color_str} [{sc_title}]{arm_str}: {summary}{xyz_str}{ik_str}{hint_str}")
+            trigger_str = (
+                f" | Visual Trigger: {visual_trigger}"
+                if visual_trigger
+                else (f" — {match_hint}" if match_hint else "")
+            )
+            lines.append(f"  {oid}: Option {oid}{color_str} [{sc_title}]{arm_str}: {summary}{xyz_str}{ik_str}{trigger_str}")
         token_to_key["N"] = "none_replan"
         lines.append("  N: none_replan (NONE matches what actually happened in the live RGB images, or all options are misaligned/unsafe)")
         valid_str = ", ".join(token_to_key.keys())
         lines.append(
-            "Inspect the live post-action multi-view RGB images and LIVE POST-ACTION STATE to see what ACTUALLY happened. "
+            "Inspect the live post-action multi-view RGB images, LIVE POST-ACTION STATE, colored 3D trajectory markers, "
+            "and each option's Visual Trigger to see what ACTUALLY happened. "
             "NEVER select an option that repeats the JUST EXECUTED action, moves backwards, or prematurely opens a holding gripper; "
             f"choose N if none fits safely and accurately. Reply with ONLY ONE uppercase letter from {{{valid_str}}}:"
         )

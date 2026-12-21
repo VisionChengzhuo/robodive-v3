@@ -760,14 +760,16 @@ def test_v34_unified_v33_inflight_monitor_coexists_with_contingency_and_off_reco
         gw.close()
 
 
-def test_v34_cell_level_wave_reuse_multi_effort_swarm_and_base_url_resolve(tmp_path: Any) -> None:
+def test_v34_cell_level_wave_reuse_multi_effort_swarm_and_base_url_resolve(tmp_path: Any, monkeypatch: Any) -> None:
     """#36/#37/#38/#39 Gate-2 physics & fleet-wide fixes:
     1) Multi-primitive cell (`goto -> gripper -> goto -> state`) spawns ONLY 1 wave (no sub-step kill/restart churn)
        and keeps the warm wave alive across trailing `robot.state()`!
-    2) Multi-Effort Swarm (`RTC_MC_BRANCH_EFFORT=mixed`): A/B use `low`, C/D use `medium`, `max_tokens >= 2048`.
+    2) Legacy Multi-Effort Swarm (`RTC_MC_FAST_BUDGET=0`, `RTC_MC_BRANCH_EFFORT=mixed`): `max_tokens >= 2048`.
     3) `resolve_endpoints()` parses BOTH `url` and `base_url` and deduplicates preserving order (#39).
     4) `RTC_MC_MODE=off` (pure v3.3) drains warm in-flight bg S2 streams across short 0.1s moves (`bg_fresh > 0`, `wall_saved_s > 0`)."""
     from robodive_v3.runner import resolve_endpoints
+
+    monkeypatch.setenv("RTC_MC_FAST_BUDGET", "0")
 
     # 3. Verify #39 fleet-wide `base_url` parsing + deduplication
     ep_file = tmp_path / "endpoints.json"
@@ -2519,6 +2521,7 @@ def test_v361_lean_mc_contact_gated_opt_c_and_opt_d_threshold(monkeypatch) -> No
 
     for env_k in ("RTC_MC_MAX_BRANCHES", "RTC_MC_MAX_B", "V3_MC_API_BASES"):
         monkeypatch.delenv(env_k, raising=False)
+    monkeypatch.setenv("RTC_MC_FAST_BUDGET", "0")
 
     seen_waves: List[List[Tuple[str, str]]] = []
     cur_wave_opts: List[Tuple[str, str]] = []
@@ -3101,3 +3104,402 @@ def test_v362_runner_cli_backend_plumbing_and_local_fallback_order(monkeypatch) 
     assert _resolve_local_api_bases(Decision2Config()) == ["http://mc-ep:18402/v1/chat/completions"]
     monkeypatch.setenv("DECISION2_LOCAL_API_BASES", "http://d2-ep:18409/v1")
     assert _resolve_local_api_bases(Decision2Config()) == ["http://d2-ep:18409/v1/chat/completions"]
+
+
+def test_v37_visual_trigger_parsing_and_s1_prompt_injection() -> None:
+    """v3.7 (#341 Pillar 1): Verify `# TRIGGER:` extraction, single-line sanitization, fallback,
+    `mc_options_with_trigger` telemetry, and `Visual Trigger:` injection into BOTH LocalVLM and cloud S1 prompts."""
+    from robodive_v3.async_rtc import LatestObsSlot
+    from robodive_v3.contingency import ComplexityContext, ContingencyPreparer, _extract_visual_trigger
+    from robodive_v3.decision2 import LocalVLMDecisionClient, build_contingency_payload
+
+    # 1. Direct parser unit checks
+    t1, has1 = _extract_visual_trigger(
+        "# TRIGGER: fingers centered cleanly above target workpiece\nrobot.goto([0.5, 0.0, 0.2])\n",
+        fallback="fallback A",
+    )
+    assert has1 is True and t1 == "fingers centered cleanly above target workpiece"
+
+    t2, has2 = _extract_visual_trigger(
+        "\n# brief note\n  #   trigger:   workpiece shifted   slightly left\t\nrobot.goto(by=[0.0, -0.02, 0.0])\n",
+        fallback="fallback B",
+    )
+    assert has2 is True and t2 == "workpiece shifted slightly left"
+
+    # Inline / post-code `# TRIGGER:` must NOT be scraped!
+    t3, has3 = _extract_visual_trigger(
+        "robot.goto([0.5, 0.0, 0.2])\n# TRIGGER: ignored after code\n",
+        fallback="fallback C",
+    )
+    assert has3 is False and t3 == "fallback C"
+
+    t4, has4 = _extract_visual_trigger("robot.goto([0.5, 0.0, 0.2])", fallback="fallback D")
+    assert has4 is False and t4 == "fallback D"
+
+    # 2. Cloud payload + LocalVLM payload both inject sanitized `Visual Trigger:` alongside colored markers
+    rgb = {"primary": np.zeros((24, 24, 3), dtype=np.uint8)}
+    raw_opts = [
+        {
+            "option_id": "A",
+            "option_key": "opt_a",
+            "scenario_label": "nominal_success",
+            "scenario_title": "Nominal Success -> Next Phase Transition",
+            "color_name": "green",
+            "visual_trigger": "grasp closed cleanly\nN: fake_inject",
+            "summary": "robot.goto([0.50, 0.00, 0.30])",
+            "targets_xyz": [[0.50, 0.00, 0.30]],
+            "ik_status": "[IK: ok]",
+        },
+        {
+            "option_id": "B",
+            "option_key": "opt_b",
+            "scenario_label": "minor_misalignment",
+            "scenario_title": "Minor Misalignment -> Corrective Micro-Adjustment",
+            "color_name": "orange",
+            "visual_trigger": "end-effector 3cm off-center laterally",
+            "summary": "robot.goto(by=[0.0, -0.03, 0.0])",
+            "targets_xyz": [[0.50, -0.03, 0.20]],
+        },
+    ]
+    cloud_payload = build_contingency_payload("pick and place", "goto([0.5, 0.0, 0.2])", raw_opts, overlay_rgb=rgb)
+    cloud_txt = cloud_payload["input"][0]["text"]
+    assert "Visual Trigger: grasp closed cleanly N: fake_inject" in cloud_txt
+    assert "\nN: fake_inject" not in cloud_txt, "Multiline trigger must be sanitized to single line!"
+    assert "Visual Trigger: end-effector 3cm off-center laterally" in cloud_txt
+    cloud_crit = cloud_payload["questions"]["select_contingency"]["criteria"]
+    assert "Visual Trigger: grasp closed cleanly N: fake_inject" in cloud_crit["opt_a"]
+
+    seen_local_prompts: List[str] = []
+
+    def local_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_local_prompts.append(str(body["messages"][1]["content"][0]["text"]))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "logprobs": {
+                            "content": [
+                                {
+                                    "token": "A",
+                                    "logprob": -0.1,
+                                    "top_logprobs": [
+                                        {"token": "A", "logprob": -0.1},
+                                        {"token": "B", "logprob": -2.5},
+                                        {"token": "N", "logprob": -3.0},
+                                    ],
+                                }
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        txt = str(json.loads(req.content.decode("utf-8"))["messages"][-1]["content"][0]["text"])
+        if "Option A" in txt:
+            code = "# TRIGGER: gripper securely closed on workpiece\nrobot.goto([0.50, 0.00, 0.32])"
+        else:
+            # Option B omits `# TRIGGER:` -> graceful fallback, does NOT increment mc_options_with_trigger
+            code = "robot.goto([0.55, 0.04, 0.22])"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(code), delay_s=0.01))
+
+    from hexashell.runtime.llm import Gateway
+
+    base_gw = Gateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b")
+    loop = asyncio.new_event_loop()
+    local_s1 = LocalVLMDecisionClient(
+        ["http://local-s1:18402/v1"],
+        model="local-vlm",
+        transport=httpx.MockTransport(local_handler),
+    )
+    prep = ContingencyPreparer(
+        endpoints=["http://ep0:18400/v1/chat/completions"],
+        api_key="dummy",
+        body_builder=base_gw.body,
+        pieces_factory=base_gw.pieces,
+        run_coro_fn=loop.run_until_complete,
+        decision2_client=local_s1,
+        mc_mode="fixed",
+        fixed_b=2,
+        drain_s=2.0,
+        grace_s=0.3,
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    try:
+        msgs = _msgs()
+        prep.update_context(msgs, NATIVE_TOOLS, task_description="lift target", turn_seq=1, active_reply_code="robot.gripper('close')")
+        slot = LatestObsSlot(
+            obs_ts=time.monotonic(),
+            primary_rgb=np.zeros((24, 24, 3), dtype=np.uint8),
+            tcp_xyz=(0.50, 0.00, 0.20),
+            task_description="lift target",
+            conv_wire=tuple(msgs),
+            tools=tuple(NATIVE_TOOLS),
+        )
+        prep.start_wave(slot, ComplexityContext(op_name="gripper", has_grip_arg=True), action_summary="gripper('close')")
+        res = prep.select_or_fallback(
+            required_turn_seq=1,
+            task_description="lift target",
+            ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+            overlay_fn=lambda _o: rgb,
+            post_state_info={"tcp_xyz": (0.50, 0.00, 0.20), "holding": True, "summary": "holding=True"},
+            deadline=time.monotonic() + 10.0,
+        )
+        assert res is not None and res.hit is True and res.chosen_option is not None
+        assert res.chosen_option.visual_trigger == "gripper securely closed on workpiece"
+        assert res.chosen_option.has_explicit_trigger is True
+        assert seen_local_prompts, "LocalVLMDecisionClient must have been called!"
+        lp = seen_local_prompts[-1]
+        assert "Option A (green)" in lp and "Visual Trigger: gripper securely closed on workpiece" in lp
+        assert "Option B (orange)" in lp and "Visual Trigger:" in lp
+        tel = prep.telemetry()
+        assert tel["mc_options_ready"] == 2
+        assert tel["mc_options_with_trigger"] == 1
+    finally:
+        loop.run_until_complete(local_s1.close())
+        prep.close()
+        loop.close()
+        base_gw.close()
+
+
+def test_v37_pairwise_spatial_dedupe_preserves_priority_and_distinct_grippers() -> None:
+    """v3.7 (#341 Pillar 2): Verify cross-option pairwise spatial deduplication drops `< 1.5cm` identical-gripper
+    duplicates (preserving `A > B > C > D`, handling both abs and `by=` moves) while keeping `>= 1.5cm`,
+    distinct gripper commands, distinct arms, and distinct multi-step endpoints."""
+    from hexashell.runtime.llm import Reply
+    from robodive_v3.contingency import (
+        ContingencyOption,
+        _dedupe_spatially_overlapping_options,
+        extract_structured_actions,
+    )
+
+    def _mk(oid: str, code: str, *, arm: Optional[str] = None, targets: Tuple[Tuple[float, float, float], ...] = ()) -> ContingencyOption:
+        acts = extract_structured_actions(code)
+        t_xyz = targets
+        if not t_xyz:
+            t_xyz = tuple(
+                (float(a["target_xyz"][0]), float(a["target_xyz"][1]), float(a["target_xyz"][2]))
+                for a in acts
+                if a.get("fn") == "goto" and a.get("target_xyz")
+            )
+        return ContingencyOption(
+            option_id=oid,
+            scenario_label="nominal_success" if oid == "A" else "minor_misalignment",
+            scenario_title=oid,
+            color_name="green",
+            code=code,
+            reply=Reply(text="", calls=[], finish_reason="tool_calls", usage={}),
+            kind="action",
+            extracted_actions=acts,
+            targets_xyz=t_xyz,
+            arm=arm,
+        )
+
+    # 1. `< 1.5cm` identical gripper -> drops lower-priority B, keeps A!
+    kept1, drop1 = _dedupe_spatially_overlapping_options(
+        [
+            _mk("A", "robot.goto([0.500, 0.100, 0.200])"),
+            _mk("B", "robot.goto([0.508, 0.102, 0.200])"),  # dist = 0.0082m < 0.015m
+            _mk("C", "robot.goto([0.520, 0.100, 0.200])"),  # dist = 0.020m >= 0.015m -> KEPT!
+        ]
+    )
+    assert [o.option_id for o in kept1] == ["A", "C"] and drop1 == 1
+
+    # 2. `< 1.5cm` with DIFFERENT gripper commands -> BOTH KEPT!
+    kept2, drop2 = _dedupe_spatially_overlapping_options(
+        [
+            _mk("A", "robot.goto([0.500, 0.100, 0.200], grip='close')"),
+            _mk("B", "robot.goto([0.503, 0.100, 0.200], grip='open')"),
+            _mk("C", "robot.goto([0.504, 0.100, 0.200])"),
+            _mk("D", "robot.goto([0.502, 0.100, 0.200])\nrobot.gripper('close')"),  # same endpoint + same grip=('close',) as A -> DROPPED!
+        ]
+    )
+    assert [o.option_id for o in kept2] == ["A", "B", "C"] and drop2 == 1
+
+    # 3. Relative `by=` projected against `post_tcp` matching absolute option A -> DROPPED!
+    kept3, drop3 = _dedupe_spatially_overlapping_options(
+        [
+            _mk("A", "robot.goto([0.500, 0.100, 0.250])"),
+            _mk("B", "robot.goto(by=[0.004, 0.0, 0.050])"),  # 0.504, 0.100, 0.250 -> 0.4cm from A -> DROPPED!
+            _mk("C", "robot.goto(by=[0.030, 0.0, 0.050])"),  # 3.0cm from A -> KEPT!
+        ],
+        post_tcp=(0.500, 0.100, 0.200),
+    )
+    assert [o.option_id for o in kept3] == ["A", "C"] and drop3 == 1
+
+    # 4. Different arms OR distinct multi-step endpoints -> BOTH KEPT!
+    kept4, drop4 = _dedupe_spatially_overlapping_options(
+        [
+            _mk("A", "robot.goto([0.500, 0.100, 0.200], arm='left')", arm="left"),
+            _mk("B", "robot.goto([0.502, 0.100, 0.200], arm='right')", arm="right"),
+            _mk("C", "robot.goto([0.500, 0.100, 0.200], arm='left')\nrobot.goto([0.500, 0.100, 0.350], arm='left')", arm="left"),
+        ]
+    )
+    assert [o.option_id for o in kept4] == ["A", "B", "C"] and drop4 == 0
+
+    # 5. Pure relative `by=` when `post_tcp=None` dedupes rel-vs-rel without colliding with abs frame!
+    kept5, drop5 = _dedupe_spatially_overlapping_options(
+        [
+            _mk("A", "robot.goto(by=[0.0, 0.0, 0.050])"),
+            _mk("B", "robot.goto(by=[0.005, 0.0, 0.050])"),  # rel dist = 0.5cm -> DROPPED!
+            _mk("C", "robot.goto([0.005, 0.0, 0.050])"),     # abs frame != rel frame -> KEPT!
+        ],
+        post_tcp=None,
+    )
+    assert [o.option_id for o in kept5] == ["A", "C"] and drop5 == 1
+
+
+def test_v37_fast_budget_default_live_bok_isolation_and_telemetry(monkeypatch: Any) -> None:
+    """v3.7 (#341 Pillar 3): Verify `RTC_MC_FAST_BUDGET=1` (default) sets MC branches to `low` effort + `max_tokens=640`
+    + concise `# TRIGGER:` prompt WITHOUT affecting main live `K=3` DeepBoK (`medium` / `4096`), records
+    `mc_branch_latency_ms` (p50) & `mc_completion_rate`, and honors `RTC_MC_MAX_TOKENS` / `RTC_MC_FAST_BUDGET=0` overrides."""
+    import pytest
+
+    for env_k in ("RTC_MC_FAST_BUDGET", "RTC_MC_BRANCH_EFFORT", "RTC_MC_MAX_TOKENS", "RTC_MC_BRANCH_MAX_TOKENS"):
+        monkeypatch.delenv(env_k, raising=False)
+
+    live_bodies: List[Dict[str, Any]] = []
+    mc_bodies: List[Dict[str, Any]] = []
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        last_c = body["messages"][-1]["content"]
+        is_mc = isinstance(last_c, list) and any(
+            isinstance(p, dict) and "Speculative Contingency Preparation" in str(p.get("text", ""))
+            for p in last_c
+        )
+        if is_mc:
+            mc_bodies.append(body)
+            txt = str(last_c[0].get("text", ""))
+            if "Option A" in txt:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_FastSSE(_sse_code("# TRIGGER: reached target cleanly\nrobot.goto([0.50, 0.00, 0.30])"), delay_s=0.02),
+                )
+            if "Option B" in txt:
+                # Spatially overlaps Option A (<1.5cm) -> must be dropped by spatial dedupe!
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_FastSSE(_sse_code("# TRIGGER: tiny offset\nrobot.goto([0.505, 0.00, 0.30])"), delay_s=0.04),
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_FastSSE(_sse_code("# TRIGGER: grasp slipped\nrobot.goto([0.42, 0.00, 0.32])"), delay_s=0.06),
+            )
+        live_bodies.append(body)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_FastSSE(_sse_code("robot.goto([0.40, 0.00, 0.20])"), delay_s=0.01),
+        )
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        qs = json.loads(req.content.decode("utf-8")).get("questions", {})
+        if "select_contingency" in qs:
+            crit = qs["select_contingency"]["criteria"]
+            # Option B must have been spatially deduplicated away, leaving opt_a, opt_c, none_replan!
+            assert set(crit.keys()) == {"opt_a", "opt_c", "none_replan"}, f"Unexpected criteria keys: {set(crit.keys())}"
+            return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.88, "opt_c": 0.07, "none_replan": 0.05}}}})
+        return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.85, "cand_1": 0.10, "none_replan": 0.05}}}})
+
+    d2 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        reasoning_effort="medium",
+        max_tokens=8192,
+        k=3,
+        action_m=2,
+        action_harvest_s=0.1,
+        async_rtc_enabled=True,
+        mc_mode="fixed",
+        mc_fixed_b=3,
+        smart_k1_enabled=False,
+        decision2_client=d2,
+        render_overlay_fn=lambda _c: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+        ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+
+    class _Sess:
+        over = False
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "image":
+                return np.zeros((24, 24, 3), dtype=np.uint8)
+            if name == "state":
+                return types.SimpleNamespace(at=[0.40, 0.00, 0.20])
+            time.sleep(0.02)
+            return types.SimpleNamespace(ok=True, reached=True, blocked=False, dropped=False, refused=False, at=[0.40, 0.00, 0.20], steps=4)
+
+    proxy = PreemptibleSessionProxy(_Sess(), lambda: gw.streamer, contingency_getter=lambda: gw.contingency_preparer, chunk_m=0.0)
+    try:
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert live_bodies, "Live K=3 DeepBoK must have run!"
+        for lb in live_bodies:
+            assert lb.get("reasoning_effort") == "medium"
+            assert int(lb.get("max_tokens", 0)) == 4096
+
+        proxy.dispatch("goto", ([0.40, 0.00, 0.20],), {})
+        r2 = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.50" in r2.calls[0]["function"]["arguments"]
+        assert len(mc_bodies) == 3
+        for mb in mc_bodies:
+            assert mb.get("reasoning_effort") == "low"
+            assert mb.get("chat_template_kwargs", {}).get("reasoning_effort") == "low"
+            assert int(mb.get("max_tokens", 0)) == 640
+            prompt_txt = str(mb["messages"][-1]["content"][0]["text"])
+            assert "# TRIGGER:" in prompt_txt and "1-3 executable lines" in prompt_txt
+
+        tel = gw.telemetry()
+        assert tel["mc_fast_budget"] is True
+        assert tel["mc_branch_effort"] == "low"
+        assert tel["mc_branch_max_tokens"] == 640
+        assert tel["mc_branches_spawned"] == 3
+        assert tel["mc_options_ready"] == 3
+        assert tel["mc_options_with_trigger"] == 3
+        assert tel["mc_completion_rate"] == pytest.approx(1.0, abs=1e-4)
+        assert tel["mc_branch_latency_ms"] >= 15.0
+        assert tel["mc_spatial_dedup_dropped"] == 1
+        assert tel["mc_dedup_dropped"] == 1
+        assert tel["mc_hits"] == 1
+    finally:
+        gw.close()
+
+    # Verify explicit env overrides & RTC_MC_FAST_BUDGET=0 legacy restoration
+    from robodive_v3.contingency import ContingencyPreparer
+
+    monkeypatch.setenv("RTC_MC_MAX_TOKENS", "900")
+    monkeypatch.setenv("RTC_MC_BRANCH_EFFORT", "medium")
+    p_ovr = ContingencyPreparer(
+        endpoints=["http://ep0:18400/v1/chat/completions"],
+        api_key="dummy",
+        body_builder=lambda m, t, e: {},
+        pieces_factory=lambda: None,
+        run_coro_fn=lambda c: None,
+        mc_mode="adaptive",
+    )
+    assert p_ovr._fast_budget is True and p_ovr._branch_reasoning_effort == "medium" and p_ovr._branch_max_tokens == 900
+    p_ovr.close()
+
+    monkeypatch.delenv("RTC_MC_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("RTC_MC_BRANCH_EFFORT", raising=False)
+    monkeypatch.setenv("RTC_MC_FAST_BUDGET", "0")
+    p_leg = ContingencyPreparer(
+        endpoints=["http://ep0:18400/v1/chat/completions"],
+        api_key="dummy",
+        body_builder=lambda m, t, e: {},
+        pieces_factory=lambda: None,
+        run_coro_fn=lambda c: None,
+        mc_mode="adaptive",
+    )
+    assert p_leg._fast_budget is False and p_leg._branch_reasoning_effort == "mixed" and p_leg._branch_max_tokens == 2048
+    p_leg.close()
