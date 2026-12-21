@@ -185,18 +185,30 @@ def _env_float(name: str, default: float, lo: float, hi: float) -> float:
         return default
 
 
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB hard cumulative cap on HTTP JSON/SSE responses
+_MAX_TOOL_CALLS = 16
+_MAX_TOOL_CALL_ARGS_BYTES = 256 * 1024  # 256 KiB per tool call
+
+
 def _sanitize_url(url: str) -> str:
-    """Strip userinfo, query params, and fragments before writing URLs into timeline/telemetry."""
+    """Return ONLY normalized origin (`scheme://host[:port]`), stripping userinfo, path, query, and fragment."""
     raw = str(url or "").strip()
     if not raw:
         return ""
     try:
         parts = urllib.parse.urlsplit(raw)
-        host = parts.hostname or ""
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").lower()
+        if not scheme or not host:
+            return ""
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        netloc = f"{host}:{parts.port}" if parts.port is not None else host
-        return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+        port = parts.port
+        if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+            netloc = f"{host}:{port}"
+        else:
+            netloc = host
+        return f"{scheme}://{netloc}"
     except Exception:
         return ""
 
@@ -2166,8 +2178,14 @@ class ContinuousS2Scheduler:
             resp.raise_for_status()
             ctype = str(resp.headers.get("content-type") or "").lower()
             if "event-stream" not in ctype:
-                body_bytes = await resp.aread()
-                obj = json.loads(body_bytes.decode("utf-8", "replace"))
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    if self._stop_event.is_set():
+                        raise asyncio.CancelledError()
+                    buf.extend(chunk)
+                    if len(buf) > _MAX_RESPONSE_BYTES:
+                        raise RuntimeError("response_too_large")
+                obj = json.loads(bytes(buf).decode("utf-8", "replace"))
                 if not isinstance(obj, dict):
                     raise RuntimeError("non_dict_json_response")
                 if "error" in obj and obj["error"]:
@@ -2202,32 +2220,39 @@ class ContinuousS2Scheduler:
                     if raw_tcs is not None:
                         if not isinstance(raw_tcs, list):
                             raise RuntimeError("non_list_tool_calls")
+                        if len(raw_tcs) > _MAX_TOOL_CALLS:
+                            raise RuntimeError("too_many_tool_calls")
                         for idx_t, tc in enumerate(raw_tcs):
                             if not isinstance(tc, dict):
                                 raise RuntimeError("non_dict_tool_call")
                             fn0 = tc.get("function")
                             if not isinstance(fn0, dict):
                                 raise RuntimeError("non_dict_tool_call_function")
+                            arg_s = str(fn0.get("arguments") or "")
+                            if len(arg_s.encode("utf-8", "replace")) > _MAX_TOOL_CALL_ARGS_BYTES:
+                                raise RuntimeError("tool_call_args_too_large")
                             tc_acc[idx_t] = {
                                 "id": str(tc.get("id") or f"{rec.req_id}_tc{idx_t}"),
                                 "name": str(fn0.get("name") or ""),
-                                "arguments": str(fn0.get("arguments") or ""),
+                                "arguments": arg_s,
                             }
                 saw_done = True
             else:
-                async for line in resp.aiter_lines():
-                    if self._stop_event.is_set():
-                        raise asyncio.CancelledError()
-                    s = line.strip()
+                total_sse_bytes = 0
+                sse_buf = bytearray()
+
+                def _process_sse_line(raw_line: bytes) -> bool:
+                    nonlocal t_first_tok, finish_reason, raw_usage, saw_done
+                    s = raw_line.rstrip(b"\r").decode("utf-8", "replace").strip()
                     if not s or not s.startswith("data:"):
-                        continue
+                        return False
                     data_s = s[5:].strip()
                     if data_s == "[DONE]":
                         saw_done = True
-                        break
+                        return True
                     obj = json.loads(data_s)
                     if not isinstance(obj, dict):
-                        continue
+                        return False
                     if "error" in obj and obj["error"]:
                         raise RuntimeError("sse_error")
                     u = obj.get("usage")
@@ -2235,13 +2260,13 @@ class ContinuousS2Scheduler:
                         raw_usage = dict(u)
                     choices = obj.get("choices") or []
                     if not choices or not isinstance(choices[0], dict):
-                        continue
+                        return False
                     c0 = choices[0]
                     if c0.get("finish_reason"):
                         finish_reason = str(c0["finish_reason"])
                     delta = c0.get("delta") or {}
                     if not isinstance(delta, dict):
-                        continue
+                        return False
                     c_txt = delta.get("content") or ""
                     r_txt = delta.get("reasoning_content") or delta.get("reasoning") or ""
                     tcs = delta.get("tool_calls") or []
@@ -2270,7 +2295,11 @@ class ContinuousS2Scheduler:
                             if not isinstance(tc, dict):
                                 raise RuntimeError("non_dict_tool_call")
                             ti = int(tc.get("index") or 0)
+                            if ti < 0 or ti >= _MAX_TOOL_CALLS:
+                                raise RuntimeError("too_many_tool_calls")
                             ent = tc_acc.setdefault(ti, {"id": "", "name": "", "arguments": ""})
+                            if len(tc_acc) > _MAX_TOOL_CALLS:
+                                raise RuntimeError("too_many_tool_calls")
                             if tc.get("id"):
                                 ent["id"] = str(tc["id"])
                             fn = tc.get("function")
@@ -2281,6 +2310,27 @@ class ContinuousS2Scheduler:
                                     ent["name"] += str(fn["name"])
                                 if fn.get("arguments"):
                                     ent["arguments"] += str(fn["arguments"])
+                                    if len(ent["arguments"].encode("utf-8", "replace")) > _MAX_TOOL_CALL_ARGS_BYTES:
+                                        raise RuntimeError("tool_call_args_too_large")
+                    return False
+
+                async for chunk in resp.aiter_bytes():
+                    if self._stop_event.is_set():
+                        raise asyncio.CancelledError()
+                    total_sse_bytes += len(chunk)
+                    if total_sse_bytes > _MAX_RESPONSE_BYTES:
+                        raise RuntimeError("response_too_large")
+                    sse_buf.extend(chunk)
+                    while b"\n" in sse_buf:
+                        nl = sse_buf.index(b"\n")
+                        raw_ln = bytes(sse_buf[:nl])
+                        del sse_buf[: nl + 1]
+                        if _process_sse_line(raw_ln):
+                            break
+                    if saw_done:
+                        break
+                if (not saw_done) and sse_buf:
+                    _process_sse_line(bytes(sse_buf))
         return t_first_tok, content_parts, reasoning_parts, tc_acc, finish_reason, raw_usage, saw_done, used_rgb_ts
 
     async def _run_slot_request(

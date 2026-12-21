@@ -980,7 +980,7 @@ def test_cag_timeline_schema_url_sanitization_and_symlink_guard(tmp_path: Path) 
         req_id="cag-0001-s0",
         slot_id=0,
         model="27b",
-        endpoint="http://user:secretpass@10.0.0.1:8000/v1?api_key=leak#frag",
+        endpoint="http://user:secretpass@10.0.0.1:8000/v1/path_secret_tok?api_key=leak#frag",
         branch_type="live_fresh_fast",
         obs_epoch=1,
         hard_epoch=0,
@@ -1033,8 +1033,9 @@ def test_cag_timeline_schema_url_sanitization_and_symlink_guard(tmp_path: Path) 
     out = tl.write_jsonl(tmp_path)
     rows = [json.loads(ln) for ln in out.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert len(rows) == 4
-    assert rows[0]["lane"] == "s2" and rows[0]["endpoint"] == "http://10.0.0.1:8000/v1"
+    assert rows[0]["lane"] == "s2" and rows[0]["endpoint"] == "http://10.0.0.1:8000"
     assert "secretpass" not in out.read_text(encoding="utf-8")
+    assert "path_secret_tok" not in out.read_text(encoding="utf-8")
     assert "leak" not in out.read_text(encoding="utf-8")
     assert rows[1]["lane"] == "s1" and rows[1]["event"] == "select" and rows[1]["latency_ms"] >= 100.0
     assert rows[2]["lane"] == "s0" and rows[2]["gap_from_prev_s"] is None
