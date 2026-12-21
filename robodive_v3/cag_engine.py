@@ -915,7 +915,7 @@ class CAGTimelineLogger:
 
     def __init__(self, ep_t0: Optional[float] = None) -> None:
         self._ep_t0 = float(ep_t0 if ep_t0 is not None else time.monotonic())
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._records: List[Dict[str, Any]] = []
         self._last_motion_end_ts: Optional[float] = None
 
@@ -1153,7 +1153,7 @@ class CandidatePool:
     def __init__(self, cfg: CAGConfig, timeline: CAGTimelineLogger) -> None:
         self._cfg = cfg
         self._timeline = timeline
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._items: List[CAGCandidate] = []
         self._eviction_hist: Dict[str, int] = {}
         self._admitted_total = 0
@@ -1445,30 +1445,42 @@ class CandidatePool:
         survivors: List[CAGCandidate] = []
         evicted_pairs: List[Tuple[CAGCandidate, str]] = []
 
-        # NEW-02: Prioritize explicitly passed post-motion state over retained snapshot state!
+        # NEW-02 & P1-79C-02: Respect explicitly passed post-motion state ONLY when not older than live_snap;
+        # never let stale/unversioned post_state_info mask a drop already recorded in live_snap!
         live_holding = live_snap.holding
         live_arms_holding = live_snap.arms_holding
         live_tcp = live_snap.tcp_xyz
         live_arms_tcp = live_snap.arms_tcp
+        post_holding_extra: Optional[bool] = None
+        post_arms_holding_extra: Optional[Dict[str, Optional[bool]]] = None
         if post_state_info:
-            if isinstance(post_state_info.get("holding"), bool):
-                live_holding = post_state_info.get("holding")
-            if isinstance(post_state_info.get("arms_holding"), Mapping):
-                live_arms_holding = dict(post_state_info["arms_holding"])
-            if isinstance(post_state_info.get("arms_tcp"), Mapping):
-                live_arms_tcp = dict(post_state_info["arms_tcp"])
-            if (
-                isinstance(post_state_info.get("tcp_xyz"), (list, tuple))
-                and len(post_state_info["tcp_xyz"]) >= 3
-            ):
-                try:
-                    live_tcp = (
-                        float(post_state_info["tcp_xyz"][0]),
-                        float(post_state_info["tcp_xyz"][1]),
-                        float(post_state_info["tcp_xyz"][2]),
-                    )
-                except (TypeError, ValueError):
-                    pass
+            pe = post_state_info.get("obs_epoch")
+            post_is_older = isinstance(pe, int) and not isinstance(pe, bool) and pe < live_snap.obs_epoch
+            if not post_is_older:
+                if isinstance(post_state_info.get("holding"), bool):
+                    if live_holding is None:
+                        live_holding = post_state_info.get("holding")
+                    else:
+                        post_holding_extra = post_state_info.get("holding")
+                if isinstance(post_state_info.get("arms_holding"), Mapping):
+                    if live_arms_holding is None:
+                        live_arms_holding = dict(post_state_info["arms_holding"])
+                    else:
+                        post_arms_holding_extra = dict(post_state_info["arms_holding"])
+                if isinstance(post_state_info.get("arms_tcp"), Mapping):
+                    live_arms_tcp = dict(post_state_info["arms_tcp"])
+                if (
+                    isinstance(post_state_info.get("tcp_xyz"), (list, tuple))
+                    and len(post_state_info["tcp_xyz"]) >= 3
+                ):
+                    try:
+                        live_tcp = (
+                            float(post_state_info["tcp_xyz"][0]),
+                            float(post_state_info["tcp_xyz"][1]),
+                            float(post_state_info["tcp_xyz"][2]),
+                        )
+                    except (TypeError, ValueError):
+                        pass
 
         arms_holding_bool: Optional[Dict[str, bool]] = (
             {str(k): bool(v) for k, v in live_arms_holding.items() if isinstance(v, bool)}
@@ -1499,10 +1511,20 @@ class CandidatePool:
                     evicted_pairs.append((c, "obs_too_old"))
                     continue
 
-            # 2. Holding flip guard on live_fresh_* (single & dual-arm)
-            if c.is_fresh and self._holding_flipped(c, live_holding, live_arms_holding):
-                evicted_pairs.append((c, "holding_flipped"))
-                continue
+            # 2. Holding flip guard on live_fresh_* (single & dual-arm; checks BOTH live_snap and non-older post_state_info!)
+            if c.is_fresh:
+                flipped_live = self._holding_flipped(c, live_holding, live_arms_holding)
+                flipped_post = (
+                    (post_holding_extra is not None or post_arms_holding_extra is not None)
+                    and self._holding_flipped(
+                        c,
+                        post_holding_extra if post_holding_extra is not None else live_holding,
+                        post_arms_holding_extra if post_arms_holding_extra is not None else live_arms_holding,
+                    )
+                )
+                if flipped_live or flipped_post:
+                    evicted_pairs.append((c, "holding_flipped"))
+                    continue
 
             # 3. Single-arm & dual-arm TCP drift guard on live_fresh_*
             if c.is_fresh and self._tcp_drifted(c, live_tcp, live_arms_tcp, self._cfg.max_tcp_drift_m):
@@ -1717,11 +1739,14 @@ class CandidatePool:
         live_holding: Optional[bool] = None,
         live_arms_holding: Optional[Mapping[str, Optional[bool]]] = None,
         check_holding: bool = False,
+        stop: Optional[Callable[[], bool]] = None,
     ) -> Optional[CAGCandidate]:
-        """Atomically re-verify deadline, presence, hard_epoch, TTL, RGB age, and holding INSIDE `_lock` before returning a hit."""
+        """Atomically re-verify stop(), deadline, presence, hard_epoch, TTL, RGB age, and holding INSIDE `_lock` before returning a hit."""
         evicted_reason: Optional[str] = None
         found: Optional[CAGCandidate] = None
         with self._lock:
+            if stop is not None and stop():
+                return None
             ts = time.monotonic() if now is None else float(now)
             if deadline is not None and ts >= float(deadline) - 0.1:
                 return None
@@ -1824,7 +1849,7 @@ class ContinuousS2Scheduler:
             self._fast_nom_api_key = self._api_key
 
         self._slots = DEFAULT_SLOT_MATRIX[: max(1, min(len(DEFAULT_SLOT_MATRIX), cfg.concurrency))]
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.RLock()
         self._pool_cond = threading.Condition(self._state_lock)
         self._live_snap = LiveObsSnapshot()
         self._armed = False  # Armed after Turn 1 completes (preserves Turn-1 Deep-CoT Anchor!)
@@ -1931,13 +1956,14 @@ class ContinuousS2Scheduler:
         deadline: Optional[float] = None,
         stop: Callable[[], bool] = lambda: False,
     ) -> Tuple[Optional[CAGCandidate], LiveObsSnapshot]:
-        """Atomically re-verify hard_epoch, obs_epoch-ordered holding, TTL, and pop under `_state_lock -> _pool._lock` (P1-NEW-03)."""
+        """Atomically re-verify stop(), hard_epoch, authoritative holding, TTL, and pop under `_state_lock -> _pool._lock` (P1-NEW-03 / P1-79C-01 / P1-79C-02)."""
         if stop():
             return None, self.latest_snapshot()
         with self._state_lock:
             snap = self._live_snap
             if (
-                self._closed
+                stop()
+                or self._closed
                 or self._stop_event.is_set()
                 or self._context_invalidated
                 or snap.hard_epoch != expected_hard_epoch
@@ -1945,12 +1971,34 @@ class ContinuousS2Scheduler:
                 return None, snap
             eff_hold = snap.holding
             eff_arms_hold = snap.arms_holding
-            # Never let stale pre-S1 post_state_info override a newer live snapshot!
-            if snap.obs_epoch == expected_obs_epoch and post_state_info:
-                if isinstance(post_state_info.get("holding"), bool):
-                    eff_hold = post_state_info.get("holding")
-                if isinstance(post_state_info.get("arms_holding"), Mapping):
-                    eff_arms_hold = dict(post_state_info["arms_holding"])
+            # P1-79C-02: Treat snap.holding / snap.arms_holding under _state_lock as authoritative!
+            # Only allow post_state_info when explicitly version-matched (obs_epoch == snap.obs_epoch),
+            # and fail closed if both snap and version-matched post_state_info disagree on any known bool!
+            if post_state_info:
+                post_ep = post_state_info.get("obs_epoch")
+                post_matches_epoch = (
+                    isinstance(post_ep, int) and not isinstance(post_ep, bool) and post_ep == snap.obs_epoch
+                )
+                if post_matches_epoch:
+                    post_hold = post_state_info.get("holding") if isinstance(post_state_info.get("holding"), bool) else None
+                    if post_hold is not None:
+                        if eff_hold is not None and eff_hold != post_hold:
+                            return None, snap
+                        if eff_hold is None:
+                            eff_hold = post_hold
+                    post_arms_raw = post_state_info.get("arms_holding")
+                    if isinstance(post_arms_raw, Mapping):
+                        merged_arms: Dict[str, Optional[bool]] = dict(eff_arms_hold) if eff_arms_hold else {}
+                        for ak, pv in post_arms_raw.items():
+                            if not isinstance(pv, bool):
+                                continue
+                            sv = merged_arms.get(ak)
+                            if isinstance(sv, bool) and sv != pv:
+                                return None, snap
+                            if sv is None:
+                                merged_arms[ak] = pv
+                        if merged_arms:
+                            eff_arms_hold = merged_arms
             consumed = self._pool.consume(
                 req_id,
                 expected_hard_epoch=snap.hard_epoch,
@@ -1959,6 +2007,7 @@ class ContinuousS2Scheduler:
                 live_holding=eff_hold,
                 live_arms_holding=eff_arms_hold,
                 check_holding=True,
+                stop=stop,
             )
             return consumed, snap
 
@@ -3121,7 +3170,7 @@ class ContinuousS1Consumer:
         self._render_overlay_fn = render_contingency_overlay_fn
         self._ik_check_fn = ik_check_fn
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._fresh_consec = 0
         self._stale_consec = 0
         self._zero_progress_consec = 0

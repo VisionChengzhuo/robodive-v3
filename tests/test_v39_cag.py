@@ -1243,6 +1243,66 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
     )
     assert consumed_race is None and snap_after.holding is False and pool.size() == 0
 
+    # P1-79C-01: External stop() flipped while worker waits on _state_lock cancels commit & leaves candidate unconsumed!
+    snap_stop = sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=True)
+    pool.admit(_make_cand("stop_race", "robot.goto([0.175, 0.05, 0.22])", holding_at_spawn=True, obs_epoch=snap_stop.obs_epoch))
+    stop_flag = False
+    stop_calls = 0
+    initial_checked = threading.Event()
+    race_out: List[Any] = []
+
+    def _racy_stop() -> bool:
+        nonlocal stop_calls
+        stop_calls += 1
+        if stop_calls == 1:
+            initial_checked.set()
+            return False  # pass initial pre-lock check so worker blocks on _state_lock!
+        _ = sched.latest_snapshot()  # inside _state_lock -> proves RLock reentrancy cannot self-deadlock!
+        return stop_flag
+
+    def _consume_worker() -> None:
+        c_res, _s = sched.atomic_consume_candidate(
+            "stop_race",
+            expected_hard_epoch=snap_stop.hard_epoch,
+            expected_obs_epoch=snap_stop.obs_epoch,
+            stop=_racy_stop,
+        )
+        race_out.append(c_res)
+
+    with sched._state_lock:
+        t_c = threading.Thread(target=_consume_worker)
+        t_c.start()
+        assert initial_checked.wait(timeout=1.5)
+        time.sleep(0.05)  # worker passed initial stop() check and is now blocked on _state_lock
+        stop_flag = True  # signal cancellation BEFORE releasing _state_lock!
+    t_c.join(timeout=2.0)
+    assert stop_calls >= 2 and race_out == [None] and pool.size() == 1  # candidate remains unconsumed!
+    pool.flush_all("test_cleanup")
+
+    # P1-79C-02: Stale pre-selection post_state_info (versioned old epoch OR unversioned) NEVER overrides newer drop in snap!
+    snap_e1 = sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=True)
+    stale_ver_post = {"holding": True, "obs_epoch": snap_e1.obs_epoch}
+    stale_unver_post = {"holding": True}
+    # Drop occurs BEFORE select_or_join() begins!
+    snap_e2 = sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+    for tag, post_d in (("ver", stale_ver_post), ("unver", stale_unver_post)):
+        c_p = _make_cand(f"pre_drop_{tag}", "robot.goto([0.19, 0.05, 0.22])", holding_at_spawn=True, obs_epoch=snap_e1.obs_epoch)
+        pool.admit(c_p)
+        cons._d2 = _FakeS1(choice="opt_a", probs={"opt_a": 0.96, "none_replan": 0.04})
+        r_pre = cons.select_or_join(turn_seq=2, post_state_info=post_d)
+        assert r_pre.hit is False
+    # Also verify version-matched disagreement in atomic_consume_candidate() fails closed!
+    c_dis = _make_cand("disagree_ver", "robot.goto([0.195, 0.05, 0.22])", holding_at_spawn=False, obs_epoch=snap_e2.obs_epoch)
+    pool.admit(c_dis)
+    c_dis_res, _ = sched.atomic_consume_candidate(
+        "disagree_ver",
+        expected_hard_epoch=snap_e2.hard_epoch,
+        expected_obs_epoch=snap_e2.obs_epoch,
+        post_state_info={"holding": True, "obs_epoch": snap_e2.obs_epoch},
+    )
+    assert c_dis_res is None
+    pool.flush_all("test_cleanup")
+
     # 5. Exact 3-tier S1 gate: nominal (0.68/0.25) vs live_fresh (0.78/0.35) vs non-nominal & unknown (0.92/0.75)
     sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
     # 5a. contingency_nominal passes at 0.70 / margin 0.40 (>= 0.68 / 0.25)
