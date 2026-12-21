@@ -1298,13 +1298,30 @@ _INVALID_GOTO_KWARGS = frozenset({"gripper", "open", "close"})
 _PERC_DISCOVERY_CALL_NAMES = frozenset({"find", "measure", "to_world", "segment", "detect"})
 
 
+def _collect_target_names(target: ast.AST) -> List[str]:
+    names: List[str] = []
+    if isinstance(target, ast.Name):
+        names.append(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.extend(_collect_target_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.extend(_collect_target_names(target.value))
+    return names
+
+
+def _is_partial_gripper_float(val: Any) -> bool:
+    return isinstance(val, float) and math.isfinite(val) and 0.0 < val < 1.0
+
+
 def _has_invalid_robot_api_usage(code: str) -> Optional[str]:
     """Static AST guard rejecting known invalid HexaShell robot API calls in MC branches (v3.8, 0ms cost).
 
     Catches:
-    1) `goto(..., gripper=...)` / `open=` / `close=` (valid kwarg is `grip=`, prevents runtime TypeError).
-    2) `<move_var>.holding` where `<move_var>` was assigned from `goto(...)` (`Move` has no `.holding` attr).
-    3) Partial numeric `gripper(0.4)` (`0.0 < val < 1.0`, non-bool) instead of `'close'` / `'open'`.
+    1) `goto(..., gripper=...)` / `open=` / `close=` (including `**{'gripper': ...}` dict literal unpack).
+    2) Chained `goto(...).holding` AND `<var>.holding` for variables or aliases bound to `goto(...)`
+       (handling `Assign`, `AnnAssign`, `if/else` branch merges, and `for`/`with` target shadowing).
+    3) Partial numeric `gripper(0.4)` / `gripper(open=0.4)` instead of `'close'` / `'open'`.
     """
     src = str(code or "").strip()
     if not src:
@@ -1315,6 +1332,9 @@ def _has_invalid_robot_api_usage(code: str) -> Optional[str]:
         return None
 
     for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "holding":
+            if isinstance(node.value, ast.Call) and _call_func_name(node.value) == "goto":
+                return "invalid_move_attr:goto().holding"
         if not isinstance(node, ast.Call):
             continue
         fn = _call_func_name(node)
@@ -1322,72 +1342,150 @@ def _has_invalid_robot_api_usage(code: str) -> Optional[str]:
             for kw in node.keywords:
                 if kw.arg in _INVALID_GOTO_KWARGS:
                     return f"invalid_goto_kwarg:{kw.arg}"
+                if kw.arg is None and isinstance(kw.value, ast.Dict):
+                    for dk in kw.value.keys:
+                        if isinstance(dk, ast.Constant) and isinstance(dk.value, str) and dk.value in _INVALID_GOTO_KWARGS:
+                            return f"invalid_goto_kwarg:{dk.value}"
         elif fn == "gripper":
-            if node.args and isinstance(node.args[0], ast.Constant):
-                val = node.args[0].value
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
-                    fv = float(val)
-                    if math.isfinite(fv) and 0.0 < fv < 1.0:
-                        return f"invalid_partial_gripper_arg:{fv}"
+            if node.args and isinstance(node.args[0], ast.Constant) and _is_partial_gripper_float(node.args[0].value):
+                return f"invalid_partial_gripper_arg:{node.args[0].value}"
             for kw in node.keywords:
-                if kw.arg == "open" and isinstance(kw.value, ast.Constant):
-                    val = kw.value.value
-                    if isinstance(val, (int, float)) and not isinstance(val, bool):
-                        fv = float(val)
-                        if math.isfinite(fv) and 0.0 < fv < 1.0:
-                            return f"invalid_partial_gripper_arg:{fv}"
+                if kw.arg == "open" and isinstance(kw.value, ast.Constant) and _is_partial_gripper_float(kw.value.value):
+                    return f"invalid_partial_gripper_arg:{kw.value.value}"
 
-    def _walk_stmts(stmts: Sequence[ast.stmt], cur_move_vars: set[str]) -> Optional[str]:
+    def _rhs_is_move(rhs: Optional[ast.AST], cur_move_vars: set[str]) -> bool:
+        if rhs is None:
+            return False
+        if isinstance(rhs, ast.Call) and _call_func_name(rhs) == "goto":
+            return True
+        if isinstance(rhs, ast.Name) and rhs.id in cur_move_vars:
+            return True
+        return False
+
+    def _check_nodes(nodes: Sequence[ast.AST], cur_move_vars: set[str]) -> Optional[str]:
+        if not cur_move_vars:
+            return None
+        for rn in nodes:
+            for sub in ast.walk(rn):
+                if (
+                    isinstance(sub, ast.Attribute)
+                    and sub.attr == "holding"
+                    and isinstance(sub.value, ast.Name)
+                    and sub.value.id in cur_move_vars
+                ):
+                    return f"invalid_move_attr:{sub.value.id}.holding"
+        return None
+
+    def _walk_stmts(stmts: Sequence[ast.stmt], cur_move_vars: set[str]) -> Tuple[Optional[str], set[str]]:
+        mv = set(cur_move_vars)
         for stmt in stmts:
             rhs_nodes: List[ast.AST] = []
             if isinstance(stmt, ast.Assign):
                 rhs_nodes.append(stmt.value)
+            elif isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    rhs_nodes.append(stmt.value)
             elif isinstance(stmt, ast.If):
                 rhs_nodes.append(stmt.test)
-            elif isinstance(stmt, (ast.For, ast.While, ast.With)):
-                if isinstance(stmt, ast.For):
-                    rhs_nodes.append(stmt.iter)
-                elif isinstance(stmt, ast.While):
-                    rhs_nodes.append(stmt.test)
-                else:
-                    rhs_nodes.extend(item.context_expr for item in stmt.items)
+            elif isinstance(stmt, ast.For):
+                rhs_nodes.append(stmt.iter)
+            elif isinstance(stmt, ast.While):
+                rhs_nodes.append(stmt.test)
+            elif isinstance(stmt, ast.With):
+                rhs_nodes.extend(item.context_expr for item in stmt.items)
+            elif isinstance(stmt, ast.Try):
+                pass
             else:
                 rhs_nodes.append(stmt)
-            for rn in rhs_nodes:
-                for sub in ast.walk(rn):
-                    if (
-                        isinstance(sub, ast.Attribute)
-                        and sub.attr == "holding"
-                        and isinstance(sub.value, ast.Name)
-                        and sub.value.id in cur_move_vars
-                    ):
-                        return f"invalid_move_attr:{sub.value.id}.holding"
+
+            err = _check_nodes(rhs_nodes, mv)
+            if err:
+                return err, mv
+
             if isinstance(stmt, ast.Assign):
-                is_goto_rhs = isinstance(stmt.value, ast.Call) and _call_func_name(stmt.value) == "goto"
+                is_mv = _rhs_is_move(stmt.value, mv)
                 for tgt in stmt.targets:
                     if isinstance(tgt, ast.Name):
-                        if is_goto_rhs:
-                            cur_move_vars.add(tgt.id)
+                        if is_mv:
+                            mv.add(tgt.id)
                         else:
-                            cur_move_vars.discard(tgt.id)
-                    elif isinstance(tgt, (ast.Tuple, ast.List)):
-                        for elt in tgt.elts:
-                            if isinstance(elt, ast.Name):
-                                cur_move_vars.discard(elt.id)
+                            mv.discard(tgt.id)
+                    else:
+                        for nm in _collect_target_names(tgt):
+                            mv.discard(nm)
+            elif isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    is_mv = _rhs_is_move(stmt.value, mv)
+                    if isinstance(stmt.target, ast.Name):
+                        if is_mv:
+                            mv.add(stmt.target.id)
+                        else:
+                            mv.discard(stmt.target.id)
+                    else:
+                        for nm in _collect_target_names(stmt.target):
+                            mv.discard(nm)
             elif isinstance(stmt, ast.If):
-                err_b = _walk_stmts(stmt.body, set(cur_move_vars))
+                err_b, mv_b = _walk_stmts(stmt.body, mv)
                 if err_b:
-                    return err_b
-                err_e = _walk_stmts(stmt.orelse, set(cur_move_vars))
+                    return err_b, mv_b
+                err_e, mv_e = _walk_stmts(stmt.orelse, mv)
                 if err_e:
-                    return err_e
-            elif isinstance(stmt, (ast.For, ast.While, ast.With)):
-                err_b = _walk_stmts(stmt.body, set(cur_move_vars))
+                    return err_e, mv_e
+                mv = mv_b | mv_e
+            elif isinstance(stmt, ast.For):
+                loop_mv = set(mv)
+                for nm in _collect_target_names(stmt.target):
+                    loop_mv.discard(nm)
+                err_b, mv_b = _walk_stmts(stmt.body, loop_mv)
                 if err_b:
-                    return err_b
-        return None
+                    return err_b, mv_b
+                err_e, mv_e = _walk_stmts(stmt.orelse, mv)
+                if err_e:
+                    return err_e, mv_e
+                mv = mv_b | mv_e
+            elif isinstance(stmt, ast.While):
+                err_b, mv_b = _walk_stmts(stmt.body, mv)
+                if err_b:
+                    return err_b, mv_b
+                err_e, mv_e = _walk_stmts(stmt.orelse, mv)
+                if err_e:
+                    return err_e, mv_e
+                mv = mv_b | mv_e
+            elif isinstance(stmt, ast.With):
+                with_mv = set(mv)
+                for item in stmt.items:
+                    if item.optional_vars is not None:
+                        for nm in _collect_target_names(item.optional_vars):
+                            with_mv.discard(nm)
+                err_b, mv_b = _walk_stmts(stmt.body, with_mv)
+                if err_b:
+                    return err_b, mv_b
+                mv = mv_b
+            elif isinstance(stmt, ast.Try):
+                err_b, mv_b = _walk_stmts(stmt.body, mv)
+                if err_b:
+                    return err_b, mv_b
+                merged = set(mv_b)
+                for h in stmt.handlers:
+                    h_mv = set(mv)
+                    if h.name:
+                        h_mv.discard(h.name)
+                    err_h, mv_h = _walk_stmts(h.body, h_mv)
+                    if err_h:
+                        return err_h, mv_h
+                    merged |= mv_h
+                err_o, mv_o = _walk_stmts(stmt.orelse, mv_b)
+                if err_o:
+                    return err_o, mv_o
+                merged |= mv_o
+                err_f, mv_f = _walk_stmts(stmt.finalbody, merged)
+                if err_f:
+                    return err_f, mv_f
+                mv = mv_f
+        return None, mv
 
-    return _walk_stmts(tree.body, set())
+    err_top, _ = _walk_stmts(tree.body, set())
+    return err_top
 
 
 def _is_early_launch_safe_action_cell(code: str) -> bool:
@@ -1423,14 +1521,6 @@ def _models_url_from_chat_url(chat_url: str) -> str:
     if u.endswith("/v1"):
         return u + "/models"
     return u + "/v1/models"
-
-
-def _is_local_host_url(url: str) -> bool:
-    low = str(url or "").strip().lower()
-    return any(
-        tok in low
-        for tok in ("://127.0.0.1", "://localhost", "://[::1]", "://0.0.0.0", "://10.", "://172.", "://192.168.")
-    )
 
 
 def _resolve_mc_endpoints(default_endpoints: Sequence[str]) -> Tuple[List[str], bool]:
@@ -1536,15 +1626,15 @@ class ContingencyPreparer:
     ) -> None:
         self._endpoints, self._dedicated_mc_endpoints = _resolve_mc_endpoints(endpoints)
         raw_mc_key = os.environ.get("V3_MC_API_KEY", "").strip()
-        if raw_mc_key:
-            self._api_key = raw_mc_key
-        elif self._dedicated_mc_endpoints and all(_is_local_host_url(u) for u in self._endpoints):
-            self._api_key = "EMPTY"
+        # #472 P0-01: Dedicated MC endpoints NEVER inherit the main provider's `api_key`!
+        if self._dedicated_mc_endpoints:
+            self._api_key = raw_mc_key if raw_mc_key else "EMPTY"
         else:
-            self._api_key = api_key
+            self._api_key = raw_mc_key if raw_mc_key else api_key
         # v3.8 (#469): Support dedicated fast MC model (`V3_MC_MODEL`, e.g. `qwen3.5-9b` or `auto` via `/v1/models`).
         self._mc_model: str = str(mc_model if mc_model is not None else _env_str("V3_MC_MODEL", "")).strip()
         self._mc_model_cache: Dict[str, str] = {}
+        self._mc_model_fail_until: Dict[str, float] = {}
         self._body_builder = body_builder
         self._pieces_factory = pieces_factory
         self._run_coro_fn = run_coro_fn
@@ -1731,7 +1821,7 @@ class ContingencyPreparer:
             return (w.active_inflight > 0) or bool(w.options)
 
     def confirm_motion_started(self, turn_seq: Optional[int] = None) -> bool:
-        """Mark an early-launched wave as physically executing so S1 arbitration is allowed on completion (v3.8)."""
+        """Atomically check for a live/ready wave on the current turn and confirm physical motion started (#472 P1-02)."""
         if not self.enabled:
             return False
         with self._ctx_lock:
@@ -1740,8 +1830,10 @@ class ContingencyPreparer:
             w = self._active_wave
             if w is None or w.turn_seq != req_tseq:
                 return False
+            if not ((w.active_inflight > 0) or bool(w.options)):
+                return False
             w.motion_confirmed = True
-            return (w.active_inflight > 0) or bool(w.options)
+            return True
 
     def update_context(
         self,
@@ -2178,6 +2270,7 @@ class ContingencyPreparer:
             )
 
         async with httpx.AsyncClient(**client_kwargs) as client:
+            model_locks: Dict[str, asyncio.Lock] = {ep_url: asyncio.Lock() for ep_url in set(ep_urls)}
             tasks: List[asyncio.Task[None]] = []
             for sc, ep_url in zip(scenarios, ep_urls):
                 tasks.append(
@@ -2191,6 +2284,7 @@ class ContingencyPreparer:
                             ep_url,
                             active_reply_code,
                             hard_stop_evt,
+                            model_lock=model_locks.get(ep_url),
                         )
                     )
                 )
@@ -2221,29 +2315,49 @@ class ContingencyPreparer:
         client: httpx.AsyncClient,
         endpoint_url: str,
         fallback_model: str,
+        *,
+        model_lock: Optional[asyncio.Lock] = None,
     ) -> str:
         if not self._mc_model:
             return fallback_model
         if self._mc_model.lower() != "auto":
             return self._mc_model
-        with self._ctx_lock:
-            cached = self._mc_model_cache.get(endpoint_url, "")
-        if cached:
-            return cached
-        try:
-            resp = await client.get(_models_url_from_chat_url(endpoint_url), timeout=1.5)
-            if resp.status_code == 200:
-                body = resp.json()
-                items = body.get("data") if isinstance(body, Mapping) else None
-                if isinstance(items, list) and items and isinstance(items[0], Mapping) and items[0].get("id"):
-                    found = str(items[0]["id"]).strip()
-                    if found:
-                        with self._ctx_lock:
-                            self._mc_model_cache[endpoint_url] = found
-                        return found
-        except Exception:
-            pass
-        return fallback_model
+
+        async def _probe() -> str:
+            now = time.monotonic()
+            with self._ctx_lock:
+                cached = self._mc_model_cache.get(endpoint_url, "")
+                fail_until = self._mc_model_fail_until.get(endpoint_url, 0.0)
+            if cached:
+                return cached
+            if now < fail_until:
+                return fallback_model
+            try:
+                resp = await client.get(
+                    _models_url_from_chat_url(endpoint_url),
+                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    timeout=1.5,
+                )
+                if resp.status_code == 200:
+                    body = resp.json()
+                    items = body.get("data") if isinstance(body, Mapping) else None
+                    if isinstance(items, list) and items and isinstance(items[0], Mapping) and items[0].get("id"):
+                        found = str(items[0]["id"]).strip()
+                        if found:
+                            with self._ctx_lock:
+                                self._mc_model_cache[endpoint_url] = found
+                                self._mc_model_fail_until.pop(endpoint_url, None)
+                            return found
+            except Exception:
+                pass
+            with self._ctx_lock:
+                self._mc_model_fail_until[endpoint_url] = time.monotonic() + 10.0
+            return fallback_model
+
+        if model_lock is not None:
+            async with model_lock:
+                return await _probe()
+        return await _probe()
 
     async def _run_one_branch(
         self,
@@ -2255,6 +2369,8 @@ class ContingencyPreparer:
         endpoint_url: str,
         active_reply_code: str,
         hard_stop_evt: threading.Event,
+        *,
+        model_lock: Optional[asyncio.Lock] = None,
     ) -> None:
         t0 = time.monotonic()
         try:
@@ -2267,7 +2383,7 @@ class ContingencyPreparer:
             body = dict(self._body_builder(msgs, tools, "auto"))
             if self._mc_model:
                 resolved_model = await self._resolve_mc_model_for_endpoint(
-                    client, endpoint_url, str(body.get("model") or "")
+                    client, endpoint_url, str(body.get("model") or ""), model_lock=model_lock
                 )
                 if resolved_model:
                     body["model"] = resolved_model
@@ -2518,17 +2634,26 @@ class ContingencyPreparer:
                     self._mc_consec_cap_skipped += 1
             return None
 
+        discard_pairs: List[Tuple[threading.Thread, threading.Event]] = []
         with self._wave_cond:
             w = self._active_wave
             if w is not None and w.turn_seq == required_turn_seq and w.early_launched and not w.motion_confirmed:
-                # Early-launched wave whose cell never actually executed a physical motion -> discard with 0ms wait!
+                # #472 P1-01: Atomically detach ONLY wave `w` and its own thread/event under lock (0ms drain wait).
                 self._active_wave = None
+                if self._bg_thread is not None and self._bg_hard_stop_evt is not None:
+                    discard_pairs.append((self._bg_thread, self._bg_hard_stop_evt))
+                    self._bg_thread = None
+                    self._bg_hard_stop_evt = None
                 self._wave_cond.notify_all()
                 unconfirmed_early = True
             else:
                 unconfirmed_early = False
         if unconfirmed_early:
-            self.invalidate_wave()
+            for _th, ev in discard_pairs:
+                ev.set()
+            for th, _ev in discard_pairs:
+                if th.is_alive():
+                    th.join(timeout=1.0)
             return None
 
         wave, ready_opts, wait_drain_s = self._collect_ready_options(

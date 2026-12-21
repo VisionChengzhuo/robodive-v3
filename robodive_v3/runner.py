@@ -407,20 +407,25 @@ class PreemptibleSessionProxy:
     ) -> None:
         if prep is None:
             return
-        # Cell-level wave lifecycle (#36) & v3.8 Early-Launch MC handoff:
-        # Keep warm in-flight contingency branches alive across consecutive sub-motions (or early-launched wave
-        # from `gateway.ask()`) in the SAME cell, and confirm physical motion started!
+        # Cell-level wave lifecycle (#36) & v3.8 Early-Launch MC handoff (#472 P1-02):
+        # Single atomic check-and-confirm keeps warm/early wave alive across sub-motions without race windows;
+        # falls through to `start_wave()` if no live/ready wave exists for the current turn!
         if not force_restart:
-            has_fn = getattr(prep, "has_active_wave", None)
-            if callable(has_fn):
+            conf_fn = getattr(prep, "confirm_motion_started", None)
+            if callable(conf_fn):
                 try:
-                    if bool(has_fn()):
-                        conf_fn = getattr(prep, "confirm_motion_started", None)
-                        if callable(conf_fn):
-                            conf_fn()
+                    if bool(conf_fn()):
                         return
                 except Exception:
                     pass
+            else:
+                has_fn = getattr(prep, "has_active_wave", None)
+                if callable(has_fn):
+                    try:
+                        if bool(has_fn()):
+                            return
+                    except Exception:
+                        pass
         try:
             ctx = prep.build_complexity_context(
                 op_name=op_name,

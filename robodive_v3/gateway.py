@@ -2461,10 +2461,14 @@ class AgenticRtcGateway(Gateway):
             eff_k = min(max(eff_k, 1), 3)
             smart_k1_eligible = False
         elif self._fast_perc_enabled:
+            # #472 P1-04: NEVER drop `to_world`/`look_only` to K=1 (those precede actions -> must keep full K=5 BoK!);
+            # gate SMART_K1 uniformly by `consec_perception_turns < 2` and accelerate perception AFTER classification.
             smart_k1_eligible = (
-                ((not self._turn1_deep_anchor) and prev_kind == "start" and self._native_rtc_turns == 0)
-                or prev_kind in ("find_only", "other_perc")
-                or (prev_kind in ("look_only", "to_world") and self._consec_perception_turns < 2)
+                self._consec_perception_turns < 2
+                and (
+                    ((not self._turn1_deep_anchor) and prev_kind == "start" and self._native_rtc_turns == 0)
+                    or prev_kind in ("find_only", "other_perc")
+                )
             )
         elif self._turn1_deep_anchor:
             smart_k1_eligible = prev_kind in ("find_only", "other_perc")
@@ -2529,13 +2533,10 @@ class AgenticRtcGateway(Gateway):
                 eff_perc_order = live_k
                 eff_perc_wait_s = self._perception_wait_s
             elif self._fast_perc_enabled and not action_priority_active and self._consec_perception_turns < 2:
+                # #472 P1-04 / P2-04: Accelerate perception replies AFTER classification using `_fast_perc_wait_s_v38` consistently!
                 use_fast_perc = True
                 eff_perc_order = min(live_k, self._fast_perc_order_v38)
-                eff_perc_wait_s = (
-                    self._perc_fast_wait_s
-                    if eff_perc_order <= 1
-                    else min(self._perception_wait_s, self._fast_perc_wait_s_v38)
-                )
+                eff_perc_wait_s = min(self._perception_wait_s, self._fast_perc_wait_s_v38)
             else:
                 use_fast_perc = (
                     self._perc_fast_order > 0
