@@ -74,9 +74,11 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 | RoboDive v3 (Local S1, `K=3`) | 18.9% (64/339) | 19.4% (64/330) | -1.2pp | 24.4% | 29.8% | 19.3% | 3.7% | 209.8s `[113.3s]` | 1.40× / 1.86× |
 | **RoboDive v3 (Local S1, DeepBoK `K=5` + Async MC)** | **22.4% (76/339)** | **23.0% (76/330)** | **+2.4pp (+8 wins)** | **25.6% (+4.9pp)** | **29.8% (+1.2pp)** | 27.7% (+3.6pp) | **8.6% (+0.0pp)** | 191.0s `[123.5s]` | 1.54× / 1.71× |
 | **RoboDive v3 (Hybrid Fast-MC + Local 27B S1 + NomGate)** | 20.6% (70/339) | 21.2% (70/330) | +0.6pp (+2 wins) | 24.4% (+3.7pp) | 25.0% (-3.6pp) | **28.9% (+4.8pp)** | 6.2% (-2.4pp) | **185.1s `[122.6s]`** | **1.58× / 1.72×** |
+| **RoboDive v3 (Pure Embodied 27B BF16 + Gated Async MC)** | **22.7% (77/339)** | **23.3% (77/330)** | **+2.7pp (+9 wins)** | **29.3% (+8.6pp)** | **33.3% (+4.7pp)** | 24.1% (+0.0pp) | 6.2% (-2.4pp) | 195.0s `[135.3s]` | 1.50× / 1.56× |
 
 - **Zero Suite Drops**: Beats or matches Native HexaShell across all 4 suites (`+4.9pp` `spatial`, `+3.6pp` `goal`, `+1.2pp` `object`, parity on `libero_10`).
 - **Verified Internal Gains**: `2,810/2,811` (`99.96%`, `133 ms`) open-source local S1 calls with `$0` cloud cost; local S1 BoK overrides deliver **`+3.0pp`** (`24.1%` vs. `21.1%`); asynchronous MC saves **`1,110.7s`** of live S2 generation; `turn_limit` timeouts drop `2×` and `time_limit` timeouts drop `12×`.
+- **New All-Time Official 339-Episode SR Record (`23.3%`, `77/330`)**: Pure Embodied `27B BF16` across live `S2`, asynchronous MC, and local `S1` (`2,792/2,792`, `100%` OK, `$0` cloud) reaches **`+8.6pp`** on `libero_spatial` (`29.3%`) and **`+4.7pp`** on `libero_object` (`33.3%`), with **`165`** speculative hits saving **`1,178.9s`** (`nominal_success`-only episodes reach **`27.5%`**, **`+4.7pp`** over zero-hit episodes).
 
 ### 2. LIBERO-Pro 2.0 — Stratified 96-Episode & Controlled Paired Evaluations
 
