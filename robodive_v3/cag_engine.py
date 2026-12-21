@@ -1765,14 +1765,11 @@ class CandidatePool:
         post_tcp_extra: Optional[Tuple[float, float, float]] = None,
         post_arms_tcp_extra: Optional[Mapping[str, Tuple[float, float, float]]] = None,
         check_tcp: bool = False,
-        stop: Optional[Callable[[], bool]] = None,
     ) -> Optional[CAGCandidate]:
-        """Atomically re-verify stop(), deadline, presence, hard_epoch, TTL, RGB age, holding, and TCP drift INSIDE `_lock`."""
+        """Atomically re-verify deadline, presence, hard_epoch, TTL, RGB age, holding, and TCP drift INSIDE `_lock` (zero external callbacks)."""
         evicted_reason: Optional[str] = None
         found: Optional[CAGCandidate] = None
         with self._lock:
-            if stop is not None and stop():
-                return None
             ts = time.monotonic() if now is None else float(now)
             if deadline is not None and ts >= float(deadline) - 0.1:
                 return None
@@ -2002,14 +1999,68 @@ class ContinuousS2Scheduler:
         deadline: Optional[float] = None,
         stop: Callable[[], bool] = lambda: False,
     ) -> Tuple[Optional[CAGCandidate], LiveObsSnapshot]:
-        """Atomically run final stop() FIRST under `_state_lock -> _pool._lock`, then read snap and validate
-        hard_epoch, authoritative holding & TCP drift, TTL, and pop with ZERO subsequent external callbacks!"""
+        """Atomically normalize caller inputs BEFORE locks, run final stop() FIRST under `_state_lock -> _pool._lock`,
+        then read snap and validate hard_epoch, authoritative holding & TCP drift, TTL, and pop with ZERO post-read callbacks!"""
+        # P1-CB5-01: Extract all caller inputs into detached pure builtin primitives BEFORE acquiring any lock!
+        req_id_s = str(req_id)
+        exp_hard = int(expected_hard_epoch)
+        dl_f: Optional[float] = float(deadline) if deadline is not None else None
+        post_ep: Optional[int] = None
+        post_hold: Optional[bool] = None
+        post_arms_hold: Optional[Dict[str, bool]] = None
+        post_tcp: Optional[Tuple[float, float, float]] = None
+        post_tcp_invalid = False
+        post_arms_tcp: Optional[Dict[str, Tuple[float, float, float]]] = None
+        post_arms_tcp_invalid = False
+        if post_state_info is not None:
+            raw_ep = post_state_info.get("obs_epoch")
+            if type(raw_ep) is int:
+                post_ep = raw_ep
+            raw_hold = post_state_info.get("holding")
+            if type(raw_hold) is bool:
+                post_hold = raw_hold
+            raw_arms_h = post_state_info.get("arms_holding")
+            if isinstance(raw_arms_h, Mapping):
+                parsed_ah: Dict[str, bool] = {}
+                for ak, av in raw_arms_h.items():
+                    if type(av) is bool:
+                        parsed_ah[str(ak)] = av
+                if parsed_ah:
+                    post_arms_hold = parsed_ah
+            raw_tcp = post_state_info.get("tcp_xyz")
+            if raw_tcp is not None:
+                if isinstance(raw_tcp, (list, tuple)) and len(raw_tcp) >= 3:
+                    try:
+                        post_tcp = (float(raw_tcp[0]), float(raw_tcp[1]), float(raw_tcp[2]))
+                    except (TypeError, ValueError, OverflowError):
+                        post_tcp_invalid = True
+                else:
+                    post_tcp_invalid = True
+            raw_arms_tcp = post_state_info.get("arms_tcp")
+            if raw_arms_tcp is not None:
+                if isinstance(raw_arms_tcp, Mapping):
+                    parsed_at: Dict[str, Tuple[float, float, float]] = {}
+                    for ak, av in raw_arms_tcp.items():
+                        if isinstance(av, (list, tuple)) and len(av) >= 3:
+                            try:
+                                parsed_at[str(ak)] = (float(av[0]), float(av[1]), float(av[2]))
+                            except (TypeError, ValueError, OverflowError):
+                                post_arms_tcp_invalid = True
+                                break
+                        else:
+                            post_arms_tcp_invalid = True
+                            break
+                    if not post_arms_tcp_invalid and parsed_at:
+                        post_arms_tcp = parsed_at
+                else:
+                    post_arms_tcp_invalid = True
+
         if stop():
             return None, self.latest_snapshot()
         with self._state_lock:
             with self._pool._lock:
-                # P1-4CF-01: Execute FINAL stop() BEFORE reading self._live_snap so a reentrant stop()
-                # callback mutating live state can NEVER cause commit validation to see a stale snapshot!
+                # P1-4CF-01: Execute FINAL stop() BEFORE reading self._live_snap;
+                # ZERO external callbacks or caller-object methods run after this line!
                 if stop():
                     return None, self._live_snap
                 snap = self._live_snap
@@ -2017,7 +2068,7 @@ class ContinuousS2Scheduler:
                     self._closed
                     or self._stop_event.is_set()
                     or self._context_invalidated
-                    or snap.hard_epoch != expected_hard_epoch
+                    or snap.hard_epoch != exp_hard
                 ):
                     return None, snap
                 eff_hold = snap.holding
@@ -2027,60 +2078,39 @@ class ContinuousS2Scheduler:
                 post_tcp_extra: Optional[Tuple[float, float, float]] = None
                 post_arms_tcp_extra: Optional[Dict[str, Tuple[float, float, float]]] = None
                 # P1-79C-02 & P1-4CF-02: Treat snap holding & TCP under _state_lock as authoritative!
-                # Only consult post_state_info when explicitly version-matched (obs_epoch == snap.obs_epoch);
-                # fail closed on holding disagreement and check TCP additionally (never masking snap drift).
-                if post_state_info:
-                    post_ep = post_state_info.get("obs_epoch")
-                    post_matches_epoch = (
-                        isinstance(post_ep, int) and not isinstance(post_ep, bool) and post_ep == snap.obs_epoch
-                    )
-                    if post_matches_epoch:
-                        post_hold = post_state_info.get("holding") if isinstance(post_state_info.get("holding"), bool) else None
-                        if post_hold is not None:
-                            if eff_hold is not None and eff_hold != post_hold:
+                if post_ep is not None and post_ep == snap.obs_epoch:
+                    if post_tcp_invalid or post_arms_tcp_invalid:
+                        return None, snap
+                    if post_hold is not None:
+                        if eff_hold is not None and eff_hold != post_hold:
+                            return None, snap
+                        if eff_hold is None:
+                            eff_hold = post_hold
+                    if post_arms_hold is not None:
+                        merged_arms: Dict[str, Optional[bool]] = dict(eff_arms_hold) if eff_arms_hold else {}
+                        for ak, pv in post_arms_hold.items():
+                            sv = merged_arms.get(ak)
+                            if type(sv) is bool and sv != pv:
                                 return None, snap
-                            if eff_hold is None:
-                                eff_hold = post_hold
-                        post_arms_raw = post_state_info.get("arms_holding")
-                        if isinstance(post_arms_raw, Mapping):
-                            merged_arms: Dict[str, Optional[bool]] = dict(eff_arms_hold) if eff_arms_hold else {}
-                            for ak, pv in post_arms_raw.items():
-                                if not isinstance(pv, bool):
-                                    continue
-                                sv = merged_arms.get(ak)
-                                if isinstance(sv, bool) and sv != pv:
-                                    return None, snap
-                                if sv is None:
-                                    merged_arms[ak] = pv
-                            if merged_arms:
-                                eff_arms_hold = merged_arms
-                        if isinstance(post_state_info.get("arms_tcp"), Mapping):
-                            p_arms_tcp = dict(post_state_info["arms_tcp"])
-                            if eff_arms_tcp is None:
-                                eff_arms_tcp = p_arms_tcp
-                            else:
-                                post_arms_tcp_extra = p_arms_tcp
-                        if (
-                            isinstance(post_state_info.get("tcp_xyz"), (list, tuple))
-                            and len(post_state_info["tcp_xyz"]) >= 3
-                        ):
-                            try:
-                                p_tcp = (
-                                    float(post_state_info["tcp_xyz"][0]),
-                                    float(post_state_info["tcp_xyz"][1]),
-                                    float(post_state_info["tcp_xyz"][2]),
-                                )
-                                if eff_tcp is None:
-                                    eff_tcp = p_tcp
-                                else:
-                                    post_tcp_extra = p_tcp
-                            except (TypeError, ValueError):
-                                return None, snap
+                            if sv is None:
+                                merged_arms[ak] = pv
+                        if merged_arms:
+                            eff_arms_hold = merged_arms
+                    if post_arms_tcp is not None:
+                        if eff_arms_tcp is None:
+                            eff_arms_tcp = post_arms_tcp
+                        else:
+                            post_arms_tcp_extra = post_arms_tcp
+                    if post_tcp is not None:
+                        if eff_tcp is None:
+                            eff_tcp = post_tcp
+                        else:
+                            post_tcp_extra = post_tcp
                 consumed = self._pool.consume(
-                    req_id,
+                    req_id_s,
                     expected_hard_epoch=snap.hard_epoch,
                     current_turn_seq=snap.turn_seq,
-                    deadline=deadline,
+                    deadline=dl_f,
                     live_holding=eff_hold,
                     live_arms_holding=eff_arms_hold,
                     check_holding=True,
@@ -2089,7 +2119,6 @@ class ContinuousS2Scheduler:
                     post_tcp_extra=post_tcp_extra,
                     post_arms_tcp_extra=post_arms_tcp_extra,
                     check_tcp=True,
-                    stop=None,
                 )
                 return consumed, snap
 

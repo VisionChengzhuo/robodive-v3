@@ -1346,6 +1346,38 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
     assert r_tcp_mid.hit is False and r_tcp_mid.decision == "stale_after_s1"
     pool.flush_all("test_cleanup")
 
+    # P1-CB5-01 & P1-CB5-02: Custom Mapping post_state_info mutating live_snap via get("obs_epoch")
+    # runs BEFORE locks/snap capture -> drop is caught and commit rejected; consume() has no stop param!
+    from collections.abc import Mapping as _AbcMapping
+    import inspect as _inspect
+
+    assert "stop" not in _inspect.signature(pool.consume).parameters
+    snap_cb5 = sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=True)
+    pool.admit(_make_cand("cb5_map", "robot.goto([0.215, 0.05, 0.22])", holding_at_spawn=True, obs_epoch=snap_cb5.obs_epoch))
+
+    class _MutatingMapping(_AbcMapping):
+        def __init__(self, ep: int) -> None:
+            self._data = {"obs_epoch": ep, "holding": True}
+
+        def __getitem__(self, key: str) -> Any:
+            if key == "obs_epoch":
+                sched.publish_live_obs(tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+            return self._data[key]
+
+        def __iter__(self) -> Any:
+            return iter(self._data)
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+    c_cb5_res, snap_cb5_after = sched.atomic_consume_candidate(
+        "cb5_map",
+        expected_hard_epoch=snap_cb5.hard_epoch,
+        expected_obs_epoch=snap_cb5.obs_epoch,
+        post_state_info=_MutatingMapping(snap_cb5.obs_epoch),
+    )
+    assert c_cb5_res is None and snap_cb5_after.holding is False and pool.size() == 0
+
     # 5. Exact 3-tier S1 gate: nominal (0.68/0.25) vs live_fresh (0.78/0.35) vs non-nominal & unknown (0.92/0.75)
     sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
     # 5a. contingency_nominal passes at 0.70 / margin 0.40 (>= 0.68 / 0.25)
