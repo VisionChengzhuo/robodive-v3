@@ -4395,6 +4395,8 @@ def test_v381_keep_mc_on_partial_move_opt_in_and_strict_guards(monkeypatch: Any)
     assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, why="not closed")) is False
     assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["not executed"])) is False
     assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["command timeout"])) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, why="IK_FAILED")) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["no_ik"])) is False
     assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["likely slight contact"])) is True
     assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, early_stopped=True)) is False
     assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=True, moved=True, blocked=False)) is False

@@ -261,7 +261,7 @@ _PARTIAL_MOVE_HARD_FAIL_TOKENS = (
     "invalid",
     "timeout",
 )
-_PARTIAL_MOVE_IK_WORD_RE = re.compile(r"\bik\b")
+_PARTIAL_MOVE_IK_WORD_RE = re.compile(r"(?<![a-z0-9])ik(?![a-z0-9])")
 
 
 def _text_has_hard_fail_marker(text: str) -> bool:
