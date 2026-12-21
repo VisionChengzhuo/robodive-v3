@@ -2158,6 +2158,7 @@ class ContinuousS2Scheduler:
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
         }
 
         t_first_tok: Optional[float] = None
@@ -2179,12 +2180,12 @@ class ContinuousS2Scheduler:
             ctype = str(resp.headers.get("content-type") or "").lower()
             if "event-stream" not in ctype:
                 buf = bytearray()
-                async for chunk in resp.aiter_bytes():
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
                     if self._stop_event.is_set():
                         raise asyncio.CancelledError()
-                    buf.extend(chunk)
-                    if len(buf) > _MAX_RESPONSE_BYTES:
+                    if len(buf) + len(chunk) > _MAX_RESPONSE_BYTES:
                         raise RuntimeError("response_too_large")
+                    buf.extend(chunk)
                 obj = json.loads(bytes(buf).decode("utf-8", "replace"))
                 if not isinstance(obj, dict):
                     raise RuntimeError("non_dict_json_response")
@@ -2314,12 +2315,12 @@ class ContinuousS2Scheduler:
                                         raise RuntimeError("tool_call_args_too_large")
                     return False
 
-                async for chunk in resp.aiter_bytes():
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
                     if self._stop_event.is_set():
                         raise asyncio.CancelledError()
-                    total_sse_bytes += len(chunk)
-                    if total_sse_bytes > _MAX_RESPONSE_BYTES:
+                    if total_sse_bytes + len(chunk) > _MAX_RESPONSE_BYTES:
                         raise RuntimeError("response_too_large")
+                    total_sse_bytes += len(chunk)
                     sse_buf.extend(chunk)
                     while b"\n" in sse_buf:
                         nl = sse_buf.index(b"\n")
@@ -2432,10 +2433,13 @@ class ContinuousS2Scheduler:
             if not reply.calls and code:
                 if tool_name not in allowed_tool_names:
                     raise RuntimeError("disallowed_tool_name")
+                syn_args = json.dumps({"code": code}, ensure_ascii=False)
+                if len(syn_args.encode("utf-8", "replace")) > _MAX_TOOL_CALL_ARGS_BYTES:
+                    raise RuntimeError("tool_call_args_too_large")
                 syn_call = {
                     "id": f"{rec.req_id}_tc0",
                     "type": "function",
-                    "function": {"name": tool_name, "arguments": json.dumps({"code": code}, ensure_ascii=False)},
+                    "function": {"name": tool_name, "arguments": syn_args},
                 }
                 reply.calls = [syn_call]
                 reply.raw_message["tool_calls"] = [syn_call]
