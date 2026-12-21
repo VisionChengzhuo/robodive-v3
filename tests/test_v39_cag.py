@@ -1303,6 +1303,49 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
     assert c_dis_res is None
     pool.flush_all("test_cleanup")
 
+    # P1-4CF-01: Mutating reentrant stop() callback that publishes holding=False & returns False MUST reject commit!
+    snap_mut = sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=True)
+    pool.admit(_make_cand("mut_stop", "robot.goto([0.196, 0.05, 0.22])", holding_at_spawn=True, obs_epoch=snap_mut.obs_epoch))
+    mut_calls = 0
+
+    def _mutating_stop() -> bool:
+        nonlocal mut_calls
+        mut_calls += 1
+        if mut_calls == 2:
+            # Runs inside `_state_lock -> _pool._lock` BEFORE snap is captured!
+            sched.publish_live_obs(tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+        return False
+
+    c_mut_res, snap_mut_after = sched.atomic_consume_candidate(
+        "mut_stop",
+        expected_hard_epoch=snap_mut.hard_epoch,
+        expected_obs_epoch=snap_mut.obs_epoch,
+        stop=_mutating_stop,
+    )
+    assert mut_calls == 2 and c_mut_res is None and snap_mut_after.holding is False and pool.size() == 0
+
+    # P1-4CF-02: (a) Stale unversioned post_state_info TCP A cannot mask live_snap drift to B!
+    snap_tcp_b = sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.50, 0.50, 0.30), holding=False)
+    pool.admit(_make_cand("tcp_mask", "robot.goto([0.20, 0.05, 0.22])", tcp_at_spawn=(0.0, 0.0, 0.30), holding_at_spawn=False, obs_epoch=snap_tcp_b.obs_epoch))
+    elig_mask, _ = pool.select_eligible(snap_tcp_b, post_state_info={"tcp_xyz": (0.0, 0.0, 0.30)}, ik_check_fn=lambda *_a, **_k: {"ok": True})
+    assert elig_mask == []
+
+    # P1-4CF-02: (b) Mid-S1 TCP drift during select_or_join() is caught atomically at commit -> stale_after_s1!
+    snap_tcp_ok = sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+    pool.admit(_make_cand("mid_tcp_drift", "robot.goto([0.21, 0.05, 0.22])", tcp_at_spawn=(0.0, 0.0, 0.30), holding_at_spawn=False, obs_epoch=snap_tcp_ok.obs_epoch))
+
+    class _DriftMidS1:
+        config = SimpleNamespace(backend="local_vllm")
+
+        async def select_contingency(self, *_a: Any, **_k: Any) -> SelectionVerdict:
+            sched.publish_live_obs(tcp_xyz=(0.50, 0.50, 0.30), holding=False)
+            return SelectionVerdict(choice="opt_a", confidence=0.96, probs={"opt_a": 0.96, "none_replan": 0.04})
+
+    cons._d2 = _DriftMidS1()
+    r_tcp_mid = cons.select_or_join(turn_seq=2)
+    assert r_tcp_mid.hit is False and r_tcp_mid.decision == "stale_after_s1"
+    pool.flush_all("test_cleanup")
+
     # 5. Exact 3-tier S1 gate: nominal (0.68/0.25) vs live_fresh (0.78/0.35) vs non-nominal & unknown (0.92/0.75)
     sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
     # 5a. contingency_nominal passes at 0.70 / margin 0.40 (>= 0.68 / 0.25)

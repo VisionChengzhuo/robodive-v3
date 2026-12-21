@@ -1445,14 +1445,16 @@ class CandidatePool:
         survivors: List[CAGCandidate] = []
         evicted_pairs: List[Tuple[CAGCandidate, str]] = []
 
-        # NEW-02 & P1-79C-02: Respect explicitly passed post-motion state ONLY when not older than live_snap;
-        # never let stale/unversioned post_state_info mask a drop already recorded in live_snap!
+        # NEW-02 & P1-79C-02 & P1-4CF-02: Authoritative live_snap for holding & TCP; ignore stale older obs_epoch
+        # post_state_info, and NEVER let unversioned post_state_info mask holding flips OR TCP drift in live_snap!
         live_holding = live_snap.holding
         live_arms_holding = live_snap.arms_holding
         live_tcp = live_snap.tcp_xyz
         live_arms_tcp = live_snap.arms_tcp
         post_holding_extra: Optional[bool] = None
         post_arms_holding_extra: Optional[Dict[str, Optional[bool]]] = None
+        post_tcp_extra: Optional[Tuple[float, float, float]] = None
+        post_arms_tcp_extra: Optional[Dict[str, Tuple[float, float, float]]] = None
         if post_state_info:
             pe = post_state_info.get("obs_epoch")
             post_is_older = isinstance(pe, int) and not isinstance(pe, bool) and pe < live_snap.obs_epoch
@@ -1468,17 +1470,25 @@ class CandidatePool:
                     else:
                         post_arms_holding_extra = dict(post_state_info["arms_holding"])
                 if isinstance(post_state_info.get("arms_tcp"), Mapping):
-                    live_arms_tcp = dict(post_state_info["arms_tcp"])
+                    parsed_arms_tcp = dict(post_state_info["arms_tcp"])
+                    if live_arms_tcp is None:
+                        live_arms_tcp = parsed_arms_tcp
+                    else:
+                        post_arms_tcp_extra = parsed_arms_tcp
                 if (
                     isinstance(post_state_info.get("tcp_xyz"), (list, tuple))
                     and len(post_state_info["tcp_xyz"]) >= 3
                 ):
                     try:
-                        live_tcp = (
+                        parsed_tcp = (
                             float(post_state_info["tcp_xyz"][0]),
                             float(post_state_info["tcp_xyz"][1]),
                             float(post_state_info["tcp_xyz"][2]),
                         )
+                        if live_tcp is None:
+                            live_tcp = parsed_tcp
+                        else:
+                            post_tcp_extra = parsed_tcp
                     except (TypeError, ValueError):
                         pass
 
@@ -1526,10 +1536,21 @@ class CandidatePool:
                     evicted_pairs.append((c, "holding_flipped"))
                     continue
 
-            # 3. Single-arm & dual-arm TCP drift guard on live_fresh_*
-            if c.is_fresh and self._tcp_drifted(c, live_tcp, live_arms_tcp, self._cfg.max_tcp_drift_m):
-                evicted_pairs.append((c, "tcp_drift"))
-                continue
+            # 3. Single-arm & dual-arm TCP drift guard on live_fresh_* (checks BOTH authoritative live_snap & non-older post_state_info!)
+            if c.is_fresh:
+                drifted_live = self._tcp_drifted(c, live_tcp, live_arms_tcp, self._cfg.max_tcp_drift_m)
+                drifted_post = (
+                    (post_tcp_extra is not None or post_arms_tcp_extra is not None)
+                    and self._tcp_drifted(
+                        c,
+                        post_tcp_extra if post_tcp_extra is not None else live_tcp,
+                        post_arms_tcp_extra if post_arms_tcp_extra is not None else live_arms_tcp,
+                        self._cfg.max_tcp_drift_m,
+                    )
+                )
+                if drifted_live or drifted_post:
+                    evicted_pairs.append((c, "tcp_drift"))
+                    continue
 
             # 4. Replay & holding-safety guards (reuse contingency.py battle-tested filters)
             opt_c = self._to_contingency_option(c, c.req_id)
@@ -1739,9 +1760,14 @@ class CandidatePool:
         live_holding: Optional[bool] = None,
         live_arms_holding: Optional[Mapping[str, Optional[bool]]] = None,
         check_holding: bool = False,
+        live_tcp: Optional[Tuple[float, float, float]] = None,
+        live_arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]] = None,
+        post_tcp_extra: Optional[Tuple[float, float, float]] = None,
+        post_arms_tcp_extra: Optional[Mapping[str, Tuple[float, float, float]]] = None,
+        check_tcp: bool = False,
         stop: Optional[Callable[[], bool]] = None,
     ) -> Optional[CAGCandidate]:
-        """Atomically re-verify stop(), deadline, presence, hard_epoch, TTL, RGB age, and holding INSIDE `_lock` before returning a hit."""
+        """Atomically re-verify stop(), deadline, presence, hard_epoch, TTL, RGB age, holding, and TCP drift INSIDE `_lock`."""
         evicted_reason: Optional[str] = None
         found: Optional[CAGCandidate] = None
         with self._lock:
@@ -1764,6 +1790,13 @@ class CandidatePool:
                 and (found.turn_seq == int(current_turn_seq))
             )
             do_holding_check = check_holding or (live_holding is not None) or (live_arms_holding is not None)
+            do_tcp_check = (
+                check_tcp
+                or (live_tcp is not None)
+                or (live_arms_tcp is not None)
+                or (post_tcp_extra is not None)
+                or (post_arms_tcp_extra is not None)
+            )
             if expected_hard_epoch is not None and found.hard_epoch != expected_hard_epoch:
                 evicted_reason = "hard_epoch_mismatch"
             elif (ts - found.done_ts) > self._cfg.ttl_s:
@@ -1774,6 +1807,19 @@ class CandidatePool:
                 evicted_reason = "obs_too_old"
             elif do_holding_check and self._holding_flipped(found, live_holding, live_arms_holding):
                 evicted_reason = "holding_flipped"
+            elif do_tcp_check and found.is_fresh and (
+                self._tcp_drifted(found, live_tcp, live_arms_tcp, self._cfg.max_tcp_drift_m)
+                or (
+                    (post_tcp_extra is not None or post_arms_tcp_extra is not None)
+                    and self._tcp_drifted(
+                        found,
+                        post_tcp_extra if post_tcp_extra is not None else live_tcp,
+                        post_arms_tcp_extra if post_arms_tcp_extra is not None else live_arms_tcp,
+                        self._cfg.max_tcp_drift_m,
+                    )
+                )
+            ):
+                evicted_reason = "tcp_drift"
         if evicted_reason is not None:
             self._record_evict(found, evicted_reason)
             return None
@@ -1956,60 +2002,96 @@ class ContinuousS2Scheduler:
         deadline: Optional[float] = None,
         stop: Callable[[], bool] = lambda: False,
     ) -> Tuple[Optional[CAGCandidate], LiveObsSnapshot]:
-        """Atomically re-verify stop(), hard_epoch, authoritative holding, TTL, and pop under `_state_lock -> _pool._lock` (P1-NEW-03 / P1-79C-01 / P1-79C-02)."""
+        """Atomically run final stop() FIRST under `_state_lock -> _pool._lock`, then read snap and validate
+        hard_epoch, authoritative holding & TCP drift, TTL, and pop with ZERO subsequent external callbacks!"""
         if stop():
             return None, self.latest_snapshot()
         with self._state_lock:
-            snap = self._live_snap
-            if (
-                stop()
-                or self._closed
-                or self._stop_event.is_set()
-                or self._context_invalidated
-                or snap.hard_epoch != expected_hard_epoch
-            ):
-                return None, snap
-            eff_hold = snap.holding
-            eff_arms_hold = snap.arms_holding
-            # P1-79C-02: Treat snap.holding / snap.arms_holding under _state_lock as authoritative!
-            # Only allow post_state_info when explicitly version-matched (obs_epoch == snap.obs_epoch),
-            # and fail closed if both snap and version-matched post_state_info disagree on any known bool!
-            if post_state_info:
-                post_ep = post_state_info.get("obs_epoch")
-                post_matches_epoch = (
-                    isinstance(post_ep, int) and not isinstance(post_ep, bool) and post_ep == snap.obs_epoch
-                )
-                if post_matches_epoch:
-                    post_hold = post_state_info.get("holding") if isinstance(post_state_info.get("holding"), bool) else None
-                    if post_hold is not None:
-                        if eff_hold is not None and eff_hold != post_hold:
-                            return None, snap
-                        if eff_hold is None:
-                            eff_hold = post_hold
-                    post_arms_raw = post_state_info.get("arms_holding")
-                    if isinstance(post_arms_raw, Mapping):
-                        merged_arms: Dict[str, Optional[bool]] = dict(eff_arms_hold) if eff_arms_hold else {}
-                        for ak, pv in post_arms_raw.items():
-                            if not isinstance(pv, bool):
-                                continue
-                            sv = merged_arms.get(ak)
-                            if isinstance(sv, bool) and sv != pv:
+            with self._pool._lock:
+                # P1-4CF-01: Execute FINAL stop() BEFORE reading self._live_snap so a reentrant stop()
+                # callback mutating live state can NEVER cause commit validation to see a stale snapshot!
+                if stop():
+                    return None, self._live_snap
+                snap = self._live_snap
+                if (
+                    self._closed
+                    or self._stop_event.is_set()
+                    or self._context_invalidated
+                    or snap.hard_epoch != expected_hard_epoch
+                ):
+                    return None, snap
+                eff_hold = snap.holding
+                eff_arms_hold = snap.arms_holding
+                eff_tcp = snap.tcp_xyz
+                eff_arms_tcp = snap.arms_tcp
+                post_tcp_extra: Optional[Tuple[float, float, float]] = None
+                post_arms_tcp_extra: Optional[Dict[str, Tuple[float, float, float]]] = None
+                # P1-79C-02 & P1-4CF-02: Treat snap holding & TCP under _state_lock as authoritative!
+                # Only consult post_state_info when explicitly version-matched (obs_epoch == snap.obs_epoch);
+                # fail closed on holding disagreement and check TCP additionally (never masking snap drift).
+                if post_state_info:
+                    post_ep = post_state_info.get("obs_epoch")
+                    post_matches_epoch = (
+                        isinstance(post_ep, int) and not isinstance(post_ep, bool) and post_ep == snap.obs_epoch
+                    )
+                    if post_matches_epoch:
+                        post_hold = post_state_info.get("holding") if isinstance(post_state_info.get("holding"), bool) else None
+                        if post_hold is not None:
+                            if eff_hold is not None and eff_hold != post_hold:
                                 return None, snap
-                            if sv is None:
-                                merged_arms[ak] = pv
-                        if merged_arms:
-                            eff_arms_hold = merged_arms
-            consumed = self._pool.consume(
-                req_id,
-                expected_hard_epoch=snap.hard_epoch,
-                current_turn_seq=snap.turn_seq,
-                deadline=deadline,
-                live_holding=eff_hold,
-                live_arms_holding=eff_arms_hold,
-                check_holding=True,
-                stop=stop,
-            )
-            return consumed, snap
+                            if eff_hold is None:
+                                eff_hold = post_hold
+                        post_arms_raw = post_state_info.get("arms_holding")
+                        if isinstance(post_arms_raw, Mapping):
+                            merged_arms: Dict[str, Optional[bool]] = dict(eff_arms_hold) if eff_arms_hold else {}
+                            for ak, pv in post_arms_raw.items():
+                                if not isinstance(pv, bool):
+                                    continue
+                                sv = merged_arms.get(ak)
+                                if isinstance(sv, bool) and sv != pv:
+                                    return None, snap
+                                if sv is None:
+                                    merged_arms[ak] = pv
+                            if merged_arms:
+                                eff_arms_hold = merged_arms
+                        if isinstance(post_state_info.get("arms_tcp"), Mapping):
+                            p_arms_tcp = dict(post_state_info["arms_tcp"])
+                            if eff_arms_tcp is None:
+                                eff_arms_tcp = p_arms_tcp
+                            else:
+                                post_arms_tcp_extra = p_arms_tcp
+                        if (
+                            isinstance(post_state_info.get("tcp_xyz"), (list, tuple))
+                            and len(post_state_info["tcp_xyz"]) >= 3
+                        ):
+                            try:
+                                p_tcp = (
+                                    float(post_state_info["tcp_xyz"][0]),
+                                    float(post_state_info["tcp_xyz"][1]),
+                                    float(post_state_info["tcp_xyz"][2]),
+                                )
+                                if eff_tcp is None:
+                                    eff_tcp = p_tcp
+                                else:
+                                    post_tcp_extra = p_tcp
+                            except (TypeError, ValueError):
+                                return None, snap
+                consumed = self._pool.consume(
+                    req_id,
+                    expected_hard_epoch=snap.hard_epoch,
+                    current_turn_seq=snap.turn_seq,
+                    deadline=deadline,
+                    live_holding=eff_hold,
+                    live_arms_holding=eff_arms_hold,
+                    check_holding=True,
+                    live_tcp=eff_tcp,
+                    live_arms_tcp=eff_arms_tcp,
+                    post_tcp_extra=post_tcp_extra,
+                    post_arms_tcp_extra=post_arms_tcp_extra,
+                    check_tcp=True,
+                    stop=None,
+                )
+                return consumed, snap
 
     def arrival_seq(self) -> int:
         with self._state_lock:
