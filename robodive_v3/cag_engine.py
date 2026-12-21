@@ -393,14 +393,15 @@ def _extract_all_codes_from_reply(
             codes.append(code)
         return codes, True
     # P1-04: Text fallback (fenced or unfenced) MUST require an authorized Python-code tool name
-    # AND enforce _MAX_TOOL_CALL_ARGS_BYTES BEFORE splitting or AST parsing!
+    # AND enforce _MAX_TOOL_CALL_ARGS_BYTES BEFORE `.strip()`, `.split()`, or AST parsing!
     if not (eff_allowed & _DEFAULT_ALLOWED_TOOL_NAMES):
         return [], False
-    txt = str(getattr(reply, "text", "") or "").strip()
+    raw_txt = str(getattr(reply, "text", "") or "")
+    if len(raw_txt.encode("utf-8", "replace")) > _MAX_TOOL_CALL_ARGS_BYTES:
+        return [], False
+    txt = raw_txt.strip()
     if not txt:
         return [], True
-    if len(txt.encode("utf-8", "replace")) > _MAX_TOOL_CALL_ARGS_BYTES:
-        return [], False
     if "```" in txt:
         parts = txt.split("```")
         if len(parts) >= 3:
@@ -480,6 +481,7 @@ def _extract_first_goto_xyz(actions: Sequence[Mapping[str, Any]]) -> Optional[Tu
     return None
 
 
+_LIVE_FRESH_BRANCH_TYPES: FrozenSet[str] = frozenset({"live_fresh_fast", "live_fresh_deep"})
 _EXPECTED_HOLDING_ELIGIBLE_BRANCHES: FrozenSet[str] = frozenset(
     {"contingency_nominal", "live_fresh_fast", "live_fresh_deep"}
 )
@@ -887,7 +889,7 @@ class CAGCandidate:
 
     @property
     def is_fresh(self) -> bool:
-        return self.branch_type.startswith("live_fresh")
+        return self.branch_type in _LIVE_FRESH_BRANCH_TYPES
 
     @property
     def is_non_nominal_contingency(self) -> bool:
@@ -1302,7 +1304,7 @@ class CandidatePool:
             if live_holding is None or live_holding != cand.expected_holding:
                 return True
         elif cand.holding_at_spawn is not None:
-            if live_holding is not None and live_holding != cand.holding_at_spawn:
+            if live_holding is None or live_holding != cand.holding_at_spawn:
                 return True
         return False
 
@@ -1745,7 +1747,7 @@ class CandidatePool:
                 evicted_reason = "obs_too_old"
             elif (not active_turn_cont) and found.obs_ts > 0.0 and (ts - found.obs_ts) > self._cfg.max_obs_age_s:
                 evicted_reason = "obs_too_old"
-            elif do_holding_check and found.is_fresh and self._holding_flipped(found, live_holding, live_arms_holding):
+            elif do_holding_check and self._holding_flipped(found, live_holding, live_arms_holding):
                 evicted_reason = "holding_flipped"
         if evicted_reason is not None:
             self._record_evict(found, evicted_reason)
@@ -1918,6 +1920,47 @@ class ContinuousS2Scheduler:
     def latest_snapshot(self) -> LiveObsSnapshot:
         with self._state_lock:
             return self._live_snap
+
+    def atomic_consume_candidate(
+        self,
+        req_id: str,
+        *,
+        expected_hard_epoch: int,
+        expected_obs_epoch: int,
+        post_state_info: Optional[Mapping[str, Any]] = None,
+        deadline: Optional[float] = None,
+        stop: Callable[[], bool] = lambda: False,
+    ) -> Tuple[Optional[CAGCandidate], LiveObsSnapshot]:
+        """Atomically re-verify hard_epoch, obs_epoch-ordered holding, TTL, and pop under `_state_lock -> _pool._lock` (P1-NEW-03)."""
+        if stop():
+            return None, self.latest_snapshot()
+        with self._state_lock:
+            snap = self._live_snap
+            if (
+                self._closed
+                or self._stop_event.is_set()
+                or self._context_invalidated
+                or snap.hard_epoch != expected_hard_epoch
+            ):
+                return None, snap
+            eff_hold = snap.holding
+            eff_arms_hold = snap.arms_holding
+            # Never let stale pre-S1 post_state_info override a newer live snapshot!
+            if snap.obs_epoch == expected_obs_epoch and post_state_info:
+                if isinstance(post_state_info.get("holding"), bool):
+                    eff_hold = post_state_info.get("holding")
+                if isinstance(post_state_info.get("arms_holding"), Mapping):
+                    eff_arms_hold = dict(post_state_info["arms_holding"])
+            consumed = self._pool.consume(
+                req_id,
+                expected_hard_epoch=snap.hard_epoch,
+                current_turn_seq=snap.turn_seq,
+                deadline=deadline,
+                live_holding=eff_hold,
+                live_arms_holding=eff_arms_hold,
+                check_holding=True,
+            )
+            return consumed, snap
 
     def arrival_seq(self) -> int:
         with self._state_lock:
@@ -3497,27 +3540,15 @@ class ContinuousS1Consumer:
                 req_prob = self._cfg.non_nominal_min_prob
                 req_margin = self._cfg.non_nominal_min_margin
             if conf >= req_prob and margin >= req_margin:
-                # P1-11 & NEW-01 & P1-05: Re-verify stop(), hard_epoch, caller deadline, presence, TTL, and holding atomically INSIDE consume()!
-                live_after = self._scheduler.latest_snapshot()
-                eff_hold = live_after.holding
-                eff_arms_hold = live_after.arms_holding
-                if live_after.obs_epoch == snap.obs_epoch and post_state_info:
-                    if isinstance(post_state_info.get("holding"), bool):
-                        eff_hold = post_state_info.get("holding")
-                    if isinstance(post_state_info.get("arms_holding"), Mapping):
-                        eff_arms_hold = dict(post_state_info["arms_holding"])
-                consumed = (
-                    None
-                    if (stop() or live_after.hard_epoch != snap.hard_epoch)
-                    else self._pool.consume(
-                        chosen.req_id,
-                        expected_hard_epoch=live_after.hard_epoch,
-                        current_turn_seq=live_after.turn_seq,
-                        deadline=deadline,
-                        live_holding=eff_hold,
-                        live_arms_holding=eff_arms_hold,
-                        check_holding=True,
-                    )
+                # P1-11 & NEW-01 & P1-05 & P1-NEW-03: Atomically re-verify hard_epoch, obs_epoch-ordered holding,
+                # TTL, and pop candidate under a single `_state_lock -> _pool._lock` critical section!
+                consumed, live_after = self._scheduler.atomic_consume_candidate(
+                    chosen.req_id,
+                    expected_hard_epoch=snap.hard_epoch,
+                    expected_obs_epoch=snap.obs_epoch,
+                    post_state_info=post_state_info,
+                    deadline=deadline,
+                    stop=stop,
                 )
                 if consumed is None:
                     self._replans += 1

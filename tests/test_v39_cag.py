@@ -561,8 +561,8 @@ def test_cag_replan_joins_newer_live_fresh_candidate() -> None:
         eng.pool.admit(_make_cand("old1", "robot.goto([0.10, 0.05, 0.25])", obs_epoch=1))
         eng.scheduler.update_conversation_context(_make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1)
         # Publish newer obs_epoch=2 and arm so slot 0 spawns on obs_epoch=2
-        eng.scheduler.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30))
-        eng.scheduler.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.02, 0.0, 0.30))
+        eng.scheduler.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+        eng.scheduler.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.02, 0.0, 0.30), holding=False)
         eng.scheduler.arm()
         time.sleep(0.06)
 
@@ -607,6 +607,7 @@ def test_cag_hard_rgb_gate_blocks_blind_s1() -> None:
     tl = CAGTimelineLogger()
     pool = CandidatePool(cfg, tl)
     sched = ContinuousS2Scheduler(cfg, pool, tl, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    sched.publish_live_obs(tcp_xyz=(0.0, 0.0, 0.30), holding=False)
     pool.admit(_make_cand("c1", "robot.goto([0.10, 0.05, 0.20])", obs_epoch=0))
     s1 = _FakeS1()
     cons = ContinuousS1Consumer(
@@ -699,13 +700,13 @@ def test_cag_astra_hardening_invariants(tmp_path: Path) -> None:
     assert eng.pool.admit(c_ik)[0] is True
     def _boom_ik(*_a: Any, **_k: Any) -> Any:
         raise RuntimeError("ik_solver_crash")
-    elig_ik, _ = eng.pool.select_eligible(LiveObsSnapshot(obs_epoch=10, hard_epoch=c_dual.hard_epoch), ik_check_fn=_boom_ik)
+    elig_ik, _ = eng.pool.select_eligible(LiveObsSnapshot(obs_epoch=10, hard_epoch=c_dual.hard_epoch, holding=False), ik_check_fn=_boom_ik)
     assert elig_ik == [] and eng.pool.stats()["cag_ik_rejected"] >= 1
 
     # P1-11 & P1-19: NaN S1 prob rejected as s1_error; invalidation during S1 rejected in consume()
     c_live = _make_cand("live_ok", "robot.goto([0.12, 0.0, 0.20])", hard_epoch=c_dual.hard_epoch, obs_epoch=2)
     assert eng.pool.admit(c_live)[0] is True
-    eng.scheduler.publish_live_obs(primary_rgb=np.ones((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30))
+    eng.scheduler.publish_live_obs(primary_rgb=np.ones((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
     eng.consumer._d2 = _FakeS1(choice="opt_a", probs={"opt_a": float("nan")})
     r_nan = eng.consumer.select_or_join(turn_seq=3)
     assert r_nan.hit is False and r_nan.decision == "s1_error"
@@ -819,7 +820,7 @@ def test_cag_astra_round2_fixes() -> None:
         api_key="k",
         ik_check_fn=lambda *_a, **_k: {"reachable": True},
     )
-    eng_stale.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=time.monotonic() - 10.0)
+    eng_stale.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), holding=False, obs_ts=time.monotonic() - 10.0)
     eng_stale.pool.admit(_make_cand("st_fb", "robot.goto([0.1, 0, 0.2])", obs_epoch=1))
     eng_stale.consumer._d2 = _FakeS1()
     res_stale_fb = eng_stale.consumer.select_or_join(turn_seq=6)
@@ -859,7 +860,7 @@ def test_cag_astra_round2_fixes() -> None:
     # NEW-01 expired deadline aborts S1 selection cleanly
     c_dl = _make_cand("dl1", "robot.goto([0.1, 0, 0.2])", obs_epoch=2)
     assert eng.pool.admit(c_dl)[0] is True
-    eng.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.3))
+    eng.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.3), holding=False)
     eng.consumer._d2 = _FakeS1()
     res_dl = eng.consumer.select_or_join(turn_seq=5, deadline=time.monotonic() + 0.1)
     assert res_dl.hit is False and res_dl.decision == "deadline_expired"
@@ -1043,6 +1044,9 @@ def test_v392_unfenced_raw_python_fast_slot_and_clean_perception_telemetry() -> 
     assert _extract_all_codes_from_reply(r_big, allowed_tool_names={"python"}) == ([], False)
     r_big_fenced = Reply(text="```python\nrobot.goto([0.1, 0.0, 0.2])\n```\n" + ("y" * (_MAX_TOOL_CALL_ARGS_BYTES + 16)), calls=[], finish_reason="stop", usage={})
     assert _extract_all_codes_from_reply(r_big_fenced, allowed_tool_names={"python"}) == ([], False)
+    # P2: Raw whitespace-padded oversized text rejected BEFORE `.strip()`!
+    r_big_ws = Reply(text=(" " * (_MAX_TOOL_CALL_ARGS_BYTES + 16)) + "robot.goto([0.1, 0.0, 0.2])", calls=[], finish_reason="stop", usage={})
+    assert _extract_all_codes_from_reply(r_big_ws, allowed_tool_names={"python"}) == ([], False)
     r_bad_api = Reply(text="robot.goto([0.1, 0.0, 0.2], gripper='close')", calls=[], finish_reason="stop", usage={})
     c_bad_raw = _make_cand("raw_bad_api", "")
     c_bad_raw.reply = r_bad_api
@@ -1183,7 +1187,14 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
     )
     assert pool._holding_flipped(c_rel_drop, False, {"left": False, "right": False}) is True
 
-    # 4. P1-05: Mid-S1 holding drop (without bumping hard_epoch) is caught atomically in consume() -> stale_after_s1!
+    # P1-NEW-02: Missing global live_holding=None fails CLOSED when holding_at_spawn is known!
+    c_hold_t = _make_cand("hold_true_spawn", "robot.goto([0.14, 0.05, 0.22])", holding_at_spawn=True)
+    c_hold_f = _make_cand("hold_false_spawn", "robot.goto([0.14, 0.05, 0.22])", holding_at_spawn=False)
+    assert pool._holding_flipped(c_hold_t, None, None) is True
+    assert pool._holding_flipped(c_hold_f, None, None) is True
+    assert pool._holding_flipped(c_hold_t, True, None) is False
+
+    # 4. P1-05 & P1-NEW-01: Mid-S1 holding drop (unchanged hard_epoch) caught atomically for BOTH live_fresh AND contingency_nominal!
     sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=True)
     c_mid_drop = _make_cand("mid_s1_drop", "robot.goto([0.14, 0.05, 0.22])", holding_at_spawn=True, obs_epoch=2)
     pool.admit(c_mid_drop)
@@ -1201,6 +1212,36 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
     )
     r_mid = cons.select_or_join(turn_seq=2)
     assert r_mid.hit is False and r_mid.decision == "stale_after_s1"
+
+    # P1-NEW-01: Same mid-S1 holding drop with branch_type="contingency_nominal" -> evicted / stale_after_s1!
+    sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=True)
+    c_mid_nom = _make_cand(
+        "mid_s1_drop_nom",
+        "robot.goto([0.16, 0.05, 0.22])",
+        branch_type="contingency_nominal",
+        scenario_label="nominal_success",
+        holding_at_spawn=True,
+        obs_epoch=3,
+    )
+    pool.admit(c_mid_nom)
+    r_mid_nom = cons.select_or_join(turn_seq=2)
+    assert r_mid_nom.hit is False and r_mid_nom.decision == "stale_after_s1"
+
+    # P1-NEW-03: Deterministic atomic_consume_candidate concurrency check — newer holding drop beats stale post_state_info!
+    snap_pre = sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=True)
+    c_race = _make_cand("race_drop", "robot.goto([0.17, 0.05, 0.22])", holding_at_spawn=True, obs_epoch=snap_pre.obs_epoch)
+    pool.admit(c_race)
+    # Concurrent thread publishes holding=False right before atomic_consume_candidate runs
+    t_pub = threading.Thread(target=lambda: sched.publish_live_obs(tcp_xyz=(0.0, 0.0, 0.30), holding=False))
+    t_pub.start()
+    t_pub.join()
+    consumed_race, snap_after = sched.atomic_consume_candidate(
+        "race_drop",
+        expected_hard_epoch=snap_pre.hard_epoch,
+        expected_obs_epoch=snap_pre.obs_epoch,
+        post_state_info={"holding": True},  # stale pre-S1 state MUST NOT override newer snap_after!
+    )
+    assert consumed_race is None and snap_after.holding is False and pool.size() == 0
 
     # 5. Exact 3-tier S1 gate: nominal (0.68/0.25) vs live_fresh (0.78/0.35) vs non-nominal & unknown (0.92/0.75)
     sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
@@ -1221,9 +1262,10 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
     r_fr_hi = cons.select_or_join(turn_seq=5, post_state_info={"tcp_xyz": (0.04, 0.0, 0.30)})
     assert r_fr_hi.hit is True and r_fr_hi.decision == "hit_fresh"
 
-    # 5c. Non-nominal & unknown branch_type BOTH require strict 0.92 / 0.75 NomGate!
+    # 5c. Non-nominal & unknown branch_type (including live_fresh_unknown!) BOTH require strict 0.92 / 0.75 NomGate!
     cons.reset_consec()
-    c_unk = _make_cand("unk_tier", "robot.goto([0.24, 0.05, 0.20])", branch_type="mystery_branch", obs_epoch=5)
+    c_unk = _make_cand("unk_tier", "robot.goto([0.24, 0.05, 0.20])", branch_type="live_fresh_unknown", obs_epoch=5)
+    assert c_unk.is_fresh is False
     pool.admit(c_unk)
     cons._d2 = _FakeS1(choice="opt_a", probs={"opt_a": 0.89, "none_replan": 0.11})
     r_unk_lo = cons.select_or_join(turn_seq=6)
