@@ -55,9 +55,10 @@ def _msgs() -> List[Dict[str, Any]]:
     ]
 
 
-def test_v34_continuous_s2_precomputes_s1_instant_picks_pipeline() -> None:
-    """Full pipeline: Turn 1 live S2 -> Motion 1 launches Wave 1 -> Turn 2 S1 instant pick (0 live S2!) ->
-    Motion 2 launches Wave 2 -> Turn 3 S1 instant pick (0 live S2!)."""
+def test_v34_continuous_s2_precomputes_s1_instant_picks_pipeline(monkeypatch: Any) -> None:
+    """Full pipeline (with RTC_MC_MAX_CONSEC_HITS=0 unlimited chaining): Turn 1 live S2 -> Motion 1 launches Wave 1 ->
+    Turn 2 S1 instant pick (0 live S2!) -> Motion 2 launches Wave 2 -> Turn 3 S1 instant pick (0 live S2!)."""
+    monkeypatch.setenv("RTC_MC_MAX_CONSEC_HITS", "0")
     counts = {"live_s2": 0, "mc_s2": 0, "d2_mc": 0}
 
     def s2_handler(req: httpx.Request) -> httpx.Response:
@@ -1096,6 +1097,7 @@ def test_v34_post_motion_look_preservation_real_cells_audit_and_52_defaults(monk
         assert gw.telemetry()["mc_waves_started"] == 1
 
         # Cropped / grid / marked / failed `look()` after motion MUST invalidate wave & reset `_cell_motion_idx`!
+        gw.contingency_preparer.reset_consec_hits()
         for bad_look_kw in (
             {"crop": (0, 0, 100, 100), "zoom": 2},
             {"grid": True},
@@ -1367,6 +1369,7 @@ def test_v35_compaction_guard_hetero_race_calibrated_s1_and_mc_bok_reuse() -> No
         assert "0.52" in r_hit.calls[0]["function"]["arguments"]
 
         # Case B: S1 error/429 -> Zero-Waste MC->BoK reuse! Only 2 fresh live racers spawned + 1 reused MC = 3 BoK cands!
+        gw_mc.contingency_preparer.reset_consec_hits()
         s1_case["mode"] = "timeout_429"
         live_before = live_counts["n"]
         gw_mc.contingency_preparer.start_wave(slot_mc, ComplexityContext(op_name="goto"), action_summary="goto")
@@ -1474,6 +1477,7 @@ def test_v351_synthetic_turn_t_minus_1_anti_replay_and_holding_safety_gate() -> 
         non_nominal_min_prob=0.55,
         min_margin=0.12,
         non_nominal_min_margin=0.12,
+        max_consec_hits=0,
         drain_s=2.0,
         grace_s=0.3,
         async_transport=httpx.MockTransport(s2_handler),
@@ -1815,6 +1819,7 @@ def test_v352_no_stale_rgb_action_only_by_proj_compaction_thinking_and_400_autos
         non_nominal_min_prob=0.55,
         min_margin=0.12,
         non_nominal_min_margin=0.12,
+        max_consec_hits=0,
         drain_s=2.0,
         grace_s=0.3,
         async_transport=httpx.MockTransport(s2_handler),
@@ -2079,6 +2084,7 @@ def test_v353_decision2_429_resilience_and_dual_arm_by_guard(monkeypatch):
             decision2_client=d2_mock,
             mc_mode="fixed",
             fixed_b=1,
+            max_consec_hits=0,
             drain_s=2.0,
             grace_s=0.2,
             async_transport=httpx.MockTransport(s2_left_by),
@@ -2722,6 +2728,7 @@ def test_v361_calibrated_s1_nominal_vs_non_nominal_thresholds(monkeypatch) -> No
         decision2_client=d2,
         mc_mode="fixed",
         fixed_b=2,
+        max_consec_hits=0,
         drain_s=2.0,
         grace_s=0.2,
         async_transport=httpx.MockTransport(s2_ab),
@@ -3648,3 +3655,208 @@ def test_v371_mc_disable_thinking_opt_in_and_live_isolation(monkeypatch: Any) ->
     for mb in mc1:
         assert mb.get("chat_template_kwargs") == {"enable_thinking": False}
         assert "reasoning_effort" not in mb
+
+
+def test_v372_consec_mc_hit_cap_skips_and_resets_after_live_s2(monkeypatch: Any) -> None:
+    """v3.7.2 (#391): Default `RTC_MC_MAX_CONSEC_HITS=1` forces 1 live S2 grounding turn after an MC hit
+    (incrementing `mc_consec_cap_skipped` once per capped turn without wasting speculative branches),
+    then resets cleanly after live S2 so the subsequent turn can hit MC again."""
+    monkeypatch.delenv("RTC_MC_MAX_CONSEC_HITS", raising=False)
+    counts = {"live_s2": 0, "mc_s2": 0, "mc_wave_idx": 0}
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        last_c = body["messages"][-1]["content"]
+        is_mc = isinstance(last_c, list) and any(
+            isinstance(p, dict) and "Speculative Contingency Preparation" in str(p.get("text", ""))
+            for p in last_c
+        )
+        if is_mc:
+            counts["mc_s2"] += 1
+            txt = str(last_c[0].get("text", ""))
+            z_val = 0.30 if counts["mc_wave_idx"] <= 1 else 0.36
+            code = (
+                f"# TRIGGER: motion completed cleanly\nrobot.goto([0.52, 0.00, {z_val:.2f}])"
+                if "Option A" in txt
+                else f"# TRIGGER: slight offset\nrobot.goto([0.46, 0.04, {z_val - 0.04:.2f}])"
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(code), delay_s=0.01))
+        counts["live_s2"] += 1
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_FastSSE(_sse_code("robot.goto([0.40, 0.00, 0.20])"), delay_s=0.01),
+        )
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        qs = json.loads(req.content.decode("utf-8")).get("questions", {})
+        if "select_contingency" in qs:
+            return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.90, "opt_b": 0.05, "none_replan": 0.05}}}})
+        return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.85, "cand_1": 0.10, "none_replan": 0.05}}}})
+
+    d2 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        reasoning_effort="medium",
+        max_tokens=8192,
+        k=2,
+        action_m=1,
+        action_harvest_s=0.1,
+        async_rtc_enabled=True,
+        mc_mode="fixed",
+        mc_fixed_b=2,
+        smart_k1_enabled=False,
+        decision2_client=d2,
+        render_overlay_fn=lambda _c: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+        ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+
+    class _Sess:
+        over = False
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "image":
+                return np.zeros((24, 24, 3), dtype=np.uint8)
+            if name == "state":
+                return types.SimpleNamespace(at=[0.40, 0.00, 0.20])
+            time.sleep(0.02)
+            return types.SimpleNamespace(ok=True, reached=True, blocked=False, dropped=False, refused=False, at=[0.40, 0.00, 0.20], steps=3)
+
+    proxy = PreemptibleSessionProxy(_Sess(), lambda: gw.streamer, contingency_getter=lambda: gw.contingency_preparer, chunk_m=0.0)
+    try:
+        # Turn 1: Live S2 -> Motion 1 -> Wave 1
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        live_t1 = counts["live_s2"]
+        counts["mc_wave_idx"] = 1
+        proxy.dispatch("goto", ([0.40, 0.00, 0.20],), {})
+        mc_after_w1 = counts["mc_s2"]
+        assert mc_after_w1 == 2
+
+        # Turn 2: 1st MC HIT (consec_mc_hits becomes 1 == max_consec_hits)!
+        r2 = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.30" in r2.calls[0]["function"]["arguments"]
+        assert counts["live_s2"] == live_t1
+
+        # Motion 2 (executing Turn 2's MC hit) -> capped! Spawns 0 wasted MC branches; Turn 3 MUST run live S2!
+        counts["mc_wave_idx"] = 2
+        proxy.dispatch("goto", ([0.52, 0.00, 0.30],), {})
+        assert counts["mc_s2"] == mc_after_w1, "Capped turn must NOT spawn wasted speculative MC branches!"
+        r3 = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.40" in r3.calls[0]["function"]["arguments"]
+        assert counts["live_s2"] > live_t1, "Turn 3 after consec MC cap MUST re-ground via live S2!"
+        live_t3 = counts["live_s2"]
+
+        # Motion 3 (after Turn 3 live S2 reset consec counter to 0!) -> Wave 2 spawns & Turn 4 hits MC again!
+        proxy.dispatch("goto", ([0.40, 0.00, 0.20],), {})
+        r4 = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.36" in r4.calls[0]["function"]["arguments"]
+        assert counts["live_s2"] == live_t3, "Turn 4 after live S2 reset must hit MC with 0 live S2 calls!"
+
+        tel = gw.telemetry()
+        assert tel["mc_max_consec_hits"] == 1
+        assert tel["mc_consec_cap_skipped"] == 1
+        assert tel["mc_hits"] == 2
+        assert tel["mc_waves_started"] == 2
+    finally:
+        gw.close()
+
+
+def test_v372_holding_suppresses_contact_retry_and_prompt_gripper_hygiene() -> None:
+    """v3.7.2 (#391): Verify `post_holding=True` (and dual-arm `arms_holding`) suppresses `contact_failure_retry`
+    (`opt_C`) while keeping `nominal_success` (`opt_A`) and incrementing `mc_holding_retry_suppressed`;
+    and verify MC prompts explicitly instruct `robot.gripper('close')` / `robot.gripper('open')`."""
+    from hexashell.runtime.llm import Gateway
+    from robodive_v3.async_rtc import LatestObsSlot
+    from robodive_v3.contingency import ComplexityContext, ContingencyPreparer
+
+    seen_prompts: List[str] = []
+    seen_d2_criteria: List[set[str]] = []
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        txt = str(body["messages"][-1]["content"][0]["text"])
+        seen_prompts.append(txt)
+        if "Option A" in txt:
+            code = "# TRIGGER: holding workpiece cleanly\nrobot.goto([0.58, 0.29, 0.12])"
+        elif "Option B" in txt:
+            code = "# TRIGGER: slightly off center\nrobot.goto([0.61, 0.29, 0.16])"
+        else:
+            code = "# TRIGGER: grasp missed or slipped\nrobot.goto([0.58, 0.29, 0.34])"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(code), delay_s=0.01))
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        crit = json.loads(req.content.decode("utf-8"))["questions"]["select_contingency"]["criteria"]
+        seen_d2_criteria.append(set(crit.keys()))
+        probs = {k: (0.86 if k == "opt_a" else 0.07) for k in crit.keys()}
+        return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": probs}}})
+
+    base_gw = Gateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b")
+    loop = asyncio.new_event_loop()
+    d2 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
+    prep = ContingencyPreparer(
+        endpoints=["http://ep0:18400/v1/chat/completions"],
+        api_key="dummy",
+        body_builder=base_gw.body,
+        pieces_factory=base_gw.pieces,
+        run_coro_fn=loop.run_until_complete,
+        decision2_client=d2,
+        mc_mode="fixed",
+        fixed_b=3,
+        max_consec_hits=0,
+        drain_s=2.0,
+        grace_s=0.3,
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    rgb = {"primary": np.zeros((24, 24, 3), dtype=np.uint8)}
+    try:
+        msgs = _msgs()
+        slot = LatestObsSlot(
+            obs_ts=time.monotonic(),
+            primary_rgb=np.zeros((24, 24, 3), dtype=np.uint8),
+            tcp_xyz=(0.58, 0.29, 0.16),
+            task_description="place workpiece",
+            conv_wire=tuple(msgs),
+            tools=tuple(NATIVE_TOOLS),
+        )
+        # 1. `holding=True` -> MUST suppress `opt_c` (`contact_failure_retry`), keeping `opt_a` & `opt_b`!
+        prep.update_context(msgs, NATIVE_TOOLS, task_description="place workpiece", turn_seq=1, active_reply_code="robot.goto([0.58, 0.29, 0.16])")
+        prep.start_wave(slot, ComplexityContext(op_name="goto", move_dist_m=0.05), action_summary="goto([0.58, 0.29, 0.16])")
+        res1 = prep.select_or_fallback(
+            required_turn_seq=1,
+            task_description="place workpiece",
+            ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+            overlay_fn=lambda _o: rgb,
+            post_state_info={"tcp_xyz": (0.58, 0.29, 0.16), "holding": True, "summary": "holding=True"},
+            deadline=time.monotonic() + 10.0,
+        )
+        assert res1 is not None and res1.hit is True and res1.chosen_option is not None and res1.chosen_option.option_id == "A"
+        assert seen_d2_criteria[-1] == {"opt_a", "opt_b", "none_replan"}, f"opt_c must be suppressed when holding=True, got {seen_d2_criteria[-1]}"
+
+        # 2. `holding=False` -> MUST KEEP `opt_c` so real missed grasps can retry!
+        prep.update_context(msgs, NATIVE_TOOLS, task_description="place workpiece", turn_seq=2, active_reply_code="robot.gripper('close')")
+        prep.start_wave(slot, ComplexityContext(op_name="gripper", has_grip_arg=True), action_summary="gripper('close')")
+        res2 = prep.select_or_fallback(
+            required_turn_seq=2,
+            task_description="place workpiece",
+            ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+            overlay_fn=lambda _o: rgb,
+            post_state_info={"tcp_xyz": (0.58, 0.29, 0.16), "holding": False, "summary": "holding=False"},
+            deadline=time.monotonic() + 10.0,
+        )
+        assert res2 is not None and res2.hit is True
+        assert seen_d2_criteria[-1] == {"opt_a", "opt_b", "opt_c", "none_replan"}, f"opt_c must be kept when holding=False, got {seen_d2_criteria[-1]}"
+
+        # 3. Verify explicit gripper API hygiene in MC prompt + telemetry counter!
+        assert seen_prompts and all(
+            "robot.gripper('close')" in p and "robot.gripper('open')" in p for p in seen_prompts
+        )
+        tel = prep.telemetry()
+        assert tel["mc_holding_retry_suppressed"] == 1
+    finally:
+        loop.run_until_complete(d2.close())
+        prep.close()
+        loop.close()
+        base_gw.close()

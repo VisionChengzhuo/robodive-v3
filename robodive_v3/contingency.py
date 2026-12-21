@@ -1265,6 +1265,33 @@ def _violates_holding_safety(
     return False
 
 
+def _is_holding_retry_suppressed(
+    opt: ContingencyOption,
+    *,
+    holding: Optional[bool],
+    arms_holding: Optional[Mapping[str, bool]] = None,
+) -> bool:
+    """v3.7.2 (#390/#391): Suppress `contact_failure_retry` (`opt_C`) when live post-motion state confirms
+    the active arm is already `holding=True` (prevents false-alarm retract/retry loops while holding!)."""
+    if opt.scenario_label != "contact_failure_retry":
+        return False
+    has_dual = isinstance(arms_holding, Mapping) and len(arms_holding) > 0
+    if has_dual:
+        touched: set[str] = set()
+        if opt.arm in ("left", "right"):
+            touched.add(str(opt.arm))
+        for a in (opt.extracted_actions or ()):
+            if a.get("fn") == "look":
+                continue
+            arm_v = a.get("arm")
+            if arm_v in ("left", "right"):
+                touched.add(str(arm_v))
+        if touched:
+            return any(bool(arms_holding.get(a, False)) for a in touched)
+        return any(bool(v) for v in arms_holding.values())
+    return holding is True
+
+
 def _resolve_mc_endpoints(default_endpoints: Sequence[str]) -> Tuple[List[str], bool]:
     """Resolve optional `V3_MC_API_BASES` dedicated MC endpoints (falling back to `default_endpoints`)."""
     raw = os.environ.get("V3_MC_API_BASES", "").strip()
@@ -1360,6 +1387,7 @@ class ContingencyPreparer:
         branch_max_tokens: Optional[int] = None,
         fast_budget: Optional[bool] = None,
         disable_thinking: Optional[bool] = None,
+        max_consec_hits: Optional[int] = None,
         stream: bool = True,
         ca_file: Optional[str] = None,
         async_transport: Optional[httpx.AsyncBaseTransport] = None,
@@ -1465,6 +1493,14 @@ class ContingencyPreparer:
             if disable_thinking is not None
             else _env_bool("RTC_MC_DISABLE_THINKING", False)
         )
+        # v3.7.2 (#390/#391): Cap consecutive MC hits without an intervening live S2 grounding turn (`0` = unlimited).
+        self._max_consec_hits: int = (
+            max(0, int(max_consec_hits))
+            if max_consec_hits is not None
+            else _env_int("RTC_MC_MAX_CONSEC_HITS", 1, minimum=0)
+        )
+        self._consec_mc_hits: int = 0
+        self._last_consec_cap_turn_seq: int = -1
 
         # Conversation & execution context state
         self._ctx_lock = threading.Lock()
@@ -1509,6 +1545,8 @@ class ContingencyPreparer:
         self._mc_spatial_dedup_dropped: int = 0
         self._mc_replay_rejected: int = 0
         self._mc_holding_vetoed: int = 0
+        self._mc_holding_retry_suppressed: int = 0
+        self._mc_consec_cap_skipped: int = 0
         self._mc_s1_errors: int = 0
         self._mc_s1_latency_sum_ms: float = 0.0
         self._mc_s1_calls: int = 0
@@ -1575,6 +1613,12 @@ class ContingencyPreparer:
     def set_active_reply_code(self, code: str) -> None:
         with self._ctx_lock:
             self._active_reply_code = str(code or "")
+
+    def reset_consec_hits(self) -> None:
+        """Reset consecutive MC-hit counter after a live S2 grounding turn (v3.7.2)."""
+        with self._ctx_lock:
+            self._consec_mc_hits = 0
+            self._last_consec_cap_turn_seq = -1
 
     def record_motion_outcome(
         self,
@@ -1681,6 +1725,15 @@ class ContingencyPreparer:
             task_desc = slot.task_description or self._task_description
             turn_seq = self._current_turn_seq
             active_code = self._active_reply_code
+            consec_capped = self._max_consec_hits > 0 and self._consec_mc_hits >= self._max_consec_hits
+            count_cap_skip = consec_capped and (turn_seq != self._last_consec_cap_turn_seq)
+            if count_cap_skip:
+                self._last_consec_cap_turn_seq = turn_seq
+        if consec_capped:
+            if count_cap_skip:
+                with self._tel_lock:
+                    self._mc_consec_cap_skipped += 1
+            return 0
         if not conv_wire or not tools or not self._endpoints:
             return 0
 
@@ -1863,7 +1916,8 @@ class ContingencyPreparer:
             exec_line += f" | CELL: {code_snippet}"
         trigger_contract = (
             "Start your Python code block with a 1-line observable RGB verification comment: "
-            "`# TRIGGER: <concise observable post-motion RGB condition that makes this option the right next step>`."
+            "`# TRIGGER: <concise observable post-motion RGB condition that makes this option the right next step>`. "
+            "Use `robot.gripper('close')` or `robot.gripper('open')` (never partial numeric values like `0.4`)."
         )
         fast_hint = (
             " Keep it concise (1-line `# TRIGGER:` comment + 1-3 executable lines directly reusing already-measured "
@@ -2243,6 +2297,17 @@ class ContingencyPreparer:
         if stop():
             self.invalidate_wave()
             return None
+        with self._ctx_lock:
+            consec_capped = self._max_consec_hits > 0 and self._consec_mc_hits >= self._max_consec_hits
+            count_cap_skip = consec_capped and (int(required_turn_seq) != self._last_consec_cap_turn_seq)
+            if count_cap_skip:
+                self._last_consec_cap_turn_seq = int(required_turn_seq)
+        if consec_capped:
+            self.invalidate_wave()
+            if count_cap_skip:
+                with self._tel_lock:
+                    self._mc_consec_cap_skipped += 1
+            return None
 
         wave, ready_opts, wait_drain_s = self._collect_ready_options(
             required_turn_seq=required_turn_seq,
@@ -2345,6 +2410,7 @@ class ContingencyPreparer:
         safe_opts: List[ContingencyOption] = []
         replay_rej = 0
         holding_veto = 0
+        holding_retry_suppressed = 0
         for opt in ready_opts:
             if _is_stale_replay_option(
                 opt,
@@ -2365,11 +2431,19 @@ class ContingencyPreparer:
             ):
                 holding_veto += 1
                 continue
+            if _is_holding_retry_suppressed(
+                opt,
+                holding=post_holding,
+                arms_holding=post_arms_holding,
+            ):
+                holding_retry_suppressed += 1
+                continue
             safe_opts.append(opt)
-        if replay_rej > 0 or holding_veto > 0:
+        if replay_rej > 0 or holding_veto > 0 or holding_retry_suppressed > 0:
             with self._tel_lock:
                 self._mc_replay_rejected += replay_rej
                 self._mc_holding_vetoed += holding_veto
+                self._mc_holding_retry_suppressed += holding_retry_suppressed
         if not safe_opts:
             return _record_replan("all_replay_or_unsafe")
 
@@ -2664,6 +2738,7 @@ class ContingencyPreparer:
         chosen = opt_by_key[choice]
         with self._ctx_lock:
             self._recent_mc_replans = 0
+            self._consec_mc_hits += 1
             est_s2_s = max(chosen.gen_latency_s, self._last_s2_latency_ema_s) if chosen.gen_latency_s > 0.05 else self._last_s2_latency_ema_s
         overhead_s = wait_drain_s + (s1_ms / 1000.0)
         wall_saved_s = max(0.0, min(20.0, est_s2_s - overhead_s))
@@ -2757,6 +2832,9 @@ class ContingencyPreparer:
                 "mc_spatial_dedup_dropped": self._mc_spatial_dedup_dropped,
                 "mc_replay_rejected": self._mc_replay_rejected,
                 "mc_holding_vetoed": self._mc_holding_vetoed,
+                "mc_holding_retry_suppressed": self._mc_holding_retry_suppressed,
+                "mc_consec_cap_skipped": self._mc_consec_cap_skipped,
+                "mc_max_consec_hits": self._max_consec_hits,
                 "mc_s1_calls": self._mc_s1_calls,
                 "mc_s1_errors": self._mc_s1_errors,
                 "mc_s1_latency_ms": avg_s1_ms,

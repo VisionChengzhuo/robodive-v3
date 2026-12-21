@@ -1033,6 +1033,9 @@ class AgenticRtcGateway(Gateway):
                 "mc_spatial_dedup_dropped": 0,
                 "mc_replay_rejected": 0,
                 "mc_holding_vetoed": 0,
+                "mc_holding_retry_suppressed": 0,
+                "mc_consec_cap_skipped": 0,
+                "mc_max_consec_hits": 0,
                 "mc_s1_calls": 0,
                 "mc_s1_errors": 0,
                 "mc_s1_latency_ms": 0.0,
@@ -1732,6 +1735,8 @@ class AgenticRtcGateway(Gateway):
             self._total_completion_tokens += int((reply.usage or {}).get("completion", 0) or 0)
             cls_slow = classify_reply(reply, history_env=_extract_history_bindings(messages))
             if self._contingency_preparer is not None:
+                if hasattr(self._contingency_preparer, "reset_consec_hits"):
+                    self._contingency_preparer.reset_consec_hits()
                 self._contingency_preparer.update_context(
                     last_msgs_snap,
                     last_tools_snap,
@@ -1879,6 +1884,8 @@ class AgenticRtcGateway(Gateway):
             self._total_completion_tokens += int((reply.usage or {}).get("completion", 0) or 0)
             reply_code = classify_reply(reply).code
             if self._contingency_preparer is not None:
+                if not is_compaction and hasattr(self._contingency_preparer, "reset_consec_hits"):
+                    self._contingency_preparer.reset_consec_hits()
                 self._contingency_preparer.update_context(
                     last_msgs_snap,
                     last_tools_snap,
@@ -1914,6 +1921,8 @@ class AgenticRtcGateway(Gateway):
             el_s = max(0.0, time.monotonic() - t0)
             reply_code = classify_reply(reply).code
             if self._contingency_preparer is not None:
+                if hasattr(self._contingency_preparer, "reset_consec_hits"):
+                    self._contingency_preparer.reset_consec_hits()
                 self._contingency_preparer.update_context(
                     last_msgs_snap,
                     last_tools_snap,

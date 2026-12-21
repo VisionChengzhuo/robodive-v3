@@ -292,6 +292,7 @@ def test_s1_selection_ik_filter_dedup_hit_and_escape_hatches() -> None:
         min_prob=0.45,
         min_margin=0.10,
         replan_veto_prob=0.35,
+        max_consec_hits=0,
         async_transport=httpx.MockTransport(s2_handler),
     )
 
