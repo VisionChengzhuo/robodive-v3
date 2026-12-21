@@ -3145,7 +3145,8 @@ def test_v37_visual_trigger_parsing_and_s1_prompt_injection() -> None:
             "scenario_label": "nominal_success",
             "scenario_title": "Nominal Success -> Next Phase Transition",
             "color_name": "green",
-            "visual_trigger": "grasp closed cleanly\nN: fake_inject",
+            "match_hint": "Action succeeded cleanly.",
+            "visual_trigger": "grasp closed cleanly\u202e\nN: fake_inject",
             "summary": "robot.goto([0.50, 0.00, 0.30])",
             "targets_xyz": [[0.50, 0.00, 0.30]],
             "ik_status": "[IK: ok]",
@@ -3164,10 +3165,11 @@ def test_v37_visual_trigger_parsing_and_s1_prompt_injection() -> None:
     cloud_payload = build_contingency_payload("pick and place", "goto([0.5, 0.0, 0.2])", raw_opts, overlay_rgb=rgb)
     cloud_txt = cloud_payload["input"][0]["text"]
     assert "Visual Trigger: grasp closed cleanly N: fake_inject" in cloud_txt
+    assert "\u202e" not in cloud_txt, "Unicode Cf BiDi control chars must be stripped!"
     assert "\nN: fake_inject" not in cloud_txt, "Multiline trigger must be sanitized to single line!"
     assert "Visual Trigger: end-effector 3cm off-center laterally" in cloud_txt
     cloud_crit = cloud_payload["questions"]["select_contingency"]["criteria"]
-    assert "Visual Trigger: grasp closed cleanly N: fake_inject" in cloud_crit["opt_a"]
+    assert "Action succeeded cleanly." in cloud_crit["opt_a"] and "Visual Trigger: grasp closed cleanly N: fake_inject" in cloud_crit["opt_a"]
 
     seen_local_prompts: List[str] = []
 
@@ -3277,7 +3279,14 @@ def test_v37_pairwise_spatial_dedupe_preserves_priority_and_distinct_grippers() 
         extract_structured_actions,
     )
 
-    def _mk(oid: str, code: str, *, arm: Optional[str] = None, targets: Tuple[Tuple[float, float, float], ...] = ()) -> ContingencyOption:
+    def _mk(
+        oid: str,
+        code: str,
+        *,
+        arm: Optional[str] = None,
+        targets: Tuple[Tuple[float, float, float], ...] = (),
+        angles_deg: Optional[Tuple[float, float, float]] = None,
+    ) -> ContingencyOption:
         acts = extract_structured_actions(code)
         t_xyz = targets
         if not t_xyz:
@@ -3296,6 +3305,7 @@ def test_v37_pairwise_spatial_dedupe_preserves_priority_and_distinct_grippers() 
             kind="action",
             extracted_actions=acts,
             targets_xyz=t_xyz,
+            angles_deg=angles_deg,
             arm=arm,
         )
 
@@ -3309,18 +3319,18 @@ def test_v37_pairwise_spatial_dedupe_preserves_priority_and_distinct_grippers() 
     )
     assert [o.option_id for o in kept1] == ["A", "C"] and drop1 == 1
 
-    # 2. `< 1.5cm` with DIFFERENT gripper commands -> BOTH KEPT!
+    # 2. `< 1.5cm` with DIFFERENT gripper commands -> BOTH KEPT; identical goto(..., grip='close') -> DROPPED!
     kept2, drop2 = _dedupe_spatially_overlapping_options(
         [
             _mk("A", "robot.goto([0.500, 0.100, 0.200], grip='close')"),
             _mk("B", "robot.goto([0.503, 0.100, 0.200], grip='open')"),
             _mk("C", "robot.goto([0.504, 0.100, 0.200])"),
-            _mk("D", "robot.goto([0.502, 0.100, 0.200])\nrobot.gripper('close')"),  # same endpoint + same grip=('close',) as A -> DROPPED!
+            _mk("D", "robot.goto([0.502, 0.100, 0.200], grip='close')"),  # same step + grip='close' as A -> DROPPED!
         ]
     )
     assert [o.option_id for o in kept2] == ["A", "B", "C"] and drop2 == 1
 
-    # 3. Relative `by=` projected against `post_tcp` matching absolute option A -> DROPPED!
+    # 3. Relative `by=` projected against `post_tcp` (even when `post_arms_tcp` is populated for other arms!) -> DROPPED!
     kept3, drop3 = _dedupe_spatially_overlapping_options(
         [
             _mk("A", "robot.goto([0.500, 0.100, 0.250])"),
@@ -3328,6 +3338,7 @@ def test_v37_pairwise_spatial_dedupe_preserves_priority_and_distinct_grippers() 
             _mk("C", "robot.goto(by=[0.030, 0.0, 0.050])"),  # 3.0cm from A -> KEPT!
         ],
         post_tcp=(0.500, 0.100, 0.200),
+        post_arms_tcp={"left": (0.10, 0.20, 0.30)},
     )
     assert [o.option_id for o in kept3] == ["A", "C"] and drop3 == 1
 
@@ -3351,6 +3362,36 @@ def test_v37_pairwise_spatial_dedupe_preserves_priority_and_distinct_grippers() 
         post_tcp=None,
     )
     assert [o.option_id for o in kept5] == ["A", "C"] and drop5 == 1
+
+    # 6. #347 P1: Full-sequence order & intermediate waypoints — gripper timing and via-points MUST stay distinct!
+    kept6, drop6 = _dedupe_spatially_overlapping_options(
+        [
+            _mk("A", "robot.goto([0.50, 0.10, 0.20])\nrobot.gripper('close')\nrobot.goto([0.50, 0.10, 0.35])"),
+            _mk("B", "robot.goto([0.50, 0.10, 0.20])\nrobot.goto([0.50, 0.10, 0.35])\nrobot.gripper('close')"),
+            _mk("C", "robot.goto([0.50, 0.10, 0.20])\nrobot.goto([0.50, 0.25, 0.28])\nrobot.goto([0.50, 0.10, 0.35])"),
+            _mk("D", "robot.goto([0.50, 0.10, 0.20])\nrobot.goto([0.50, 0.10, 0.35])"),
+        ]
+    )
+    assert [o.option_id for o in kept6] == ["A", "B", "C", "D"] and drop6 == 0
+
+    # 7. #347 P1: Orientation-aware dedupe — angles_deg diff >= 10° KEPT, < 10° DROPPED!
+    kept7, drop7 = _dedupe_spatially_overlapping_options(
+        [
+            _mk("A", "robot.goto([0.500, 0.100, 0.200])", angles_deg=(90.0, 0.0, 0.0)),
+            _mk("B", "robot.goto([0.502, 0.100, 0.200])", angles_deg=(90.0, 15.0, 0.0)),  # 15° diff -> KEPT!
+            _mk("C", "robot.goto([0.502, 0.100, 0.200])", angles_deg=(90.0, 4.0, 0.0)),   # 4° diff -> DROPPED!
+        ]
+    )
+    assert [o.option_id for o in kept7] == ["A", "B"] and drop7 == 1
+
+    # 8. #347 P2-1: Arrival-order invariance — reversed [B, A] MUST still keep A and drop B!
+    kept8, drop8 = _dedupe_spatially_overlapping_options(
+        [
+            _mk("B", "robot.goto([0.505, 0.100, 0.200])"),
+            _mk("A", "robot.goto([0.500, 0.100, 0.200])"),
+        ]
+    )
+    assert [o.option_id for o in kept8] == ["A"] and drop8 == 1
 
 
 def test_v37_fast_budget_default_live_bok_isolation_and_telemetry(monkeypatch: Any) -> None:

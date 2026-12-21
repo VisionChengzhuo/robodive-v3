@@ -15,6 +15,7 @@ import random
 import re
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -467,7 +468,7 @@ def build_contingency_payload(
         color = str(opt.get("color_name") or "").strip()
         sc_title = str(opt.get("scenario_title") or opt.get("scenario_label") or "").strip()
         match_hint = str(opt.get("match_hint") or "").strip()
-        raw_vt = "".join(ch if ord(ch) >= 32 else " " for ch in str(opt.get("visual_trigger") or ""))
+        raw_vt = "".join(" " if unicodedata.category(ch)[0] == "C" else ch for ch in str(opt.get("visual_trigger") or ""))
         visual_trigger = re.sub(r"\s+", " ", raw_vt).strip()[:160]
         summary = str(opt.get("summary") or opt.get("code") or "")[:140].replace("\n", " ")
         ik_status = str(opt.get("ik_status") or "").strip()
@@ -479,7 +480,12 @@ def build_contingency_payload(
         color_str = f" ({color})" if color else ""
         vt_line_str = f" | Visual Trigger: {visual_trigger}" if visual_trigger else ""
         lines.append(f"  - Option {oid}{color_str} [{sc_title}]: {summary}{arm_str}{xyz_str}{ik_str}{vt_line_str}")
-        crit_desc = f"Visual Trigger: {visual_trigger}." if visual_trigger else match_hint
+        if visual_trigger and match_hint:
+            crit_desc = f"{match_hint} Visual Trigger: {visual_trigger}."
+        elif visual_trigger:
+            crit_desc = f"Visual Trigger: {visual_trigger}."
+        else:
+            crit_desc = match_hint
         criteria[key] = (
             f"Select Option {oid} [{sc_title}]: {crit_desc} Next action: {summary[:90]}"
         )
@@ -1032,7 +1038,7 @@ class LocalVLMDecisionClient:
             color = str(opt.get("color_name") or "").strip()
             sc_title = str(opt.get("scenario_title") or opt.get("scenario_label") or "").strip()
             match_hint = str(opt.get("match_hint") or "").strip()
-            raw_vt = "".join(ch if ord(ch) >= 32 else " " for ch in str(opt.get("visual_trigger") or ""))
+            raw_vt = "".join(" " if unicodedata.category(ch)[0] == "C" else ch for ch in str(opt.get("visual_trigger") or ""))
             visual_trigger = re.sub(r"\s+", " ", raw_vt).strip()[:160]
             summary = str(opt.get("summary") or opt.get("code") or "")[:140].replace("\n", " ")
             ik_status = str(opt.get("ik_status") or "").strip()

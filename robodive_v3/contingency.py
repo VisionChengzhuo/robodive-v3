@@ -32,6 +32,7 @@ import re
 import ssl
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -236,6 +237,7 @@ CONTINGENCY_SCENARIOS: Tuple[ContingencyScenario, ...] = (
 )
 
 _SCENARIO_BY_LABEL: Dict[str, ContingencyScenario] = {s.scenario_label: s for s in CONTINGENCY_SCENARIOS}
+_OPTION_PRIORITY_RANK: Dict[str, int] = {s.option_id: idx for idx, s in enumerate(CONTINGENCY_SCENARIOS)}
 
 
 @dataclass(frozen=True)
@@ -679,7 +681,7 @@ _TRIGGER_COMMENT_RE = re.compile(r"^\s*#\s*TRIGGER\s*:\s*(.+?)\s*$", re.IGNORECA
 
 
 def _sanitize_single_line(text: str, *, max_len: int = 160) -> str:
-    cleaned = "".join(ch if ord(ch) >= 32 else " " for ch in str(text or ""))
+    cleaned = "".join(" " if unicodedata.category(ch)[0] == "C" else ch for ch in str(text or ""))
     return re.sub(r"\s+", " ", cleaned).strip()[:max_len]
 
 
@@ -710,20 +712,58 @@ def _extract_visual_trigger(
     return _sanitize_single_line(fallback, max_len=max_len), False
 
 
+def _parse_finite_angles(angles_deg: Any) -> Tuple[bool, Optional[Tuple[float, float, float]]]:
+    """Validate optional 3-axis wrist orientation in degrees. Returns `(ok, parsed_or_none)`."""
+    if angles_deg is None:
+        return True, None
+    if not isinstance(angles_deg, (list, tuple)) or len(angles_deg) < 3:
+        return False, None
+    try:
+        vals = (float(angles_deg[0]), float(angles_deg[1]), float(angles_deg[2]))
+    except (TypeError, ValueError, OverflowError):
+        return False, None
+    if not all(math.isfinite(v) for v in vals):
+        return False, None
+    return True, vals
+
+
+def _angles_within_deg(
+    a: Optional[Tuple[float, float, float]],
+    b: Optional[Tuple[float, float, float]],
+    *,
+    max_diff_deg: float = 10.0,
+) -> bool:
+    """Compare optional 3-axis orientations; if either specifies angles_deg, both must match within `< max_diff_deg`."""
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    for va, vb in zip(a, b):
+        diff = abs(((va - vb + 180.0) % 360.0) - 180.0)
+        if diff >= max_diff_deg:
+            return False
+    return True
+
+
 def _option_spatial_signature(
     opt: ContingencyOption,
     *,
     post_tcp: Optional[Tuple[float, float, float]] = None,
     post_arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]] = None,
-) -> Optional[Tuple[str, str, Tuple[float, float, float], Tuple[float, float, float], Tuple[str, ...]]]:
-    """Extract `(frame, arm_key, primary_xyz, final_xyz, grip_seq)` for pairwise spatial deduplication (v3.7).
+) -> Optional[Tuple[str, str, Tuple[Tuple[Any, ...], ...], Optional[Tuple[float, float, float]]]]:
+    """Extract `(frame, arm_key, ordered_steps, angles_deg)` for full-sequence spatial deduplication (v3.7).
 
-    Returns `None` when the option has no spatial motion, uses unparseable dynamic motion (`both`/`goto(var)`),
-    or mixes unresolvable frames — failing open (never falsely dropping distinct options).
+    Each step is `("goto", (x, y, z), grip_cmd)` or `("gripper", grip_cmd)`.
+    Fails open (`return None`) on any unknown action `fn not in ("goto", "gripper")`, unparseable dynamic motion,
+    multi-arm sequence, invalid angles, or mixed frames — never falsely dropping physically distinct plans.
     """
+    ang_ok, parsed_angles = _parse_finite_angles(opt.angles_deg)
+    if not ang_ok:
+        return None
+
     acts = [a for a in (opt.extracted_actions or ()) if a.get("fn") != "look"]
-    grip_cmds: List[str] = []
-    pts: List[Tuple[float, float, float]] = []
+    steps: List[Tuple[Any, ...]] = []
+    has_goto = False
     frame: Optional[str] = None
     arms_seen: List[str] = []
 
@@ -731,20 +771,19 @@ def _option_spatial_signature(
         cur_by_arm: Dict[str, Optional[Tuple[float, float, float]]] = {}
         for a in acts:
             fn = a.get("fn")
+            if fn not in ("goto", "gripper"):
+                return None
             raw_arm = str(a.get("arm") or opt.arm or "").strip().lower()
             arm_k = raw_arm if raw_arm in ("left", "right") else "__default__"
-            if fn == "both":
-                return None
+            arms_seen.append(arm_k)
             if fn == "gripper":
                 gcmd = a.get("grip_cmd")
-                if isinstance(gcmd, str) and gcmd:
-                    grip_cmds.append(gcmd)
-                arms_seen.append(arm_k)
-            elif fn == "goto":
-                arms_seen.append(arm_k)
-                gcmd = a.get("grip_cmd")
-                if isinstance(gcmd, str) and gcmd:
-                    grip_cmds.append(gcmd)
+                if not isinstance(gcmd, str) or not gcmd:
+                    return None
+                steps.append(("gripper", gcmd))
+            else:
+                gcmd_raw = a.get("grip_cmd")
+                gcmd = gcmd_raw if (isinstance(gcmd_raw, str) and gcmd_raw) else None
                 if a.get("target_xyz"):
                     try:
                         pt = (
@@ -760,7 +799,8 @@ def _option_spatial_signature(
                         return None
                     frame = "abs"
                     cur_by_arm[arm_k] = pt
-                    pts.append(pt)
+                    steps.append(("goto", pt, gcmd))
+                    has_goto = True
                 elif isinstance(a.get("by_xyz"), (list, tuple)) and len(a["by_xyz"]) >= 3:
                     try:
                         dx, dy, dz = float(a["by_xyz"][0]), float(a["by_xyz"][1]), float(a["by_xyz"][2])
@@ -769,11 +809,11 @@ def _option_spatial_signature(
                     if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
                         return None
                     if arm_k not in cur_by_arm:
-                        base_pt: Optional[Tuple[float, float, float]] = None
-                        if post_arms_tcp:
-                            base_pt = post_arms_tcp.get(arm_k) if arm_k in post_arms_tcp else None
-                        elif arm_k == "__default__":
-                            base_pt = post_tcp
+                        base_pt: Optional[Tuple[float, float, float]] = (
+                            post_arms_tcp.get(arm_k)
+                            if (post_arms_tcp and arm_k in post_arms_tcp)
+                            else (post_tcp if arm_k == "__default__" else None)
+                        )
                         if base_pt is not None:
                             if frame == "rel":
                                 return None
@@ -791,7 +831,8 @@ def _option_spatial_signature(
                     if not all(math.isfinite(v) for v in nxt):
                         return None
                     cur_by_arm[arm_k] = nxt
-                    pts.append(nxt)
+                    steps.append(("goto", nxt, gcmd))
+                    has_goto = True
                 else:
                     # Unparseable dynamic goto(var) or goto(by=var) -> fail open!
                     return None
@@ -806,16 +847,49 @@ def _option_spatial_signature(
                 return None
             if not all(math.isfinite(v) for v in pt):
                 return None
-            pts.append(pt)
+            steps.append(("goto", pt, None))
+            has_goto = True
 
-    if not pts or frame is None:
+    if not has_goto or not steps or frame is None:
         return None
     unique_arms = set(arms_seen)
     if len(unique_arms) > 1:
-        # Multi-arm sequence -> fail open
         return None
     arm_key = next(iter(unique_arms), "__default__")
-    return (frame, arm_key, pts[0], pts[-1], tuple(grip_cmds))
+    return (frame, arm_key, tuple(steps), parsed_angles)
+
+
+def _steps_spatially_equivalent(
+    steps_a: Tuple[Tuple[Any, ...], ...],
+    steps_b: Tuple[Tuple[Any, ...], ...],
+    *,
+    min_dist_m: float = 0.015,
+) -> bool:
+    if len(steps_a) != len(steps_b):
+        return False
+    for sa, sb in zip(steps_a, steps_b):
+        if sa[0] != sb[0]:
+            return False
+        if sa[0] == "gripper":
+            if sa[1] != sb[1]:
+                return False
+        else:
+            # ("goto", xyz, grip_cmd)
+            if sa[2] != sb[2]:
+                return False
+            if math.dist(sa[1], sb[1]) >= min_dist_m:
+                return False
+    return True
+
+
+def _sort_options_by_priority(options: Sequence[ContingencyOption]) -> List[ContingencyOption]:
+    return [
+        opt
+        for _idx, opt in sorted(
+            enumerate(options),
+            key=lambda pair: (_OPTION_PRIORITY_RANK.get(str(pair[1].option_id or "").strip().upper(), 999), pair[0]),
+        )
+    ]
 
 
 def _dedupe_spatially_overlapping_options(
@@ -824,23 +898,28 @@ def _dedupe_spatially_overlapping_options(
     post_tcp: Optional[Tuple[float, float, float]] = None,
     post_arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]] = None,
     min_dist_m: float = 0.015,
+    max_angle_diff_deg: float = 10.0,
 ) -> Tuple[List[ContingencyOption], int]:
-    """Drop lower-priority options whose predicted endpoints are `< min_dist_m` (1.5cm) from a kept option
-    on the same arm with identical gripper commands, preserving priority order (`A > B > C > D`) (v3.7)."""
+    """Drop lower-priority options whose full ordered step sequence is `< min_dist_m` (1.5cm) & `< 10°`
+    from a kept option on the same arm with identical step types and gripper timing, strictly preserving
+    `A > B > C > D` priority invariant to input order (v3.7)."""
+    ordered = _sort_options_by_priority(options)
     kept: List[ContingencyOption] = []
-    kept_sigs: List[Tuple[str, str, Tuple[float, float, float], Tuple[float, float, float], Tuple[str, ...]]] = []
+    kept_sigs: List[Tuple[str, str, Tuple[Tuple[Any, ...], ...], Optional[Tuple[float, float, float]]]] = []
     dropped = 0
-    for opt in options:
+    for opt in ordered:
         sig = _option_spatial_signature(opt, post_tcp=post_tcp, post_arms_tcp=post_arms_tcp)
         if sig is None:
             kept.append(opt)
             continue
-        frame, arm_k, p_first, p_last, grips = sig
+        frame, arm_k, steps, angles = sig
         is_dup = False
-        for k_frame, k_arm, k_first, k_last, k_grips in kept_sigs:
-            if k_frame != frame or k_arm != arm_k or k_grips != grips:
+        for k_frame, k_arm, k_steps, k_angles in kept_sigs:
+            if k_frame != frame or k_arm != arm_k:
                 continue
-            if math.dist(p_first, k_first) < min_dist_m and math.dist(p_last, k_last) < min_dist_m:
+            if not _angles_within_deg(angles, k_angles, max_diff_deg=max_angle_diff_deg):
+                continue
+            if _steps_spatially_equivalent(steps, k_steps, min_dist_m=min_dist_m):
                 is_dup = True
                 break
         if is_dup:
@@ -2326,11 +2405,12 @@ class ContingencyPreparer:
         if not valid_opts:
             return _record_replan("all_ik_unreachable")
 
-        # 2. Deduplicate identical code + pairwise spatially overlapping options (<1.5cm & identical gripper, A>B>C>D)
+        # 2. Deduplicate identical code + full-sequence pairwise spatial dedupe (<1.5cm & <10deg, strict A>B>C>D order)
+        ordered_valid = _sort_options_by_priority(valid_opts)
         code_dedup_opts: List[ContingencyOption] = []
         seen_norm: set[str] = set()
         code_dedup_dropped = 0
-        for opt in valid_opts:
+        for opt in ordered_valid:
             norm = _normalize_code_for_dedup(opt.code)
             if norm and norm in seen_norm:
                 code_dedup_dropped += 1
