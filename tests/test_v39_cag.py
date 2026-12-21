@@ -873,6 +873,8 @@ def test_cag_chat_completions_url_normalization_and_perception_pause() -> None:
     assert _normalize_chat_completions_url("http://10.0.0.1:18400/v1/chat/completions/") == "http://10.0.0.1:18400/v1/chat/completions"
     assert _normalize_chat_completions_url("http://10.0.0.1:18400/v1") == "http://10.0.0.1:18400/v1/chat/completions"
     assert _normalize_chat_completions_url("http://10.0.0.1:18400") == "http://10.0.0.1:18400/v1/chat/completions"
+    assert _normalize_chat_completions_url("https://host/api") == "https://host/api/chat/completions"
+    assert _normalize_chat_completions_url("https://host/v1/chat/completions?k=v") == "https://host/v1/chat/completions?k=v"
 
     seen_urls: List[str] = []
 

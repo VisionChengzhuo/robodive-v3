@@ -214,15 +214,19 @@ def _sanitize_url(url: str) -> str:
 
 
 def _normalize_chat_completions_url(ep_url: str) -> str:
-    """Normalize endpoint URL to a single `/chat/completions` path without double-appending."""
-    base = str(ep_url or "").strip().rstrip("/")
-    if not base:
+    """Normalize endpoint URL path to `/chat/completions` using urlsplit (preserves custom prefixes & query)."""
+    raw = str(ep_url or "").strip()
+    if not raw:
         return ""
-    if base.endswith("/chat/completions"):
-        return base
-    if base.endswith("/v1"):
-        return base + "/chat/completions"
-    return base + "/v1/chat/completions"
+    parts = urllib.parse.urlsplit(raw)
+    path = parts.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        norm_path = path
+    elif not path:
+        norm_path = "/v1/chat/completions"
+    else:
+        norm_path = path + "/chat/completions"
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, norm_path, parts.query, parts.fragment))
 
 
 def _url_origin(url: str) -> Tuple[str, str, Optional[int]]:
