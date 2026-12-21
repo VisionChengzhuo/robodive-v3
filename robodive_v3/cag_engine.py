@@ -390,6 +390,9 @@ def _extract_all_codes_from_reply(
                 return [], False
             codes.append(code)
         return codes, True
+    # Text fallback (fenced or unfenced) MUST still respect explicit empty allowed_tool_names!
+    if not eff_allowed:
+        return [], False
     txt = str(getattr(reply, "text", "") or "").strip()
     if "```" in txt:
         parts = txt.split("```")
@@ -401,7 +404,16 @@ def _extract_all_codes_from_reply(
                 blk = blk[2:]
             blk = blk.strip()
             if blk:
+                if len(blk.encode("utf-8", "replace")) > _MAX_TOOL_CALL_ARGS_BYTES:
+                    return [], False
                 return [blk], True
+    # v3.9.2 (#716/#717/#721): Under enable_thinking=False, 27B frequently emits clean unfenced Python
+    # (`# TRIGGER: ...\nrobot.goto(...)`) directly in reply.text in 1.0-1.2s; accept ONLY if bounded & valid AST action!
+    if txt:
+        if len(txt.encode("utf-8", "replace")) > _MAX_TOOL_CALL_ARGS_BYTES:
+            return [], False
+        if _classify_code_kind(txt) == "action":
+            return [txt], True
     return [], True
 
 
@@ -464,6 +476,98 @@ def _extract_first_goto_xyz(actions: Sequence[Mapping[str, Any]]) -> Optional[Tu
                 except (TypeError, ValueError):
                     continue
     return None
+
+
+def _derive_expected_holding(
+    active_actions: Sequence[Mapping[str, Any]],
+    arms_holding_at_spawn: Optional[Mapping[str, Optional[bool]]] = None,
+) -> Tuple[Optional[bool], Optional[Dict[str, bool]]]:
+    """Derive expected post-cell holding state (global & per-arm) from Turn-(t-1) `active_actions`.
+
+    Returns `(None, None)` when no explicit grasp/release (`grip_cmd` in `{'close', 'open'}`) occurs.
+    Arm-aware and fail-closed: untouched arms are omitted from `expected_arms_holding` so they remain
+    strictly checked against `arms_holding_at_spawn`.
+    """
+    arm_updates: Dict[str, bool] = {}
+    global_update: Optional[bool] = None
+    for act in active_actions or ():
+        if not isinstance(act, Mapping):
+            continue
+        grip_cmd = str(act.get("grip_cmd") or "").strip().lower()
+        if grip_cmd not in ("close", "open"):
+            continue
+        val = grip_cmd == "close"
+        raw_arm = str(act.get("arm") or "").strip().lower()
+        if raw_arm in ("left", "right"):
+            arm_updates[raw_arm] = val
+        elif raw_arm == "both":
+            arm_updates["left"] = val
+            arm_updates["right"] = val
+        else:
+            global_update = val
+
+    if arm_updates:
+        exp_arms = dict(arm_updates)
+        sim_arms: Dict[str, Optional[bool]] = dict(arms_holding_at_spawn) if arms_holding_at_spawn else {}
+        sim_arms.update(arm_updates)
+        if (
+            (arms_holding_at_spawn or len(sim_arms) >= 2)
+            and sim_arms
+            and all(isinstance(v, bool) for v in sim_arms.values())
+        ):
+            exp_global: Optional[bool] = any(bool(v) for v in sim_arms.values())
+        elif any(bool(v) for v in arm_updates.values()):
+            exp_global = True
+        else:
+            # Single-arm release without knowing the other arm's state -> fail-closed on global
+            exp_global = None
+        return exp_global, exp_arms
+    if global_update is not None:
+        return global_update, None
+    return None, None
+
+
+def _format_active_steps_summary(
+    active_actions: Sequence[Mapping[str, Any]],
+    expected_holding: Optional[bool],
+    expected_arms_holding: Optional[Mapping[str, bool]],
+) -> Tuple[str, int]:
+    """Format an ordered summary of ALL physical steps in Turn-(t-1) so multi-step macro-blocks never replay."""
+    step_strs: List[str] = []
+    for act in active_actions or ():
+        if not isinstance(act, Mapping):
+            continue
+        fn = str(act.get("fn") or "").strip().lower()
+        if fn not in ("goto", "gripper", "both", "home"):
+            continue
+        arm = str(act.get("arm") or "").strip().lower()
+        arm_prefix = f"{arm}, " if arm else ""
+        if fn == "goto":
+            txyz = act.get("target_xyz")
+            bxyz = act.get("by_xyz")
+            if _is_finite_xyz(txyz):
+                loc = f"[{float(txyz[0]):.3f},{float(txyz[1]):.3f},{float(txyz[2]):.3f}]"
+            elif act.get("has_by") and _is_finite_xyz(bxyz):
+                loc = f"by=[{float(bxyz[0]):.3f},{float(bxyz[1]):.3f},{float(bxyz[2]):.3f}]"
+            else:
+                loc = "..."
+            gcmd = str(act.get("grip_cmd") or "").strip().lower()
+            gbit = f", grip='{gcmd}'" if gcmd in ("close", "open") else ""
+            step_strs.append(f"goto({arm_prefix}{loc}{gbit})")
+        elif fn == "gripper":
+            gcmd = str(act.get("grip_cmd") or "").strip().lower() or "?"
+            step_strs.append(f"gripper({arm_prefix}'{gcmd}')")
+        else:
+            step_strs.append(f"{fn}({arm})" if arm else f"{fn}()")
+    if not step_strs:
+        return "", 0
+    seq_txt = " -> ".join(f"step {i}: {s}" for i, s in enumerate(step_strs, 1))
+    if expected_arms_holding:
+        arm_h_txt = ", ".join(f"{k}={v}" for k, v in sorted(expected_arms_holding.items()))
+        seq_txt += f" [expected_arms_holding: {arm_h_txt}]"
+    elif expected_holding is not None:
+        seq_txt += f" [expected_holding={expected_holding}]"
+    return seq_txt, len(step_strs)
 
 
 def _last_assistant_code(conv_wire: Sequence[Mapping[str, Any]]) -> str:
@@ -540,10 +644,13 @@ class CAGConfig:
     macro_chunk: bool = True
     max_stale_consec: int = 1
     max_fresh_consec: int = 4
-    min_prob: float = 0.75
-    min_margin: float = 0.45
+    min_prob: float = 0.68
+    min_margin: float = 0.25
+    live_fresh_min_prob: float = 0.78
+    live_fresh_min_margin: float = 0.35
     non_nominal_min_prob: float = 0.92
     non_nominal_min_margin: float = 0.75
+    tool_choice_mode: str = "auto"
     fast_nominal_model: str = ""
     fast_nominal_bases: Tuple[str, ...] = ()
     fast_nominal_api_key: str = ""
@@ -557,6 +664,8 @@ class CAGConfig:
     def from_env(cls) -> "CAGConfig":
         raw_bases = os.environ.get("CAG_FAST_NOMINAL_BASES", "").strip()
         fn_bases = tuple(u.strip() for u in raw_bases.split(",") if u.strip())
+        raw_tc = os.environ.get("CAG_TOOL_CHOICE", "auto").strip().lower()
+        tc_mode = raw_tc if raw_tc in ("auto", "required", "function") else "auto"
         return cls(
             enabled=_env_bool("RTC_CAG_ENABLED", False),
             concurrency=_env_int("CAG_CONCURRENCY", 4, 1, 8),
@@ -569,10 +678,13 @@ class CAGConfig:
             macro_chunk=_env_bool("CAG_MACRO_CHUNK", True),
             max_stale_consec=_env_int("CAG_MAX_STALE_CONSEC", 1, 0, 10),
             max_fresh_consec=_env_int("CAG_MAX_FRESH_CONSEC", 4, 0, 20),
-            min_prob=_env_float("CAG_MIN_PROB", 0.75, 0.0, 1.0),
-            min_margin=_env_float("CAG_MIN_MARGIN", 0.45, 0.0, 1.0),
+            min_prob=_env_float("CAG_MIN_PROB", 0.68, 0.0, 1.0),
+            min_margin=_env_float("CAG_MIN_MARGIN", 0.25, 0.0, 1.0),
+            live_fresh_min_prob=_env_float("CAG_LIVE_FRESH_MIN_PROB", 0.78, 0.0, 1.0),
+            live_fresh_min_margin=_env_float("CAG_LIVE_FRESH_MIN_MARGIN", 0.35, 0.0, 1.0),
             non_nominal_min_prob=_env_float("CAG_NON_NOMINAL_MIN_PROB", 0.92, 0.0, 1.0),
             non_nominal_min_margin=_env_float("CAG_NON_NOMINAL_MIN_MARGIN", 0.75, 0.0, 1.0),
+            tool_choice_mode=tc_mode,
             fast_nominal_model=os.environ.get("CAG_FAST_NOMINAL_MODEL", "").strip(),
             fast_nominal_bases=fn_bases,
             fast_nominal_api_key=os.environ.get("CAG_FAST_NOMINAL_API_KEY", "").strip(),
@@ -603,36 +715,37 @@ _API_HYGIENE_CONTRACT = (
     "use `grip='open'|'close'` on `goto` (never `gripper=`), and never read `.holding` on a `Move` result."
 )
 
-# Fastest-first slot order (v3.9.1):
-#   t+0.00s Slot 0: contingency_nominal (NoThink ~1.2s -> beats even short 1.3s moves!)
-#   t+0.35s Slot 1: live_fresh_fast (low effort ~1.8s)
-#   t+0.70s Slot 2: contingency_misalign (27B NoThink)
-#   t+1.05s Slot 3: live_fresh_deep (medium effort)
-#   t+1.40s Slot 4: contingency_recovery (27B NoThink)
+# Fastest-first slot order (v3.9.2):
+#   t+0.00s Slot 0: contingency_nominal (NoThink max_tokens=384 ~1.0s -> beats even short 1.3s moves!)
+#   t+0.35s Slot 1: live_fresh_fast (NoThink max_tokens=384 ~1.5s with LIVE fresh RGB!)
+#   t+0.70s Slot 2: contingency_misalign (NoThink max_tokens=384)
+#   t+1.05s Slot 3: live_fresh_deep (medium effort, max_tokens=1280)
+#   t+1.40s Slot 4: contingency_recovery (NoThink max_tokens=384)
 DEFAULT_SLOT_MATRIX: Tuple[SlotSpec, ...] = (
     SlotSpec(
         slot_id=0,
         branch_type="contingency_nominal",
         enable_thinking=False,
         reasoning_effort=None,
-        max_tokens=512,
+        max_tokens=384,
         allow_fast_nominal_override=True,
         scenario_label="nominal_success",
         scenario_prompt=(
-            "Assume the currently executing motion block succeeds cleanly. Emit ONLY the next-stage executable "
+            "Assume the currently executing motion block succeeds cleanly. Prefer direct goto/gripper continuation "
+            "from already-localized coordinates (avoid perception-only turns). Emit ONLY the next-stage executable "
             "Python action `python` tool call (1-3 lines). " + _API_HYGIENE_CONTRACT
         ),
     ),
     SlotSpec(
         slot_id=1,
         branch_type="live_fresh_fast",
-        enable_thinking=True,
-        reasoning_effort="low",
-        max_tokens=768,
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=384,
         scenario_label="live_fresh_fast",
         scenario_prompt=(
             "Based on the latest live camera images and robot state, the active cell above is ALREADY EXECUTING/COMPLETING. "
-            "Emit ONLY the NEXT distinct executable physical action `python` tool call. " + _API_HYGIENE_CONTRACT
+            "Emit ONLY the NEXT distinct executable physical action `python` tool call (1-3 lines). " + _API_HYGIENE_CONTRACT
         ),
     ),
     SlotSpec(
@@ -640,7 +753,7 @@ DEFAULT_SLOT_MATRIX: Tuple[SlotSpec, ...] = (
         branch_type="contingency_misalign",
         enable_thinking=False,
         reasoning_effort=None,
-        max_tokens=512,
+        max_tokens=384,
         allow_fast_nominal_override=False,
         scenario_label="minor_misalignment",
         scenario_prompt=(
@@ -666,7 +779,7 @@ DEFAULT_SLOT_MATRIX: Tuple[SlotSpec, ...] = (
         branch_type="contingency_recovery",
         enable_thinking=False,
         reasoning_effort=None,
-        max_tokens=512,
+        max_tokens=384,
         allow_fast_nominal_override=False,
         scenario_label="contact_failure_retry",
         scenario_prompt=(
@@ -735,6 +848,8 @@ class CAGCandidate:
     used_synthetic_no_rgb: bool = False
     arms_tcp_at_spawn: Optional[Dict[str, Tuple[float, float, float]]] = None
     active_target_tcp: Optional[Tuple[float, float, float]] = None
+    expected_holding: Optional[bool] = None
+    expected_arms_holding: Optional[Dict[str, bool]] = None
     ik_verified: bool = False
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -1132,13 +1247,27 @@ class CandidatePool:
         live_holding: Optional[bool],
         live_arms_holding: Optional[Mapping[str, Optional[bool]]],
     ) -> bool:
-        if live_holding is not None and cand.holding_at_spawn is not None and live_holding != cand.holding_at_spawn:
-            return True
-        if live_arms_holding and cand.arms_holding_at_spawn:
+        """Arm-aware, fail-closed holding consistency guard (#721/#722):
+        Allows planned grasp/release transitions (`expected_holding` / `expected_arms_holding`) derived from
+        Turn-(t-1) `active_actions`, while strictly evicting failed grasps, missed releases, and unexpected slips!"""
+        exp_arms = cand.expected_arms_holding or {}
+        if live_arms_holding:
             for arm_k, cur_v in live_arms_holding.items():
-                prev_v = cand.arms_holding_at_spawn.get(arm_k)
-                if cur_v is not None and prev_v is not None and cur_v != prev_v:
+                if cur_v is None:
+                    continue
+                if arm_k in exp_arms:
+                    if cur_v != exp_arms[arm_k]:
+                        return True
+                elif cand.arms_holding_at_spawn:
+                    prev_v = cand.arms_holding_at_spawn.get(arm_k)
+                    if prev_v is not None and cur_v != prev_v:
+                        return True
+        if live_holding is not None:
+            if cand.expected_holding is not None:
+                if live_holding != cand.expected_holding:
                     return True
+            elif cand.holding_at_spawn is not None and live_holding != cand.holding_at_spawn:
+                return True
         return False
 
     @staticmethod
@@ -1739,6 +1868,11 @@ class ContinuousS2Scheduler:
         with self._state_lock:
             return self._armed
 
+    @property
+    def is_context_invalidated(self) -> bool:
+        with self._state_lock:
+            return self._context_invalidated
+
     def latest_snapshot(self) -> LiveObsSnapshot:
         with self._state_lock:
             return self._live_snap
@@ -2267,6 +2401,8 @@ class ContinuousS2Scheduler:
                         ],
                     }
                 )
+                exp_h, exp_arms_h = _derive_expected_holding(snap.active_actions, snap.arms_holding)
+                steps_summary, n_phys_steps = _format_active_steps_summary(snap.active_actions, exp_h, exp_arms_h)
                 if not slot.branch_type.startswith("live_fresh"):
                     syn_scen = ContingencyScenario(
                         option_id=f"S{slot.slot_id}",
@@ -2282,10 +2418,21 @@ class ContinuousS2Scheduler:
                         snap.active_actions,
                         snap.tcp_xyz,
                     )
+                    # v3.9.2 (#722): Explicitly list ALL steps of multi-step macro-blocks on nominal_success
+                    # so S0 never replays step 2 (gripper) or step 3 (lift)!
+                    if slot.scenario_label == "nominal_success" and steps_summary:
+                        status_txt += (
+                            f"\nCompleted ALL {n_phys_steps} step(s) in this cell: {steps_summary}. "
+                            f"Do NOT repeat ANY step above (including intermediate gripper or lift calls); "
+                            f"emit ONLY the NEXT stage after step {n_phys_steps}."
+                        )
                 else:
+                    steps_clause = (
+                        f" Completed sequence before your call: {steps_summary}." if steps_summary else ""
+                    )
                     status_txt = (
-                        f"EXECUTING/COMPLETING (all primitives in this cell finish before your next call): "
-                        f"{snap.active_summary or _extract_code_summary(raw_code)}. "
+                        f"EXECUTING/COMPLETING (ALL {max(1, n_phys_steps)} step(s) in this cell finish before your next call): "
+                        f"{snap.active_summary or _extract_code_summary(raw_code)}.{steps_clause} "
                         f"Do NOT repeat any goto/gripper from this cell; emit ONLY the NEXT distinct physical action."
                     )
                 msgs.append(
@@ -2372,11 +2519,22 @@ class ContinuousS2Scheduler:
         tool_name: str,
     ) -> Tuple[Optional[float], List[str], List[str], Dict[int, Dict[str, str]], Optional[str], Dict[str, Any], bool, float, bool]:
         msgs, used_rgb_ts, used_synthetic_no_rgb = self._build_slot_messages_with_rgb_ts(snap, slot)
+        allowed_tool_names = _extract_allowed_tool_names(snap.tools)
+        tc_mode = self._cfg.tool_choice_mode
+        if not snap.tools or not allowed_tool_names:
+            eff_tool_choice: Any = "auto"
+        elif tc_mode == "required":
+            eff_tool_choice = "required"
+        elif tc_mode == "function" and tool_name in allowed_tool_names:
+            eff_tool_choice = {"type": "function", "function": {"name": tool_name}}
+        else:
+            eff_tool_choice = "auto"
+
         payload: Dict[str, Any] = {
             "model": model_name,
             "messages": msgs,
             "tools": list(snap.tools),
-            "tool_choice": "auto",
+            "tool_choice": eff_tool_choice,
             "max_tokens": int(slot.max_tokens),
             "temperature": 0.4 if slot.branch_type.startswith("live_fresh") else 0.2,
             "stream": True,
@@ -2697,6 +2855,7 @@ class ContinuousS2Scheduler:
             trigger, has_trigger = _extract_visual_trigger(code)
             actions = list(extract_structured_actions(code)) if code else []
             exp_tcp = _extract_first_goto_xyz(actions)
+            exp_holding, exp_arms_holding = _derive_expected_holding(snap.active_actions, snap.arms_holding)
 
             cand = CAGCandidate(
                 req_id=rec.req_id,
@@ -2721,6 +2880,8 @@ class ContinuousS2Scheduler:
                 active_target_tcp=_extract_last_goto_xyz(snap.active_actions),
                 holding_at_spawn=snap.holding,
                 arms_holding_at_spawn=(dict(snap.arms_holding) if snap.arms_holding else None),
+                expected_holding=exp_holding,
+                expected_arms_holding=exp_arms_holding,
                 trigger=trigger,
                 code=code,
                 reply=reply,
@@ -2911,6 +3072,10 @@ class ContinuousS1Consumer:
         stop: Callable[[], bool] = lambda: False,
     ) -> CAGSelectionResult:
         """Consume best ready candidate from pool or join earliest healthy in-flight staggered S2."""
+        # v3.9.2 (#716/#717): Do not log misleading S1 "empty" events when CAG was intentionally paused on a perception turn!
+        if self._scheduler.is_context_invalidated and self._pool.size() == 0:
+            return CAGSelectionResult(hit=False, decision="paused_perception")
+
         self._rounds += 1
         snap = self._scheduler.latest_snapshot()
 
@@ -3273,12 +3438,15 @@ class ContinuousS1Consumer:
         # 4. Evaluate S1 verdict
         if choice in opt_by_key:
             chosen = opt_by_key[choice]
-            req_prob = (
-                self._cfg.non_nominal_min_prob if chosen.is_non_nominal_contingency else self._cfg.min_prob
-            )
-            req_margin = (
-                self._cfg.non_nominal_min_margin if chosen.is_non_nominal_contingency else self._cfg.min_margin
-            )
+            if chosen.is_non_nominal_contingency:
+                req_prob = self._cfg.non_nominal_min_prob
+                req_margin = self._cfg.non_nominal_min_margin
+            elif chosen.is_fresh:
+                req_prob = self._cfg.live_fresh_min_prob
+                req_margin = self._cfg.live_fresh_min_margin
+            else:
+                req_prob = self._cfg.min_prob
+                req_margin = self._cfg.min_margin
             if conf >= req_prob and margin >= req_margin:
                 # P1-11 & NEW-01: Re-verify stop(), hard_epoch, caller deadline, presence, and TTL atomically INSIDE consume()!
                 live_after = self._scheduler.latest_snapshot()

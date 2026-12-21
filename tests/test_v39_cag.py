@@ -1019,6 +1019,201 @@ def test_v391_real_vision_ik_live_pause_and_anti_replay() -> None:
         eng3.close()
 
 
+def test_v392_unfenced_raw_python_fast_slot_and_clean_perception_telemetry() -> None:
+    """v3.9.2 (#716/#717/#721/#722): Unfenced raw Python action, NoThink s0/s1/s2, Astra guards, and clean perception telemetry."""
+    from robodive_v3.cag_engine import _MAX_TOOL_CALL_ARGS_BYTES, _extract_all_codes_from_reply
+
+    # 1. Fast NoThink slots s0/s1/s2/s4 capped at max_tokens=384; s3 stays deep thinking (1280); calibrated 3-tier defaults
+    assert DEFAULT_SLOT_MATRIX[0].branch_type == "contingency_nominal" and DEFAULT_SLOT_MATRIX[0].max_tokens == 384
+    assert DEFAULT_SLOT_MATRIX[1].branch_type == "live_fresh_fast" and DEFAULT_SLOT_MATRIX[1].enable_thinking is False and DEFAULT_SLOT_MATRIX[1].max_tokens == 384
+    assert DEFAULT_SLOT_MATRIX[2].branch_type == "contingency_misalign" and DEFAULT_SLOT_MATRIX[2].max_tokens == 384
+    assert DEFAULT_SLOT_MATRIX[3].branch_type == "live_fresh_deep" and DEFAULT_SLOT_MATRIX[3].enable_thinking is True and DEFAULT_SLOT_MATRIX[3].max_tokens == 1280
+    cfg_def = CAGConfig()
+    assert cfg_def.min_prob == pytest.approx(0.68) and cfg_def.min_margin == pytest.approx(0.25)
+    assert cfg_def.live_fresh_min_prob == pytest.approx(0.78) and cfg_def.live_fresh_min_margin == pytest.approx(0.35)
+    assert cfg_def.non_nominal_min_prob == pytest.approx(0.92) and cfg_def.non_nominal_min_margin == pytest.approx(0.75)
+
+    # 2. Astra pre-check invariants on unfenced text fallback: empty allowlist & oversized text fail closed!
+    r_raw = Reply(text="# TRIGGER: ok\nrobot.goto([0.1, 0.0, 0.2])", calls=[], finish_reason="stop", usage={})
+    assert _extract_all_codes_from_reply(r_raw, allowed_tool_names=set()) == ([], False)
+    r_big = Reply(text="# " + ("x" * (_MAX_TOOL_CALL_ARGS_BYTES + 16)) + "\nrobot.goto([0.1, 0.0, 0.2])", calls=[], finish_reason="stop", usage={})
+    assert _extract_all_codes_from_reply(r_big, allowed_tool_names={"python"}) == ([], False)
+    r_bad_api = Reply(text="robot.goto([0.1, 0.0, 0.2], gripper='close')", calls=[], finish_reason="stop", usage={})
+    c_bad_raw = _make_cand("raw_bad_api", "")
+    c_bad_raw.reply = r_bad_api
+    pool_chk = CandidatePool(cfg_def, CAGTimelineLogger())
+    assert pool_chk.admit(c_bad_raw)[0] is False
+
+    # 3. Unfenced raw Python action in SSE content (no tool_calls, no backticks) is cleanly admitted; plain prose rejected!
+    calls = 0
+
+    async def raw_py_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            txt = "# TRIGGER: aligned above block\nrobot.goto([0.12, 0.04, 0.18], pitch=85, yaw=0, roll=0)"
+        else:
+            txt = "I will now move the robot arm toward the target."  # plain prose -> MUST be rejected!
+        sse = (
+            "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": txt}, "finish_reason": None}]}) + "\n\n"
+            + "data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}) + "\n\n"
+            + "data: [DONE]\n\n"
+        ).encode("utf-8")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+
+    eng = CAGEngine(
+        CAGConfig(enabled=True, concurrency=1, stagger_s=0.05),
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="27b",
+        api_key="k",
+        async_transport=httpx.MockTransport(raw_py_handler),
+    )
+    try:
+        # Perception pause skips misleading S1 "empty" log & doesn't inflate rounds
+        eng.scheduler.update_conversation_context(
+            _make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1, active_code="robot.find('block')", committed=True
+        )
+        res_p = eng.consumer.select_or_join(turn_seq=2)
+        assert res_p.hit is False and res_p.decision == "paused_perception"
+        assert eng.consumer.stats()["cag_rounds"] == 0
+        assert not any(r["lane"] == "s1" for r in eng.timeline.records())
+
+        # Action turn unpauses -> admits raw unfenced Python (call 1) and rejects plain prose (call 2)
+        eng.scheduler.update_conversation_context(
+            _make_conv_wire(), _SAMPLE_TOOLS, turn_seq=2, active_code="robot.goto([0.1, 0, 0.28])", committed=True
+        )
+        eng.scheduler.arm()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and eng.telemetry()["cag_completed"] < 2:
+            time.sleep(0.03)
+        assert eng.pool.stats()["cag_admitted_total"] == 1
+        assert eng.pool.stats()["cag_non_action_rejected"] >= 1
+    finally:
+        eng.close()
+
+
+def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """v3.9.2 (#721/#722): Arm-aware expected_holding, multi-step synthetic Turn-(t-1), 3-tier S1 gate, and tool_choice."""
+    from robodive_v3.cag_engine import _derive_expected_holding
+    from robodive_v3.contingency import extract_structured_actions
+
+    macro_code = (
+        "m = robot.goto('right', [0.15, -0.10, 0.08])\n"
+        "if m.ok:\n"
+        "    robot.gripper('right', 'close')\n"
+        "    robot.goto('right', [0.15, -0.10, 0.22])\n"
+    )
+    macro_acts = extract_structured_actions(macro_code)
+
+    # 1. Arm-aware expected_holding derivation
+    exp_h, exp_arms = _derive_expected_holding(macro_acts, {"left": False, "right": False})
+    assert exp_h is True and exp_arms == {"right": True}
+
+    # Dual-arm release on right while left remains holding -> global stays True!
+    rel_acts = extract_structured_actions("robot.gripper('right', 'open')")
+    exp_h2, exp_arms2 = _derive_expected_holding(rel_acts, {"left": True, "right": True})
+    assert exp_h2 is True and exp_arms2 == {"right": False}
+
+    # 2. Multi-step synthetic Turn-(t-1) explicitly lists ALL 3 steps on Slot 0 & Slot 1
+    cfg = CAGConfig(enabled=True)
+    tl = CAGTimelineLogger()
+    pool = CandidatePool(cfg, tl)
+    sched = ContinuousS2Scheduler(cfg, pool, tl, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    snap_macro = LiveObsSnapshot(
+        obs_epoch=2,
+        conv_wire=tuple(_make_conv_wire()),
+        tools=tuple(_SAMPLE_TOOLS),
+        active_code=macro_code,
+        active_summary="goto(right) -> gripper(right,'close') -> goto(right)",
+        active_actions=tuple(macro_acts),
+        tcp_xyz=(0.15, -0.10, 0.14),
+        holding=False,
+        arms_holding={"left": False, "right": False},
+    )
+    for slot_idx in (0, 1):
+        msgs = sched._build_slot_messages(snap_macro, DEFAULT_SLOT_MATRIX[slot_idx])
+        tool_msg = msgs[len(_make_conv_wire()) + 1]["content"]
+        assert "step 1:" in tool_msg and "step 2:" in tool_msg and "step 3:" in tool_msg
+        assert "right=True" in tool_msg
+
+    # 3. _holding_flipped: planned right-arm grasp survives; missed grasp, untouched-arm slip, & pure-goto drop EVICTED!
+    c_planned = _make_cand(
+        "planned_grasp",
+        "# TRIGGER: block lifted\nrobot.goto('right', [0.25, 0.05, 0.22])",
+        holding_at_spawn=False,
+        arms_holding_at_spawn={"left": False, "right": False},
+    )
+    c_planned.expected_holding = True
+    c_planned.expected_arms_holding = {"right": True}
+    assert pool._holding_flipped(c_planned, True, {"left": False, "right": True}) is False  # planned grasp OK!
+    assert pool._holding_flipped(c_planned, False, {"left": False, "right": False}) is True  # missed grasp evicted!
+    assert pool._holding_flipped(c_planned, True, {"left": True, "right": True}) is True  # untouched left flipped!
+
+    c_drop = _make_cand(
+        "unexpected_drop",
+        "# TRIGGER: move\nrobot.goto('right', [0.25, 0.05, 0.22])",
+        holding_at_spawn=True,
+        arms_holding_at_spawn={"left": False, "right": True},
+    )
+    assert pool._holding_flipped(c_drop, False, {"left": False, "right": False}) is True  # pure-goto slip evicted!
+
+    # 4. 3-tier S1 gate: nominal (0.68/0.25) vs live_fresh (0.78/0.35) vs non-nominal (0.92/0.75)
+    sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+    cons = ContinuousS1Consumer(
+        cfg, sched, pool, tl, decision2_client=_FakeS1(), ik_check_fn=lambda *_a, **_k: {"ok": True}
+    )
+    # 4a. contingency_nominal passes at 0.70 / margin 0.40 (>= 0.68 / 0.25)
+    c_nom = _make_cand("nom_ok", "robot.goto([0.12, 0.05, 0.20])", branch_type="contingency_nominal", scenario_label="nominal_success")
+    pool.admit(c_nom)
+    cons._d2 = _FakeS1(choice="opt_a", probs={"opt_a": 0.70, "none_replan": 0.30})
+    r_nom = cons.select_or_join(turn_seq=2)
+    assert r_nom.hit is True and r_nom.decision == "hit_contingency"
+
+    # 4b. live_fresh_fast blocked at 0.72 (< 0.78), passes at 0.80 (>= 0.78 / 0.35)
+    c_fr = _make_cand("fr_tier", "robot.goto([0.18, 0.05, 0.20])", branch_type="live_fresh_fast", obs_epoch=2)
+    pool.admit(c_fr)
+    cons._d2 = _FakeS1(choice="opt_a", probs={"opt_a": 0.72, "none_replan": 0.28})
+    r_fr_lo = cons.select_or_join(turn_seq=3)
+    assert r_fr_lo.hit is False and r_fr_lo.decision == "low_conf"
+    cons._d2 = _FakeS1(choice="opt_a", probs={"opt_a": 0.80, "none_replan": 0.20})
+    r_fr_hi = cons.select_or_join(turn_seq=4, post_state_info={"tcp_xyz": (0.04, 0.0, 0.30)})
+    assert r_fr_hi.hit is True and r_fr_hi.decision == "hit_fresh"
+
+    # 5. CAG_TOOL_CHOICE env parsing (valid values accepted; unknown falls back safely to "auto")
+    monkeypatch.setenv("CAG_TOOL_CHOICE", "required")
+    assert CAGConfig.from_env().tool_choice_mode == "required"
+    monkeypatch.setenv("CAG_TOOL_CHOICE", "function")
+    assert CAGConfig.from_env().tool_choice_mode == "function"
+    monkeypatch.setenv("CAG_TOOL_CHOICE", "bogus_injection")
+    assert CAGConfig.from_env().tool_choice_mode == "auto"
+
+    seen_tc: List[Any] = []
+
+    async def tc_handler(request: httpx.Request) -> httpx.Response:
+        seen_tc.append(json.loads(request.content.decode("utf-8")).get("tool_choice"))
+        code = "# TRIGGER: ok\nrobot.goto([0.12, 0.04, 0.18])"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse_tool_response(code))
+
+    eng_tc = CAGEngine(
+        CAGConfig(enabled=True, concurrency=1, stagger_s=0.05, tool_choice_mode="function"),
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="27b",
+        api_key="k",
+        async_transport=httpx.MockTransport(tc_handler),
+    )
+    try:
+        eng_tc.scheduler.update_conversation_context(
+            _make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1, active_code="robot.goto([0.1, 0, 0.28])", committed=True
+        )
+        eng_tc.scheduler.arm()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not seen_tc:
+            time.sleep(0.03)
+        assert seen_tc and seen_tc[0] == {"type": "function", "function": {"name": "python"}}
+    finally:
+        eng_tc.close()
+
+
 def test_cag_credential_isolation_and_no_redirects() -> None:
     """Dedicated fast-nominal endpoints NEVER inherit main api_key; slot 3/4 stay on primary 27B; 3xx rejected."""
     cfg = CAGConfig(
