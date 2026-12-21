@@ -2189,7 +2189,7 @@ class ContinuousS2Scheduler:
                     for off in range(0, len(raw_b), 65536):
                         yield raw_b[off : off + 65536]
                     return
-                async for ch in resp.aiter_raw(chunk_size=65536):
+                async for ch in resp.aiter_raw():
                     yield ch
 
             ctype = str(resp.headers.get("content-type") or "").lower()
