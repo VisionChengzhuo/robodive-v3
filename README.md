@@ -83,7 +83,8 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 |---|---|---:|---:|---:|---:|---|
 | **Official 96-Ep Stratified** | HexaShell (Native Serial Baseline) | 27.1% (26/96) | — | 291.0s `[218.6s]` | 1.00× / 1.00× | `object 37.5%`, `Static 20.4%` |
 | **Official 96-Ep Stratified** (A800) | RoboDive v3 (Local 27B S1, `K=5`) | 24.0% (23/96) | -3.1pp (`Static +8.2pp`) | 230.6s `[140.5s]` | 1.26× / 1.56× | `778/778` S1; `313.7s` MC saved |
-| **Official 96-Ep Stratified** (A800) | **RoboDive v3 (Hybrid Fast-MC + Local 27B S1)** | 24.0% (23/96) | -3.1pp (`BASE 50.0%`) | **201.7s `[134.8s]`** | **1.44× / 1.62×** | `918/918` S1; **`51.6%` MC ready (`1.55s`)**; `49` hits (`342.0s`); BoK `+2.4pp` |
+| **Official 96-Ep Stratified** (A800) | RoboDive v3 (Hybrid Fast-MC + Local 27B S1) | 24.0% (23/96) | -3.1pp (`BASE 50.0%`) | **201.7s `[134.8s]`** | **1.44× / 1.62×** | `918/918` S1; **`51.6%` MC ready (`1.55s`)**; `49` hits (`342.0s`); BoK `+2.4pp` |
+| **Official 96-Ep Stratified** (A800, 8 GPUs) | **RoboDive v3 (Pure Embodied 27B S2+MC+S1)** | **25.0% (24/96)** | **-2.1pp** (**`Dynamic 28.2%`**) | **206.3s `[145.9s]`** | **1.41× / 1.50×** | `869/869` S1; **`65` hits (`433.5s`)**; **`nom_only 39.1% (+14.1pp)`**; **BoK `+12.9pp`** |
 | **Paired 24-Ep** (A800) | HexaShell (Native Serial Baseline) | 20.8% (5/24) | — | 217.9s | 1.00× | Same-hardware paired baseline |
 | **Paired 24-Ep** (A800) | **RoboDive v3 (Hybrid Fast-MC + Local 27B S1)** | **33.3% (8/24)** | **+12.5pp** | **187.4s `[127.2s]`** | **1.16×** | `227/227` S1; `10` hits (`74.7s`); `$0` cloud |
 | **Paired 24-Ep** (L20X) | HexaShell (Native Serial Baseline) | 20.8% (5/24) | — | 318.6s | 1.00× | Same-hardware paired baseline |
