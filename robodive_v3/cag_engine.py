@@ -27,6 +27,7 @@ import asyncio
 import base64
 import copy
 from dataclasses import dataclass, field
+import errno
 import inspect
 import io
 import json
@@ -282,6 +283,7 @@ def _encode_rgb_jpeg_data_url(rgb: Any, *, max_side: int = 448, quality: int = 8
 
 
 def _extract_allowed_tool_names(tools: Sequence[Mapping[str, Any]]) -> Set[str]:
+    """Return ONLY declared Python-code tool names (restricted to code-executing tools)."""
     names: Set[str] = set()
     for t in tools:
         if not isinstance(t, Mapping):
@@ -289,11 +291,15 @@ def _extract_allowed_tool_names(tools: Sequence[Mapping[str, Any]]) -> Set[str]:
         fn = t.get("function")
         if isinstance(fn, Mapping):
             nm = str(fn.get("name") or "").strip()
-            if nm:
+            params = fn.get("parameters")
+            props = params.get("properties") if isinstance(params, Mapping) else None
+            has_code_param = isinstance(props, Mapping) and "code" in props
+            if nm and (nm in _DEFAULT_ALLOWED_TOOL_NAMES or has_code_param):
                 names.add(nm)
-        nm2 = str(t.get("name") or "").strip()
-        if nm2:
-            names.add(nm2)
+        else:
+            nm2 = str(t.get("name") or "").strip()
+            if nm2 and nm2 in _DEFAULT_ALLOWED_TOOL_NAMES:
+                names.add(nm2)
     return names
 
 
@@ -368,8 +374,8 @@ def _extract_all_codes_from_reply(
     return [], True
 
 
-def _extract_code_from_reply(reply: Reply) -> str:
-    codes, ok = _extract_all_codes_from_reply(reply)
+def _extract_code_from_reply(reply: Reply, *, allowed_tool_names: Optional[Set[str]] = None) -> str:
+    codes, ok = _extract_all_codes_from_reply(reply, allowed_tool_names=allowed_tool_names)
     if not ok or not codes:
         return ""
     return "\n".join(codes)
@@ -426,18 +432,20 @@ def _last_assistant_code(conv_wire: Sequence[Mapping[str, Any]]) -> str:
     return ""
 
 
-def _code_has_goto_call(code: str) -> bool:
+def _count_goto_calls(code: str) -> int:
+    """Return exact AST count of `goto`/`move_to` calls in `code`, or `-1` on syntax error."""
     try:
         tree = ast.parse(str(code or ""))
     except SyntaxError:
-        return True
+        return -1
+    count = 0
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             fn = node.func
             name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
             if name in ("goto", "move_to"):
-                return True
-    return False
+                count += 1
+    return count
 
 
 def _is_finite_xyz(pt: Any) -> bool:
@@ -450,34 +458,27 @@ def _is_finite_xyz(pt: Any) -> bool:
 
 
 def _ends_with_unresolved_tool_call(conv_wire: Sequence[Mapping[str, Any]]) -> bool:
-    """Return True if the last assistant message with `tool_calls` has ANY call ID without a subsequent `tool` response."""
+    """Return True if ANY assistant `tool_call` ID in `conv_wire` lacks a subsequent matching `role=="tool"` response."""
     if not conv_wire:
         return False
-    last_asst_idx = -1
-    required_ids: Set[str] = set()
-    for idx in range(len(conv_wire) - 1, -1, -1):
-        m = conv_wire[idx]
-        if str(m.get("role") or "").strip().lower() == "assistant":
+    pending_ids: Set[str] = set()
+    for m in conv_wire:
+        role = str(m.get("role") or "").strip().lower()
+        if role == "assistant":
             tcs = m.get("tool_calls")
             if isinstance(tcs, (list, tuple)) and len(tcs) > 0:
-                last_asst_idx = idx
                 for tc in tcs:
                     if not isinstance(tc, Mapping):
                         return True
                     tc_id = str(tc.get("id") or "").strip()
                     if not tc_id:
                         return True
-                    required_ids.add(tc_id)
-            break
-    if last_asst_idx < 0:
-        return False
-    answered_ids: Set[str] = set()
-    for m in conv_wire[last_asst_idx + 1 :]:
-        if str(m.get("role") or "").strip().lower() == "tool":
+                    pending_ids.add(tc_id)
+        elif role == "tool":
             tid = str(m.get("tool_call_id") or "").strip()
             if tid:
-                answered_ids.add(tid)
-    return not required_ids.issubset(answered_ids)
+                pending_ids.discard(tid)
+    return bool(pending_ids)
 
 
 @dataclass(frozen=True)
@@ -859,22 +860,41 @@ class CAGTimelineLogger:
             return list(self._records)
 
     def write_jsonl(self, ep_dir: Path) -> Path:
-        """Atomically write `cag_timeline.jsonl` using dir_fd (`O_DIRECTORY|O_NOFOLLOW`) + `O_EXCL` temp file (zero TOCTOU)."""
-        ep_dir = Path(ep_dir)
-        abs_dir = ep_dir.absolute()
-        # Reject symlinked target directory or symlinked ancestors before mkdir
-        for anc in (abs_dir, *abs_dir.parents):
-            if anc.is_symlink():
-                raise RuntimeError(f"Refusing to write CAG timeline under symlinked path: {anc}")
-        abs_dir.mkdir(parents=True, exist_ok=True)
-        if abs_dir.resolve(strict=True) != abs_dir:
-            raise RuntimeError(f"Refusing to write CAG timeline into resolved-mismatch directory: {abs_dir}")
-
+        """Atomically write `cag_timeline.jsonl` via step-by-step POSIX `dir_fd` (`O_DIRECTORY|O_NOFOLLOW`) traversal + `O_EXCL` temp."""
+        abs_dir = Path(ep_dir).absolute()
+        if not abs_dir.is_absolute():
+            raise RuntimeError(f"Expected absolute directory path: {abs_dir}")
+        parts = [p for p in abs_dir.parts if p not in ("", "/")]
         open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        dir_fd = os.open(str(abs_dir), open_flags)
+        root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+
+        dir_fd = os.open("/", root_flags)
         final_name = "cag_timeline.jsonl"
         tmp_name: Optional[str] = None
         try:
+            for part in parts:
+                if part in (".", ".."):
+                    raise RuntimeError(f"Refusing relative traversal component in timeline path: {abs_dir}")
+                try:
+                    next_fd = os.open(part, open_flags, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=dir_fd)
+                    except FileExistsError:
+                        pass
+                    try:
+                        next_fd = os.open(part, open_flags, dir_fd=dir_fd)
+                    except OSError as exc:
+                        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                            raise RuntimeError(f"Refusing symlink/non-dir component in timeline path: {abs_dir}") from exc
+                        raise
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise RuntimeError(f"Refusing symlink/non-dir component in timeline path: {abs_dir}") from exc
+                    raise
+                os.close(dir_fd)
+                dir_fd = next_fd
+
             dir_st = os.fstat(dir_fd)
             if not stat.S_ISDIR(dir_st.st_mode):
                 raise RuntimeError(f"Invalid CAG timeline directory fd: {abs_dir}")
@@ -1068,23 +1088,31 @@ class CandidatePool:
                         return True
                 except Exception:
                     return True
-        if live_arms_tcp and cand.arms_tcp_at_spawn:
+        # P1-09: Independently validate EVERY arm coord first (fail closed on NaN/Inf or missing spawn arm!)
+        if live_arms_tcp:
+            for cur_pt in live_arms_tcp.values():
+                if not _is_finite_xyz(cur_pt):
+                    return True
+        if cand.arms_tcp_at_spawn:
+            for prev_pt in cand.arms_tcp_at_spawn.values():
+                if not _is_finite_xyz(prev_pt):
+                    return True
+        if live_arms_tcp:
+            if not cand.arms_tcp_at_spawn:
+                return True
             for ak, cur_pt in live_arms_tcp.items():
                 prev_pt = cand.arms_tcp_at_spawn.get(ak)
-                if cur_pt is not None and not _is_finite_xyz(cur_pt):
+                if prev_pt is None:
                     return True
-                if prev_pt is not None and not _is_finite_xyz(prev_pt):
-                    return True
-                if cur_pt is not None and prev_pt is not None:
-                    try:
-                        d = math.dist(
-                            (float(cur_pt[0]), float(cur_pt[1]), float(cur_pt[2])),
-                            (float(prev_pt[0]), float(prev_pt[1]), float(prev_pt[2])),
-                        )
-                        if (not math.isfinite(d)) or d > max_drift_m:
-                            return True
-                    except Exception:
+                try:
+                    d = math.dist(
+                        (float(cur_pt[0]), float(cur_pt[1]), float(cur_pt[2])),
+                        (float(prev_pt[0]), float(prev_pt[1]), float(prev_pt[2])),
+                    )
+                    if (not math.isfinite(d)) or d > max_drift_m:
                         return True
+                except Exception:
+                    return True
         return False
 
     @staticmethod
@@ -1254,13 +1282,14 @@ class CandidatePool:
             if (not c.is_fresh) and not allow_stale_contingency:
                 continue
 
-            # 5. Main-thread-only fail-closed dry_run IK verification (P1-10)
+            # 5. Main-thread-only fail-closed dry_run IK verification (P1-10: exact AST goto count match!)
             c.ik_verified = False
             if ik_check_fn is not None:
                 ik_ok = True
+                total_gotos = _count_goto_calls(c.code)
                 goto_acts = [act for act in c.actions if act.get("fn") == "goto"]
-                # Fail closed if code calls goto()/move_to() but target coords could not be extracted!
-                if _code_has_goto_call(c.code) and not goto_acts:
+                # Fail closed if syntax error OR ANY goto()/move_to() call lacks extracted finite coords!
+                if total_gotos < 0 or len(goto_acts) != total_gotos:
                     ik_ok = False
                 for act in goto_acts:
                     txyz = act.get("target_xyz")
@@ -1342,27 +1371,30 @@ class CandidatePool:
         req_id: str,
         *,
         expected_hard_epoch: Optional[int] = None,
+        deadline: Optional[float] = None,
         now: Optional[float] = None,
     ) -> Optional[CAGCandidate]:
-        """Atomically pop and re-verify presence, hard_epoch, TTL, and RGB age right before returning a hit."""
-        ts = time.monotonic() if now is None else float(now)
+        """Atomically re-verify deadline, presence, hard_epoch, TTL, and RGB age INSIDE `_lock` before returning a hit."""
         evicted_reason: Optional[str] = None
         found: Optional[CAGCandidate] = None
         with self._lock:
+            ts = time.monotonic() if now is None else float(now)
+            if deadline is not None and ts >= float(deadline) - 0.1:
+                return None
             for idx, c in enumerate(self._items):
                 if c.req_id == req_id:
                     found = self._items.pop(idx)
                     break
-        if found is None:
-            return None
-        if expected_hard_epoch is not None and found.hard_epoch != expected_hard_epoch:
-            evicted_reason = "hard_epoch_mismatch"
-        elif (ts - found.done_ts) > self._cfg.ttl_s:
-            evicted_reason = "ttl_expired"
-        elif found.rgb_ts > 0.0 and (ts - found.rgb_ts) > self._cfg.max_obs_age_s:
-            evicted_reason = "obs_too_old"
-        elif found.obs_ts > 0.0 and (ts - found.obs_ts) > self._cfg.max_obs_age_s:
-            evicted_reason = "obs_too_old"
+            if found is None:
+                return None
+            if expected_hard_epoch is not None and found.hard_epoch != expected_hard_epoch:
+                evicted_reason = "hard_epoch_mismatch"
+            elif (ts - found.done_ts) > self._cfg.ttl_s:
+                evicted_reason = "ttl_expired"
+            elif found.rgb_ts > 0.0 and (ts - found.rgb_ts) > self._cfg.max_obs_age_s:
+                evicted_reason = "obs_too_old"
+            elif found.obs_ts > 0.0 and (ts - found.obs_ts) > self._cfg.max_obs_age_s:
+                evicted_reason = "obs_too_old"
         if evicted_reason is not None:
             self._record_evict(found, evicted_reason)
             return None
@@ -2310,8 +2342,10 @@ class ContinuousS2Scheduler:
                 seconds=max(0.0, done_ts - rec.spawn_ts),
                 raw_message=raw_msg,
             )
-            code = _extract_code_from_reply(reply)
+            code = _extract_code_from_reply(reply, allowed_tool_names=allowed_tool_names or None)
             if not reply.calls and code:
+                if allowed_tool_names and tool_name not in allowed_tool_names:
+                    raise RuntimeError("disallowed_tool_name")
                 syn_call = {
                     "id": f"{rec.req_id}_tc0",
                     "type": "function",
@@ -2758,12 +2792,24 @@ class ContinuousS1Consumer:
         if isinstance(overlay_rgb, dict) and "_overlay_meta" in overlay_rgb:
             overlay_rgb = {k: v for k, v in overlay_rgb.items() if k != "_overlay_meta"}
         if not _has_valid_rgb_image(overlay_rgb):
+            # P1-NEW-03: Require finite fresh per-camera timestamp for each fallback RGB frame!
+            now_fb = time.monotonic()
+
+            def _cam_fresh(img: Any, cam_ts: float) -> bool:
+                return (
+                    _has_valid_rgb_image(img)
+                    and isinstance(cam_ts, (int, float))
+                    and math.isfinite(float(cam_ts))
+                    and float(cam_ts) > 0.0
+                    and (now_fb - float(cam_ts)) <= self._cfg.max_obs_age_s
+                )
+
             fallback_imgs: Dict[str, Any] = {}
-            if _has_valid_rgb_image(snap.primary_rgb):
+            if _cam_fresh(snap.primary_rgb, snap.primary_rgb_ts):
                 fallback_imgs["primary"] = snap.primary_rgb
-            if _has_valid_rgb_image(snap.wrist_rgb):
+            if _cam_fresh(snap.wrist_rgb, snap.wrist_rgb_ts):
                 fallback_imgs["wrist"] = snap.wrist_rgb
-            if _has_valid_rgb_image(snap.left_wrist_rgb):
+            if _cam_fresh(snap.left_wrist_rgb, snap.left_wrist_rgb_ts):
                 fallback_imgs["left_wrist"] = snap.left_wrist_rgb
             overlay_rgb = fallback_imgs if fallback_imgs else None
 
@@ -2891,13 +2937,16 @@ class ContinuousS1Consumer:
                 self._cfg.non_nominal_min_margin if chosen.is_non_nominal_contingency else self._cfg.min_margin
             )
             if conf >= req_prob and margin >= req_margin:
-                # P1-11 & NEW-01: Re-verify stop(), caller deadline, hard_epoch, presence, and TTL atomically in consume()!
-                deadline_hit = deadline is not None and time.monotonic() >= float(deadline) - 0.1
+                # P1-11 & NEW-01: Re-verify stop(), hard_epoch, caller deadline, presence, and TTL atomically INSIDE consume()!
                 live_after = self._scheduler.latest_snapshot()
                 consumed = (
                     None
-                    if (stop() or deadline_hit or live_after.hard_epoch != snap.hard_epoch)
-                    else self._pool.consume(chosen.req_id, expected_hard_epoch=live_after.hard_epoch)
+                    if (stop() or live_after.hard_epoch != snap.hard_epoch)
+                    else self._pool.consume(
+                        chosen.req_id,
+                        expected_hard_epoch=live_after.hard_epoch,
+                        deadline=deadline,
+                    )
                 )
                 if consumed is None:
                     self._replans += 1

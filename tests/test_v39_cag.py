@@ -742,7 +742,7 @@ def test_cag_astra_round2_fixes() -> None:
     assert _has_valid_rgb_image(_PILImage.new("RGB", (16, 16))) is True
     assert _has_valid_rgb_image(b"\xff\xd8\xff\xe0\x00\x10JFIF") is True
 
-    # P1-12 partial multi-tool assistant response detection
+    # P1-12 partial multi-tool assistant response detection (even across later text-only assistant turns!)
     partial_conv = [
         {
             "role": "assistant",
@@ -753,13 +753,14 @@ def test_cag_astra_round2_fixes() -> None:
             ],
         },
         {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "assistant", "content": "thinking text without tool calls"},
     ]
     assert _ends_with_unresolved_tool_call(partial_conv) is True
     complete_conv = partial_conv + [{"role": "tool", "tool_call_id": "c2", "content": "ok"}]
     assert _ends_with_unresolved_tool_call(complete_conv) is False
 
     # P1-02 per-camera rgb_ts bounded by oldest retained camera
-    cfg = CAGConfig(enabled=False, max_tcp_drift_m=0.10)
+    cfg = CAGConfig(enabled=False, max_tcp_drift_m=0.10, max_obs_age_s=5.0)
     eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
     s1 = eng.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=100.0)
     s2 = eng.scheduler.publish_live_obs(wrist_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=105.0)
@@ -771,20 +772,34 @@ def test_cag_astra_round2_fixes() -> None:
     c_bad_fn.reply.calls[0]["function"]["name"] = "bash"
     assert eng.pool.admit(c_bad_fn)[0] is False
 
-    # P1-09 NaN TCP fails closed
+    # P1-09 NaN TCP & missing spawn arms fail closed
     c_nan = _make_cand("nan_tcp", "robot.goto([0.1, 0, 0.2])", tcp_at_spawn=(float("nan"), 0.0, 0.3))
     assert eng.pool.admit(c_nan)[0] is True
     elig, _ = eng.pool.select_eligible(LiveObsSnapshot(obs_epoch=1, hard_epoch=0, tcp_xyz=(0.0, 0.0, 0.3)))
     assert elig == []
+    c_missing_arms = _make_cand("miss_arms", "robot.goto([0.1, 0, 0.2])")
+    assert eng.pool.admit(c_missing_arms)[0] is True
+    elig_ma, _ = eng.pool.select_eligible(
+        LiveObsSnapshot(obs_epoch=1, hard_epoch=0, arms_tcp={"left": (0.0, 0.0, 0.3)})
+    )
+    assert elig_ma == []
 
-    # P1-10 unextractable goto target fails closed when ik_check_fn is provided
-    c_var_goto = _make_cand("var_goto", "robot.goto(target_var)")
+    # P1-10 mixed literal + dynamic goto fails closed under exact AST count check
+    c_var_goto = _make_cand("var_goto", "robot.goto([0.1, 0, 0.2])\nrobot.goto(target_var)")
     assert eng.pool.admit(c_var_goto)[0] is True
     elig_v, _ = eng.pool.select_eligible(
         LiveObsSnapshot(obs_epoch=1, hard_epoch=0),
         ik_check_fn=lambda *_a, **_k: {"reachable": True},
     )
     assert elig_v == []
+
+    # P1-NEW-03 stale fallback RGB rejected by F08 gate
+    eng_stale = CAGEngine(CAGConfig(enabled=False, max_obs_age_s=2.0), endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    eng_stale.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=time.monotonic() - 10.0)
+    eng_stale.pool.admit(_make_cand("st_fb", "robot.goto([0.1, 0, 0.2])", obs_epoch=1))
+    eng_stale.consumer._d2 = _FakeS1()
+    res_stale_fb = eng_stale.consumer.select_or_join(turn_seq=6)
+    assert res_stale_fb.hit is False and res_stale_fb.decision == "no_rgb_images"
 
     # NEW-02 post_state_info overrides stale snapshot holding/tcp
     c_hold = _make_cand("hold_ov", "robot.goto([0.1, 0, 0.2])", holding_at_spawn=False, tcp_at_spawn=(0.0, 0.0, 0.3))
