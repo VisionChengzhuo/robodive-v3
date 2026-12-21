@@ -794,6 +794,8 @@ class AgenticRtcGateway(Gateway):
         compaction_max_tokens: Optional[int] = None,
         smart_k1_enabled: Optional[bool] = None,
         turn1_deep_anchor: Optional[bool] = None,
+        fast_perc_enabled: Optional[bool] = None,
+        early_launch_mc: Optional[bool] = None,
     ) -> None:
         super().__init__(
             base_url,
@@ -833,6 +835,21 @@ class AgenticRtcGateway(Gateway):
             bool(turn1_deep_anchor)
             if turn1_deep_anchor is not None
             else _env_bool("RTC_V373_TURN1_DEEP_ANCHOR", True)
+        )
+        # #468/#469 v3.8 opt-in silky levers (default False -> zero drift to v3.7.3):
+        # 1) RTC_V38_FAST_PERC=1 slashes non-Turn-1 read-only perception dead-air while keeping Turn-1 Anchor & Action K=5 BoK intact!
+        # 2) RTC_MC_EARLY_LAUNCH=1 launches MC wave immediately at action return (before REPL parse/dispatch), gated by motion_confirmed!
+        self._fast_perc_enabled = (
+            bool(fast_perc_enabled)
+            if fast_perc_enabled is not None
+            else _env_bool("RTC_V38_FAST_PERC", False)
+        )
+        self._fast_perc_order_v38 = _env_int("RTC_V38_FAST_PERC_ORDER", 1, minimum=1)
+        self._fast_perc_wait_s_v38 = _env_float("RTC_V38_FAST_PERC_WAIT_S", 1.5, minimum=0.0)
+        self._early_launch_mc = (
+            bool(early_launch_mc)
+            if early_launch_mc is not None
+            else _env_bool("RTC_MC_EARLY_LAUNCH", False)
         )
         self._hetero_race_enabled = (
             bool(hetero_race_enabled)
@@ -956,6 +973,7 @@ class AgenticRtcGateway(Gateway):
         self._mc_bok_reuse_merges = 0
         self._smart_k1_turns = 0
         self._turn1_deep_anchor_reas_tok = 0
+        self._mc_early_launches = 0
         self._conv_lock = threading.Lock()
         self._last_messages: Tuple[Dict[str, Any], ...] = ()
         self._last_tools: Tuple[Dict[str, Any], ...] = ()
@@ -1022,6 +1040,8 @@ class AgenticRtcGateway(Gateway):
             if self._contingency_preparer is not None
             else {
                 "mc_mode": "off",
+                "mc_model": "",
+                "mc_dedicated_endpoints": False,
                 "mc_fast_budget": False,
                 "mc_disable_thinking": False,
                 "mc_rounds": 0,
@@ -1039,6 +1059,7 @@ class AgenticRtcGateway(Gateway):
                 "mc_completion_rate": 0.0,
                 "mc_branch_latency_ms": 0.0,
                 "mc_ik_rejected": 0,
+                "mc_api_rejected": 0,
                 "mc_dedup_dropped": 0,
                 "mc_spatial_dedup_dropped": 0,
                 "mc_replay_rejected": 0,
@@ -1108,6 +1129,9 @@ class AgenticRtcGateway(Gateway):
             "smart_k1_turns": self._smart_k1_turns,
             "turn1_deep_anchor": self._turn1_deep_anchor,
             "turn1_deep_anchor_reas_tok": self._turn1_deep_anchor_reas_tok,
+            "fast_perc_enabled": self._fast_perc_enabled,
+            "early_launch_mc": self._early_launch_mc,
+            "mc_early_launches": self._mc_early_launches,
             "overlap_saved_s": round(self._overlap_saved_s, 3),
             "wall_saved_s": round(
                 self._overlap_saved_s
@@ -1682,6 +1706,93 @@ class AgenticRtcGateway(Gateway):
         )
         return opt.reply, opt.code, []
 
+    def _maybe_early_launch_mc(
+        self,
+        conv_wire: Tuple[Dict[str, Any], ...],
+        tools: Tuple[Dict[str, Any], ...],
+        task_txt: str,
+        cls_reply: _ClassifiedReply,
+        *,
+        stop: Callable[[], bool] = lambda: False,
+    ) -> None:
+        """v3.8 (#469): Fire MC wave immediately on action commit (before REPL parse/dispatch) for +0.3-0.8s head-start.
+
+        The early wave is tagged `early_launched=True, motion_confirmed=False`; `PreemptibleSessionProxy` confirms
+        it when physical motion starts, and `select_or_fallback` discards unconfirmed waves with 0ms wait.
+        """
+        if not self._early_launch_mc or stop():
+            return
+        prep = self._contingency_preparer
+        if prep is None or not getattr(prep, "enabled", False):
+            return
+        if cls_reply.kind != "action" or not str(cls_reply.code or "").strip():
+            return
+        try:
+            from robodive_v3.async_rtc import LatestObsSlot
+            from robodive_v3.contingency import _is_early_launch_safe_action_cell, extract_structured_actions
+
+            if not _is_early_launch_safe_action_cell(cls_reply.code):
+                return
+            cur_tcp: Optional[Tuple[float, float, float]] = None
+            is_dual = False
+            if self._state_reader_fn is not None:
+                try:
+                    st_info = self._state_reader_fn()
+                    if isinstance(st_info, Mapping):
+                        raw_t = st_info.get("tcp_xyz")
+                        if isinstance(raw_t, (list, tuple)) and len(raw_t) >= 3:
+                            pt = (float(raw_t[0]), float(raw_t[1]), float(raw_t[2]))
+                            if all(math.isfinite(v) for v in pt):
+                                cur_tcp = pt
+                        if isinstance(st_info.get("arms_tcp"), Mapping) and st_info["arms_tcp"]:
+                            is_dual = True
+                except Exception:
+                    pass
+            hist_env = _extract_history_bindings(conv_wire)
+            acts = extract_structured_actions(cls_reply.code, history_env=hist_env)
+            motion_acts = [a for a in acts if a.get("fn") in ("goto", "gripper", "both")]
+            op_name = str(motion_acts[0].get("fn") if motion_acts else "goto")
+            has_grip_arg = any(
+                a.get("fn") == "gripper" or (a.get("fn") == "goto" and a.get("grip_cmd") is not None)
+                for a in motion_acts
+            )
+            move_dist_m = 0.0
+            delta_z_m = 0.0
+            for a in motion_acts:
+                if a.get("fn") != "goto":
+                    continue
+                if a.get("target_xyz") and cur_tcp is not None:
+                    tx, ty, tz = float(a["target_xyz"][0]), float(a["target_xyz"][1]), float(a["target_xyz"][2])
+                    move_dist_m = max(move_dist_m, math.dist(cur_tcp, (tx, ty, tz)))
+                    delta_z_m = min(delta_z_m, tz - cur_tcp[2])
+                    break
+                if isinstance(a.get("by_xyz"), (list, tuple)) and len(a["by_xyz"]) >= 3:
+                    dx, dy, dz = float(a["by_xyz"][0]), float(a["by_xyz"][1]), float(a["by_xyz"][2])
+                    move_dist_m = max(move_dist_m, math.dist((0.0, 0.0, 0.0), (dx, dy, dz)))
+                    delta_z_m = min(delta_z_m, dz)
+                    break
+            slot = LatestObsSlot(
+                obs_ts=time.monotonic(),
+                tcp_xyz=cur_tcp,
+                task_description=task_txt,
+                conv_wire=conv_wire,
+                tools=tools,
+            )
+            ctx = prep.build_complexity_context(
+                op_name=op_name,
+                move_dist_m=move_dist_m,
+                delta_z_m=delta_z_m,
+                has_grip_arg=has_grip_arg,
+                cell_motion_count=max(1, len(motion_acts)),
+                is_dual_arm=is_dual,
+            )
+            summary = cls_reply.code.splitlines()[0][:120]
+            b_started = prep.start_wave(slot, ctx, action_summary=summary, early_launch=True)
+            if b_started and int(b_started) > 0:
+                self._mc_early_launches += 1
+        except Exception:
+            pass
+
     def ask(
         self,
         messages: list[dict],
@@ -1757,6 +1868,7 @@ class AgenticRtcGateway(Gateway):
                     active_reply_code=cls_slow.code,
                     s2_latency_s=el_s,
                 )
+                self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_slow, stop=stop)
             if self._streamer is not None:
                 self._streamer.update_context(
                     last_msgs_snap,
@@ -1791,6 +1903,13 @@ class AgenticRtcGateway(Gateway):
                     task_description=task_txt,
                     turn_seq=self._turn_seq,
                     active_reply_code=mc_code,
+                )
+                self._maybe_early_launch_mc(
+                    last_msgs_snap,
+                    last_tools_snap,
+                    task_txt,
+                    classify_reply(mc_reply, history_env=_extract_history_bindings(messages)),
+                    stop=stop,
                 )
                 if self._streamer is not None:
                     self._streamer.cancel_draining()
@@ -1894,7 +2013,8 @@ class AgenticRtcGateway(Gateway):
             self._llm_race_wall_s += el_s
             self._total_prompt_tokens += int((reply.usage or {}).get("prompt", 0) or 0)
             self._total_completion_tokens += int((reply.usage or {}).get("completion", 0) or 0)
-            reply_code = classify_reply(reply).code
+            cls_single = classify_reply(reply, history_env=_extract_history_bindings(messages))
+            reply_code = cls_single.code
             if self._contingency_preparer is not None:
                 if not is_compaction and hasattr(self._contingency_preparer, "reset_consec_hits"):
                     self._contingency_preparer.reset_consec_hits()
@@ -1906,6 +2026,8 @@ class AgenticRtcGateway(Gateway):
                     active_reply_code=reply_code,
                     s2_latency_s=el_s,
                 )
+                if not is_compaction:
+                    self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_single, stop=stop)
             if self._streamer is not None and not is_compaction:
                 self._streamer.update_context(
                     last_msgs_snap,
@@ -1931,7 +2053,8 @@ class AgenticRtcGateway(Gateway):
                 )
             )
             el_s = max(0.0, time.monotonic() - t0)
-            reply_code = classify_reply(reply).code
+            cls_live = classify_reply(reply, history_env=_extract_history_bindings(messages))
+            reply_code = cls_live.code
             if self._contingency_preparer is not None:
                 if hasattr(self._contingency_preparer, "reset_consec_hits"):
                     self._contingency_preparer.reset_consec_hits()
@@ -1943,6 +2066,7 @@ class AgenticRtcGateway(Gateway):
                     active_reply_code=reply_code,
                     s2_latency_s=el_s,
                 )
+                self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_live, stop=stop)
             if self._streamer is not None:
                 self._streamer.update_context(
                     last_msgs_snap,
@@ -2336,6 +2460,12 @@ class AgenticRtcGateway(Gateway):
         if is_turn1_anchor:
             eff_k = min(max(eff_k, 1), 3)
             smart_k1_eligible = False
+        elif self._fast_perc_enabled:
+            smart_k1_eligible = (
+                ((not self._turn1_deep_anchor) and prev_kind == "start" and self._native_rtc_turns == 0)
+                or prev_kind in ("find_only", "other_perc")
+                or (prev_kind in ("look_only", "to_world") and self._consec_perception_turns < 2)
+            )
         elif self._turn1_deep_anchor:
             smart_k1_eligible = prev_kind in ("find_only", "other_perc")
         else:
@@ -2398,6 +2528,14 @@ class AgenticRtcGateway(Gateway):
                 use_fast_perc = False
                 eff_perc_order = live_k
                 eff_perc_wait_s = self._perception_wait_s
+            elif self._fast_perc_enabled and not action_priority_active and self._consec_perception_turns < 2:
+                use_fast_perc = True
+                eff_perc_order = min(live_k, self._fast_perc_order_v38)
+                eff_perc_wait_s = (
+                    self._perc_fast_wait_s
+                    if eff_perc_order <= 1
+                    else min(self._perception_wait_s, self._fast_perc_wait_s_v38)
+                )
             else:
                 use_fast_perc = (
                     self._perc_fast_order > 0

@@ -3978,3 +3978,335 @@ def test_v373_calibrated_4choice_bok_defaults_025_060(monkeypatch: Any) -> None:
         assert idx3 is None and ovr3 is False
     finally:
         gw.close()
+
+
+def test_v38_early_launch_mc_headstart_reuse_and_unconfirmed_safety(monkeypatch: Any) -> None:
+    """v3.8 (#469 Lever 1): Early-Launch MC fires wave immediately at action return (before proxy.dispatch),
+    PreemptibleSessionProxy reuses & confirms it without restarting, unconfirmed early waves (never executed)
+    are discarded with 0ms wait, and mixed perception+motion cells do not wastefully early-launch."""
+    monkeypatch.setenv("RTC_MC_EARLY_LAUNCH", "1")
+    monkeypatch.setenv("RTC_MC_MAX_CONSEC_HITS", "1")
+    counts = {"live_s2": 0, "mc_s2": 0, "live_code": "robot.goto([0.42, 0.05, 0.20])"}
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        last_c = body["messages"][-1]["content"]
+        is_mc = isinstance(last_c, list) and any(
+            isinstance(p, dict) and "Speculative Contingency Preparation" in str(p.get("text", ""))
+            for p in last_c
+        )
+        if is_mc:
+            counts["mc_s2"] += 1
+            txt = str(last_c[0].get("text", ""))
+            code = (
+                "# TRIGGER: target reached cleanly\nrobot.goto([0.52, 0.05, 0.30])"
+                if "Option A" in txt
+                else "# TRIGGER: slight offset\nrobot.goto([0.46, 0.09, 0.22])"
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(code), delay_s=0.01))
+        counts["live_s2"] += 1
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_FastSSE(_sse_code(counts["live_code"]), delay_s=0.01),
+        )
+
+    def d2_handler(req: httpx.Request) -> httpx.Response:
+        qs = json.loads(req.content.decode("utf-8")).get("questions", {})
+        if "select_contingency" in qs:
+            return httpx.Response(200, json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.90, "opt_b": 0.05, "none_replan": 0.05}}}})
+        return httpx.Response(200, json={"answers": {"select_idle": {"probabilities": {"cand_0": 0.85, "cand_1": 0.10, "none_replan": 0.05}}}})
+
+    d2 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2", timeout_s=3.0), transport=httpx.MockTransport(d2_handler))
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=2,
+        action_m=1,
+        action_harvest_s=0.1,
+        async_rtc_enabled=True,
+        mc_mode="fixed",
+        mc_fixed_b=2,
+        smart_k1_enabled=False,
+        turn1_deep_anchor=False,
+        decision2_client=d2,
+        render_overlay_fn=lambda _c: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+        ik_check_fn=lambda xyz, _a=None, arm=None: {"ok": True},
+        state_reader_fn=lambda: {"tcp_xyz": (0.38, 0.05, 0.25)},
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+
+    class _Sess:
+        over = False
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "image":
+                return np.zeros((24, 24, 3), dtype=np.uint8)
+            if name == "state":
+                return types.SimpleNamespace(at=[0.42, 0.05, 0.20])
+            time.sleep(0.03)
+            return types.SimpleNamespace(ok=True, reached=True, blocked=False, dropped=False, refused=False, at=[0.42, 0.05, 0.20], steps=4)
+
+    proxy = PreemptibleSessionProxy(_Sess(), lambda: gw.streamer, contingency_getter=lambda: gw.contingency_preparer, chunk_m=0.0)
+    try:
+        # 1. Turn 1 returns action -> early-launches Wave 1 BEFORE proxy.dispatch is even called!
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        time.sleep(0.05)
+        assert gw.contingency_preparer._active_wave is not None
+        assert gw.contingency_preparer._active_wave.early_launched is True
+        assert gw.contingency_preparer._active_wave.motion_confirmed is False
+        assert gw.telemetry()["mc_early_launches"] == 1
+        assert gw.telemetry()["mc_waves_started"] == 1
+        live_t1 = counts["live_s2"]
+
+        # 2. proxy.dispatch("goto") reuses the ALREADY-FLYING early wave (NO restart!) and confirms motion_confirmed=True!
+        proxy.dispatch("goto", ([0.42, 0.05, 0.20],), {})
+        assert gw.telemetry()["mc_waves_started"] == 1, "proxy.dispatch must reuse early wave without restarting!"
+        assert gw.contingency_preparer._active_wave is not None and gw.contingency_preparer._active_wave.motion_confirmed is True
+
+        # 3. Turn 2 hits S1 cleanly with 0 live S2 calls!
+        r2 = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.52" in r2.calls[0]["function"]["arguments"]
+        assert counts["live_s2"] == live_t1
+
+        # 4. Safety: unconfirmed early wave (cell never executes proxy.dispatch!) MUST be discarded with 0ms wait!
+        gw.contingency_preparer.reset_consec_hits()
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert gw.contingency_preparer._active_wave is not None and gw.contingency_preparer._active_wave.motion_confirmed is False
+        live_before_unconf = counts["live_s2"]
+        t0 = time.monotonic()
+        r_unconf = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert (time.monotonic() - t0) < 0.5, "Unconfirmed early wave must be discarded immediately (0ms drain)!"
+        assert counts["live_s2"] > live_before_unconf, "Unexecuted early wave must NEVER commit via S1!"
+        assert "0.42" in r_unconf.calls[0]["function"]["arguments"]
+
+        # 5. Perception-mixed action cell (`measure() + goto()`) must NOT early-launch!
+        gw.contingency_preparer.reset_consec_hits()
+        gw.contingency_preparer.invalidate_wave()
+        el_before = gw.telemetry()["mc_early_launches"]
+        counts["live_code"] = "m = robot.measure('target')\nrobot.goto([0.42, 0.05, 0.20])"
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert gw.telemetry()["mc_early_launches"] == el_before
+    finally:
+        gw.close()
+
+
+def test_v38_dedicated_mc_model_and_hybrid_local_s1_routing(monkeypatch: Any) -> None:
+    """v3.8 (#469 Lever 2): Verify `V3_MC_MODEL` routes MC branches to a different model (e.g. `qwen3.5-9b` or `auto`
+    via `/v1/models`) on dedicated `V3_MC_API_BASES` with credential isolation, and `_resolve_local_model_hint`
+    prevents 27B->9B model-mismatch 404s in hybrid Local S1 deployments."""
+    from hexashell.runtime.llm import Gateway as BaseGateway
+    from robodive_v3.async_rtc import LatestObsSlot
+    from robodive_v3.contingency import ComplexityContext, ContingencyPreparer
+    from robodive_v3.decision2 import _resolve_local_model_hint
+
+    for k in ("V3_MC_API_BASES", "V3_MC_MODEL", "V3_MC_API_KEY", "DECISION2_LOCAL_API_BASES", "DECISION2_LOCAL_MODEL", "V3_API_BASES", "V3_MODEL", "OPENAI_MODEL"):
+        monkeypatch.delenv(k, raising=False)
+
+    # 1. Explicit V3_MC_MODEL='qwen3.5-9b' + dedicated local MC endpoint -> sends qwen3.5-9b & Bearer EMPTY (never leaks main key!)
+    monkeypatch.setenv("V3_MC_API_BASES", "http://127.0.0.1:18402/v1")
+    monkeypatch.setenv("V3_MC_MODEL", "qwen3.5-9b")
+    seen_mc: List[Tuple[str, str, str]] = []
+
+    def mc_handler(req: httpx.Request) -> httpx.Response:
+        if str(req.url).endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "auto-discovered-9b"}]})
+        body = json.loads(req.content.decode("utf-8"))
+        seen_mc.append((str(req.url), str(body.get("model") or ""), str(req.headers.get("authorization") or "")))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.52, 0.0, 0.25])"), delay_s=0.01))
+
+    base_gw = BaseGateway("http://main-s2:18400/v1", "sk-main-cloud-secret", "sensenova-roborosi-27b")
+    loop = asyncio.new_event_loop()
+    slot = LatestObsSlot(obs_ts=time.monotonic(), primary_rgb=np.zeros((24, 24, 3), dtype=np.uint8), conv_wire=tuple(_msgs()), tools=tuple(NATIVE_TOOLS))
+    prep = ContingencyPreparer(
+        endpoints=["http://main-s2:18400/v1/chat/completions"],
+        api_key="sk-main-cloud-secret",
+        body_builder=base_gw.body,
+        pieces_factory=base_gw.pieces,
+        run_coro_fn=loop.run_until_complete,
+        mc_mode="fixed",
+        fixed_b=2,
+        async_transport=httpx.MockTransport(mc_handler),
+    )
+    try:
+        prep.update_context(_msgs(), NATIVE_TOOLS, turn_seq=1, active_reply_code="robot.goto([0.40, 0.0, 0.20])")
+        prep.start_wave(slot, ComplexityContext(op_name="goto"), action_summary="goto")
+        time.sleep(0.08)
+        prep.invalidate_wave()
+        assert len(seen_mc) == 2
+        for url, mod, auth in seen_mc:
+            assert "127.0.0.1:18402" in url
+            assert mod == "qwen3.5-9b"
+            assert auth == "Bearer EMPTY" and "sk-main-cloud-secret" not in auth
+        tel = prep.telemetry()
+        assert tel["mc_model"] == "qwen3.5-9b" and tel["mc_dedicated_endpoints"] is True
+    finally:
+        prep.close()
+
+    # 2. V3_MC_MODEL='auto' discovers model via /v1/models and caches it
+    seen_mc.clear()
+    monkeypatch.setenv("V3_MC_MODEL", "auto")
+    prep_auto = ContingencyPreparer(
+        endpoints=["http://main-s2:18400/v1/chat/completions"],
+        api_key="sk-main-cloud-secret",
+        body_builder=base_gw.body,
+        pieces_factory=base_gw.pieces,
+        run_coro_fn=loop.run_until_complete,
+        mc_mode="fixed",
+        fixed_b=2,
+        async_transport=httpx.MockTransport(mc_handler),
+    )
+    try:
+        prep_auto.update_context(_msgs(), NATIVE_TOOLS, turn_seq=1, active_reply_code="robot.goto([0.40, 0.0, 0.20])")
+        prep_auto.start_wave(slot, ComplexityContext(op_name="goto"), action_summary="goto")
+        time.sleep(0.08)
+        prep_auto.invalidate_wave()
+        assert len(seen_mc) == 2 and all(mod == "auto-discovered-9b" for _, mod, _ in seen_mc)
+    finally:
+        prep_auto.close()
+        loop.close()
+        base_gw.close()
+
+    # 3. Hybrid Local S1 model hint resolution (never sends 27B V3_MODEL to a dedicated 9B endpoint!)
+    monkeypatch.setenv("V3_API_BASES", "http://127.0.0.1:18400/v1")
+    monkeypatch.setenv("V3_MODEL", "sensenova-roborosi-27b")
+    monkeypatch.setenv("V3_MC_API_BASES", "http://127.0.0.1:18402/v1")
+    monkeypatch.setenv("V3_MC_MODEL", "qwen3.5-9b")
+    monkeypatch.setenv("DECISION2_LOCAL_API_BASES", "http://127.0.0.1:18402/v1")
+    cfg_fb = Decision2Config(local_fallback_bases=("http://127.0.0.1:18400/v1",), local_fallback_model="sensenova-roborosi-27b")
+    assert _resolve_local_model_hint(cfg_fb) == "qwen3.5-9b"
+
+    # Dedicated Local S1 without V3_MC_MODEL or DECISION2_LOCAL_MODEL -> returns '' for /v1/models auto-discovery!
+    monkeypatch.delenv("V3_MC_MODEL", raising=False)
+    assert _resolve_local_model_hint(cfg_fb) == ""
+
+    # Explicit DECISION2_LOCAL_MODEL always takes precedence
+    monkeypatch.setenv("DECISION2_LOCAL_MODEL", "explicit-local-9b")
+    assert _resolve_local_model_hint(cfg_fb) == "explicit-local-9b"
+
+
+def test_v38_fast_perc_slashes_non_turn1_deadair_preserving_turn1_and_action_k5(monkeypatch: Any) -> None:
+    """v3.8 (#469 Lever 3): `RTC_V38_FAST_PERC=1` keeps Turn-1 Deep Anchor (`K=3` deepest) and Action `K=5` intact,
+    extends `SMART_K1` to `look_only`/`to_world` on turn >= 2 (guarded by `consec_perc < 2`), and returns on 1st
+    perception replica (`PERC_ORDER=1`, 0s tail wait) for non-Turn-1 multi-racer perception turns."""
+    for env_k in ("RTC_V38_FAST_PERC", "RTC_V38_FAST_PERC_ORDER", "RTC_V38_FAST_PERC_WAIT_S", "RTC_V373_TURN1_DEEP_ANCHOR", "RTC_V361_SMART_K1"):
+        monkeypatch.delenv(env_k, raising=False)
+    monkeypatch.setenv("RTC_V38_FAST_PERC", "1")
+
+    req_n = {"n": 0, "mode": "t1"}
+
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        idx = req_n["n"]
+        req_n["n"] += 1
+        if req_n["mode"] == "perc_race":
+            delay = 0.01 if (idx % 5 == 0) else 1.20
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.find('fast')"), delay_s=delay))
+        if req_n["mode"] == "action_k5":
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.goto([0.5, 0.0, 0.2])"), delay_s=0.01))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code("robot.look('all')"), delay_s=0.01))
+
+    gw = AgenticRtcGateway(
+        "http://ep0:18400/v1",
+        "dummy",
+        "sensenova-roborosi-27b",
+        k=5,
+        perception_order=3,
+        perc_fast_order=3,
+        perception_wait_s=4.0,
+        action_harvest_s=0.1,
+        async_rtc_enabled=True,
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    try:
+        assert gw.telemetry()["fast_perc_enabled"] is True
+
+        # 1. Turn 1 (`start`) MUST STILL run Turn-1 Deep Anchor (3 racers, NOT K=1)!
+        gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert req_n["n"] == 3 and gw.telemetry()["smart_k1_turns"] == 0
+
+        # 2. Turn >= 2: `look_only` and `to_world` drop to K=1 when consec_perc < 2!
+        gw._consec_perception_turns = 0
+        for code in ("robot.look('all')", "robot.to_world('agentview', (100, 120))"):
+            gw._consec_perception_turns = 0
+            before = req_n["n"]
+            gw.ask(_msgs_with_prev(code), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+            assert (req_n["n"] - before) == 1
+        assert gw.telemetry()["smart_k1_turns"] == 2
+
+        # 3. Non-Turn-1 multi-racer perception (after `measure`, consec_perc=0): returns on 1st replica (<0.4s, cancels 1.2s stragglers!)
+        req_n["mode"] = "perc_race"
+        gw._consec_perception_turns = 0
+        req_n["n"] = 0
+        t0 = time.monotonic()
+        gw.ask(_msgs_with_prev("robot.measure(m)"), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert (time.monotonic() - t0) < 0.45 and req_n["n"] == 5
+
+        # 4. Action turn (`prev_kind == 'action'`) MUST STILL run full K=5!
+        req_n["mode"] = "action_k5"
+        req_n["n"] = 0
+        gw.ask(_msgs_with_prev("robot.goto([0.4, 0.0, 0.2])"), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert req_n["n"] == 5
+
+        # 5. Anti-starvation: consec_perc >= 2 disables look_only K=1 and restores full K=5!
+        gw._consec_perception_turns = 2
+        req_n["n"] = 0
+        gw.ask(_msgs_with_prev("robot.look('all')"), NATIVE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert req_n["n"] == 5
+    finally:
+        gw.close()
+
+
+def test_v38_static_ast_api_guard_rejects_r0_slips_with_zero_false_positives() -> None:
+    """v3.8 (#469 Lever 4): Static AST guard rejects `goto(..., gripper=...)`, `<move_var>.holding`, and partial
+    numeric `gripper(0.4)` at MC branch arrival (`mc_api_rejected`), with zero false positives on valid API calls."""
+    from hexashell.runtime.llm import Gateway as BaseGateway
+    from robodive_v3.async_rtc import LatestObsSlot
+    from robodive_v3.contingency import ComplexityContext, ContingencyPreparer, _has_invalid_robot_api_usage
+
+    # Must REJECT known r0 API slips
+    assert _has_invalid_robot_api_usage("robot.goto((0.72, -0.036, 0.175), pitch=90, gripper='open')") == "invalid_goto_kwarg:gripper"
+    assert _has_invalid_robot_api_usage("lift = robot.goto((0.5, 0.1, 0.25))\nif lift.holding:\n    robot.goto((0.4, 0.1, 0.25))") == "invalid_move_attr:lift.holding"
+    assert _has_invalid_robot_api_usage("robot.gripper(0.4)") is not None
+    assert _has_invalid_robot_api_usage("robot.gripper(open=0.4)") is not None
+
+    # Must ACCEPT valid HexaShell API calls (zero false positives!)
+    assert _has_invalid_robot_api_usage("robot.goto((0.72, -0.036, 0.175), pitch=90, grip='open')") is None
+    assert _has_invalid_robot_api_usage("g = robot.gripper('close')\nif g.holding:\n    robot.goto((0.5, 0.1, 0.30))") is None
+    assert _has_invalid_robot_api_usage("lift = robot.goto((0.5, 0.1, 0.25))\nlift = robot.gripper('close')\nif lift.holding:\n    print('ok')") is None
+    assert _has_invalid_robot_api_usage("robot.gripper(open=False)") is None
+
+    # End-to-end ContingencyPreparer: Option A has `gripper='open'` slip -> rejected (`mc_api_rejected==1`), Option B survives!
+    def s2_handler(req: httpx.Request) -> httpx.Response:
+        txt = str(json.loads(req.content.decode("utf-8"))["messages"][-1]["content"][0]["text"])
+        if "Option A" in txt:
+            code = "# TRIGGER: bad kwarg\nrobot.goto((0.52, 0.0, 0.25), gripper='open')"
+        else:
+            code = "# TRIGGER: valid grip\nrobot.goto((0.52, 0.0, 0.25), grip='open')"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(code), delay_s=0.01))
+
+    base_gw = BaseGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b")
+    loop = asyncio.new_event_loop()
+    prep = ContingencyPreparer(
+        endpoints=["http://ep0:18400/v1/chat/completions"],
+        api_key="dummy",
+        body_builder=base_gw.body,
+        pieces_factory=base_gw.pieces,
+        run_coro_fn=loop.run_until_complete,
+        mc_mode="fixed",
+        fixed_b=2,
+        drain_s=2.0,
+        grace_s=0.3,
+        async_transport=httpx.MockTransport(s2_handler),
+    )
+    try:
+        prep.update_context(_msgs(), NATIVE_TOOLS, turn_seq=1, active_reply_code="robot.goto([0.40, 0.0, 0.20])")
+        slot = LatestObsSlot(obs_ts=time.monotonic(), primary_rgb=np.zeros((24, 24, 3), dtype=np.uint8), conv_wire=tuple(_msgs()), tools=tuple(NATIVE_TOOLS))
+        prep.start_wave(slot, ComplexityContext(op_name="goto"), action_summary="goto")
+        _w, opts, _d = prep._collect_ready_options(required_turn_seq=1, deadline=time.monotonic() + 5.0, stop=lambda: False)
+        assert [o.option_id for o in opts] == ["B"]
+        assert prep.telemetry()["mc_api_rejected"] == 1
+    finally:
+        prep.close()
+        loop.close()
+        base_gw.close()

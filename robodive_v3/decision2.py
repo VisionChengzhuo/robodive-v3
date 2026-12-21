@@ -577,10 +577,35 @@ def _resolve_local_api_bases(config: Decision2Config) -> List[str]:
 
 
 def _resolve_local_model_hint(config: Decision2Config) -> str:
-    """Resolve local VLM model name: explicit config -> DECISION2_LOCAL_MODEL -> V3_MODEL -> OPENAI_MODEL -> fallback (empty triggers /v1/models lookup)."""
+    """Resolve local VLM model name cleanly for both shared and hybrid topologies (v3.8).
+
+    Precedence:
+    1) Explicit `config.local_model` or `DECISION2_LOCAL_MODEL` (`'auto'` -> `''` triggers `/v1/models`).
+    2) If local S1 shares `V3_MC_API_BASES` and `V3_MC_MODEL` is set -> honor `V3_MC_MODEL`.
+    3) If local S1 uses dedicated endpoints disjoint from main `V3_API_BASES` / `local_fallback_bases` ->
+       return `''` so `LocalVLMDecisionClient` auto-discovers via cached `/v1/models` (avoids 404 model mismatch!).
+    4) Otherwise (shared with main S2) -> `V3_MODEL` -> `OPENAI_MODEL` -> `config.local_fallback_model`.
+    """
     if config.local_model and config.local_model.strip():
-        return config.local_model.strip()
-    for env_k in ("DECISION2_LOCAL_MODEL", "V3_MODEL", "OPENAI_MODEL"):
+        v = config.local_model.strip()
+        return "" if v.lower() == "auto" else v
+    env_local = os.environ.get("DECISION2_LOCAL_MODEL", "").strip()
+    if env_local:
+        return "" if env_local.lower() == "auto" else env_local
+
+    local_eps = _resolve_local_api_bases(config)
+    mc_eps = _parse_url_list(os.environ.get("V3_MC_API_BASES", ""))
+    mc_model = os.environ.get("V3_MC_MODEL", "").strip()
+    if mc_model and local_eps and mc_eps and not set(local_eps).isdisjoint(set(mc_eps)):
+        return "" if mc_model.lower() == "auto" else mc_model
+
+    main_eps = set(_parse_url_list(os.environ.get("V3_API_BASES", "")))
+    if config.local_fallback_bases:
+        main_eps.update(u for u in (_normalize_local_chat_url(raw) for raw in config.local_fallback_bases) if u)
+    if local_eps and main_eps and set(local_eps).isdisjoint(main_eps):
+        return ""
+
+    for env_k in ("V3_MODEL", "OPENAI_MODEL"):
         v = os.environ.get(env_k, "").strip()
         if v:
             return v

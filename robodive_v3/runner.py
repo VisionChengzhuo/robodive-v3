@@ -407,13 +407,17 @@ class PreemptibleSessionProxy:
     ) -> None:
         if prep is None:
             return
-        # Cell-level wave lifecycle (#36): keep warm in-flight contingency branches alive across
-        # consecutive sub-motions (e.g. goto -> gripper -> goto) in the SAME cell unless target switched!
+        # Cell-level wave lifecycle (#36) & v3.8 Early-Launch MC handoff:
+        # Keep warm in-flight contingency branches alive across consecutive sub-motions (or early-launched wave
+        # from `gateway.ask()`) in the SAME cell, and confirm physical motion started!
         if not force_restart:
             has_fn = getattr(prep, "has_active_wave", None)
             if callable(has_fn):
                 try:
                     if bool(has_fn()):
+                        conf_fn = getattr(prep, "confirm_motion_started", None)
+                        if callable(conf_fn):
+                            conf_fn()
                         return
                 except Exception:
                     pass

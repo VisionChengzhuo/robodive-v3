@@ -657,6 +657,8 @@ class ContingencyWave:
     completed_branches: int = 0
     total_branches: int = 0
     active_inflight: int = 0
+    early_launched: bool = False
+    motion_confirmed: bool = True
 
 
 @dataclass(frozen=True)
@@ -1292,6 +1294,145 @@ def _is_holding_retry_suppressed(
     return holding is True
 
 
+_INVALID_GOTO_KWARGS = frozenset({"gripper", "open", "close"})
+_PERC_DISCOVERY_CALL_NAMES = frozenset({"find", "measure", "to_world", "segment", "detect"})
+
+
+def _has_invalid_robot_api_usage(code: str) -> Optional[str]:
+    """Static AST guard rejecting known invalid HexaShell robot API calls in MC branches (v3.8, 0ms cost).
+
+    Catches:
+    1) `goto(..., gripper=...)` / `open=` / `close=` (valid kwarg is `grip=`, prevents runtime TypeError).
+    2) `<move_var>.holding` where `<move_var>` was assigned from `goto(...)` (`Move` has no `.holding` attr).
+    3) Partial numeric `gripper(0.4)` (`0.0 < val < 1.0`, non-bool) instead of `'close'` / `'open'`.
+    """
+    src = str(code or "").strip()
+    if not src:
+        return None
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, RecursionError, OverflowError):
+        return None
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = _call_func_name(node)
+        if fn == "goto":
+            for kw in node.keywords:
+                if kw.arg in _INVALID_GOTO_KWARGS:
+                    return f"invalid_goto_kwarg:{kw.arg}"
+        elif fn == "gripper":
+            if node.args and isinstance(node.args[0], ast.Constant):
+                val = node.args[0].value
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    fv = float(val)
+                    if math.isfinite(fv) and 0.0 < fv < 1.0:
+                        return f"invalid_partial_gripper_arg:{fv}"
+            for kw in node.keywords:
+                if kw.arg == "open" and isinstance(kw.value, ast.Constant):
+                    val = kw.value.value
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        fv = float(val)
+                        if math.isfinite(fv) and 0.0 < fv < 1.0:
+                            return f"invalid_partial_gripper_arg:{fv}"
+
+    def _walk_stmts(stmts: Sequence[ast.stmt], cur_move_vars: set[str]) -> Optional[str]:
+        for stmt in stmts:
+            rhs_nodes: List[ast.AST] = []
+            if isinstance(stmt, ast.Assign):
+                rhs_nodes.append(stmt.value)
+            elif isinstance(stmt, ast.If):
+                rhs_nodes.append(stmt.test)
+            elif isinstance(stmt, (ast.For, ast.While, ast.With)):
+                if isinstance(stmt, ast.For):
+                    rhs_nodes.append(stmt.iter)
+                elif isinstance(stmt, ast.While):
+                    rhs_nodes.append(stmt.test)
+                else:
+                    rhs_nodes.extend(item.context_expr for item in stmt.items)
+            else:
+                rhs_nodes.append(stmt)
+            for rn in rhs_nodes:
+                for sub in ast.walk(rn):
+                    if (
+                        isinstance(sub, ast.Attribute)
+                        and sub.attr == "holding"
+                        and isinstance(sub.value, ast.Name)
+                        and sub.value.id in cur_move_vars
+                    ):
+                        return f"invalid_move_attr:{sub.value.id}.holding"
+            if isinstance(stmt, ast.Assign):
+                is_goto_rhs = isinstance(stmt.value, ast.Call) and _call_func_name(stmt.value) == "goto"
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        if is_goto_rhs:
+                            cur_move_vars.add(tgt.id)
+                        else:
+                            cur_move_vars.discard(tgt.id)
+                    elif isinstance(tgt, (ast.Tuple, ast.List)):
+                        for elt in tgt.elts:
+                            if isinstance(elt, ast.Name):
+                                cur_move_vars.discard(elt.id)
+            elif isinstance(stmt, ast.If):
+                err_b = _walk_stmts(stmt.body, set(cur_move_vars))
+                if err_b:
+                    return err_b
+                err_e = _walk_stmts(stmt.orelse, set(cur_move_vars))
+                if err_e:
+                    return err_e
+            elif isinstance(stmt, (ast.For, ast.While, ast.With)):
+                err_b = _walk_stmts(stmt.body, set(cur_move_vars))
+                if err_b:
+                    return err_b
+        return None
+
+    return _walk_stmts(tree.body, set())
+
+
+def _is_early_launch_safe_action_cell(code: str) -> bool:
+    """Return True if `code` is a direct motion action cell with no perception-discovery calls that would invalidate MC."""
+    src = str(code or "").strip()
+    if not src:
+        return False
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, RecursionError, OverflowError):
+        return False
+    has_real_motion = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = _call_func_name(node)
+        if fn in _PERC_DISCOVERY_CALL_NAMES:
+            return False
+        if fn in ("goto", "gripper", "both"):
+            if fn == "goto" and any(
+                kw.arg == "dry_run" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                for kw in node.keywords
+            ):
+                continue
+            has_real_motion = True
+    return has_real_motion
+
+
+def _models_url_from_chat_url(chat_url: str) -> str:
+    u = str(chat_url or "").strip().rstrip("/")
+    if u.endswith("/chat/completions"):
+        return u[: -len("/chat/completions")] + "/models"
+    if u.endswith("/v1"):
+        return u + "/models"
+    return u + "/v1/models"
+
+
+def _is_local_host_url(url: str) -> bool:
+    low = str(url or "").strip().lower()
+    return any(
+        tok in low
+        for tok in ("://127.0.0.1", "://localhost", "://[::1]", "://0.0.0.0", "://10.", "://172.", "://192.168.")
+    )
+
+
 def _resolve_mc_endpoints(default_endpoints: Sequence[str]) -> Tuple[List[str], bool]:
     """Resolve optional `V3_MC_API_BASES` dedicated MC endpoints (falling back to `default_endpoints`)."""
     raw = os.environ.get("V3_MC_API_BASES", "").strip()
@@ -1388,12 +1529,22 @@ class ContingencyPreparer:
         fast_budget: Optional[bool] = None,
         disable_thinking: Optional[bool] = None,
         max_consec_hits: Optional[int] = None,
+        mc_model: Optional[str] = None,
         stream: bool = True,
         ca_file: Optional[str] = None,
         async_transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
         self._endpoints, self._dedicated_mc_endpoints = _resolve_mc_endpoints(endpoints)
-        self._api_key = api_key
+        raw_mc_key = os.environ.get("V3_MC_API_KEY", "").strip()
+        if raw_mc_key:
+            self._api_key = raw_mc_key
+        elif self._dedicated_mc_endpoints and all(_is_local_host_url(u) for u in self._endpoints):
+            self._api_key = "EMPTY"
+        else:
+            self._api_key = api_key
+        # v3.8 (#469): Support dedicated fast MC model (`V3_MC_MODEL`, e.g. `qwen3.5-9b` or `auto` via `/v1/models`).
+        self._mc_model: str = str(mc_model if mc_model is not None else _env_str("V3_MC_MODEL", "")).strip()
+        self._mc_model_cache: Dict[str, str] = {}
         self._body_builder = body_builder
         self._pieces_factory = pieces_factory
         self._run_coro_fn = run_coro_fn
@@ -1541,6 +1692,7 @@ class ContingencyPreparer:
         self._mc_options_ready: int = 0
         self._mc_options_with_trigger: int = 0
         self._mc_ik_rejected: int = 0
+        self._mc_api_rejected: int = 0
         self._mc_dedup_dropped: int = 0
         self._mc_spatial_dedup_dropped: int = 0
         self._mc_replay_rejected: int = 0
@@ -1576,6 +1728,19 @@ class ContingencyPreparer:
             w = self._active_wave
             if w is None or w.turn_seq != req_tseq:
                 return False
+            return (w.active_inflight > 0) or bool(w.options)
+
+    def confirm_motion_started(self, turn_seq: Optional[int] = None) -> bool:
+        """Mark an early-launched wave as physically executing so S1 arbitration is allowed on completion (v3.8)."""
+        if not self.enabled:
+            return False
+        with self._ctx_lock:
+            req_tseq = self._current_turn_seq if turn_seq is None else int(turn_seq)
+        with self._wave_cond:
+            w = self._active_wave
+            if w is None or w.turn_seq != req_tseq:
+                return False
+            w.motion_confirmed = True
             return (w.active_inflight > 0) or bool(w.options)
 
     def update_context(
@@ -1710,6 +1875,7 @@ class ContingencyPreparer:
         ctx: ComplexityContext,
         *,
         action_summary: str = "",
+        early_launch: bool = False,
     ) -> int:
         """Spawn `B` parallel speculative S2 contingency branches while physical motion runs.
 
@@ -1809,6 +1975,8 @@ class ContingencyPreparer:
                 active_actions=active_actions,
                 total_branches=len(scenarios),
                 active_inflight=len(scenarios),
+                early_launched=bool(early_launch),
+                motion_confirmed=(not bool(early_launch)),
             )
             self._active_wave = wave
             self._bg_hard_stop_evt = hard_stop_evt
@@ -2048,6 +2216,35 @@ class ContingencyPreparer:
                     except asyncio.TimeoutError:
                         pass
 
+    async def _resolve_mc_model_for_endpoint(
+        self,
+        client: httpx.AsyncClient,
+        endpoint_url: str,
+        fallback_model: str,
+    ) -> str:
+        if not self._mc_model:
+            return fallback_model
+        if self._mc_model.lower() != "auto":
+            return self._mc_model
+        with self._ctx_lock:
+            cached = self._mc_model_cache.get(endpoint_url, "")
+        if cached:
+            return cached
+        try:
+            resp = await client.get(_models_url_from_chat_url(endpoint_url), timeout=1.5)
+            if resp.status_code == 200:
+                body = resp.json()
+                items = body.get("data") if isinstance(body, Mapping) else None
+                if isinstance(items, list) and items and isinstance(items[0], Mapping) and items[0].get("id"):
+                    found = str(items[0]["id"]).strip()
+                    if found:
+                        with self._ctx_lock:
+                            self._mc_model_cache[endpoint_url] = found
+                        return found
+        except Exception:
+            pass
+        return fallback_model
+
     async def _run_one_branch(
         self,
         client: httpx.AsyncClient,
@@ -2068,6 +2265,12 @@ class ContingencyPreparer:
                 return
             tools = list(slot.tools)
             body = dict(self._body_builder(msgs, tools, "auto"))
+            if self._mc_model:
+                resolved_model = await self._resolve_mc_model_for_endpoint(
+                    client, endpoint_url, str(body.get("model") or "")
+                )
+                if resolved_model:
+                    body["model"] = resolved_model
             # Multi-Effort Swarm (#38/#86/#259): medium on opt_A (nominal_effort), opt_B, opt_C, opt_D
             # for full reasoning quality; fast low-effort only on high-fanout lateral branches (E/F), >= 2048 max_tokens!
             if self._branch_reasoning_effort == "mixed":
@@ -2171,6 +2374,12 @@ class ContingencyPreparer:
             # #119/#120: Action-only MC bank! Never store syntax_error, no_tool, finish(), or 0-step perception
             # (`look()`/`state()`/`dry_run=True`) in speculative contingency bank!
             if cls.kind != "action":
+                return
+            # #468/#469 v3.8: Static 0ms AST guard rejecting known invalid robot API slips
+            # (`goto(..., gripper=...)`, `<move_var>.holding`, partial numeric `gripper(0.4)`).
+            if _has_invalid_robot_api_usage(cls.code) is not None:
+                with self._tel_lock:
+                    self._mc_api_rejected += 1
                 return
             if hard_stop_evt.is_set():
                 return
@@ -2307,6 +2516,19 @@ class ContingencyPreparer:
             if count_cap_skip:
                 with self._tel_lock:
                     self._mc_consec_cap_skipped += 1
+            return None
+
+        with self._wave_cond:
+            w = self._active_wave
+            if w is not None and w.turn_seq == required_turn_seq and w.early_launched and not w.motion_confirmed:
+                # Early-launched wave whose cell never actually executed a physical motion -> discard with 0ms wait!
+                self._active_wave = None
+                self._wave_cond.notify_all()
+                unconfirmed_early = True
+            else:
+                unconfirmed_early = False
+        if unconfirmed_early:
+            self.invalidate_wave()
             return None
 
         wave, ready_opts, wait_drain_s = self._collect_ready_options(
@@ -2809,6 +3031,8 @@ class ContingencyPreparer:
             )
             return {
                 "mc_mode": self._mc_mode,
+                "mc_model": self._mc_model,
+                "mc_dedicated_endpoints": self._dedicated_mc_endpoints,
                 "mc_fast_budget": self._fast_budget,
                 "mc_disable_thinking": self._disable_thinking,
                 "mc_branch_effort": self._branch_reasoning_effort,
@@ -2828,6 +3052,7 @@ class ContingencyPreparer:
                 "mc_completion_rate": completion_rate,
                 "mc_branch_latency_ms": branch_p50_ms,
                 "mc_ik_rejected": self._mc_ik_rejected,
+                "mc_api_rejected": self._mc_api_rejected,
                 "mc_dedup_dropped": self._mc_dedup_dropped,
                 "mc_spatial_dedup_dropped": self._mc_spatial_dedup_dropped,
                 "mc_replay_rejected": self._mc_replay_rejected,
