@@ -1315,12 +1315,14 @@ def _is_partial_gripper_float(val: Any) -> bool:
 
 
 def _has_invalid_robot_api_usage(code: str) -> Optional[str]:
-    """Static AST guard rejecting known invalid HexaShell robot API calls in MC branches (v3.8, 0ms cost).
+    """Best-effort zero-cost static AST pre-filter (not a complete Python type checker) rejecting known
+    invalid HexaShell robot API calls in MC branches (v3.8).
 
     Catches:
     1) `goto(..., gripper=...)` / `open=` / `close=` (including `**{'gripper': ...}` dict literal unpack).
     2) Chained `goto(...).holding` AND `<var>.holding` for variables or aliases bound to `goto(...)`
-       (handling `Assign`, `AnnAssign`, `if/else` branch merges, and `for`/`with` target shadowing).
+       (handling `Assign`, `AnnAssign`, tuple/list/starred unpacking, `if/else`/`for`/`while`/`try` merges,
+       and `for`/`with` target shadowing).
     3) Partial numeric `gripper(0.4)` / `gripper(open=0.4)` instead of `'close'` / `'open'`.
     """
     src = str(code or "").strip()
@@ -1383,26 +1385,49 @@ def _has_invalid_robot_api_usage(code: str) -> Optional[str]:
             else:
                 dst_mv.discard(target.id)
             return
-        if (
-            isinstance(target, (ast.Tuple, ast.List))
-            and isinstance(rhs, (ast.Tuple, ast.List))
-            and not any(isinstance(e, ast.Starred) for e in rhs.elts)
-        ):
-            star_idxs = [i for i, e in enumerate(target.elts) if isinstance(e, ast.Starred)]
-            if not star_idxs and len(target.elts) == len(rhs.elts):
-                for t_elt, r_elt in zip(target.elts, rhs.elts):
-                    _bind_target(t_elt, r_elt, src_mv, dst_mv)
-                return
-            if len(star_idxs) == 1 and len(rhs.elts) >= len(target.elts) - 1:
-                s = star_idxs[0]
-                for t_elt, r_elt in zip(target.elts[:s], rhs.elts[:s]):
-                    _bind_target(t_elt, r_elt, src_mv, dst_mv)
-                for nm in _collect_target_names(target.elts[s]):
-                    dst_mv.discard(nm)
-                n_suf = len(target.elts) - s - 1
-                if n_suf > 0:
-                    for t_elt, r_elt in zip(target.elts[s + 1 :], rhs.elts[len(rhs.elts) - n_suf :]):
+        if isinstance(target, (ast.Tuple, ast.List)) and isinstance(rhs, (ast.Tuple, ast.List)):
+            rhs_has_star = any(isinstance(e, ast.Starred) for e in rhs.elts)
+            if not rhs_has_star:
+                star_idxs = [i for i, e in enumerate(target.elts) if isinstance(e, ast.Starred)]
+                if not star_idxs and len(target.elts) == len(rhs.elts):
+                    for t_elt, r_elt in zip(target.elts, rhs.elts):
                         _bind_target(t_elt, r_elt, src_mv, dst_mv)
+                    return
+                if len(star_idxs) == 1 and len(rhs.elts) >= len(target.elts) - 1:
+                    s = star_idxs[0]
+                    n_suf = len(target.elts) - s - 1
+                    for t_elt, r_elt in zip(target.elts[:s], rhs.elts[:s]):
+                        _bind_target(t_elt, r_elt, src_mv, dst_mv)
+                    star_node = target.elts[s]
+                    if isinstance(star_node, ast.Starred):
+                        mid_list = ast.List(elts=list(rhs.elts[s : len(rhs.elts) - n_suf]), ctx=ast.Load())
+                        _bind_target(star_node.value, mid_list, src_mv, dst_mv)
+                    if n_suf > 0:
+                        for t_elt, r_elt in zip(target.elts[s + 1 :], rhs.elts[len(rhs.elts) - n_suf :]):
+                            _bind_target(t_elt, r_elt, src_mv, dst_mv)
+                    return
+            else:
+                for nm in _collect_target_names(target):
+                    dst_mv.discard(nm)
+                t_first = next((i for i, e in enumerate(target.elts) if isinstance(e, ast.Starred)), len(target.elts))
+                r_first = next((i for i, e in enumerate(rhs.elts) if isinstance(e, ast.Starred)), len(rhs.elts))
+                pre_n = min(t_first, r_first)
+                for i in range(pre_n):
+                    _bind_target(target.elts[i], rhs.elts[i], src_mv, dst_mv)
+                t_last = max((i for i, e in enumerate(target.elts) if isinstance(e, ast.Starred)), default=-1)
+                r_last = max((i for i, e in enumerate(rhs.elts) if isinstance(e, ast.Starred)), default=-1)
+                suf_n = min(
+                    len(target.elts) - 1 - t_last,
+                    len(rhs.elts) - 1 - r_last,
+                    len(target.elts) - pre_n,
+                )
+                for j in range(suf_n):
+                    _bind_target(
+                        target.elts[len(target.elts) - suf_n + j],
+                        rhs.elts[len(rhs.elts) - suf_n + j],
+                        src_mv,
+                        dst_mv,
+                    )
                 return
         for nm in _collect_target_names(target):
             dst_mv.discard(nm)
@@ -1455,7 +1480,7 @@ def _has_invalid_robot_api_usage(code: str) -> Optional[str]:
                 err_b, mv_b = _walk_stmts(stmt.body, loop_mv)
                 if err_b:
                     return err_b, mv_b
-                err_e, mv_e = _walk_stmts(stmt.orelse, mv)
+                err_e, mv_e = _walk_stmts(stmt.orelse, mv | mv_b)
                 if err_e:
                     return err_e, mv_e
                 mv = mv_b | mv_e
@@ -1463,7 +1488,7 @@ def _has_invalid_robot_api_usage(code: str) -> Optional[str]:
                 err_b, mv_b = _walk_stmts(stmt.body, mv)
                 if err_b:
                     return err_b, mv_b
-                err_e, mv_e = _walk_stmts(stmt.orelse, mv)
+                err_e, mv_e = _walk_stmts(stmt.orelse, mv | mv_b)
                 if err_e:
                     return err_e, mv_e
                 mv = mv_b | mv_e

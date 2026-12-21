@@ -4314,9 +4314,14 @@ def test_v38_static_ast_api_guard_rejects_r0_slips_with_zero_false_positives() -
     assert _has_invalid_robot_api_usage("m, g = robot.goto((0.5, 0.1, 0.25)), robot.gripper('close')\nprint(m.holding)") == "invalid_move_attr:m.holding"
     assert _has_invalid_robot_api_usage("m, g = robot.goto((0.5, 0.1, 0.25)), robot.gripper('close')\nm, g = g, m\nprint(g.holding)") == "invalid_move_attr:g.holding"
     assert _has_invalid_robot_api_usage("m, g = robot.goto((0.5, 0.1, 0.25)), robot.gripper('close')\nprint(g.holding)") is None
-    # #478 P1: Starred unpacking preserves prefix & suffix Move bindings while discarding starred target
+    # #478 P1 & #482 P1: Starred target/RHS unpacking + nested starred target + for/while-else merges
     assert _has_invalid_robot_api_usage("m, *rest = (robot.goto((0.5, 0.1, 0.25)), 0)\nprint(m.holding)") == "invalid_move_attr:m.holding"
     assert _has_invalid_robot_api_usage("*head, m = (0, robot.goto((0.5, 0.1, 0.25)))\nprint(m.holding)") == "invalid_move_attr:m.holding"
+    assert _has_invalid_robot_api_usage("m, *rest = (robot.goto((0.5, 0.1, 0.25)), *xs)\nprint(m.holding)") == "invalid_move_attr:m.holding"
+    assert _has_invalid_robot_api_usage("*head, m = (*xs, robot.goto((0.5, 0.1, 0.25)))\nprint(m.holding)") == "invalid_move_attr:m.holding"
+    assert _has_invalid_robot_api_usage("*[m], = (robot.goto((0.5, 0.1, 0.25)),)\nprint(m.holding)") == "invalid_move_attr:m.holding"
+    assert _has_invalid_robot_api_usage("for _ in [1]:\n    m = robot.goto((0.5, 0.1, 0.25))\nelse:\n    print(m.holding)") == "invalid_move_attr:m.holding"
+    assert _has_invalid_robot_api_usage("while cond:\n    m = robot.goto((0.5, 0.1, 0.25))\nelse:\n    print(m.holding)") == "invalid_move_attr:m.holding"
     assert _has_invalid_robot_api_usage("rest = robot.goto((0.5, 0.1, 0.25))\nm, *rest = (0, 1)\nprint(rest.holding)") is None
     assert _has_invalid_robot_api_usage("robot.gripper(0.4)") is not None
     assert _has_invalid_robot_api_usage("robot.gripper(open=0.4)") is not None
