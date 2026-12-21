@@ -4390,6 +4390,12 @@ def test_v381_keep_mc_on_partial_move_opt_in_and_strict_guards(monkeypatch: Any)
     assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, refused=True)) is False
     assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, dropped=True)) is False
     assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["object dropped"])) is False
+    # #582 P1-2: Reject ALL hard-failure markers in `why` AND `notes` independent of stdout!
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, why="not reachable")) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, why="not closed")) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["not executed"])) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["command timeout"])) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["likely slight contact"])) is True
     assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, early_stopped=True)) is False
     assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=True, moved=True, blocked=False)) is False
     assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True), early_stopped=True) is False
@@ -4514,13 +4520,28 @@ def test_v381_keep_mc_on_partial_move_opt_in_and_strict_guards(monkeypatch: Any)
             rep_mid, _c_mid, _ = gw_on._try_consume_contingency(msgs_short, deadline=time.monotonic() + 5.0)
             assert rep_mid is None
 
-            # 2d. Strict invalidation preserved on post-motion perception, Python exception, and trailing Traceback!
+            # 2d. Strict invalidation preserved on plain `look()` (#582 P1-1), silent hard-fail `notes` (#582 P1-2),
+            # post-motion perception, Python exception, and trailing Traceback!
             gw_on._turn_seq = 3
-            prep_on.update_context(_msgs(), NATIVE_TOOLS, turn_seq=3, active_reply_code="robot.goto((0.532, 0.171, 0.074))")
+            prep_on.update_context(_msgs(), NATIVE_TOOLS, turn_seq=3, active_reply_code="robot.goto((0.532, 0.171, 0.074))\nrobot.look('wrist')")
             proxy_on.dispatch("goto", ((0.532, 0.171, 0.074),), {})
             assert prep_on.has_partial_move_wave(turn_seq=3) is True
-            proxy_on.dispatch("find", ("target",), {})
+            proxy_on.dispatch("look", ("wrist",), {})
             assert prep_on.has_active_wave(turn_seq=3) is False and prep_on.has_partial_move_wave(turn_seq=3) is False
+
+            gw_on._turn_seq = 31
+            sess_on.next_res = SimpleNamespace(ok=False, reached=False, moved=True, blocked=False, notes=["not executed"])
+            prep_on.update_context(_msgs(), NATIVE_TOOLS, turn_seq=31, active_reply_code="r = robot.goto((0.532, 0.171, 0.074))")
+            proxy_on.dispatch("goto", ((0.532, 0.171, 0.074),), {})
+            assert prep_on.has_active_wave(turn_seq=31) is False and prep_on.has_partial_move_wave(turn_seq=31) is False
+            sess_on.next_res = SimpleNamespace(ok=False, reached=False, moved=True, blocked=False, steps=18)
+
+            gw_on._turn_seq = 32
+            prep_on.update_context(_msgs(), NATIVE_TOOLS, turn_seq=32, active_reply_code="robot.goto((0.532, 0.171, 0.074))")
+            proxy_on.dispatch("goto", ((0.532, 0.171, 0.074),), {})
+            assert prep_on.has_partial_move_wave(turn_seq=32) is True
+            proxy_on.dispatch("find", ("target",), {})
+            assert prep_on.has_active_wave(turn_seq=32) is False and prep_on.has_partial_move_wave(turn_seq=32) is False
 
             gw_on._turn_seq = 4
             prep_on.update_context(_msgs(), NATIVE_TOOLS, turn_seq=4, active_reply_code="robot.goto((0.532, 0.171, 0.074))")

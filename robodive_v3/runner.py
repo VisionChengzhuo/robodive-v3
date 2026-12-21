@@ -246,6 +246,33 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+_PARTIAL_MOVE_HARD_FAIL_TOKENS = (
+    "refused",
+    "dropped",
+    "not executed",
+    "notexecuted",
+    "not reachable",
+    "not closed",
+    "out of reach",
+    "unreachable",
+    "error",
+    "exception",
+    "traceback",
+    "invalid",
+    "timeout",
+)
+_PARTIAL_MOVE_IK_WORD_RE = re.compile(r"\bik\b")
+
+
+def _text_has_hard_fail_marker(text: str) -> bool:
+    low = str(text or "").strip().lower()
+    if not low:
+        return False
+    if any(tok in low for tok in _PARTIAL_MOVE_HARD_FAIL_TOKENS):
+        return True
+    return bool(_PARTIAL_MOVE_IK_WORD_RE.search(low))
+
+
 def _is_recoverable_partial_move(
     res: Any,
     *,
@@ -253,7 +280,7 @@ def _is_recoverable_partial_move(
     exc_raised: bool = False,
 ) -> bool:
     """Return True ONLY for a non-exception, non-early-stopped partial physical move (`reached=False` or `blocked=True`)
-    where the robot actually moved and did not drop, refuse, or raise (v3.8.1 `#577`)."""
+    where the robot actually moved and did not drop, refuse, or report hard-failure markers in `why`/`notes` (v3.8.1 `#577`/`#582`)."""
     if exc_raised or early_stopped or res is None:
         return False
     if bool(getattr(res, "early_stopped", False)):
@@ -268,12 +295,15 @@ def _is_recoverable_partial_move(
     blocked = bool(getattr(res, "blocked", False))
     if not (reached is False or blocked):
         return False
-    why = str(getattr(res, "why", "") or "").strip().lower()
-    if why and any(tok in why for tok in ("not executed", "out of reach", "unreachable", "refused", "ik", "error")):
+    if _text_has_hard_fail_marker(str(getattr(res, "why", "") or "")):
         return False
     notes = getattr(res, "notes", None)
-    if isinstance(notes, (list, tuple)) and any("dropped" in str(n).lower() for n in notes):
-        return False
+    if isinstance(notes, str):
+        if _text_has_hard_fail_marker(notes):
+            return False
+    elif isinstance(notes, (list, tuple)):
+        if any(_text_has_hard_fail_marker(str(n or "")) for n in notes):
+            return False
     return True
 
 
@@ -1112,7 +1142,14 @@ class PreemptibleSessionProxy:
             if op == "look" and not any(kwargs.get(k) for k in ("crop", "zoom", "marks", "masks", "grid")):
                 owner = streamer if streamer is not None else prep
                 cur_tseq = int(getattr(owner, "_current_turn_seq", 0))
-                if self._cell_turn_seq == cur_tseq and self._cell_motion_idx > 0:
+                prep_tseq = int(getattr(prep, "_current_turn_seq", cur_tseq)) if prep is not None else cur_tseq
+                has_pm_fn = getattr(prep, "has_partial_move_wave", None) if prep is not None else None
+                partial_active = (
+                    (self._partial_move_turn_seq == prep_tseq and prep_tseq >= 0)
+                    or bool(callable(has_pm_fn) and has_pm_fn(prep_tseq))
+                )
+                # #582 P1-1: Never preserve a partial-move wave across ANY post-motion `look()`!
+                if (not partial_active) and self._cell_turn_seq == cur_tseq and self._cell_motion_idx > 0:
                     try:
                         res_look = self._session.dispatch(name, args, kwargs)
                     except BaseException:
