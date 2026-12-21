@@ -725,6 +725,85 @@ def test_cag_astra_hardening_invariants(tmp_path: Path) -> None:
         eng_p.close()
 
 
+def test_cag_astra_round2_fixes() -> None:
+    """Verify Round-2 Astra fixes: per-cam rgb_ts, NaN drift, disallowed tool name, partial multi-tool, strict RGB, IK fail-closed, post_state priority, deadline."""
+    from PIL import Image as _PILImage
+    from robodive_v3.cag_engine import _ends_with_unresolved_tool_call, _has_valid_rgb_image, _sanitize_status_reason
+
+    # P0-02 closed error allowlist
+    assert _sanitize_status_reason("error:TimeoutError") == "error:TimeoutError"
+    assert _sanitize_status_reason("error:CustomSecretLeak123") == "error:other"
+
+    # P1-13 strict F08 RGB gate
+    assert _has_valid_rgb_image("not_an_image_string") is False
+    assert _has_valid_rgb_image(b"not_jpeg_bytes") is False
+    assert _has_valid_rgb_image(_PILImage.new("L", (16, 16))) is False
+    assert _has_valid_rgb_image({"_meta": "foo", "primary": "garbage"}) is False
+    assert _has_valid_rgb_image(_PILImage.new("RGB", (16, 16))) is True
+    assert _has_valid_rgb_image(b"\xff\xd8\xff\xe0\x00\x10JFIF") is True
+
+    # P1-12 partial multi-tool assistant response detection
+    partial_conv = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "python", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "python", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    assert _ends_with_unresolved_tool_call(partial_conv) is True
+    complete_conv = partial_conv + [{"role": "tool", "tool_call_id": "c2", "content": "ok"}]
+    assert _ends_with_unresolved_tool_call(complete_conv) is False
+
+    # P1-02 per-camera rgb_ts bounded by oldest retained camera
+    cfg = CAGConfig(enabled=False, max_tcp_drift_m=0.10)
+    eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    s1 = eng.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=100.0)
+    s2 = eng.scheduler.publish_live_obs(wrist_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=105.0)
+    assert s1.primary_rgb_ts == 100.0
+    assert s2.wrist_rgb_ts == 105.0 and s2.rgb_ts == 100.0  # bounded by oldest camera!
+
+    # P1-08 disallowed tool name rejected
+    c_bad_fn = _make_cand("bad_fn", "robot.goto([0.1, 0, 0.2])")
+    c_bad_fn.reply.calls[0]["function"]["name"] = "bash"
+    assert eng.pool.admit(c_bad_fn)[0] is False
+
+    # P1-09 NaN TCP fails closed
+    c_nan = _make_cand("nan_tcp", "robot.goto([0.1, 0, 0.2])", tcp_at_spawn=(float("nan"), 0.0, 0.3))
+    assert eng.pool.admit(c_nan)[0] is True
+    elig, _ = eng.pool.select_eligible(LiveObsSnapshot(obs_epoch=1, hard_epoch=0, tcp_xyz=(0.0, 0.0, 0.3)))
+    assert elig == []
+
+    # P1-10 unextractable goto target fails closed when ik_check_fn is provided
+    c_var_goto = _make_cand("var_goto", "robot.goto(target_var)")
+    assert eng.pool.admit(c_var_goto)[0] is True
+    elig_v, _ = eng.pool.select_eligible(
+        LiveObsSnapshot(obs_epoch=1, hard_epoch=0),
+        ik_check_fn=lambda *_a, **_k: {"reachable": True},
+    )
+    assert elig_v == []
+
+    # NEW-02 post_state_info overrides stale snapshot holding/tcp
+    c_hold = _make_cand("hold_ov", "robot.goto([0.1, 0, 0.2])", holding_at_spawn=False, tcp_at_spawn=(0.0, 0.0, 0.3))
+    assert eng.pool.admit(c_hold)[0] is True
+    elig_ov, _ = eng.pool.select_eligible(
+        LiveObsSnapshot(obs_epoch=2, hard_epoch=0, holding=False, tcp_xyz=(0.0, 0.0, 0.3)),
+        post_state_info={"holding": True, "tcp_xyz": (0.0, 0.0, 0.3)},
+    )
+    assert elig_ov == []
+
+    # NEW-01 expired deadline aborts S1 selection cleanly
+    c_dl = _make_cand("dl1", "robot.goto([0.1, 0, 0.2])", obs_epoch=2)
+    assert eng.pool.admit(c_dl)[0] is True
+    eng.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.3))
+    eng.consumer._d2 = _FakeS1()
+    res_dl = eng.consumer.select_or_join(turn_seq=5, deadline=time.monotonic() + 0.1)
+    assert res_dl.hit is False and res_dl.decision == "deadline_expired"
+
+
 def test_cag_credential_isolation_and_no_redirects() -> None:
     """Dedicated fast-nominal endpoints NEVER inherit main api_key; slot 3/4 stay on primary 27B; 3xx rejected."""
     cfg = CAGConfig(
