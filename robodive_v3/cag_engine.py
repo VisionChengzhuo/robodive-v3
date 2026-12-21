@@ -581,7 +581,7 @@ def _derive_expected_holding(
         if unqual_saw_open:
             if holding_at_spawn is not False:
                 return None, None
-            if arms_holding_at_spawn and (
+            if arms_holding_at_spawn is not None and (
                 any(arms_holding_at_spawn.get(a) is not False for a in ("left", "right"))
                 or any(v is not False for v in arms_holding_at_spawn.values())
             ):

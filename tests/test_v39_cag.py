@@ -1164,6 +1164,7 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
         branch_type="live_fresh_fast",
     ) == (None, None)
     assert _derive_expected_holding(pick_open_close, {"right": False}, holding_at_spawn=False, branch_type="live_fresh_fast") == (None, None)
+    assert _derive_expected_holding(pick_open_close, {}, holding_at_spawn=False, branch_type="live_fresh_fast") == (None, None)
     # 1d. Non-monotonic close -> open -> close, close -> open, or open alone -> ALL fail-closed (None, None)!
     assert _derive_expected_holding(
         [{"fn": "gripper", "grip_cmd": "close"}, {"fn": "goto", "grip_cmd": "open"}, {"fn": "gripper", "grip_cmd": "close"}],
