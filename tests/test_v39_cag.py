@@ -468,7 +468,9 @@ def test_cag_consumer_hit_fresh_and_nomgate_non_nominal() -> None:
     )
     pool.admit(c_mis)
     s1_low = _FakeS1(choice="opt_a", probs={"opt_a": 0.86, "none_replan": 0.14})
-    cons = ContinuousS1Consumer(cfg, sched, pool, tl, decision2_client=s1_low)
+    cons = ContinuousS1Consumer(
+        cfg, sched, pool, tl, decision2_client=s1_low, ik_check_fn=lambda *_a, **_k: {"reachable": True}
+    )
     res_low = cons.select_or_join(turn_seq=2, estimated_live_s2_s=6.0)
     assert res_low.hit is False
     assert res_low.decision == "low_conf"
@@ -551,6 +553,7 @@ def test_cag_replan_joins_newer_live_fresh_candidate() -> None:
         model="27b",
         api_key="k",
         decision2_client=s1,
+        ik_check_fn=lambda *_a, **_k: {"reachable": True},
         async_transport=httpx.MockTransport(handler),
     )
     try:
@@ -579,7 +582,9 @@ def test_cag_consec_caps_and_zero_progress_reset() -> None:
     pool = CandidatePool(cfg, tl)
     sched = ContinuousS2Scheduler(cfg, pool, tl, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
     sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
-    cons = ContinuousS1Consumer(cfg, sched, pool, tl, decision2_client=_FakeS1())
+    cons = ContinuousS1Consumer(
+        cfg, sched, pool, tl, decision2_client=_FakeS1(), ik_check_fn=lambda *_a, **_k: {"reachable": True}
+    )
 
     for i in range(3):
         pool.admit(_make_cand(f"f{i}", f"robot.goto([0.{10+i}, 0.05, 0.20])", obs_epoch=i + 1))
@@ -611,6 +616,7 @@ def test_cag_hard_rgb_gate_blocks_blind_s1() -> None:
         tl,
         decision2_client=s1,
         render_contingency_overlay_fn=lambda _m: {"primary": None, "wrist": np.zeros((0, 0, 3), dtype=np.uint8)},
+        ik_check_fn=lambda *_a, **_k: {"reachable": True},
     )
     res = cons.select_or_join(turn_seq=2)
     assert res.hit is False
@@ -637,7 +643,13 @@ def test_cag_astra_hardening_invariants(tmp_path: Path) -> None:
 
     # P0-02: Unsanitized secret-bearing reason maps to safe enum
     cfg = CAGConfig(enabled=False)
-    eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="27b",
+        api_key="k",
+        ik_check_fn=lambda *_a, **_k: {"reachable": True},
+    )
     eng.pool.admit(_make_cand("s1", "robot.goto([0.1, 0.0, 0.2])"))
     eng.on_motion_exception("http://user:TOPSECRET@evil/path?token=LEAK")
     raw_recs = json.dumps(eng.timeline.records())
@@ -761,7 +773,13 @@ def test_cag_astra_round2_fixes() -> None:
 
     # P1-02 per-camera rgb_ts bounded by oldest retained camera
     cfg = CAGConfig(enabled=False, max_tcp_drift_m=0.10, max_obs_age_s=5.0)
-    eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="27b",
+        api_key="k",
+        ik_check_fn=lambda *_a, **_k: {"reachable": True},
+    )
     s1 = eng.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=100.0)
     s2 = eng.scheduler.publish_live_obs(wrist_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=105.0)
     assert s1.primary_rgb_ts == 100.0
@@ -794,12 +812,40 @@ def test_cag_astra_round2_fixes() -> None:
     assert elig_v == []
 
     # P1-NEW-03 stale fallback RGB rejected by F08 gate
-    eng_stale = CAGEngine(CAGConfig(enabled=False, max_obs_age_s=2.0), endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    eng_stale = CAGEngine(
+        CAGConfig(enabled=False, max_obs_age_s=2.0),
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="27b",
+        api_key="k",
+        ik_check_fn=lambda *_a, **_k: {"reachable": True},
+    )
     eng_stale.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=time.monotonic() - 10.0)
     eng_stale.pool.admit(_make_cand("st_fb", "robot.goto([0.1, 0, 0.2])", obs_epoch=1))
     eng_stale.consumer._d2 = _FakeS1()
     res_stale_fb = eng_stale.consumer.select_or_join(turn_seq=6)
     assert res_stale_fb.hit is False and res_stale_fb.decision == "no_rgb_images"
+
+    # P1-08 explicit empty allowlist rejects ALL calls (never restores defaults)
+    assert eng.pool.admit(_make_cand("empty_allow", "robot.goto([0.1, 0, 0.2])"), allowed_tool_names=set())[0] is False
+
+    # P1-10 missing ik_check_fn fails closed on goto candidates
+    c_no_ik = _make_cand("no_ik", "robot.goto([0.1, 0, 0.2])")
+    assert eng.pool.admit(c_no_ik)[0] is True
+    elig_no_ik, _ = eng.pool.select_eligible(LiveObsSnapshot(obs_epoch=1, hard_epoch=0), ik_check_fn=None)
+    assert elig_no_ik == []
+
+    # P1-NEW-04 single expired wrist camera excluded from S2 prompt; fresh primary keeps supply alive!
+    now_t = time.monotonic()
+    eng_cam = CAGEngine(CAGConfig(enabled=False, max_obs_age_s=3.0), endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    eng_cam.scheduler.update_conversation_context(_make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1)
+    eng_cam.scheduler.publish_live_obs(wrist_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=now_t - 20.0)
+    s_fresh = eng_cam.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=now_t)
+    msgs_cam, used_ts = eng_cam.scheduler._build_slot_messages_with_rgb_ts(s_fresh, DEFAULT_SLOT_MATRIX[0])
+    tail_parts = msgs_cam[-1]["content"]
+    part_texts = [p.get("text", "") for p in tail_parts if isinstance(p, dict)]
+    assert "[live_primary_rgb]" in part_texts
+    assert "[live_wrist_rgb]" not in part_texts
+    assert used_ts == pytest.approx(now_t, abs=0.05)
 
     # NEW-02 post_state_info overrides stale snapshot holding/tcp
     c_hold = _make_cand("hold_ov", "robot.goto([0.1, 0, 0.2])", holding_at_spawn=False, tcp_at_spawn=(0.0, 0.0, 0.3))
@@ -1050,6 +1096,7 @@ def test_cag_gateway_and_proxy_end_to_end_preserves_turn1_anchor(tmp_path: Path,
         endpoints=["http://127.0.0.1:8000/v1"],
         k=2,
         decision2_client=s1,
+        ik_check_fn=lambda *_a, **_k: {"reachable": True},
         cag_enabled=True,
         result_dir=tmp_path,
         async_transport=httpx.MockTransport(handler),

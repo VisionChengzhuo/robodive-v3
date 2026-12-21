@@ -340,7 +340,7 @@ def _extract_all_codes_from_reply(
     reply: Reply, *, allowed_tool_names: Optional[Set[str]] = None
 ) -> Tuple[List[str], bool]:
     """Return `(codes, all_calls_valid)` covering EVERY tool call in `reply.calls` and checking allowed tool names."""
-    eff_allowed = allowed_tool_names if allowed_tool_names else _DEFAULT_ALLOWED_TOOL_NAMES
+    eff_allowed = _DEFAULT_ALLOWED_TOOL_NAMES if allowed_tool_names is None else allowed_tool_names
     calls = getattr(reply, "calls", None) or []
     if calls:
         codes: List[str] = []
@@ -1282,23 +1282,31 @@ class CandidatePool:
             if (not c.is_fresh) and not allow_stale_contingency:
                 continue
 
-            # 5. Main-thread-only fail-closed dry_run IK verification (P1-10: exact AST goto count match!)
+            # 5. Main-thread-only fail-closed dry_run IK verification (P1-10: always check AST goto count + finite coords + ik_check_fn!)
             c.ik_verified = False
-            if ik_check_fn is not None:
+            total_gotos = _count_goto_calls(c.code)
+            goto_acts = [act for act in c.actions if act.get("fn") == "goto"]
+            if total_gotos < 0 or len(goto_acts) != total_gotos:
+                with self._lock:
+                    self._ik_rejected += 1
+                evicted_pairs.append((c, "ik_unreachable"))
+                continue
+            if any(not _is_finite_xyz(act.get("target_xyz")) for act in goto_acts):
+                with self._lock:
+                    self._ik_rejected += 1
+                evicted_pairs.append((c, "ik_unreachable"))
+                continue
+            if goto_acts:
+                if ik_check_fn is None:
+                    with self._lock:
+                        self._ik_rejected += 1
+                    evicted_pairs.append((c, "ik_unreachable"))
+                    continue
                 ik_ok = True
-                total_gotos = _count_goto_calls(c.code)
-                goto_acts = [act for act in c.actions if act.get("fn") == "goto"]
-                # Fail closed if syntax error OR ANY goto()/move_to() call lacks extracted finite coords!
-                if total_gotos < 0 or len(goto_acts) != total_gotos:
-                    ik_ok = False
                 for act in goto_acts:
-                    txyz = act.get("target_xyz")
-                    if not _is_finite_xyz(txyz):
-                        ik_ok = False
-                        break
                     try:
                         res = ik_check_fn(
-                            txyz,
+                            act["target_xyz"],
                             pitch=act.get("pitch"),
                             yaw=act.get("yaw"),
                             roll=act.get("roll"),
@@ -1316,6 +1324,8 @@ class CandidatePool:
                     evicted_pairs.append((c, "ik_unreachable"))
                     continue
                 c.ik_verified = True
+            else:
+                c.ik_verified = ik_check_fn is not None
 
             survivors.append(c)
 
@@ -1641,7 +1651,9 @@ class ContinuousS2Scheduler:
             w_ts = now if c_wrist is not None else prev.wrist_rgb_ts
             lw_ts = now if c_left_wrist is not None else prev.left_wrist_rgb_ts
             present_cam_ts = [
-                t for img, t in ((eff_p, p_ts), (eff_w, w_ts), (eff_lw, lw_ts)) if img is not None and t > 0.0
+                t
+                for img, t in ((eff_p, p_ts), (eff_w, w_ts), (eff_lw, lw_ts))
+                if img is not None and t > 0.0 and (now - t) <= self._cfg.max_obs_age_s
             ]
             eff_rgb_ts = min(present_cam_ts) if present_cam_ts else 0.0
             snap = LiveObsSnapshot(
@@ -1924,7 +1936,7 @@ class ContinuousS2Scheduler:
             if self._closed or self._disabled_due_to_error or not self._armed or self._context_invalidated:
                 return
             snap = self._live_snap
-            if not snap.conv_wire or not snap.tools:
+            if not snap.conv_wire or not snap.tools or not _extract_allowed_tool_names(snap.tools):
                 return
             # P1-12: Never append user context directly after an unresolved assistant tool call
             if _ends_with_unresolved_tool_call(snap.conv_wire):
@@ -1956,7 +1968,12 @@ class ContinuousS2Scheduler:
                 return
             # Re-read latest snapshot atomically under lock
             snap = self._live_snap
-            if not snap.conv_wire or not snap.tools or _ends_with_unresolved_tool_call(snap.conv_wire):
+            if (
+                not snap.conv_wire
+                or not snap.tools
+                or not _extract_allowed_tool_names(snap.tools)
+                or _ends_with_unresolved_tool_call(snap.conv_wire)
+            ):
                 return
             self._req_seq += 1
             req_id = f"cag-{self._req_seq:04d}-s{slot.slot_id}"
@@ -1996,6 +2013,13 @@ class ContinuousS2Scheduler:
 
     def _build_slot_messages(self, snap: LiveObsSnapshot, slot: SlotSpec) -> List[Dict[str, Any]]:
         """Share verbatim `conv_wire` prefix (90%+ KV cache hit) + synthetic Turn-(t-1) + compact live-obs tail."""
+        msgs, _used_rgb_ts = self._build_slot_messages_with_rgb_ts(snap, slot)
+        return msgs
+
+    def _build_slot_messages_with_rgb_ts(
+        self, snap: LiveObsSnapshot, slot: SlotSpec
+    ) -> Tuple[List[Dict[str, Any]], float]:
+        """Build S2 prompt messages excluding expired cameras (P1-NEW-04), returning `(msgs, min_included_cam_ts)`."""
         msgs: List[Dict[str, Any]] = [copy.deepcopy(dict(m)) for m in snap.conv_wire]
         tool_name = _extract_primary_tool_name(snap.tools)
 
@@ -2055,17 +2079,28 @@ class ContinuousS2Scheduler:
             state_lines.append(MACRO_CHUNK_GUIDANCE)
 
         parts: List[Dict[str, Any]] = [{"type": "text", "text": "\n".join(state_lines)}]
-        for label, rgb in (
-            ("primary", snap.primary_rgb),
-            ("wrist", snap.wrist_rgb),
-            ("left_wrist", snap.left_wrist_rgb),
+        now_img = time.monotonic()
+        included_cam_ts: List[float] = []
+        for label, rgb, cam_ts in (
+            ("primary", snap.primary_rgb, snap.primary_rgb_ts),
+            ("wrist", snap.wrist_rgb, snap.wrist_rgb_ts),
+            ("left_wrist", snap.left_wrist_rgb, snap.left_wrist_rgb_ts),
         ):
+            if rgb is None:
+                continue
+            # P1-NEW-04: Exclude individually expired cameras so 1 stale wrist camera never stalls S2 supply!
+            if not (isinstance(cam_ts, (int, float)) and math.isfinite(float(cam_ts)) and float(cam_ts) > 0.0):
+                continue
+            if (now_img - float(cam_ts)) > self._cfg.max_obs_age_s:
+                continue
             data_url = _encode_rgb_jpeg_data_url(
                 rgb, max_side=self._cfg.image_max_side, quality=self._cfg.image_quality
             )
             if data_url:
+                included_cam_ts.append(float(cam_ts))
                 parts.append({"type": "text", "text": f"[live_{label}_rgb]"})
                 parts.append({"type": "image_url", "image_url": {"url": data_url}})
+        used_rgb_ts = min(included_cam_ts) if included_cam_ts else 0.0
         if msgs and str(msgs[-1].get("role") or "").strip().lower() == "user":
             tail_u = dict(msgs[-1])
             prev_c = tail_u.get("content")
@@ -2078,7 +2113,7 @@ class ContinuousS2Scheduler:
             msgs[-1] = tail_u
         else:
             msgs.append({"role": "user", "content": parts})
-        return msgs
+        return msgs, used_rgb_ts
 
     async def _stream_slot_http(
         self,
@@ -2090,8 +2125,8 @@ class ContinuousS2Scheduler:
         model_name: str,
         api_key: str,
         tool_name: str,
-    ) -> Tuple[Optional[float], List[str], List[str], Dict[int, Dict[str, str]], Optional[str], Dict[str, Any], bool]:
-        msgs = self._build_slot_messages(snap, slot)
+    ) -> Tuple[Optional[float], List[str], List[str], Dict[int, Dict[str, str]], Optional[str], Dict[str, Any], bool, float]:
+        msgs, used_rgb_ts = self._build_slot_messages_with_rgb_ts(snap, slot)
         payload: Dict[str, Any] = {
             "model": model_name,
             "messages": msgs,
@@ -2246,7 +2281,7 @@ class ContinuousS2Scheduler:
                                     ent["name"] += str(fn["name"])
                                 if fn.get("arguments"):
                                     ent["arguments"] += str(fn["arguments"])
-        return t_first_tok, content_parts, reasoning_parts, tc_acc, finish_reason, raw_usage, saw_done
+        return t_first_tok, content_parts, reasoning_parts, tc_acc, finish_reason, raw_usage, saw_done, used_rgb_ts
 
     async def _run_slot_request(
         self,
@@ -2281,6 +2316,7 @@ class ContinuousS2Scheduler:
                 finish_reason,
                 raw_usage,
                 saw_done,
+                used_rgb_ts,
             ) = await asyncio.wait_for(
                 self._stream_slot_http(client, rec, slot, snap, ep_url, model_name, api_key, tool_name),
                 timeout=self._cfg.request_timeout_s,
@@ -2296,8 +2332,8 @@ class ContinuousS2Scheduler:
                 ent = tc_acc[ti]
                 raw_args = ent["arguments"]
                 nm = str(ent["name"] or "").strip()
-                # P1-08: Require explicit allowed tool name & valid JSON object arguments!
-                if not nm or (allowed_tool_names and nm not in allowed_tool_names):
+                # P1-08: Require explicit allowed tool name & valid JSON object arguments (empty allowlist rejects ALL)!
+                if not nm or nm not in allowed_tool_names:
                     raise RuntimeError("disallowed_tool_name")
                 try:
                     arg_obj = json.loads(raw_args) if raw_args.strip() else None
@@ -2342,9 +2378,9 @@ class ContinuousS2Scheduler:
                 seconds=max(0.0, done_ts - rec.spawn_ts),
                 raw_message=raw_msg,
             )
-            code = _extract_code_from_reply(reply, allowed_tool_names=allowed_tool_names or None)
+            code = _extract_code_from_reply(reply, allowed_tool_names=allowed_tool_names)
             if not reply.calls and code:
-                if allowed_tool_names and tool_name not in allowed_tool_names:
+                if tool_name not in allowed_tool_names:
                     raise RuntimeError("disallowed_tool_name")
                 syn_call = {
                     "id": f"{rec.req_id}_tc0",
@@ -2373,7 +2409,7 @@ class ContinuousS2Scheduler:
                 first_tok_ts=t_first_tok,
                 done_ts=done_ts,
                 obs_ts=snap.obs_ts,
-                rgb_ts=snap.rgb_ts,
+                rgb_ts=used_rgb_ts,
                 expected_tcp=exp_tcp,
                 tcp_at_spawn=snap.tcp_xyz,
                 arms_tcp_at_spawn=(dict(snap.arms_tcp) if snap.arms_tcp else None),
@@ -2399,7 +2435,7 @@ class ContinuousS2Scheduler:
                 if not still_valid_epoch:
                     status = "stale_hard_epoch"
                 else:
-                    ok_adm, adm_reason = self._pool.admit(cand, allowed_tool_names=allowed_tool_names or None)
+                    ok_adm, adm_reason = self._pool.admit(cand, allowed_tool_names=allowed_tool_names)
                     if ok_adm:
                         admitted_cand = cand
                         status = "admitted"
