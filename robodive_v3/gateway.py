@@ -796,6 +796,7 @@ class AgenticRtcGateway(Gateway):
         turn1_deep_anchor: Optional[bool] = None,
         fast_perc_enabled: Optional[bool] = None,
         early_launch_mc: Optional[bool] = None,
+        keep_mc_on_partial_move: Optional[bool] = None,
     ) -> None:
         super().__init__(
             base_url,
@@ -850,6 +851,13 @@ class AgenticRtcGateway(Gateway):
             bool(early_launch_mc)
             if early_launch_mc is not None
             else _env_bool("RTC_MC_EARLY_LAUNCH", False)
+        )
+        # #577 v3.8.1 opt-in: keep warm MC wave alive on cell-final recoverable partial moves (Move short of target / BLOCKED)
+        # so S1 can immediately pick Option B (misalignment adjust) / Option C (contact retry).
+        self._keep_mc_on_partial_move = (
+            bool(keep_mc_on_partial_move)
+            if keep_mc_on_partial_move is not None
+            else _env_bool("RTC_MC_KEEP_ON_PARTIAL_MOVE", False)
         )
         self._hetero_race_enabled = (
             bool(hetero_race_enabled)
@@ -1066,6 +1074,7 @@ class AgenticRtcGateway(Gateway):
                 "mc_holding_vetoed": 0,
                 "mc_holding_retry_suppressed": 0,
                 "mc_consec_cap_skipped": 0,
+                "mc_partial_move_kept": 0,
                 "mc_max_consec_hits": 0,
                 "mc_s1_calls": 0,
                 "mc_s1_errors": 0,
@@ -1132,6 +1141,7 @@ class AgenticRtcGateway(Gateway):
             "fast_perc_enabled": self._fast_perc_enabled,
             "early_launch_mc": self._early_launch_mc,
             "mc_early_launches": self._mc_early_launches,
+            "keep_mc_on_partial_move": self._keep_mc_on_partial_move,
             "overlap_saved_s": round(self._overlap_saved_s, 3),
             "wall_saved_s": round(
                 self._overlap_saved_s
@@ -1426,15 +1436,22 @@ class AgenticRtcGateway(Gateway):
         return chosen.reply, []
 
     @staticmethod
-    def _has_trailing_tool_error_or_perception(messages: Sequence[Mapping[str, Any]]) -> bool:
-        """F05/#53: Detect if the just-executed cell raised an error/blocked/dropped or emitted perception stdout.
+    def _has_trailing_tool_error_or_perception(
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        allow_partial_move: bool = False,
+    ) -> bool:
+        """F05/#53/v3.8.1: Detect if the just-executed cell raised an error/blocked/dropped or emitted perception stdout.
 
         Audited against real HexaShell LIBERO-Pro 2.0 `cells.jsonl`:
         - Plain post-motion `Move: at ...`, `Grip: ...`, `[picture attached: agentview, wrist, side by side]`,
           `state()`, and `camera()` outputs pass cleanly so S1 can select from the warm contingency wave.
-        - Real HexaShell exceptions (`Traceback (cell lines):`), errors (`BLOCKED`/`dropped`/`refused`),
+        - Real HexaShell exceptions (`Traceback (cell lines):`), hard failures (`dropped`/`not executed`/`refused`),
           3D perception outputs (`Thing#`, `Mask#`, `Spot (`), and cropped/annotated looks (`(crop)`/`(grid)`/`(marks)`)
-          strictly reject so live S2 always reads the new stdout.
+          ALWAYS strictly reject so live S2 always reads the new stdout.
+        - When `allow_partial_move=True` (opt-in `RTC_MC_KEEP_ON_PARTIAL_MOVE=1` AND `prep.has_partial_move_wave()`),
+          non-exception partial-move markers (`short of target`, `blocked`, `"reached": false`, `"ok": false`) are
+          permitted so S1 can immediately select Option B/C recovery branches.
         """
         trailing_tools: List[str] = []
         for m in reversed(messages):
@@ -1456,7 +1473,7 @@ class AgenticRtcGateway(Gateway):
                 break
         if not trailing_tools:
             return False
-        err_markers = (
+        hard_err_markers = (
             "traceback (most recent call last)",
             "traceback (cell lines)",
             "roboterror",
@@ -1467,17 +1484,20 @@ class AgenticRtcGateway(Gateway):
             "typeerror",
             "valueerror",
             "nameerror",
-            "blocked",
             "dropped",
             "not reachable",
             "not closed",
             "not executed",
             "notexecuted",
+            "refused",
+        )
+        partial_move_markers = (
+            "blocked",
             "short of target",
             '"ok": false',
             '"reached": false',
-            "refused",
         )
+        err_markers = hard_err_markers if allow_partial_move else (hard_err_markers + partial_move_markers)
         perc_markers = (
             "thinglist(",
             "mask(",
@@ -1604,7 +1624,13 @@ class AgenticRtcGateway(Gateway):
         prep = self._contingency_preparer
         if prep is None or not getattr(prep, "enabled", False):
             return None, "", []
-        if self._has_trailing_tool_error_or_perception(messages):
+        has_pm_fn = getattr(prep, "has_partial_move_wave", None)
+        allow_partial = bool(
+            self._keep_mc_on_partial_move
+            and callable(has_pm_fn)
+            and has_pm_fn(self._turn_seq)
+        )
+        if self._has_trailing_tool_error_or_perception(messages, allow_partial_move=allow_partial):
             prep.invalidate_wave()
             return None, "", []
         post_state_info = self._collect_post_state_info(messages)
