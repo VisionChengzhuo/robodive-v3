@@ -52,16 +52,18 @@ Async MC:   [Cut! 1.25s < 2.86s]  (63–71% short-move branches cut off on 27B)
 Live S2:             [=== Fallback K=5 DeepBoK 8.0s ===]
 Local S1:   (0 ready -> skipped)              [BoK 0.27s]
 
-v3.8 Target (SM89/SM120 FP8 S2 + Qwen3.5-9B qwen3_5_mtp <0.8s MC + Early-Launch + Fast-Perc):
-- Live S2:  --mm-processor-cache-gb 4 + NVLink custom all-reduce + SM89/SM120 FP8 (TP=1)
-- Async MC: Dedicated Qwen3.5-9B MTP (<0.8s) launched at action commit (+0.3–0.8s head-start) -> covers 0.75s short moves!
-- Local S1: 0.10–0.13s (already <1–2% of total wall; NOT the bottleneck)
+v3.8.1 Verified Breakthrough (Lossless BF16 27B S2+S1 + Qwen3.5-9B qwen3_5_mtp 199–416ms MC + PartialKeep=1):
+- Live S2 (Lossless BF16): --mm-processor-cache-gb 4 + NVLink custom all-reduce -> 80.2 tok/s (A800 K=5 = 3.72s) / 67.9 tok/s (L20X K=5 = 4.05s, warm TTFT 90.7ms)
+- Async MC (Qwen3.5-9B MTP): 199ms (L20X) / 416ms (A800) / 457ms (5000P) — 8.1×–11.0× faster! Live MC_READY% jumped to 49.3%–68.6% with 97.7% #TRIGGER!
+- Local S1 (Embodied 27B BF16): 81.3ms (L20X) / 285ms (A800) — eliminates 9B's 74% N-bias & beats Cloud D2 on hit rate (exp_rep 25.9%–44.6% vs Cloud 53.3%) at $0 cost!
+- Partial-Move Recovery (v3.8.1): RTC_MC_KEEP_ON_PARTIAL_MOVE=1 preserves Opt B/C recovery waves on non-exception short_of_target moves (26 preserved -> 2 live hits on A800 24/24)!
 ```
 
-- **Real Verified Hits from `v3.7.3` `cells.jsonl`**:
-  - *RoboDojo `cover_blocks` (315.8s, 29 turns, SUCCESS)*: 5 MC hits saving **`39.4s`**, with inter-turn gaps dropping from `10–16s` down to **`0.00s / 0.15s / 0.45s`** behind `3.8–7.45s` moves.
-  - *LIBERO-Pro 2.0 `libero_object_t8_S12` (100.9s, 19 turns, SUCCESS)*: 2 MC hits with **`0.58s / 0.59s`** total gap (including `264–287ms` Local S1), finishing directly via `opt_b (minor_misalignment)`.
-  - *LIBERO-Pro 2.0 `libero_10_t5_D11` (138.0s, 13 turns, Dynamic SUCCESS)*: 3 BoK S1 overrides (`236–280ms`), 2 MC hits (`1.64s / 2.40s` gap), plus 1 safety veto (`241ms` `none_replan`) preventing a bad hit.
+- **Real Verified Hits & `v3.8.1` Results**:
+  - *A800 `v3.8.1 @ 3c5c602` (`24/24` paired, `[verified]`)*: **`33.3% (8/24, +12.5pp vs Base)`** at **`187.4s [127.2s succ]`** (all-time fastest `33.3%` & `Succ Wall`), **`10` MC hits (`74.7s` saved)**, `227/227 (100%)` `27B` S1 OK, `pm_kept=26 -> pm_hits=2`, `$0` cloud cost.
+  - *Yinhe L20X `v3.8` Arm E (Lossless `4× TP=1 BF16 27B`, `24/24`)*: **`25.0% (6/24, spatial 50% + object 50%)`**, **`103.4s` succ wall (`3.08×` vs `318.6s` clean baseline!)**, **`15` MC hits (`109.6s` saved, `exp_rep=25.9%`)**, `81.3ms` Local S1.
+  - *RoboDojo `cover_blocks` (`v3.7.3`, 315.8s, 29 turns, SUCCESS)*: 5 MC hits saving **`39.4s`**, with inter-turn gaps dropping from `10–16s` down to **`0.00s / 0.15s / 0.45s`** behind `3.8–7.45s` moves.
+  - *LIBERO-Pro 2.0 `libero_object_t8_S12` (`v3.7.3`, 100.9s, 19 turns, SUCCESS)*: 2 MC hits with **`0.58s / 0.59s`** total gap (including `264–287ms` Local S1), finishing directly via `opt_b (minor_misalignment)`.
 
 ---
 
