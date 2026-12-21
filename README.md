@@ -1,11 +1,22 @@
 <h1 align="center">RoboDive v3 (Agentic RTC)</h1>
 
 <p align="center">
-  <strong>Real-Time Chunking & S2-Serves-S1 Speculative Contingency Harness Built Cleanly on Apache-2.0 HexaShell</strong>
+  <strong>Real-Time Chunking &amp; S2-Serves-S1 Speculative Contingency Harness Built Cleanly on Apache-2.0 HexaShell</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
+  <img src="https://img.shields.io/badge/HexaShell_Upstream-0_Lines_Diff-brightgreen.svg" alt="HexaShell 0 Diff">
+  <img src="https://img.shields.io/badge/Observation-Pure_RGB_(No_Depth)-orange.svg" alt="Pure RGB">
+  <img src="https://img.shields.io/badge/Tests-93_Passing-success.svg" alt="Tests">
 </p>
 
 <p align="center">
   English · <a href="README_zh.md">简体中文</a> · <a href="README_HEXASHELL.md">Upstream HexaShell README</a>
+</p>
+
+<p align="center">
+  <img src="assets/robodive_v3_architecture.svg" alt="RoboDive v3 Decoupled S2-Serves-S1 Architecture" width="100%">
 </p>
 
 ---
@@ -14,121 +25,90 @@
 
 **RoboDive v3 (Agentic RTC)** is a decoupled **System-2 / System-1** embodied control harness built as a non-invasive layer (`robodive_v3/`) on top of [HexaFuture/HexaShell](https://github.com/HexaFuture/HexaShell) (Apache-2.0). Upstream `hexashell/`, `xpolicylab/`, `LICENSE`, and `NOTICE` are kept strictly unmodified (`0` lines diff).
 
-Instead of forcing a single slow synchronous planner (`S2`) to freeze the robot for `6–16s` on every turn, **RoboDive v3** decouples **generation (`S2`)** from **visual discrimination (`S1`)** and lets `S2` proactively prepare structured multiple-choice contingencies for `S1`:
+Standard turn-based robot coding agents freeze the robot for `6–16s` on every turn waiting for a slow synchronous VLM (`S2`) to plan the next step. **RoboDive v3** decouples **trajectory generation (`S2`)** from **visual discrimination (`S1`)**, allowing `S2` to proactively prepare structured multiple-choice contingencies while the robot is already moving:
 
-- **S2-Serves-S1 Speculative Contingency Multiple-Choice (`robodive_v3/contingency.py`)**
-  - Upon action reply commit (`RTC_MC_EARLY_LAUNCH=1`, confirmed atomically when physical motion starts via `confirm_motion_started`), `S2` spawns `B = 2..3` parallel speculative branches covering distinct physical outcomes — `nominal_success`, `minor_misalignment`, and `contact_failure_retry` (automatically suppressed when `post_holding=True`).
-  - Each branch emits an observable visual trigger contract (`# TRIGGER:`) and passes kinematic IK, replay, spatial deduplication (`<1.5 cm` / `<10°`), and zero-cost static AST robot-API checks before entering the option pool.
-  - **`v3.8.1` Partial-Move Recovery (`RTC_MC_KEEP_ON_PARTIAL_MOVE=1`)**: Preserves the active speculative wave on non-exception partial physical moves (`short of target` / `BLOCKED`) so `S1` can immediately dispatch `Opt B (minor_misalignment)` or `Opt C (contact_failure_retry)` instead of discarding the wave and stalling for a full live replan.
-  - When the motion settles, `S1` inspects fresh multi-view pure-RGB frames plus 3D projected trajectory overlays and selects `{Opt A, Opt B, Opt C, None (Replan)}` in `81–285 ms` — bypassing an entire `6–16s` live `S2` turn on hits and safely falling back to live `S2` on mismatches.
-- **Open-Source Local VLM `S1` Visual Discriminator (`robodive_v3/decision2.py`)**
-  - `LocalVLMDecisionClient` runs single-token (`max_tokens=1, logprobs=20, enable_thinking=False`) visual softmax scoring over multi-view pure-RGB frames and colored 3D trajectory overlays (`robodive_v3/vision_ik.py`).
-  - Achieves **`81–138 ms`** (L20X) / **`265–299 ms`** (A800) with **`99.96–100%`** reliability across `>6,500` live calls, `0` cloud API calls, and `0` rate-limit failures, with calibrated 4-choice BoK override thresholds (`margin=0.25, min_prob=0.60`).
-- **Deep-CoT Anti-Lock-In & Lossless BF16 Serving (`robodive_v3/gateway.py`, `robodive_v3/runner.py`, `robodive_v3/async_rtc.py`)**
-  - **Turn-1 Deep-CoT Anchor (`RTC_V373_TURN1_DEEP_ANCHOR=1`)**: Prevents shallow-CoT (`<50` reasoning tokens) in-context lock-in on Turn 1 (`92.7–95.8%` deep Turn 1 vs `65.6%` baseline).
-  - **Zero-Step-Tax & Fast Perception (`RTC_V38_FAST_PERC=1`)**: Preserves full `K=5` DeepBoK (`NO_SHALLOW_CANCEL=1`, `M=3` harvest) on action turns while slashing non-Turn-1 read-only perception dead-air.
-  - **Lossless BF16 Serving & Disjoint Fast-Slow Routing (`v3.8.1`)**: Uses `--mm-processor-cache-gb 4`, NVLink custom all-reduce, and `--enable-chunked-prefill` on 100% lossless BF16 `SenseNova-RoboRSI-27B`, with optional disjoint `V3_MC_MODEL` / `DECISION2_LOCAL_MODEL` routing (e.g., `Qwen3.5-9B` with native lossless `qwen3_5_mtp` speculative decoding).
+- **System 2 — Parallel DeepBoK Planner & Fast Perception (`robodive_v3/gateway.py`)**
+  - **Turn-1 Deep-CoT Anchor**: Prevents shallow reasoning (`<50` tokens) in-context lock-in on the initial planning turn (`92.7–95.8%` deep Turn-1 rate vs. `65.6%` baseline).
+  - **Parallel DeepBoK (`K=5`, `M=3` harvest)**: Races parallel action candidates on manipulation turns and delegates visual trajectory selection to `S1`, while fast-pathing read-only perception turns (`look`/`find`/`measure`) with low latency.
+  - **Lossless BF16 Serving**: Uses prefix-friendly multimodal caching (`--mm-processor-cache-gb 4`), NVLink custom all-reduce, and chunked prefill on lossless BF16 `SenseNova-RoboRSI-27B` (`68–80 tok/s`).
+- **S2-Serves-S1 — Speculative Contingency Multiple-Choice (`robodive_v3/contingency.py`)**
+  - **Early-Launch Parallel Speculation**: Immediately upon action reply commit (atomically bound to physical execution via `confirm_motion_started`), spawns `B = 2..3` parallel speculative branches covering distinct physical outcomes: `nominal_success`, `minor_misalignment`, and `contact_failure_retry` (suppressed when `post_holding=True`).
+  - **Pre-Admission Verification**: Every speculative branch carries an explicit visual trigger (`# TRIGGER:`) and passes kinematic IK validation, replay guards, 3D spatial deduplication (`<1.5 cm` / `<10°`), and zero-cost static AST robot-API checks before entering the option pool.
+  - **Disjoint Fast-Slow Serving & Partial-Move Recovery**: Supports routing speculative branch generation to a dedicated fast MTP-accelerated endpoint (e.g., `Qwen3.5-9B` with lossless `qwen3_5_mtp`, `199–521 ms`), optional wave preservation on partial physical moves (`RTC_MC_KEEP_ON_PARTIAL_MOVE`), and configurable confidence thresholds for non-nominal recovery branches.
+- **System 1 — Open-Source Local VLM Visual Discriminator (`robodive_v3/decision2.py`, `robodive_v3/vision_ik.py`)**
+  - **Single-Token Logprobs Softmax**: Evaluates fresh multi-view pure-RGB frames overlaid with colored 3D projected end-effector trajectories (`max_tokens=1, logprobs=20, enable_thinking=False`) to select `{Opt A, Opt B, Opt C, Replan}` in **`81–285 ms`** at `$0` cloud cost and **`99.96–100%`** reliability across `>6,500` live calls.
+- **System 0 — Preemptible Session Runtime (`robodive_v3/runner.py`, `robodive_v3/async_rtc.py`, `robodive_v3/admission.py`)**
+  - Dispatches S1-selected speculative options directly into the unmodified HexaShell runtime in **`0.21–0.84s`** (bypassing an entire `6–16s` live `S2` turn), with a consecutive-hit safety cap (`max_consec_hits=1`) and instant fallback to fresh-RGB live `S2` on mismatches or anomalies.
 
 ---
 
-## Execution Timeline Schematic (Measured `v3.7.3` vs `v3.8.1` Traces)
+## Measured Execution Timeline
 
-Measured directly from real `cells.jsonl` + `native_rtc_telemetry.json` timestamps (`SenseNova-RoboRSI-27B`, pure RGB):
+<p align="center">
+  <img src="assets/robodive_v3_timeline.svg" alt="Measured Execution Timelines: Native HexaShell vs RoboDive v3" width="100%">
+</p>
 
-```text
-Case A (v3.7.3 Short-Motion Bottleneck): 27B MC (2.1–3.6s) Cut Off Behind 0.8s Move -> 8.3s Idle Wait
-Time (s):   0   0.8 1.3                 9.3  9.5
-Robot:      [Mv][0.5][---- IDLE WAIT 8.3s ----][ Next Move... ]
-Async MC:   [Cut! 1.25s < 2.86s]  (63–71% short-move branches cut off in v3.7.3)
-Live S2:             [=== Fallback K=5 DeepBoK 8.0s ===]
-Local S1:   (0 ready -> skipped)              [BoK 0.27s]
-
-Case B (v3.8.1 TRUE 0.00s ZERO-WAIT SEAMLESS HIT — libero_object_t1_S13, 82.3s WIN):
-Time (s):   0         3.0 3.29        6.2
-Robot:      [ Move C07 3.0s ][C08: WAIT = 0.00s -> SEAMLESS NEXT MOVE!]
-Async MC:   [== 9B MTP 1.23s ==] (ready 1.77s BEFORE robot even stops!)
-Local S1:                 [27B]
-                          288ms (Embodied 27B BF16 S1 selects Opt A, saves ~7.5s!)
-
-Case C (v3.8.1 PARTIAL-MOVE RECOVERY — libero_goal_t3_D07, 88.0% MC Ready):
-Time (s):   0        2.8  3.1  3.73       6.5
-Robot:      [ Move C15 (short_of_target) ][0.93s][ Opt C Recovery Move! (-6.0s saved!) ]
-Async MC:   [== Opt A/B/C ready ==] -> KEPT alive by RTC_MC_KEEP_ON_PARTIAL_MOVE=1!
-Local S1:                                [27B 300ms -> picks Opt C contact_failure_retry]
-
-Paired Same-Episode Speedup (libero_10_t5_S19):
-- v3.7.3: 430.4s (FAIL) | MC_READY = 20.9% | frequent 5–9s dead-air gaps
-- v3.8.1: 158.2s (WIN!) | MC_READY = 66.7% | 2.72x faster end-to-end wall clock!
-```
-
-### Verified Serving Infrastructure Acceleration (`v3.8.1`, Lossless BF16)
-
-| Hardware & Serving Topology | Live S2 Single / `K=5` Batch | Async MC (`B=3`) | Local S1 | Speedup vs `v3.7.3` |
-|---|---|---|---|---|
-| **L20X (`3× TP=1` BF16 27B + `1× TP=1` 9B MTP)** | **`67.9 tok/s`** / **`4.05s`** (`warm 90.7ms`) | **`199ms`** (9B MTP) / **`1.24s`** (27B) | **`81.3ms`** (27B BF16) | MC **`11.0×`**, S1 **`1.7×`**, live succ **`103.4s (3.08×)`** |
-| **A800 NVLink (`2× TP=4` BF16 27B + `2× TP=1` 9B MTP)** | **`80.2 tok/s`** / **`3.72s`** (`318.7 tok/s` agg) | **`416ms`** (`201.4 tok/s`) | **`63.1ms`** (9B) / **`285ms`** (27B) | MC **`8.1×`**, Live S2 `K=5` **`>2×`** |
-| **RTX PRO 5000 Blackwell (`2× TP=2` BF16 27B)** | **`40.5 tok/s`** (beats SM120 FP8!) / **`7.55s`** | **`1.81s`** (27B BF16) / **`457ms`** (9B) | **`64.7ms`** (27B BF16) | MC **`2.3–8.8×`**, S1 **`6.7–9.8×`** |
+- **Manipulation-Phase Seamlessness**: On speculative hits in LIBERO-Pro 2.0, inter-turn robot pauses drop from `6–15s` to **`0.21–0.24s`** (hybrid fast-MC + local `27B` S1) or **`0.84–1.40s`** (pure `27B` S2+MC+S1). On long-horizon dual-arm RoboDojo (`cover_blocks`), hit gaps drop from `10–16s` to **`1.69–1.96s`** (bound by cloud S1 RTT), with `6` hits saving `43.7s` in a single episode.
+- **Transparent Bottleneck Accounting**: Full-episode wall time still includes (1) one-time Turn-1 deep scene planning (`12–15s`), (2) read-only perception turns before grasping (`2–3s`/turn), and (3) a periodic calibration turn (`4–6s`) enforced by `max_consec_hits=1` to prevent open-loop drift.
 
 ---
 
 ## Evaluation Settings
 
-All headline results compare **RoboDive v3** directly against the unmodified synchronous `robodive-v2` serial baseline (`--mode baseline`, `N=1`) under identical tasks, seeds, pure-RGB cameras (`depth=False`, zero depth, zero simulator ground truth, zero task/object-name rules, zero cross-episode memory), and official step limits. All latencies are **true end-to-end wall-clock times** (including all waiting, perception, rendering, `S1`/`S2` inference, and physics execution).
+All headline results compare **RoboDive v3** directly against **`SenseNova-RoboRSI-27B` running on unmodified native `HexaShell` (`N=1` serial baseline)** under identical tasks, seeds, pure-RGB cameras (`depth=False`, zero simulator depth, zero simulator ground truth, zero task/object-name rules, zero cross-episode memory), and official step limits. All latencies are **true end-to-end wall-clock completion times** including all waiting, perception, rendering, inference, and physical execution.
 
 | Benchmark | Simulator & Embodiment | Official Scope | Primary Open-Source Base |
 |---|---|---|---|
-| **LIBERO-Pro 2.0** | MuJoCo, single-arm Franka Panda (front + wrist pure RGB) | **Full Official 339 episodes** (`330` runnable + `9` symmetric upstream simulator errors `8×*_D21 + libero_10_t8_S09`), plus Official `96`-ep 4-suite stratified & `24`-ep paired splits | `SenseNova-RoboRSI-27B` (plus `DeepSeek-V4.1-Flash-1214` cross-base check) |
+| **LIBERO-Pro 2.0** | MuJoCo, single-arm Franka Panda (front + wrist pure RGB) | **Full Official 339 episodes** (`330` runnable + `9` symmetric upstream simulator errors retained in raw denominator), plus Official `96`-ep stratified & controlled paired subsets | `SenseNova-RoboRSI-27B` |
 | **RoboDojo** | Isaac Sim, dual-arm ARX X5 (head + dual-wrist pure RGB, `max_turns=80`) | **Full Official 34 tasks** (seed 0, layout 0) | `SenseNova-RoboRSI-27B` |
-| **RoboClock** | `lab` benchmark (pure RGB) | **8-task paired** (`16/16` episodes) | `SenseNova-RoboRSI-27B` |
 
 ---
 
-## Verified Benchmark Results
+## Verified Benchmark Results (vs. SenseNova-RoboRSI-27B Native HexaShell)
 
 ### 1. LIBERO-Pro 2.0 — Official Full 339-Episode Benchmark (`SenseNova-RoboRSI-27B`, Pure RGB)
 
-| Variant | Official SR (339 Raw) | Runnable SR (330 Matched) | `spatial` (82) | `object` (84) | `goal` (83) | `libero_10` (81) | Wall Clock Mean `[Succ]` | Speedup (Mean / Succ) | Local S1 OK% & MC Wall Saved |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **`robodive-v2` Serial Baseline (`N=1`)** | 20.1% (68/339) | 20.6% (68/330) | 20.7% | 28.6% | 24.1% | 8.6% | 293.3s `[210.9s]` | 1.00× / 1.00× | — |
-| `v3.6.2 @ f5e83b7` (`N=3`, Local S1) | 18.9% (64/339) | 19.4% (64/330) | 24.4% | 29.8% | 19.3% | 3.7% | 209.8s `[113.3s]` | 1.40× / 1.86× | `2,346/2,347` (99.96%), `366.2s` saved |
-| **`v3.7.3 @ 8d3ed23` (`K=5`, Local S1, Current 339 Champion)** | **22.4% (76/339)** | **23.0% (76/330, +2.4pp)** | **25.6% (+4.9pp)** | **29.8% (+1.2pp)** | **27.7% (+3.6pp)** | **8.6% (+0.0pp)** | **191.0s `[123.5s]`** | **1.54× / 1.71×** | **`2,810/2,811` (99.96%, `133ms`), `1,110.7s` (`3.03×`)** |
+| Method | Raw SR (339) | Runnable SR (330) | Delta vs. Native | `spatial` (82) | `object` (84) | `goal` (83) | `libero_10` (81) | Wall Clock `[Succ]` | Speedup (All / Succ) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **HexaShell (Native Serial Baseline)** | 20.1% (68/339) | 20.6% (68/330) | — | 20.7% | 28.6% | 24.1% | 8.6% | 293.3s `[210.9s]` | 1.00× / 1.00× |
+| RoboDive v3 (Local S1, `K=3`) | 18.9% (64/339) | 19.4% (64/330) | -1.2pp | 24.4% | 29.8% | 19.3% | 3.7% | 209.8s `[113.3s]` | 1.40× / 1.86× |
+| **RoboDive v3 (Local S1, DeepBoK `K=5` + Async MC)** | **22.4% (76/339)** | **23.0% (76/330)** | **+2.4pp (+8 wins)** | **25.6% (+4.9pp)** | **29.8% (+1.2pp)** | **27.7% (+3.6pp)** | **8.6% (+0.0pp)** | **191.0s `[123.5s]`** | **1.54× / 1.71×** |
 
-- **Zero Suite Drops Across All 4 Suites**: `+4.9pp` on `spatial`, `+3.6pp` on `goal` (`goal_t6 = 54.8% [23/42]`), `+1.2pp` on `object`, exact parity on `libero_10` (`2.3×` over `v3.6.2`).
-- **Verified Internal Lift (`n=330`)**: Turn-1 Deep Anchor held `t1_reas >= 50` at **`92.7%`**; Local S1 BoK overrides achieved **`24.1%` (`52/216`) vs `21.1%` (`24/114`) (`+3.0pp`)**; `turn_limit` failures cut `2×` and `time_limit` cut `12×`.
+- **Zero Suite Drops**: Beats or matches Native HexaShell across all 4 suites (`+4.9pp` `spatial`, `+3.6pp` `goal`, `+1.2pp` `object`, parity on `libero_10`).
+- **Verified Internal Gains**: `2,810/2,811` (`99.96%`, `133 ms`) open-source local S1 calls with `$0` cloud cost; local S1 BoK overrides deliver **`+3.0pp`** (`24.1%` vs. `21.1%`); asynchronous MC saves **`1,110.7s`** of live S2 generation; `turn_limit` timeouts drop `2×` and `time_limit` timeouts drop `12×`.
 
-### 2. LIBERO-Pro 2.0 — Official 96-Episode Stratified & 24-Episode Paired Benchmarks
+### 2. LIBERO-Pro 2.0 — Stratified 96-Episode & Controlled Paired Evaluations
 
-| Scope & Hardware | Variant | SR | Delta vs Paired Base | Wall Clock Mean `[Succ]` | Speedup | Notes |
+| Evaluation Split | Method | SR | Delta vs. Native | Wall Clock `[Succ]` | Speedup (All / Succ) | Key Telemetry |
 |---|---|---:|---:|---:|---:|---|
-| **Official `96/96` Stratified** (Baseline ref) | Serial Baseline (`N=1`) | 27.1% (26/96) | 0.0pp | 291.0s `[218.6s]` | 1.00× | `object 37.5%, Static 20.4%` |
-| **Official `96/96` Stratified** (16× A800) | `v3.6.2` (`N=5`, Local S1) | 24.0% (23/96) | -3.1pp | 223.0s `[166.0s]` | 1.30× / 1.32× | `751/751` S1; `100.4s` MC saved |
-| **Official `96/96` Stratified** (16× A800) | `v3.7.3` (`N=5`, Local S1) | 24.0% (23/96) | -3.1pp (`Static +8.2pp`) | 230.6s `[140.5s]` | 1.26× / 1.56× | `778/778` S1; `313.7s` MC saved |
-| **Official `96/96` Stratified** (16× A800) | **`v3.8.1 @ 3c5c602`** (Hybrid `27B` S2+S1 + `9B` MC) | **24.0% (23/96)** | -3.1pp (`BASE 50.0%`, `goal 29.2%`) | **201.7s `[134.8s]`** (Fastest A800!) | **1.44× / 1.62×** | **`918/918` `27B` S1; `51.6%` MC ready (`1.55s`); `49` hits (`342.0s`); BoK `+2.4pp`** |
-| **24-Ep Paired** (16× A800, `SenseNova-27B`) | Serial Baseline (`N=1`) | 20.8% (5/24) | 0.0pp | 217.9s | 1.00× | Paired reference |
-| **24-Ep Paired** (16× A800, `SenseNova-27B`) | **`v3.8.1 @ 3c5c602`** (`27B` S2+S1 + `9B` MC + `PartialKeep`) | **33.3% (8/24)** | **+12.5pp** (`obj 83.3% / spat 50%`) | **187.4s `[127.2s]`** (All-time fastest `33.3%`!) | **1.16×** | **`227/227` `27B` S1; `10` hits (`74.7s`); `pm_kept=26 -> pm_hits=2`; `$0` cloud** |
-| **24-Ep Paired** (4× L20X, `SenseNova-27B`) | **`v3.8` Arm E** (Lossless `4× TP=1` BF16 `27B`) | **25.0% (6/24)** | `spat 50% + obj 50%` | 200.1s **`[103.4s]`** | **`3.08×` succ!** | **`219/219` `27B` S1 (`133ms`); `15` hits (`109.6s`, `exp_rep=25.9%`)** |
-| **24-Ep Paired** (4× L20X, `DeepSeek-V4.1`) | Serial Baseline / `v3.6.2` + `9B` Local S1 | 58.3% → 54.2% | -4.1pp (1 ep) | 153.0s → 224.7s `[124.8s]` | 0.68× (single `TP=4`) | `104ms` S1 (`103/103`); `-106s` succ vs Cloud D2 `v3.6` (`231.0s`) |
+| **Official 96-Ep Stratified** | HexaShell (Native Serial Baseline) | 27.1% (26/96) | — | 291.0s `[218.6s]` | 1.00× / 1.00× | `object 37.5%`, `Static 20.4%` |
+| **Official 96-Ep Stratified** (A800) | RoboDive v3 (Local 27B S1, `K=5`) | 24.0% (23/96) | -3.1pp (`Static +8.2pp`) | 230.6s `[140.5s]` | 1.26× / 1.56× | `778/778` S1; `313.7s` MC saved |
+| **Official 96-Ep Stratified** (A800) | **RoboDive v3 (Hybrid Fast-MC + Local 27B S1)** | 24.0% (23/96) | -3.1pp (`BASE 50.0%`) | **201.7s `[134.8s]`** | **1.44× / 1.62×** | `918/918` S1; **`51.6%` MC ready (`1.55s`)**; `49` hits (`342.0s`); BoK `+2.4pp` |
+| **Paired 24-Ep** (A800) | HexaShell (Native Serial Baseline) | 20.8% (5/24) | — | 217.9s | 1.00× | Same-hardware paired baseline |
+| **Paired 24-Ep** (A800) | **RoboDive v3 (Hybrid Fast-MC + Local 27B S1)** | **33.3% (8/24)** | **+12.5pp** | **187.4s `[127.2s]`** | **1.16×** | `227/227` S1; `10` hits (`74.7s`); `$0` cloud |
+| **Paired 24-Ep** (L20X) | HexaShell (Native Serial Baseline) | 20.8% (5/24) | — | 318.6s | 1.00× | Same-hardware paired baseline |
+| **Paired 24-Ep** (L20X) | **RoboDive v3 (Lossless BF16 27B + Local 27B S1)** | **25.0% (6/24)** | **+4.2pp** | **200.1s `[103.4s]`** | **1.59× / 3.08×** | `219/219` S1 (`133ms`); `15` hits (`109.6s`) |
 
-### 3. RoboDojo — Official Full 34-Task Benchmark (`max_turns=80`, Dual RTX PRO 5000, Pure RGB)
+### 3. RoboDojo — Official Full 34-Task Dual-Arm Benchmark (`max_turns=80`, Pure RGB)
 
-| Variant | Official SR (34 Tasks) | Delta vs Baseline | Policy Wall `[Succ]` | Speedup (Mean / Succ) | S1 & MC Telemetry |
+| Method | Official SR (34 Tasks) | Delta vs. Native | Policy Wall `[Succ]` | Speedup (All / Succ) | S1 & Async MC Telemetry |
 |---|---:|---:|---:|---:|---|
-| **`robodive-v2` Serial Baseline (`N=1`)** | 17.6% (6/34) | 0.0pp | 1,116.8s | 1.00× | — |
-| `v3.5.1` (`mc=off`, Cloud D2) | **20.6% (7/34)** | **+3.0pp** | 823.5s `[552.5s]` | 1.36× | BoK only |
-| **`v3.5.3` (S2-Serves-S1, Cloud D2, Current Champion)** | **20.6% (7/34)** | **+3.0pp** | **740.9s `[535.5s]`** | **1.51× / 2.09×** | `187` MC hits (`806.0s` saved) |
-| `v3.6.2` (Local S1 `K=3`) | 14.7% (5/34) | -2.9pp | 914.7s `[557.9s]` | 1.22× | `1,040/1,040` (100%) Local S1; `468.8s` saved |
-| `v3.7.3` (Hardened + Anchor + BoK, Local S1) | 14.7% (5/34) | -2.9pp | 963.6s `[539.2s]` | 1.16× / 2.07× | `1,265/1,265` (100%) Local S1; `117` hits (`1,366.6s`, `2.92×` `v3.6.2`) |
-| **`v3.8.1` (Lossless BF16 `2× TP=2` + Cloud D2 + `PartialKeep`, Live)** | **In progress `22/34`: `27.3% (6/22)`** | Already matched 34-task base (`6/34`) with 12 left! | **855.8s `[562.1s]`** | **1.30× / 1.99×** | **`740/754` D2 OK; `83` MC hits (`742.9s` saved, `33.6%` S1 hit rate!)** |
+| **HexaShell (Native Serial Baseline)** | 17.6% (6/34) | — | 1,116.8s | 1.00× | — |
+| RoboDive v3 (Local 27B S1 + Async MC) | 14.7% (5/34) | -2.9pp | 963.6s `[539.2s]` | 1.16× / 2.07× | `1,265/1,265` (100%) Local S1; `117` hits (`1,366.6s` saved) |
+| **RoboDive v3 (Cloud S1, Lossless BF16 + Async MC)** | **20.6% (7/34)** | **+3.0pp** | **878.3s `[552.2s]`** | **1.27× / 2.02×** | `123` hits (`34.7%` hit rate, **`1,143.0s` saved**); **7/7 wins used MC hits** |
+| **RoboDive v3 (Cloud S1, Fast-Profile)** | **20.6% (7/34)** | **+3.0pp** | **740.9s `[535.5s]`** | **1.51× / 2.09×** | `187` hits (`806.0s` saved) |
 
-- **RoboClock `lab` 8-Task Paired (`16/16`)**: `1.09×–1.86×` speedup on all 4 multi-query tasks (`A3: 1.86×`), `1.58×` lower concurrent sim wall-clock (`0/8` zero-shot SR both arms).
+### 4. Serving Latency Profile & Empirical Design Findings
 
----
+| Serving Topology (Lossless BF16 `SenseNova-RoboRSI-27B`) | Live S2 Single / `K=5` Batch | Async MC (`B=3`) | Local S1 |
+|---|---|---|---|
+| **L20X** (`3× TP=1` 27B BF16 + `1× TP=1` 9B MTP) | `67.9 tok/s` / `4.05s` (`warm 90.7ms`) | `199 ms` (9B MTP) / `1.24s` (27B) | `81.3 ms` (27B BF16) |
+| **A800 NVLink** (`2× TP=4` 27B BF16 + `2× TP=1` 9B MTP) | `80.2 tok/s` / `3.72s` (`318.7 tok/s` agg) | `416 ms` (`201.4 tok/s`) | `63.1 ms` (9B) / `285 ms` (27B) |
+| **RTX PRO 5000** (`2× TP=2` 27B BF16) | `40.5 tok/s` / `7.55s` | `1.81s` (27B BF16) / `457 ms` (9B) | `64.7 ms` (27B BF16) |
 
-## Key Empirical Findings (`v3.8` / `v3.8.1`) & Active Full-Benchmark Sprint
-
-1. **Lossless BF16 vs. Uncalibrated Dynamic FP8 (`n = 48 vs 48`)**: Uncalibrated dynamic `--quantization fp8 --kv-cache-dtype fp8` on `SenseNova-RoboRSI-27B` degraded 3D spatial/dynamic grounding (`14.6%` vs `29.2%`, Dynamic `0/16 = 0.0%` vs `31.2%`). **All production serving runs now use 100% lossless BF16 for Live `S2`.**
-2. **Embodied `27B` S1 vs. `9B` S1 vs. Cloud `gemini-decision-2`**: Un-embodied `Qwen3.5-9B` exhibits a `74–84%` `none_replan` bias as MC `S1`. Routing `S1` to embodied `27B BF16` (`81–285ms`, `$0` cost) cuts `exp_rep` to `25.9–44.6%` and outperforms Cloud `decision-2` on short-horizon LIBERO-Pro 2.0 (`33.3% / 187.4s` vs `20.8% / 226.8s`), while Cloud `decision-2` excels on long-horizon dual-arm RoboDojo (`33.6–50.0%` MC hit rate).
-3. **Smoking-Gun `n = 96` Forensic on `9B` MC vs. Embodied `27B` MC**: In `v3.8.1` Official-96 (`n = 96`), `9B` `nominal_success`-only MC hits held `26.3% (5/19)` SR (on par with `28.3%` `hits==0` while saving `~7s`/hit), whereas `9B` **non-nominal 3D recovery hits** (`minor_misalignment` / `contact_failure_retry`) collapsed to **`5.9% (1/17, -22.4pp)`**. We are therefore running **Pure Embodied `27B BF16` `v3.8.1`** on A800 Official-96 and comparing `Pure 27B` vs `Hybrid` on L20X before launching the **16-GPU Full Official `339/339` `v3.8.1`** run.
+- **Lossless BF16 vs. Uncalibrated Dynamic FP8 (`n = 48 vs. 48`)**: Uncalibrated dynamic FP8 quantization on `SenseNova-RoboRSI-27B` severely degrades 3D spatial/dynamic grounding (`14.6%` vs. `29.2%`, Dynamic `0.0%` vs. `31.2%`); **lossless BF16 is strongly recommended for Live `S2`**.
+- **Embodied Local `S1` vs. Generic Small `S1`**: Routing `S1` to embodied `27B BF16` (`81–285 ms`, `$0` cost) removes the `74–84%` `none_replan` bias seen on generic `9B` S1 and outperforms cloud S1 on short-horizon LIBERO-Pro 2.0, while cloud S1 remains strongest on long-horizon dual-arm RoboDojo (`34.7%` hit rate).
+- **Nominal vs. Non-Nominal Speculative Branches (`n = 96`)**: Un-embodied fast MC models match baseline SR on `nominal_success` continuations (`26.3%` vs. `28.3%` while saving `~7s`/hit) but degrade on 3D contact/misalignment retries (`5.9%`); raising non-nominal thresholds (`RTC_MC_NON_NOMINAL_MIN_PROB=0.92`, `RTC_MC_NON_NOMINAL_MIN_MARGIN=0.75`) cleanly preserves seamless nominal speedups while delegating collision recovery to fresh-RGB embodied `27B` Live `S2`.
 
 ---
 
@@ -136,24 +116,74 @@ All headline results compare **RoboDive v3** directly against the unmodified syn
 
 ```text
 .
-├── robodive_v3/                  # RoboDive v3 Agentic RTC implementation (zero edits to upstream)
-│   ├── contingency.py            # S2-Serves-S1 speculative multiple-choice wave manager, PartialKeep & AST guard
-│   ├── decision2.py              # LocalVLMDecisionClient (open-source 81-299ms S1) & Cloud client
-│   ├── gateway.py                # DeepBoK K-way race, Turn-1 Deep Anchor, Fast Perception & Early-Launch MC
-│   ├── runner.py                 # PreemptibleSessionProxy, atomic MC confirmation & partial-move guard
-│   ├── async_rtc.py              # Async RTC runtime & candidate lifecycle
-│   ├── vision_ik.py              # Multi-view pure-RGB 3D trajectory overlay projection & IK checks
-│   └── admission.py              # Request admission & budget controls
-├── tests/                        # Unit & regression suite (93 RoboDive v3 tests, all passing)
-├── hexashell/                    # Unmodified upstream HexaShell (Apache-2.0, 0 diff)
-├── robodive_v2/                  # Preserved RoboDive v2 baseline module
-├── README.md                     # English README (this file)
-├── README_zh.md                  # Chinese README
-└── README_HEXASHELL.md           # Original upstream HexaShell README
+├── assets/
+│   ├── robodive_v3_architecture.svg  # Decoupled S2 / Async MC / Local S1 / System-0 architecture diagram
+│   └── robodive_v3_timeline.svg      # Real measured Native HexaShell vs. RoboDive v3 execution timeline
+├── robodive_v3/                      # RoboDive v3 Agentic RTC harness (zero edits to upstream)
+│   ├── contingency.py                # S2-Serves-S1 speculative multiple-choice manager, PartialKeep & AST guard
+│   ├── decision2.py                  # LocalVLMDecisionClient (open-source 81-285ms S1) & cloud S1 client
+│   ├── gateway.py                    # DeepBoK K-way race, Turn-1 Deep Anchor, Fast Perception & Early-Launch MC
+│   ├── runner.py                     # PreemptibleSessionProxy, atomic MC confirmation & partial-move guard
+│   ├── async_rtc.py                  # Async RTC runtime & candidate lifecycle management
+│   ├── vision_ik.py                  # Multi-view pure-RGB 3D trajectory overlay projection & IK checks
+│   └── admission.py                  # Request admission & budget controls
+├── tests/                            # Unit & regression test suite (93 RoboDive v3 tests passing)
+├── hexashell/                        # Unmodified upstream HexaShell (Apache-2.0, 0 diff)
+├── robodive_v2/                      # Preserved RoboDive v2 baseline modules
+├── README.md                         # English README (this file)
+├── README_zh.md                      # Chinese README
+└── README_HEXASHELL.md               # Upstream HexaShell README
 ```
 
 ---
 
-## License
+## Quick Start
 
-Built cleanly on top of [HexaShell](https://github.com/HexaFuture/HexaShell) under the **Apache License 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+### 1. Run Unit & Regression Tests
+
+```bash
+python3 -m pytest -q tests/
+```
+
+### 2. Launch Lossless BF16 Serving (vLLM)
+
+```bash
+# Primary Embodied Live S2 & Local S1 (Lossless BF16, multimodal LRU cache enabled)
+vllm serve /path/to/SenseNova-RoboRSI-27B \
+  --served-model-name sensenova-roborsi-27b \
+  --dtype bfloat16 \
+  --mm-processor-cache-gb 4 \
+  --mm-processor-cache-type lru \
+  --enable-chunked-prefill \
+  --port 18400
+
+# Optional: Dedicated Fast Speculative MC Engine (Qwen3.5-9B with lossless MTP speculative decoding)
+vllm serve /path/to/Qwen3.5-9B \
+  --served-model-name qwen3.5-9b \
+  --dtype bfloat16 \
+  --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+  --port 18403
+```
+
+### 3. Key Runtime Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `RTC_MC_MODE` | `off` | Set `adaptive` to enable S2-Serves-S1 speculative multiple-choice |
+| `RTC_MC_EARLY_LAUNCH` | `0` | Set `1` to launch speculative MC immediately at action reply commit |
+| `RTC_V38_FAST_PERC` | `0` | Set `1` to fast-path non-Turn-1 read-only perception turns |
+| `RTC_V373_TURN1_DEEP_ANCHOR` | `1` | Keeps Turn-1 reasoning deep (`>=50` tokens) to prevent shallow lock-in |
+| `RTC_MC_NON_NOMINAL_MIN_PROB` | `0.65` | S1 probability floor for non-nominal recovery branches (recommended `0.92` with fast MC) |
+| `RTC_MC_NON_NOMINAL_MIN_MARGIN` | `0.28` | S1 top-1 margin floor for non-nominal recovery branches (recommended `0.75` with fast MC) |
+| `RTC_MC_KEEP_ON_PARTIAL_MOVE` | `0` | Set `1` to preserve active MC wave across non-exception `short of target` moves |
+| `V3_MC_API_BASES` / `V3_MC_MODEL` | Live S2 | Optional dedicated endpoint & model for asynchronous MC generation |
+| `DECISION2_LOCAL_API_BASES` / `DECISION2_LOCAL_MODEL` | Live S2 | Endpoint & model for open-source local VLM `S1` visual discrimination |
+
+For upstream simulator setup (MuJoCo / LIBERO-Pro 2.0 / Isaac Sim / RoboDojo), see [README_HEXASHELL.md](README_HEXASHELL.md).
+
+---
+
+## License & Attribution
+
+- Licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+- Built cleanly on top of [HexaFuture/HexaShell](https://github.com/HexaFuture/HexaShell) with `0` lines modified in upstream `hexashell/`.

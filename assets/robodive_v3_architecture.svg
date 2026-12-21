@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 410" width="980" height="410">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .title { font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
+      .sub { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #475569; }
+      .box-title { font: 700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
+      .box-txt { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #334155; }
+      .badge { font: 700 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #ffffff; }
+      .arrow-lbl { font: 600 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #334155; }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#db2777"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="980" height="410" rx="14" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text class="title" x="28" y="34">RoboDive v3 (Agentic RTC) — S2-Serves-S1 Decoupled Architecture</text>
+  <text class="sub" x="28" y="54">Non-invasive layer (robodive_v3/) on unmodified Apache-2.0 HexaShell (0 diff) · Pure RGB (depth=False) · Lossless BF16</text>
+
+  <!-- System 2 Live Planner -->
+  <rect x="28" y="76" width="290" height="128" rx="12" fill="#eef2ff" stroke="#6366f1" stroke-width="2"/>
+  <rect x="40" y="88" width="110" height="20" rx="10" fill="#4f46e5"/>
+  <text class="badge" x="95" y="102" text-anchor="middle">SYSTEM 2 · LIVE</text>
+  <text class="box-title" x="40" y="127">SenseNova-RoboRSI-27B (BF16)</text>
+  <text class="box-txt" x="40" y="146">• K=5 DeepBoK parallel race (M=3 harvest)</text>
+  <text class="box-txt" x="40" y="164">• Turn-1 Deep-CoT Anchor (&gt;=50 reas tok)</text>
+  <text class="box-txt" x="40" y="182">• FastPerc on read-only turns (2–3s)</text>
+  <text class="box-txt" x="40" y="196" style="fill:#4f46e5;font-weight:600">gateway.py · mm_cache=4GB · 68–80 tok/s</text>
+
+  <!-- Async MC Pool -->
+  <rect x="352" y="76" width="300" height="128" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
+  <rect x="364" y="88" width="150" height="20" rx="10" fill="#059669"/>
+  <text class="badge" x="439" y="102" text-anchor="middle">S2-SERVES-S1 · ASYNC MC</text>
+  <text class="box-title" x="364" y="127">Speculative Multiple-Choice (B=2..3)</text>
+  <text class="box-txt" x="364" y="146">• Early-Launch on reply commit (0.2–0.5s MTP)</text>
+  <text class="box-txt" x="364" y="164">• Opt A: nominal_success | B: misalign | C: retry</text>
+  <text class="box-txt" x="364" y="182">• #TRIGGER contract + IK + AST + spatial dedup</text>
+  <text class="box-txt" x="364" y="196" style="fill:#047857;font-weight:600">contingency.py · runs in parallel with motion</text>
+
+  <!-- System 1 Local VLM Discriminator -->
+  <rect x="686" y="76" width="266" height="128" rx="12" fill="#fdf2f8" stroke="#ec4899" stroke-width="2"/>
+  <rect x="698" y="88" width="142" height="20" rx="10" fill="#db2777"/>
+  <text class="badge" x="769" y="102" text-anchor="middle">SYSTEM 1 · VISUAL S1</text>
+  <text class="box-title" x="698" y="127">Embodied Local VLM S1 (81–285ms)</text>
+  <text class="box-txt" x="698" y="146">• 1-token logprobs softmax (no thinking)</text>
+  <text class="box-txt" x="698" y="164">• Multi-view RGB + 3D trajectory overlays</text>
+  <text class="box-txt" x="698" y="182">• Picks {A, B, C, Replan} · 99.96–100% OK</text>
+  <text class="box-txt" x="698" y="196" style="fill:#be185d;font-weight:600">decision2.py · vision_ik.py · $0 cloud cost</text>
+
+  <!-- System 0 Robot / HexaShell Runtime -->
+  <rect x="28" y="256" width="924" height="126" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="2"/>
+  <rect x="40" y="268" width="206" height="20" rx="10" fill="#d97706"/>
+  <text class="badge" x="143" y="282" text-anchor="middle">SYSTEM 0 · UNMODIFIED HEXASHELL</text>
+  <text class="box-title" x="40" y="308">PreemptibleSessionProxy &amp; Physical Robot Execution (runner.py · async_rtc.py)</text>
+  <text class="box-txt" x="40" y="328">• Atomic confirm_motion_started(turn_seq) binds live physical motion to the active speculative MC wave</text>
+  <text class="box-txt" x="40" y="346">• On MC Hit: dispatches S1-selected option in 0.21–0.84s, skipping an entire 6–16s Live S2 turn (max_consec_hits=1 safety cap)</text>
+  <text class="box-txt" x="40" y="364">• On Miss / Replan / High-Risk Anomaly: falls back cleanly to Fresh-RGB Embodied 27B BF16 Live S2 with zero drift</text>
+
+  <!-- Arrows -->
+  <path d="M 318 140 L 348 140" stroke="#059669" stroke-width="2.2" marker-end="url(#arr-g)"/>
+  <text class="arrow-lbl" x="333" y="132" text-anchor="middle" style="fill:#059669">Early</text>
+
+  <path d="M 652 140 L 682 140" stroke="#db2777" stroke-width="2.2" marker-end="url(#arr-p)"/>
+  <text class="arrow-lbl" x="667" y="132" text-anchor="middle" style="fill:#db2777">Pool</text>
+
+  <path d="M 173 204 L 173 252" stroke="#475569" stroke-width="2" marker-end="url(#arr)"/>
+  <text class="arrow-lbl" x="181" y="233">BoK action (miss/replan)</text>
+
+  <path d="M 502 256 L 502 208" stroke="#059669" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-g)"/>
+  <text class="arrow-lbl" x="510" y="233" style="fill:#047857">confirm_motion_started</text>
+
+  <path d="M 819 204 L 819 252" stroke="#db2777" stroke-width="2.2" marker-end="url(#arr-p)"/>
+  <text class="arrow-lbl" x="811" y="233" text-anchor="end" style="fill:#be185d">MC Hit (0.21–0.28s!)</text>
+</svg>

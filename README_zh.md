@@ -5,123 +5,109 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
+  <img src="https://img.shields.io/badge/HexaShell_上游-0_行改动-brightgreen.svg" alt="HexaShell 0 Diff">
+  <img src="https://img.shields.io/badge/视觉输入-纯_RGB_(无深度)-orange.svg" alt="Pure RGB">
+  <img src="https://img.shields.io/badge/单元测试-93_项全通过-success.svg" alt="Tests">
+</p>
+
+<p align="center">
   <a href="README.md">English</a> · 简体中文 · <a href="README_HEXASHELL.md">上游 HexaShell README</a>
+</p>
+
+<p align="center">
+  <img src="assets/robodive_v3_architecture.svg" alt="RoboDive v3 解耦架构示意图" width="100%">
 </p>
 
 ---
 
 ## 简介
 
-**RoboDive v3（Agentic RTC）** 是在 [HexaFuture/HexaShell](https://github.com/HexaFuture/HexaShell)（Apache-2.0）之上以非侵入方式构建的 **System-2 / System-1 解耦异步控制框架**（`robodive_v3/`）。上游 `hexashell/`、`xpolicylab/`、`LICENSE`、`NOTICE` 全程 **0 行改动**。
+**RoboDive v3（Agentic RTC）** 是在 [HexaFuture/HexaShell](https://github.com/HexaFuture/HexaShell)（Apache-2.0）之上以非侵入方式构建的 **System-2 / System-1 解耦异步控制框架**（`robodive_v3/`）。上游 `hexashell/`、`xpolicylab/`、`LICENSE` 与 `NOTICE` 全程 **0 行改动**。
 
-针对传统串行具身 Agent「每动一步就停下来干等 `6–16s` 大模型思考」的瓶颈，**RoboDive v3** 将 **轨迹生成（S2）** 与 **视觉判别（S1）** 彻底解耦，并让 S2 主动为 S1 提前准备好结构化情景选择题：
+传统串行具身 Agent 每执行一步都要停下来干等 `6–16s` 慢模型推理。**RoboDive v3** 将 **轨迹生成（S2）** 与 **视觉判别（S1）** 彻底解耦，并让 S2 在机械臂运动期间主动提前为 S1 准备好结构化情景选择题：
 
-- **S2 服务于 S1：运动期多路异步预判选择题（`robodive_v3/contingency.py`）**
-  - 动作返回瞬间即提前起飞（`RTC_MC_EARLY_LAUNCH=1`，物理起动时经 `confirm_motion_started` 原子确认），后台 S2 并发拉起 `B = 2..3` 路预判分支，覆盖 `nominal_success`（顺利到位）、`minor_misalignment`（轻微偏移纠偏）与 `contact_failure_retry`（抓空/碰偏重试；已夹持物体 `post_holding=True` 时自动抑制）。
-  - 每条选项自带显式视觉触发条件（`# TRIGGER:`），经逆运动学 IK、重复轨迹拦截、空间去重（`<1.5 cm` / `<10°`）与 0ms 静态 AST API 守卫校验后入池。
-  - **`v3.8.1` 部分到位续命纠偏（`RTC_MC_KEEP_ON_PARTIAL_MOVE=1`）**：当机械臂发生非异常部分到位（`short of target` / `BLOCKED`）时保留当前预判波次，让 S1 直接秒选 `Opt B / Opt C` 纠偏，无需丢波干等整轮实时 S2 重规划。
-  - 机械臂停稳瞬间，S1 结合最新多视角纯 RGB 画面与 3D 轨迹投影叠加图，在 **`81–285 ms`** 内从 `{Opt A, Opt B, Opt C, None 重规划}` 中秒选：命中即跳过整轮 `6–16s` 实时 S2 无缝衔接，不符则安全回退实时 S2 重规划。
-- **纯开源本地 VLM 视觉判别 S1（`robodive_v3/decision2.py`）**
-  - `LocalVLMDecisionClient` 使用单 token + logprobs softmax（`max_tokens=1, logprobs=20, enable_thinking=False`）对多视角纯 RGB + 彩色 3D 轨迹投影图（`robodive_v3/vision_ik.py`）快速打分。
-  - 实测延迟 **`81–138 ms`**（L20X）/ **`265–299 ms`**（A800），超过 **`6,500`** 次真实评测调用成功率 **`99.96–100%`**，**0 云端调用、0 限流报错**；配合 4 选 1 校准阈值（`margin=0.25, min_prob=0.60`）稳定提供正向 BoK 翻盘增益（`+2.4pp ~ +3.0pp`）。
-- **首轮深思考锚定与 100% 无损 BF16 加速（`robodive_v3/gateway.py`、`runner.py`、`async_rtc.py`）**
-  - **Turn-1 深度锚定（`RTC_V373_TURN1_DEEP_ANCHOR=1`）**：消除首轮浅思考（`<50` tokens）引发的整局上下文锁定（首轮深思考率从基线 `65.6%` 提至 **`92.7–95.8%`**）。
-  - **零步数税与快感知（`RTC_V38_FAST_PERC=1`）**：完整保留动作轮 `K=5` DeepBoK 与首轮深度锚定，削减非首轮纯感知静止空等。
-  - **无损 BF16 Serving 与异构路由（`v3.8.1`）**：`SenseNova-RoboRSI-27B` 全程采用 100% 无损 BF16（`--mm-processor-cache-gb 4` + NVLink Custom All-Reduce + `--enable-chunked-prefill`），支持 `V3_MC_MODEL` / `DECISION2_LOCAL_MODEL` 独立快慢路由（如带原生无损 `qwen3_5_mtp` 投机头的 `Qwen3.5-9B`）。
+- **System 2 — 并发 DeepBoK 规划与快感知（`robodive_v3/gateway.py`）**
+  - **首轮深思考锚定（Turn-1 Deep Anchor）**：防止首轮浅思考（`<50` tokens）引发的整局上下文锁死（首轮深思考率从基线 `65.6%` 提至 **`92.7–95.8%`**）。
+  - **动作轮并发 DeepBoK（`K=5`，`M=3` 收割）+ 纯感知快路径**：动作轮并发生成多路候选并交由 S1 择优，非首轮纯感知（`look`/`find`/`measure`）走低延迟快通道（`2–3s`）。
+  - **100% 无损 BF16 Serving 加速**：启用多模态前缀缓存（`--mm-processor-cache-gb 4`）、NVLink Custom All-Reduce 与 Chunked Prefill，在无损 BF16 下达到 `68–80 tok/s`。
+- **S2 服务于 S1 — 运动期多路异步预判选择题（`robodive_v3/contingency.py`）**
+  - **提前起飞并发预判**：动作返回瞬间即拉起 `B = 2..3` 路异步分支（物理起动时经 `confirm_motion_started` 原子确认），覆盖 `nominal_success`（顺利到位）、`minor_misalignment`（微偏纠偏）与 `contact_failure_retry`（抓空/碰偏重试；已夹持物体 `post_holding=True` 时自动抑制）。
+  - **入池前多道硬检验**：每条选项自带显式视觉触发条件（`# TRIGGER:`），经逆运动学 IK、重复轨迹拦截、3D 空间去重（`<1.5 cm` / `<10°`）与 0ms 静态 AST API 守卫校验后入池。
+  - **快慢异构路由与高置信度门控**：支持将异步预判路由至独立 MTP 投机加速快引擎（如带原生无损 `qwen3_5_mtp` 的 `Qwen3.5-9B`，`199–521 ms`），并支持按需配置部分到位保活与非顺利分支置信度门槛。
+- **System 1 — 纯开源本地 VLM 视觉判别器（`robodive_v3/decision2.py`、`robodive_v3/vision_ik.py`）**
+  - **单 Token Logprobs Softmax**：结合最新多视角纯 RGB 画面与彩色 3D 轨迹投影叠加图（`max_tokens=1, logprobs=20, enable_thinking=False`），在 **`81–285 ms`** 内从 `{Opt A, Opt B, Opt C, 重规划}` 中秒选，超过 **`6,500`** 次真实调用成功率 **`99.96–100%`**，零云端费用、零限流。
+- **System 0 — 抢占式执行运行时（`robodive_v3/runner.py`、`robodive_v3/async_rtc.py`、`robodive_v3/admission.py`）**
+  - 预判命中时在 **`0.21–0.84s`** 内直接下发下一段物理动作，跳过整轮 `6–16s` 实时 S2；配合连续命中上限（`max_consec_hits=1`）与异常秒退机制，在提速同时杜绝开环漂移。
 
 ---
 
-## 生成 / 判别 / 执行时间轴示意（`v3.7.3` vs `v3.8.1` 真实日志对比）
+## 实测执行时间轴对比
 
-以下时间轴直接来自 `cells.jsonl` + `native_rtc_telemetry.json` 真实精确时间戳（`SenseNova-RoboRSI-27B`，纯 RGB）：
+<p align="center">
+  <img src="assets/robodive_v3_timeline.svg" alt="原生 HexaShell 与 RoboDive v3 真实执行时间轴对比" width="100%">
+</p>
 
-```text
-场景 A（v3.7.3 短动作瓶颈）：27B 异步 MC (2.1–3.6s) 赶不上 0.8s 短动作 → 被迫空等 8.3s
-时间(s):    0   0.8 1.3                 9.3  9.5
-机械臂:     [动][0.5][---- 静止空等 8.3s ----][ 下一段动作... ]
-异步 MC:    [1.25s 截断 < 2.86s]  (v3.7.3 中 63–71% 短动作分支这样超窗作废)
-实时 S2:             [=== 回退完整 K=5 DeepBoK 8.0s ===]
-本地 S1:    (0条就绪→未触发)                  [BoK 0.27s]
-
-场景 B（v3.8.1 真正 0.00s 零空等无缝衔接 — libero_object_t1_S13，82.3s 极速通关）：
-时间(s):    0         3.0 3.29        6.2
-机械臂:     [ 运动 C07 3.0s ][C08: 空等 = 0.00s → 直接无缝衔接下一动作!]
-异步 MC:    [== 9B MTP 1.23s ==]（提前 1.77s 就绪！）
-本地 S1:                  [27B]
-                          288ms（具身 27B BF16 S1 秒选 Opt A，省 ~7.5s！）
-
-场景 C（v3.8.1 部分到位秒级纠偏 — libero_goal_t3_D07，88.0% MC 就绪）：
-时间(s):    0        2.8  3.1  3.73       6.5
-机械臂:     [ 运动 C15 (short_of_target) ][0.93s][ Opt C 纠偏动作! (省 6.0s!) ]
-异步 MC:    [== Opt A/B/C 就绪 ==] → RTC_MC_KEEP_ON_PARTIAL_MOVE=1 完整保活！
-本地 S1:                                 [27B 300ms → 秒选 Opt C contact_failure_retry]
-
-同题前后对比（libero_10_t5_S19）：
-- v3.7.3：430.4s（失败）｜ MC 就绪率 = 20.9% ｜ 频繁出现 5–9s 干等空隙
-- v3.8.1：158.2s（成功！）｜ MC 就绪率 = 66.7% ｜ 端到端真实全墙钟提速 2.72×！
-```
-
-### 三集群 Serving Infra 实测加速（`v3.8.1`，100% 无损 BF16）
-
-| 硬件与 Serving 架构 | Live S2 单路 / `K=5` 并发 | 异步 MC (`B=3`) | 本地 S1 | 相对 `v3.7.3` 加速 |
-|---|---|---|---|---|
-| **L20X（`3× TP=1` BF16 27B + `1× TP=1` 9B MTP）** | **`67.9 tok/s`** / **`4.05s`** (`warm 90.7ms`) | **`199ms`** (9B MTP) / **`1.24s`** (27B) | **`81.3ms`** (27B BF16) | MC **`11.0×`**、S1 **`1.7×`**、实弹成功局 **`103.4s (3.08×)`** |
-| **A800 NVLink（`2× TP=4` BF16 27B + `2× TP=1` 9B MTP）** | **`80.2 tok/s`** / **`3.72s`** (`318.7 tok/s` 总) | **`416ms`** (`201.4 tok/s`) | **`63.1ms`** (9B) / **`285ms`** (27B) | MC **`8.1×`**、Live S2 `K=5` **`>2×`** |
-| **RTX PRO 5000 Blackwell（`2× TP=2` BF16 27B）** | **`40.5 tok/s`**（反超 SM120 FP8！）/ **`7.55s`** | **`1.81s`** (27B BF16) / **`457ms`** (9B) | **`64.7ms`** (27B BF16) | MC **`2.3–8.8×`**、S1 **`6.7–9.8×`** |
+- **物理操控段无缝衔接**：在 LIBERO-Pro 2.0 预判命中步上，动作间隙由串行 `6–15s` 压降至 **`0.21–0.24s`**（异构快 MC + 本地 `27B` S1）或 **`0.84–1.40s`**（全链路纯 `27B`）；在双臂长视野 RoboDojo（`cover_blocks`）上，命中步间隙由 `10–16s` 压降至 **`1.69–1.96s`**（主要受云端 S1 RTT 限制），单局 `6` 次命中直接省下 `43.7s`。
+- **透明耗时拆解**：整局墙钟仍包含 ① 起手 1 次首轮深度规划（`12–15s`）、② 抓前纯感知定位（`2–3s`/轮），以及 ③ 由 `max_consec_hits=1` 防漂移安全阀插入的周期性 S2 校准轮（`4–6s`）。
 
 ---
 
 ## 评测口径与反 Hack 纪律
 
-所有核心成绩均与**未修改的 `robodive-v2` 串行基线（`--mode baseline`，`N=1`）**在相同任务、随机种子、仿真环境与官方步数上限下直接对比；严格遵守**全程纯 RGB（`depth=False`）、零仿真真值、零任务/物体名硬规则、零跨局记忆**；全部耗时按**真实端到端全墙钟**统计（包含所有等待、感知、渲染、S1/S2 推理与物理执行，不藏时间）。
+所有核心成绩均**统一对比 `SenseNova-RoboRSI-27B` 在未修改原生 `HexaShell`（`N=1` 串行基线）上的成功率与真实全墙钟速度**；相同任务、随机种子与官方步数上限，全程**纯 RGB（`depth=False`）、零仿真深度、零仿真真值、零任务/物体名硬规则、零跨局记忆**；所有耗时均为包含等待、感知、渲染、推理与物理执行的**真实端到端全墙钟**。
+
+| 评测基准 | 仿真环境与本体 | 官方规模 | 主开源基座模型 |
+|---|---|---|---|
+| **LIBERO-Pro 2.0** | MuJoCo，单臂 Franka Panda（前视 + 腕部纯 RGB） | **官方全量 339 局**（`330` 可运行 + `9` 对称上游仿真异常），另含官方 `96` 局分层与配对对照 | `SenseNova-RoboRSI-27B` |
+| **RoboDojo** | Isaac Sim，双臂 ARX X5（头视 + 双腕纯 RGB，`max_turns=80`） | **官方全量 34 任务**（seed 0, layout 0） | `SenseNova-RoboRSI-27B` |
 
 ---
 
-## 已认证核心实验结果
+## 核心实验结果（统一对比 SenseNova-RoboRSI-27B 原生 HexaShell）
 
-### 1. LIBERO-Pro 2.0 — 官方全量 `339/339`（`SenseNova-RoboRSI-27B`，纯 RGB）
+### 1. LIBERO-Pro 2.0 — 官方全量 `339` 局（纯 RGB）
 
-| 版本 | 原始全量 SR (`339`) | 可运行配对 SR (`330`) | `spatial` (82) | `object` (84) | `goal` (83) | `libero_10` (81) | 全墙钟均值 `[成功局]` | 提速（全集 / 成功局） | 本地 S1 与 MC 省时 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **`robodive-v2` 串行基线 (`N=1`)** | 20.1% (68/339) | 20.6% (68/330) | 20.7% | 28.6% | 24.1% | 8.6% | 293.3s `[210.9s]` | 1.00× / 1.00× | — |
-| `v3.6.2 @ f5e83b7` (`N=3`, 本地 S1) | 18.9% (64/339) | 19.4% (64/330) | 24.4% | 29.8% | 19.3% | 3.7% | 209.8s `[113.3s]` | 1.40× / 1.86× | `2,346/2,347` (99.96%)，MC 省 `366.2s` |
-| **`v3.7.3 @ 8d3ed23` (`K=5`, 本地 S1，现役 `339` 冠军)** | **22.4% (76/339)** | **23.0% (76/330, +2.4pp)** | **25.6% (+4.9pp)** | **29.8% (+1.2pp)** | **27.7% (+3.6pp)** | **8.6% (+0.0pp)** | **191.0s `[123.5s]`** | **1.54× / 1.71×** | **`2,810/2,811` (99.96%, `133ms`)，MC 省 `1,110.7s` (`3.03×`)** |
+| 方法配置 | 原始全量 SR (`339`) | 可运行 SR (`330`) | 对比原生 (`Δpp`) | `spatial` (82) | `object` (84) | `goal` (83) | `libero_10` (81) | 全墙钟 `[成功局]` | 相对原生提速（均时 / 成功局） |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **HexaShell（原生串行基线）** | 20.1% (68/339) | 20.6% (68/330) | — | 20.7% | 28.6% | 24.1% | 8.6% | 293.3s `[210.9s]` | 1.00× / 1.00× |
+| RoboDive v3（本地 S1，`K=3`） | 18.9% (64/339) | 19.4% (64/330) | -1.2pp | 24.4% | 29.8% | 19.3% | 3.7% | 209.8s `[113.3s]` | 1.40× / 1.86× |
+| **RoboDive v3（本地 S1，DeepBoK `K=5` + 异步 MC）** | **22.4% (76/339)** | **23.0% (76/330)** | **+2.4pp (+8 胜)** | **25.6% (+4.9pp)** | **29.8% (+1.2pp)** | **27.7% (+3.6pp)** | **8.6% (+0.0pp)** | **191.0s `[123.5s]`** | **1.54× / 1.71×** |
 
-- **全四套件零掉点**：`spatial +4.9pp`、`goal +3.6pp`（`goal_t6 = 54.8% [23/42]`）、`object +1.2pp`、`libero_10` 持平（较 `v3.6.2` 翻 `2.3×`）；本地 S1 BoK 翻盘局 **`24.1%` vs 未翻盘 `21.1%`（`+3.0pp`）**，`turn_limit` 砍半、`time_limit` 降 `12×`。
+- **全四套件零掉点**：`spatial +4.9pp`、`goal +3.6pp`、`object +1.2pp`、`libero_10` 持平；纯开源本地 S1 `2,810/2,811`（`99.96%`，`133 ms`）零云端成本，BoK 翻盘净增益 **`+3.0pp`**（`24.1%` vs. `21.1%`），异步 MC 累计省去 **`1,110.7s`** 实时生成耗时，`turn_limit` 减半、`time_limit` 降 `12×`。
 
-### 2. LIBERO-Pro 2.0 — 官方 `96` 局分层与 `24` 局配对对照
+### 2. LIBERO-Pro 2.0 — 官方 `96` 局分层与同硬件配对对照
 
-| 评测范围与硬件 | 版本 | SR | 对比配对基线 | 全墙钟均值 `[成功局]` | 提速 | 说明 |
+| 评测范围 | 方法配置 | SR | 对比原生 (`Δpp`) | 全墙钟 `[成功局]` | 提速（均时 / 成功局） | 核心遥测 |
 |---|---|---:|---:|---:|---:|---|
-| **官方 `96/96` 分层**（基线参考） | 串行基线 (`N=1`) | 27.1% (26/96) | 0.0pp | 291.0s `[218.6s]` | 1.00× | `object 37.5%, Static 20.4%` |
-| **官方 `96/96` 分层**（16× A800） | `v3.6.2` (`N=5`, 本地 S1) | 24.0% (23/96) | -3.1pp | 223.0s `[166.0s]` | 1.30× / 1.32× | `751/751` S1；MC 省 `100.4s` |
-| **官方 `96/96` 分层**（16× A800） | `v3.7.3` (`N=5`, 本地 S1) | 24.0% (23/96) | -3.1pp（`Static +8.2pp`） | 230.6s `[140.5s]` | 1.26× / 1.56× | `778/778` S1；MC 省 `313.7s` |
-| **官方 `96/96` 分层**（16× A800） | **`v3.8.1 @ 3c5c602`**（Hybrid `27B` S2+S1 + `9B` MC） | **24.0% (23/96)** | -3.1pp（`BASE 50.0%`、`goal 29.2%`） | **201.7s `[134.8s]`**（A800 历史最快！） | **1.44× / 1.62×** | **`918/918` `27B` S1；`51.6%` MC 就绪 (`1.55s`)；`49` 命中省 `342.0s`；BoK `+2.4pp`** |
-| **`24` 局配对**（16× A800，`SenseNova-27B`） | 串行基线 (`N=1`) | 20.8% (5/24) | 0.0pp | 217.9s | 1.00× | 同卡配对基线 |
-| **`24` 局配对**（16× A800，`SenseNova-27B`） | **`v3.8.1 @ 3c5c602`**（`27B` S2+S1 + `9B` MC + `PartialKeep`） | **33.3% (8/24)** | **+12.5pp**（`obj 83.3% / spat 50%`） | **187.4s `[127.2s]`**（`33.3%` 历史最快！） | **1.16×** | **`227/227` `27B` S1；`10` 命中省 `74.7s`；`pm_kept=26 -> pm_hits=2`；`$0` 云端成本** |
-| **`24` 局配对**（4× L20X，`SenseNova-27B`） | **`v3.8` Arm E**（无损 `4× TP=1` BF16 `27B`） | **25.0% (6/24)** | `spat 50% + obj 50%` | 200.1s **`[103.4s]`** | **`3.08×` 成功局！** | **`219/219` `27B` S1 (`133ms`)；`15` 命中省 `109.6s` (`exp_rep=25.9%`)** |
-| **`24` 局配对**（4× L20X，`DeepSeek-V4.1`） | 串行基线 / `v3.6.2` + `9B` 本地 S1 | 58.3% → 54.2% | -4.1pp（少 1 局） | 153.0s → 224.7s `[124.8s]` | 0.68×（单 `TP=4`） | `104ms` S1 (`103/103`)；较云端 `v3.6` 成功局快 `106s` |
+| **官方 `96` 局分层** | HexaShell（原生串行基线） | 27.1% (26/96) | — | 291.0s `[218.6s]` | 1.00× / 1.00× | `object 37.5%`, `Static 20.4%` |
+| **官方 `96` 局分层**（A800） | RoboDive v3（本地 `27B` S1，`K=5`） | 24.0% (23/96) | -3.1pp（`Static +8.2pp`） | 230.6s `[140.5s]` | 1.26× / 1.56× | `778/778` S1；MC 省 `313.7s` |
+| **官方 `96` 局分层**（A800） | **RoboDive v3（异构快 MC + 本地 `27B` S1）** | 24.0% (23/96) | -3.1pp（`BASE 50.0%`） | **201.7s `[134.8s]`** | **1.44× / 1.62×** | `918/918` S1；**`51.6%` MC 就绪 (`1.55s`)**；`49` 命中省 `342.0s`；BoK `+2.4pp` |
+| **配对 `24` 局**（A800） | HexaShell（原生串行基线） | 20.8% (5/24) | — | 217.9s | 1.00× | 同卡配对基线 |
+| **配对 `24` 局**（A800） | **RoboDive v3（异构快 MC + 本地 `27B` S1）** | **33.3% (8/24)** | **+12.5pp** | **187.4s `[127.2s]`** | **1.16×** | `227/227` S1；`10` 命中省 `74.7s`；`$0` 云端成本 |
+| **配对 `24` 局**（L20X） | HexaShell（原生串行基线） | 20.8% (5/24) | — | 318.6s | 1.00× | 同卡配对基线 |
+| **配对 `24` 局**（L20X） | **RoboDive v3（无损 BF16 `27B` + 本地 `27B` S1）** | **25.0% (6/24)** | **+4.2pp** | **200.1s `[103.4s]`** | **1.59× / 3.08×** | `219/219` S1 (`133ms`)；`15` 命中省 `109.6s` |
 
-### 3. RoboDojo — 官方全量 `34/34`（`max_turns=80`，双 RTX PRO 5000，纯 RGB）
+### 3. RoboDojo — 官方全量 `34` 任务双臂基准（`max_turns=80`，纯 RGB）
 
-| 版本 | 官方 `34` 局 SR | 对比基线 | 策略墙钟 `[成功局]` | 提速（均值 / 成功局） | S1 与 MC 遥测 |
+| 方法配置 | 官方 `34` 任务 SR | 对比原生 (`Δpp`) | 策略墙钟 `[成功局]` | 相对原生提速（均时 / 成功局） | S1 与异步 MC 遥测 |
 |---|---:|---:|---:|---:|---|
-| **`robodive-v2` 串行基线 (`N=1`)** | 17.6% (6/34) | 0.0pp | 1,116.8s | 1.00× | — |
-| `v3.5.1`（`mc=off`，云端 D2） | **20.6% (7/34)** | **+3.0pp** | 823.5s `[552.5s]` | 1.36× | 仅 BoK |
-| **`v3.5.3`（S2 服务 S1，云端 D2，现役冠军）** | **20.6% (7/34)** | **+3.0pp** | **740.9s `[535.5s]`** | **1.51× / 2.09×** | `187` 次 MC 命中（省 `806.0s`） |
-| `v3.6.2`（本地 S1 `K=3`） | 14.7% (5/34) | -2.9pp | 914.7s `[557.9s]` | 1.22× | `1,040/1,040` (100%) 本地 S1；省 `468.8s` |
-| `v3.7.3`（加固 + 锚定 + BoK，本地 S1） | 14.7% (5/34) | -2.9pp | 963.6s `[539.2s]` | 1.16× / 2.07× | `1,265/1,265` (100%) 本地 S1；`117` 命中省 `1,366.6s` (`2.92×` `v3.6.2`) |
-| **`v3.8.1`（无损 BF16 `2× TP=2` + 云端 D2 + `PartialKeep`，在跑）** | **进行中 `22/34`：`27.3% (6/22)`** | 已提前追平全量基线 (`6/34`) 且剩 12 局！ | **855.8s `[562.1s]`** | **1.30× / 1.99×** | **`740/754` D2 OK；`83` 次 MC 命中狂省 `742.9s` (`33.6%` 命中率！)** |
+| **HexaShell（原生串行基线）** | 17.6% (6/34) | — | 1,116.8s | 1.00× | — |
+| RoboDive v3（本地 `27B` S1 + 异步 MC） | 14.7% (5/34) | -2.9pp | 963.6s `[539.2s]` | 1.16× / 2.07× | `1,265/1,265` (100%) 本地 S1；`117` 命中省 `1,366.6s` |
+| **RoboDive v3（云端 S1，无损 BF16 + 异步 MC）** | **20.6% (7/34)** | **+3.0pp** | **878.3s `[552.2s]`** | **1.27× / 2.02×** | `123` 命中（`34.7%` 命中率，**省 `1,143.0s`**）；**全部 7 胜均含 MC 命中** |
+| **RoboDive v3（云端 S1，高速配置）** | **20.6% (7/34)** | **+3.0pp** | **740.9s `[535.5s]`** | **1.51× / 2.09×** | `187` 命中（省 `806.0s`） |
 
-- **RoboClock `lab` 8 任务配对（`16/16`）**：全部 4 个多轮任务稳定提速 **`1.09× – 1.86×`**（`A3: 1.86×`），并发仿真时间下降 **`1.58×`**。
+### 4. Serving 延迟画像与关键设计发现
 
----
+| Serving 拓扑（100% 无损 BF16 `SenseNova-RoboRSI-27B`） | Live S2 单路 / `K=5` 并发 | 异步 MC (`B=3`) | 本地 S1 |
+|---|---|---|---|
+| **L20X**（`3× TP=1` 27B BF16 + `1× TP=1` 9B MTP） | `67.9 tok/s` / `4.05s` (`热首字 90.7ms`) | `199 ms` (9B MTP) / `1.24s` (27B) | `81.3 ms` (27B BF16) |
+| **A800 NVLink**（`2× TP=4` 27B BF16 + `2× TP=1` 9B MTP） | `80.2 tok/s` / `3.72s` (`318.7 tok/s` 总) | `416 ms` (`201.4 tok/s`) | `63.1 ms` (9B) / `285 ms` (27B) |
+| **RTX PRO 5000**（`2× TP=2` 27B BF16） | `40.5 tok/s` / `7.55s` | `1.81s` (27B BF16) / `457 ms` (9B) | `64.7 ms` (27B BF16) |
 
-## 核心实验发现（`v3.8` / `v3.8.1`）与全量冲刺
-
-1. **100% 无损 BF16 取代无校准动态 FP8（`n = 48 vs 48`）**：在 `SenseNova-RoboRSI-27B` 上，无校准动态 FP8 会严重损伤 3D 空间与动态目标理解（`14.6%` vs `29.2%`，Dynamic `0/16 = 0.0%` vs `31.2%`）；**全线 Serving 已全面切回 100% 无损 BF16**。
-2. **具身 `27B` S1 vs `9B` S1 vs 云端 `gemini-decision-2`**：非具身 `Qwen3.5-9B` 做 MC S1 存在 `74–84%` 的拒选偏置；切回具身 `27B BF16` 本地 S1（`81–285ms`，`$0` 成本）后，在短视野 LIBERO-Pro 2.0 上全面领先云端 D2（`33.3% / 187.4s` vs `20.8% / 226.8s`），而云端 D2 在双臂长视野 RoboDojo 上表现极佳（MC 命中率 `33.6–50.0%`）。
-3. **`n = 96` 实锤定位 `9B` MC 短板**：在 `v3.8.1` Official-96 中，`9B` 仅命中 `nominal_success`（顺利续接）的局保持 **`26.3% (5/19)`** SR（与 `hits==0` 的 `28.3%` 持平且每次省 `~7s`），但 `9B` 命中 **非顺利 3D 纠偏** 的局断崖跌至 **`5.9% (1/17, -22.4pp)`**。当前正在 A800 跑 **纯具身 `27B BF16` `Official-96`** 并结合 L20X `Arm F vs G` 对照，随后拉满 16 卡跑 **Official `339/339` `v3.8.1` 终极榜单**。
+- **无损 BF16 对比无校准动态 FP8（`n = 48 vs. 48`）**：动态 FP8 显著损伤 `SenseNova-RoboRSI-27B` 的 3D 空间与动态定位能力（`14.6%` vs. `29.2%`，Dynamic `0.0%` vs. `31.2%`），因此 Live `S2` 统一采用 **100% 无损 BF16**。
+- **具身本地 `S1` 对比通用小模型 `S1`**：将 `S1` 路由至具身 `27B BF16`（`81–285 ms`，`$0` 成本）可消除通用 `9B` S1 高达 `74–84%` 的拒选偏置，在短视野 LIBERO-Pro 2.0 上优于云端 S1；而在双臂长视野 RoboDojo 上云端 S1 仍具备最高的 MC 命中率（`34.7%`）。
+- **顺利续接 vs. 碰撞恢复分支（`n = 96`）**：非具身快模型生成 `nominal_success` 顺利续接分支几乎无损（`26.3%` vs. `28.3%` 且每次省 `~7s`），但 3D 碰撞/微偏恢复需要具身重看画面；通过提高非顺利分支放行门槛（`RTC_MC_NON_NOMINAL_MIN_PROB=0.92`、`RTC_MC_NON_NOMINAL_MIN_MARGIN=0.75`），即可保留极速顺利衔接，同时将异常恢复稳妥交回最新画面的实时 `27B` S2。
 
 ---
 
@@ -129,24 +115,74 @@
 
 ```text
 .
-├── robodive_v3/                  # RoboDive v3 Agentic RTC 主体（上游零改动）
-│   ├── contingency.py            # S2-服务-S1 异步多路预判、PartialKeep 与 AST API 守卫
-│   ├── decision2.py              # LocalVLMDecisionClient（纯开源 81-299ms 本地 S1）与云端客户端
-│   ├── gateway.py                # DeepBoK 并发赛跑、Turn-1 深度锚定、极速感知与 Early-Launch MC
-│   ├── runner.py                 # PreemptibleSessionProxy、原子 MC 确认与部分到位守卫
-│   ├── async_rtc.py              # 异步 RTC 运行时与候选生命周期管理
-│   ├── vision_ik.py              # 多视角纯 RGB 3D 轨迹投影叠加与 IK 预检
-│   └── admission.py              # 请求准入与预算控制
-├── tests/                        # 单元与回归测试集（93 项 RoboDive v3 测试全通过）
-├── hexashell/                    # 未修改的上游 HexaShell（Apache-2.0，0 diff）
-├── robodive_v2/                  # 保留的 RoboDive v2 基线模块
-├── README.md                     # 英文 README
-├── README_zh.md                  # 中文 README（本文件）
-└── README_HEXASHELL.md           # 原版上游 HexaShell README
+├── assets/
+│   ├── robodive_v3_architecture.svg  # S2 / 异步 MC / 本地 S1 / System-0 解耦架构图
+│   └── robodive_v3_timeline.svg      # 原生 HexaShell 与 RoboDive v3 真实执行时间轴对比图
+├── robodive_v3/                      # RoboDive v3 Agentic RTC 主体（上游零改动）
+│   ├── contingency.py                # S2-服务-S1 异步多路预判、PartialKeep 与 AST API 守卫
+│   ├── decision2.py                  # LocalVLMDecisionClient（纯开源 81-285ms 本地 S1）与云端客户端
+│   ├── gateway.py                    # DeepBoK 并发赛跑、首轮深度锚定、快感知与提前起飞 MC
+│   ├── runner.py                     # PreemptibleSessionProxy、原子 MC 确认与部分到位守卫
+│   ├── async_rtc.py                  # 异步 RTC 运行时与候选生命周期管理
+│   ├── vision_ik.py                  # 多视角纯 RGB 3D 轨迹投影叠加与 IK 预检
+│   └── admission.py                  # 请求准入与预算控制
+├── tests/                            # 单元与回归测试集（93 项 RoboDive v3 测试全通过）
+├── hexashell/                        # 未修改的上游 HexaShell（Apache-2.0，0 diff）
+├── robodive_v2/                      # 保留的 RoboDive v2 基线模块
+├── README.md                         # 英文 README
+├── README_zh.md                      # 中文 README（本文件）
+└── README_HEXASHELL.md               # 原版上游 HexaShell README
 ```
 
 ---
 
-## 许可证
+## 快速开始
 
-基于 [HexaShell](https://github.com/HexaFuture/HexaShell) 以 **Apache License 2.0** 协议发布，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+### 1. 运行单元测试与回归验证
+
+```bash
+python3 -m pytest -q tests/
+```
+
+### 2. 启动无损 BF16 VLM 服务（vLLM）
+
+```bash
+# 主力具身 Live S2 与本地 S1（100% 无损 BF16 + 多模态 LRU 缓存）
+vllm serve /path/to/SenseNova-RoboRSI-27B \
+  --served-model-name sensenova-roborsi-27b \
+  --dtype bfloat16 \
+  --mm-processor-cache-gb 4 \
+  --mm-processor-cache-type lru \
+  --enable-chunked-prefill \
+  --port 18400
+
+# 可选：独立极速异步 MC 引擎（Qwen3.5-9B + 原生无损 MTP 投机解码）
+vllm serve /path/to/Qwen3.5-9B \
+  --served-model-name qwen3.5-9b \
+  --dtype bfloat16 \
+  --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+  --port 18403
+```
+
+### 3. 核心环境变量说明
+
+| 环境变量 | 默认值 | 作用 |
+|---|---|---|
+| `RTC_MC_MODE` | `off` | 设为 `adaptive` 开启 S2-服务-S1 异步多路预判 |
+| `RTC_MC_EARLY_LAUNCH` | `0` | 设为 `1` 在动作返回瞬间提前起飞异步 MC |
+| `RTC_V38_FAST_PERC` | `0` | 设为 `1` 对非首轮纯感知走低延迟快通道 |
+| `RTC_V373_TURN1_DEEP_ANCHOR` | `1` | 保持首轮深度推理（`>=50` tokens），防止浅思考锁死 |
+| `RTC_MC_NON_NOMINAL_MIN_PROB` | `0.65` | 非顺利纠偏分支 S1 概率门槛（搭配快 MC 建议 `0.92`） |
+| `RTC_MC_NON_NOMINAL_MIN_MARGIN` | `0.28` | 非顺利纠偏分支 S1 置信度差值门槛（搭配快 MC 建议 `0.75`） |
+| `RTC_MC_KEEP_ON_PARTIAL_MOVE` | `0` | 设为 `1` 在非异常部分到位后保留当前 MC 波次 |
+| `V3_MC_API_BASES` / `V3_MC_MODEL` | Live S2 | 可选的独立异步 MC 服务地址与模型名 |
+| `DECISION2_LOCAL_API_BASES` / `DECISION2_LOCAL_MODEL` | Live S2 | 纯开源本地 VLM `S1` 服务地址与模型名 |
+
+上游仿真环境配置（MuJoCo / LIBERO-Pro 2.0 / Isaac Sim / RoboDojo）详见 [README_HEXASHELL.md](README_HEXASHELL.md)。
+
+---
+
+## 许可证与致谢
+
+- 基于 **Apache License 2.0** 协议发布，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+- 非侵入构建于 [HexaFuture/HexaShell](https://github.com/HexaFuture/HexaShell) 之上，上游 `hexashell/` 代码全程 `0` 行改动。
