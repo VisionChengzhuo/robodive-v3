@@ -2177,10 +2177,25 @@ class ContinuousS2Scheduler:
             timeout=self._cfg.request_timeout_s,
         ) as resp:
             resp.raise_for_status()
+            ce = str(resp.headers.get("content-encoding") or "").strip().lower()
+            if ce and ce != "identity":
+                raise ValueError("unsupported_content_encoding")
+
+            async def _iter_raw_chunks() -> Any:
+                if getattr(resp, "is_stream_consumed", False):
+                    raw_b = resp.content
+                    if len(raw_b) > _MAX_RESPONSE_BYTES:
+                        raise RuntimeError("response_too_large")
+                    for off in range(0, len(raw_b), 65536):
+                        yield raw_b[off : off + 65536]
+                    return
+                async for ch in resp.aiter_raw(chunk_size=65536):
+                    yield ch
+
             ctype = str(resp.headers.get("content-type") or "").lower()
             if "event-stream" not in ctype:
                 buf = bytearray()
-                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                async for chunk in _iter_raw_chunks():
                     if self._stop_event.is_set():
                         raise asyncio.CancelledError()
                     if len(buf) + len(chunk) > _MAX_RESPONSE_BYTES:
@@ -2315,7 +2330,7 @@ class ContinuousS2Scheduler:
                                         raise RuntimeError("tool_call_args_too_large")
                     return False
 
-                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                async for chunk in _iter_raw_chunks():
                     if self._stop_event.is_set():
                         raise asyncio.CancelledError()
                     if total_sse_bytes + len(chunk) > _MAX_RESPONSE_BYTES:
