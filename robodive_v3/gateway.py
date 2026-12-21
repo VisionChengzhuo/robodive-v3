@@ -797,6 +797,8 @@ class AgenticRtcGateway(Gateway):
         fast_perc_enabled: Optional[bool] = None,
         early_launch_mc: Optional[bool] = None,
         keep_mc_on_partial_move: Optional[bool] = None,
+        cag_enabled: Optional[bool] = None,
+        cag_engine: Any = None,
     ) -> None:
         super().__init__(
             base_url,
@@ -990,11 +992,39 @@ class AgenticRtcGateway(Gateway):
             render_contingency_overlay_fn if render_contingency_overlay_fn is not None else render_overlay_fn
         )
         self._state_reader_fn = state_reader_fn
+        self._cag_s2_latencies: List[float] = []
+        if cag_engine is not None:
+            self._cag_engine: Any = cag_engine
+        else:
+            from dataclasses import replace as _dc_replace
+            from robodive_v3.cag_engine import CAGConfig, CAGEngine
+
+            cag_cfg = CAGConfig.from_env()
+            if cag_enabled is not None:
+                cag_cfg = _dc_replace(cag_cfg, enabled=bool(cag_enabled))
+            if cag_cfg.enabled:
+                self._cag_engine = CAGEngine(
+                    cag_cfg,
+                    endpoints=self._endpoints,
+                    model=self.model,
+                    api_key=self._api_key,
+                    ca_file=self._ca_file,
+                    admission=self._admission,
+                    decision2_client=self._decision2_client,
+                    run_coro_fn=self._run_on_persistent_loop,
+                    render_contingency_overlay_fn=self._render_contingency_overlay_fn,
+                    ik_check_fn=self._ik_check_fn,
+                    async_transport=self._async_transport,
+                )
+            else:
+                self._cag_engine = None
+        cag_active = self._cag_engine is not None and getattr(self._cag_engine, "enabled", False)
+
         raw_mc_mode = mc_mode if mc_mode is not None else os.environ.get("RTC_MC_MODE", "off")
         eff_mc_mode = str(raw_mc_mode or "off").strip().lower()
         if contingency_preparer is not None:
             self._contingency_preparer: Any = contingency_preparer
-        elif eff_mc_mode in ("adaptive", "fixed"):
+        elif (not cag_active) and eff_mc_mode in ("adaptive", "fixed"):
             from robodive_v3.contingency import ContingencyPreparer
 
             self._contingency_preparer = ContingencyPreparer(
@@ -1034,7 +1064,7 @@ class AgenticRtcGateway(Gateway):
                 admission=self._admission,
                 bok_timeout_s=self._bok_timeout_s,
                 inflight_drain_s=self._inflight_drain_s,
-                bg_s2_enabled=(True if (not mc_active or coexist_bg_s2) else False),
+                bg_s2_enabled=(True if ((not mc_active and not cag_active) or coexist_bg_s2) else False),
                 stream=self.stream,
                 ca_file=self._ca_file,
                 async_transport=self._async_transport,
@@ -1176,6 +1206,26 @@ class AgenticRtcGateway(Gateway):
                 }
             ),
             **mc_tel,
+            **(
+                self._cag_engine.telemetry()
+                if self._cag_engine is not None
+                else {
+                    "cag_enabled": False,
+                    "cag_spawned": 0,
+                    "cag_completed": 0,
+                    "cag_cancelled": 0,
+                    "cag_rounds": 0,
+                    "cag_hits": 0,
+                    "cag_hits_fresh": 0,
+                    "cag_hits_contingency": 0,
+                    "cag_hits_joined": 0,
+                    "cag_hit_rate": 0.0,
+                    "cag_replans": 0,
+                    "cag_low_conf": 0,
+                    "cag_empty_misses": 0,
+                    "cag_wall_saved_s": 0.0,
+                }
+            ),
         }
 
     @property
@@ -1185,6 +1235,10 @@ class AgenticRtcGateway(Gateway):
     @property
     def contingency_preparer(self) -> Any:
         return self._contingency_preparer
+
+    @property
+    def cag_engine(self) -> Any:
+        return self._cag_engine
 
     def snapshot_conversation(self) -> Tuple[Tuple[Dict[str, Any], ...], Tuple[Dict[str, Any], ...]]:
         with self._conv_lock:
@@ -1199,6 +1253,11 @@ class AgenticRtcGateway(Gateway):
         tmp = target_dir / ".native_rtc_telemetry.json.tmp"
         tmp.write_text(json.dumps(self.telemetry(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
         tmp.replace(out)
+        if self._cag_engine is not None and getattr(self._cag_engine, "enabled", False):
+            try:
+                self._cag_engine.write_timeline(target_dir)
+            except Exception:
+                pass
         return out
 
     def _run_on_persistent_loop(self, coro: Any) -> Any:
@@ -1208,6 +1267,11 @@ class AgenticRtcGateway(Gateway):
             return self._event_loop.run_until_complete(coro)
 
     def close(self) -> None:
+        if self._cag_engine is not None:
+            try:
+                self._cag_engine.close()
+            except Exception:
+                pass
         if self._contingency_preparer is not None:
             try:
                 self._contingency_preparer.close()
@@ -1560,6 +1624,33 @@ class AgenticRtcGateway(Gateway):
                 ctx_int = 0
             if ctx_int > 0:
                 out["max_tokens"] = ctx_int
+        if (
+            self._cag_engine is not None
+            and getattr(self._cag_engine, "enabled", False)
+            and getattr(getattr(self._cag_engine, "config", None), "macro_chunk", False)
+            and tools
+            and tool_choice != "none"
+            and not isinstance(override, Mapping)
+        ):
+            from robodive_v3.cag_engine import MACRO_CHUNK_GUIDANCE
+
+            msgs_in = out.get("messages")
+            if isinstance(msgs_in, list) and msgs_in:
+                msgs_copy = list(msgs_in)
+                last_m = msgs_copy[-1]
+                if isinstance(last_m, Mapping) and str(last_m.get("role") or "").strip().lower() == "user":
+                    tail_u = dict(last_m)
+                    prev_c = tail_u.get("content")
+                    if isinstance(prev_c, list):
+                        tail_u["content"] = list(prev_c) + [{"type": "text", "text": MACRO_CHUNK_GUIDANCE}]
+                    elif isinstance(prev_c, str) and prev_c:
+                        tail_u["content"] = prev_c + "\n" + MACRO_CHUNK_GUIDANCE
+                    else:
+                        tail_u["content"] = MACRO_CHUNK_GUIDANCE
+                    msgs_copy[-1] = tail_u
+                else:
+                    msgs_copy.append({"role": "user", "content": MACRO_CHUNK_GUIDANCE})
+                out["messages"] = msgs_copy
         return out
 
     def _collect_post_state_info(self, messages: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -1819,6 +1910,131 @@ class AgenticRtcGateway(Gateway):
         except Exception:
             pass
 
+    def _try_consume_cag(
+        self,
+        messages: list[dict],
+        deadline: float,
+        stop: Callable[[], bool] = lambda: False,
+    ) -> Tuple[Optional[Reply], str, str, List[_ClassifiedReply]]:
+        """Clock-2 CAG zero-wait / in-flight-join visual selection (preserves Turn-1 Deep-CoT Anchor)."""
+        cag = self._cag_engine
+        if cag is None or not getattr(cag, "enabled", False):
+            return None, "", "", []
+        if self._native_rtc_turns < 1:
+            return None, "", "", []
+        # Hard-invalidate on real exceptions or perception/3D-coord stdout; allow recoverable partial moves!
+        if self._has_trailing_tool_error_or_perception(messages, allow_partial_move=True):
+            cag.scheduler.invalidate_hard("trailing_error_or_perception")
+            cag.consumer.reset_consec()
+            return None, "", "", []
+
+        post_state = self._collect_post_state_info(messages)
+        history_env = _extract_history_bindings(messages)
+        snap = cag.scheduler.latest_snapshot()
+        est_s2 = (
+            sorted(self._cag_s2_latencies)[len(self._cag_s2_latencies) // 2]
+            if self._cag_s2_latencies
+            else 5.0
+        )
+        res = cag.consumer.select_or_join(
+            turn_seq=self._turn_seq + 1,
+            active_code=snap.active_code,
+            active_actions=snap.active_actions,
+            post_state_info=post_state,
+            history_env=history_env,
+            estimated_live_s2_s=est_s2,
+            deadline=deadline,
+            stop=stop,
+        )
+        if res.hit and res.chosen is not None:
+            ch = res.chosen
+            self._native_rtc_turns += 1
+            self._action_turns += 1
+            self._consec_perception_turns = 0
+            self._overlap_saved_s += res.wall_saved_s
+            self._total_prompt_tokens += int(ch.prompt_tokens)
+            self._total_completion_tokens += int(ch.completion_tokens)
+            self.log(
+                {
+                    "kind": "request",
+                    "attempt": 1,
+                    "status": 200,
+                    "seconds": round((res.s1_latency_ms / 1000.0) + res.wait_join_s, 4),
+                    "usage": ch.reply.usage or {},
+                    "native_rtc": True,
+                    "cag_hit": True,
+                    "cag_decision": res.decision,
+                    "cag_source": res.source,
+                    "cag_req_id": ch.req_id,
+                    "cag_branch_type": ch.branch_type,
+                    "cag_conf": round(res.conf, 4),
+                    "cag_margin": round(res.margin, 4),
+                    "cag_s1_ms": round(res.s1_latency_ms, 2),
+                    "cag_wait_join_s": round(res.wait_join_s, 3),
+                    "cag_saved_s": round(res.wall_saved_s, 3),
+                }
+            )
+            return ch.reply, ch.code, res.source, []
+
+        hs_list: List[_ClassifiedReply] = []
+        for idx, cand in enumerate(res.reusable_candidates or []):
+            cls_c = classify_reply(
+                cand.reply,
+                racer_idx=-(idx + 1),
+                endpoint_url=cand.endpoint,
+                history_env=history_env,
+                arrived_at=cand.done_ts,
+            )
+            if cls_c.kind == "action":
+                hs_list.append(cls_c)
+        return None, "", "", hs_list
+
+    def _sync_cag_after_live_turn(
+        self,
+        last_msgs_snap: Tuple[Dict[str, Any], ...],
+        last_tools_snap: Tuple[Dict[str, Any], ...],
+        *,
+        task_txt: str,
+        cls_reply: _ClassifiedReply,
+        el_s: float,
+    ) -> None:
+        cag = self._cag_engine
+        if cag is None or not getattr(cag, "enabled", False):
+            return
+        from robodive_v3.contingency import _extract_code_summary, extract_structured_actions
+
+        self._cag_s2_latencies.append(float(el_s))
+        if len(self._cag_s2_latencies) > 20:
+            self._cag_s2_latencies = self._cag_s2_latencies[-20:]
+        cag.consumer.reset_consec()
+        src_lbl = "live_s2_bok" if cls_reply.kind == "action" else f"live_s2_{cls_reply.kind}"
+        cell_idx = cag.note_cell_committed(turn_seq=self._turn_seq, source=src_lbl)
+        t_now = time.monotonic()
+        cag.timeline.log_s0(
+            event="cell",
+            cell_idx=cell_idx,
+            turn_seq=self._turn_seq,
+            motion_seq=cag.scheduler.latest_snapshot().motion_seq,
+            op="cell",
+            t_start=max(cag.timeline.ep_t0, t_now - el_s),
+            t_end=t_now,
+            steps=0,
+            source=src_lbl,
+        )
+        code = str(cls_reply.code or "")
+        cag.scheduler.update_conversation_context(
+            last_msgs_snap,
+            last_tools_snap,
+            task_description=task_txt,
+            turn_seq=self._turn_seq,
+            active_code=code,
+            active_summary=_extract_code_summary(code) if code else "",
+            active_actions=extract_structured_actions(code) if code else (),
+            committed=True,
+        )
+        if self._native_rtc_turns >= 1:
+            cag.scheduler.arm()
+
     def ask(
         self,
         messages: list[dict],
@@ -1895,6 +2111,14 @@ class AgenticRtcGateway(Gateway):
                     s2_latency_s=el_s,
                 )
                 self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_slow, stop=stop)
+            if self._cag_engine is not None:
+                self._sync_cag_after_live_turn(
+                    last_msgs_snap,
+                    last_tools_snap,
+                    task_txt=task_txt,
+                    cls_reply=cls_slow,
+                    el_s=el_s,
+                )
             if self._streamer is not None:
                 self._streamer.update_context(
                     last_msgs_snap,
@@ -1912,7 +2136,45 @@ class AgenticRtcGateway(Gateway):
                 self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
             return reply
 
-        mc_head_start: List[_ClassifiedReply] = []
+        cag_head_start: List[_ClassifiedReply] = []
+        if (
+            self._cag_engine is not None
+            and getattr(self._cag_engine, "enabled", False)
+            and tools
+            and tool_choice != "none"
+            and not stop()
+        ):
+            cag_reply, cag_code, cag_source, cag_head_start = self._try_consume_cag(messages, deadline, stop=stop)
+            if cag_reply is not None:
+                from robodive_v3.contingency import _extract_code_summary, extract_structured_actions
+
+                self._turn_seq += 1
+                cell_idx = self._cag_engine.note_cell_committed(turn_seq=self._turn_seq, source=cag_source)
+                t_now = time.monotonic()
+                self._cag_engine.timeline.log_s0(
+                    event="cell",
+                    cell_idx=cell_idx,
+                    turn_seq=self._turn_seq,
+                    motion_seq=self._cag_engine.scheduler.latest_snapshot().motion_seq,
+                    op="cell",
+                    t_start=t_now,
+                    t_end=t_now,
+                    steps=0,
+                    source=cag_source,
+                )
+                self._cag_engine.scheduler.update_conversation_context(
+                    last_msgs_snap,
+                    last_tools_snap,
+                    task_description=task_txt,
+                    turn_seq=self._turn_seq,
+                    active_code=cag_code,
+                    active_summary=_extract_code_summary(cag_code) if cag_code else "",
+                    active_actions=extract_structured_actions(cag_code) if cag_code else (),
+                    committed=True,
+                )
+                return cag_reply
+
+        mc_head_start: List[_ClassifiedReply] = list(cag_head_start)
         if (
             self._contingency_preparer is not None
             and getattr(self._contingency_preparer, "enabled", False)
@@ -2054,6 +2316,14 @@ class AgenticRtcGateway(Gateway):
                 )
                 if not is_compaction:
                     self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_single, stop=stop)
+            if self._cag_engine is not None and not is_compaction:
+                self._sync_cag_after_live_turn(
+                    last_msgs_snap,
+                    last_tools_snap,
+                    task_txt=task_txt,
+                    cls_reply=cls_single,
+                    el_s=el_s,
+                )
             if self._streamer is not None and not is_compaction:
                 self._streamer.update_context(
                     last_msgs_snap,
@@ -2093,6 +2363,14 @@ class AgenticRtcGateway(Gateway):
                     s2_latency_s=el_s,
                 )
                 self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_live, stop=stop)
+            if self._cag_engine is not None:
+                self._sync_cag_after_live_turn(
+                    last_msgs_snap,
+                    last_tools_snap,
+                    task_txt=task_txt,
+                    cls_reply=cls_live,
+                    el_s=el_s,
+                )
             if self._streamer is not None:
                 self._streamer.update_context(
                     last_msgs_snap,

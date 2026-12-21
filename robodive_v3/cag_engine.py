@@ -1,0 +1,2600 @@
+"""Continuous Asynchronous Generation (CAG) — True 3-Clock Decoupled Engine for Agentic RTC.
+
+Decouples the three clocks of closed-loop robotic execution:
+  - Clock 1 (`ContinuousS2Scheduler`): Persistent background asyncio daemon maintaining
+    `C = 4..5` staggered concurrent S2 requests on a fixed stagger interval (`CAG_STAGGER_S`)
+    plus observation-epoch refreshes, continuously refilling a rolling `CandidatePool`
+    without waiting for S1 selection or S0 motion completion.
+  - Clock 2 (`ContinuousS1Consumer`): Zero-wait / sub-second visual discriminator pulling
+    fresh eligible candidates from `CandidatePool` (or joining the earliest healthy
+    in-flight staggered S2 request on transient empty pool instead of cold-starting `K=5`).
+  - Clock 3 (`S0` execution hooks in `PreemptibleSessionProxy`): Main-thread-only
+    `LiveObsSnapshot` publishing + optional generic reversible macro-chunk guidance so
+    effective supply interval `dt_supply = L_S2 / C < T_action_cover`.
+
+Strict Invariants:
+  - Zero `hexashell/` edits, zero `robodive_v2` imports, Pure RGB (`depth=False`),
+    zero simulator ground truth, zero task/object-name rules, zero secrets in logs.
+  - Background S2 threads NEVER touch `session` or call `ik_check_fn` directly;
+    `LiveObsSnapshot` publishing and `dry_run=True` IK screening run strictly on main thread.
+  - Dedicated fast-nominal endpoints NEVER inherit the main provider's API key unless
+    every dedicated origin is a subset of the main provider origins, and redirects are disabled.
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import base64
+import copy
+from dataclasses import dataclass, field
+import inspect
+import io
+import json
+import math
+import os
+from pathlib import Path
+import ssl
+import threading
+import time
+import urllib.parse
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+import httpx
+import numpy as np
+from PIL import Image
+
+from hexashell.runtime.llm import Reply, read_usage  # type: ignore[import]
+
+from .contingency import (
+    ContingencyOption,
+    _dedupe_spatially_overlapping_options,
+    _extract_code_summary,
+    _extract_visual_trigger,
+    _has_invalid_robot_api_usage,
+    _is_holding_retry_suppressed,
+    _is_stale_replay_option,
+    _violates_holding_safety,
+    extract_structured_actions,
+)
+
+
+MACRO_CHUNK_GUIDANCE = (
+    "Prefer safe, reversible 2-3 primitive macro-blocks (for example, approach + descend + gripper, "
+    "or lift + transit + align) when targets are already localized, avoiding isolated tiny micro-moves."
+)
+
+_HARD_INVALID_PERC_OPS: Set[str] = {
+    "find",
+    "measure",
+    "to_world",
+    "to_pixel",
+    "look_crop",
+    "crop",
+    "grid",
+    "wait",
+    "things",
+    "task",
+}
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(lo, min(hi, int(raw)))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        v = float(raw)
+        if not math.isfinite(v):
+            return default
+        return max(lo, min(hi, v))
+    except ValueError:
+        return default
+
+
+def _sanitize_url(url: str) -> str:
+    """Strip userinfo, query params, and fragments before writing URLs into timeline/telemetry."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port is not None else host
+        return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except Exception:
+        return ""
+
+
+def _url_origin(url: str) -> Tuple[str, str, Optional[int]]:
+    parts = urllib.parse.urlsplit(str(url or "").strip())
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    if port is None:
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+    return (scheme, host, port)
+
+
+def _encode_rgb_jpeg_data_url(rgb: Any, *, max_side: int = 448, quality: int = 85) -> Optional[str]:
+    if rgb is None:
+        return None
+    try:
+        arr = np.asarray(rgb)
+        if arr.ndim != 3 or arr.shape[2] < 3:
+            return None
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        img = Image.fromarray(arr[:, :, :3], mode="RGB")
+        w, h = img.size
+        if max(w, h) > max_side > 0:
+            scale = max_side / float(max(w, h))
+            img = img.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.BILINEAR)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return None
+
+
+def _extract_primary_tool_name(tools: Sequence[Mapping[str, Any]]) -> str:
+    for t in tools:
+        fn = t.get("function") if isinstance(t, Mapping) else None
+        if isinstance(fn, Mapping):
+            nm = str(fn.get("name") or "").strip()
+            if nm:
+                return nm
+        nm = str(t.get("name") or "").strip() if isinstance(t, Mapping) else ""
+        if nm:
+            return nm
+    return "python"
+
+
+def _extract_code_from_tool_call(tc: Mapping[str, Any]) -> str:
+    fn = tc.get("function")
+    raw_args: Any = fn.get("arguments") if isinstance(fn, Mapping) else tc.get("arguments")
+    if isinstance(raw_args, Mapping):
+        code = raw_args.get("code")
+        return str(code).strip() if isinstance(code, str) else ""
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, Mapping) and isinstance(parsed.get("code"), str):
+                return parsed["code"].strip()
+        except Exception:
+            return ""
+    return ""
+
+
+def _extract_code_from_reply(reply: Reply) -> str:
+    calls = getattr(reply, "calls", None) or []
+    for tc in calls:
+        if isinstance(tc, Mapping):
+            code = _extract_code_from_tool_call(tc)
+            if code:
+                return code
+    txt = str(getattr(reply, "text", "") or "").strip()
+    if "```" in txt:
+        parts = txt.split("```")
+        if len(parts) >= 3:
+            blk = parts[1]
+            if blk.startswith("python"):
+                blk = blk[6:]
+            elif blk.startswith("py"):
+                blk = blk[2:]
+            return blk.strip()
+    return ""
+
+
+def _classify_code_kind(code: str) -> str:
+    src = str(code or "").strip()
+    if not src:
+        return "no_tool"
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return "syntax_error"
+    has_action = False
+    has_finish = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            if name in ("goto", "gripper", "move_to", "open_gripper", "close_gripper"):
+                has_action = True
+            elif name == "finish":
+                has_finish = True
+    if has_action:
+        return "action"
+    if has_finish:
+        return "finish"
+    return "perception"
+
+
+def _extract_first_goto_xyz(actions: Sequence[Mapping[str, Any]]) -> Optional[Tuple[float, float, float]]:
+    for a in actions:
+        if a.get("fn") == "goto" and a.get("target_xyz") is not None:
+            xyz = a.get("target_xyz")
+            if isinstance(xyz, (list, tuple)) and len(xyz) >= 3:
+                try:
+                    pt = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
+                    if all(math.isfinite(v) for v in pt):
+                        return pt
+                except (TypeError, ValueError):
+                    continue
+    return None
+
+
+def _last_assistant_code(conv_wire: Sequence[Mapping[str, Any]]) -> str:
+    for m in reversed(conv_wire):
+        if str(m.get("role") or "").strip().lower() == "assistant":
+            for tc in (m.get("tool_calls") or []):
+                if isinstance(tc, Mapping):
+                    code = _extract_code_from_tool_call(tc)
+                    if code:
+                        return code
+            return ""
+    return ""
+
+
+@dataclass(frozen=True)
+class CAGConfig:
+    enabled: bool = False
+    concurrency: int = 4
+    stagger_s: float = 0.75
+    ttl_s: float = 8.0
+    max_obs_age_s: float = 10.0
+    max_tcp_drift_m: float = 0.12
+    join_wait_s: float = 2.0
+    replan_join_wait_s: float = 1.5
+    macro_chunk: bool = True
+    max_stale_consec: int = 1
+    max_fresh_consec: int = 4
+    min_prob: float = 0.75
+    min_margin: float = 0.45
+    non_nominal_min_prob: float = 0.92
+    non_nominal_min_margin: float = 0.75
+    fast_nominal_model: str = ""
+    fast_nominal_bases: Tuple[str, ...] = ()
+    fast_nominal_api_key: str = ""
+    s1_timeout_s: float = 5.0
+    request_timeout_s: float = 20.0
+    max_pool_size: int = 12
+    image_max_side: int = 448
+    image_quality: int = 85
+
+    @classmethod
+    def from_env(cls) -> "CAGConfig":
+        raw_bases = os.environ.get("CAG_FAST_NOMINAL_BASES", "").strip()
+        fn_bases = tuple(u.strip() for u in raw_bases.split(",") if u.strip())
+        return cls(
+            enabled=_env_bool("RTC_CAG_ENABLED", False),
+            concurrency=_env_int("CAG_CONCURRENCY", 4, 1, 8),
+            stagger_s=_env_float("CAG_STAGGER_S", 0.75, 0.05, 10.0),
+            ttl_s=_env_float("CAG_TTL_S", 8.0, 0.5, 60.0),
+            max_obs_age_s=_env_float("CAG_MAX_OBS_AGE_S", 10.0, 0.5, 60.0),
+            max_tcp_drift_m=_env_float("CAG_MAX_TCP_DRIFT_M", 0.12, 0.01, 1.0),
+            join_wait_s=_env_float("CAG_JOIN_WAIT_S", 2.0, 0.0, 15.0),
+            replan_join_wait_s=_env_float("CAG_REPLAN_JOIN_WAIT_S", 1.5, 0.0, 10.0),
+            macro_chunk=_env_bool("CAG_MACRO_CHUNK", True),
+            max_stale_consec=_env_int("CAG_MAX_STALE_CONSEC", 1, 0, 10),
+            max_fresh_consec=_env_int("CAG_MAX_FRESH_CONSEC", 4, 0, 20),
+            min_prob=_env_float("CAG_MIN_PROB", 0.75, 0.0, 1.0),
+            min_margin=_env_float("CAG_MIN_MARGIN", 0.45, 0.0, 1.0),
+            non_nominal_min_prob=_env_float("CAG_NON_NOMINAL_MIN_PROB", 0.92, 0.0, 1.0),
+            non_nominal_min_margin=_env_float("CAG_NON_NOMINAL_MIN_MARGIN", 0.75, 0.0, 1.0),
+            fast_nominal_model=os.environ.get("CAG_FAST_NOMINAL_MODEL", "").strip(),
+            fast_nominal_bases=fn_bases,
+            fast_nominal_api_key=os.environ.get("CAG_FAST_NOMINAL_API_KEY", "").strip(),
+            s1_timeout_s=_env_float("CAG_S1_TIMEOUT_S", 5.0, 0.2, 30.0),
+            request_timeout_s=_env_float("CAG_REQUEST_TIMEOUT_S", 20.0, 1.0, 120.0),
+            max_pool_size=_env_int("CAG_MAX_POOL_SIZE", 12, 2, 64),
+        )
+
+
+@dataclass(frozen=True)
+class SlotSpec:
+    slot_id: int
+    branch_type: str  # live_fresh_fast | live_fresh_deep | contingency_nominal | contingency_misalign | contingency_recovery
+    enable_thinking: bool
+    reasoning_effort: Optional[str]
+    max_tokens: int
+    allow_fast_nominal_override: bool = False
+    scenario_label: str = ""
+    scenario_prompt: str = ""
+
+
+DEFAULT_SLOT_MATRIX: Tuple[SlotSpec, ...] = (
+    SlotSpec(
+        slot_id=0,
+        branch_type="live_fresh_fast",
+        enable_thinking=True,
+        reasoning_effort="low",
+        max_tokens=768,
+        scenario_label="live_fresh_fast",
+        scenario_prompt=(
+            "Based on the latest live camera images and robot state, emit the best next executable Python action block "
+            "starting with a concise line-1 `# TRIGGER: <visual condition>` comment."
+        ),
+    ),
+    SlotSpec(
+        slot_id=1,
+        branch_type="live_fresh_deep",
+        enable_thinking=True,
+        reasoning_effort="medium",
+        max_tokens=1280,
+        scenario_label="live_fresh_deep",
+        scenario_prompt=(
+            "Reason carefully about 3D geometry, gripper alignment, and collisions from the latest live images, then emit "
+            "the best next executable Python action block starting with `# TRIGGER: <visual condition>`."
+        ),
+    ),
+    SlotSpec(
+        slot_id=2,
+        branch_type="contingency_nominal",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=512,
+        allow_fast_nominal_override=True,
+        scenario_label="nominal_success",
+        scenario_prompt=(
+            "Assume the currently executing motion succeeds cleanly. Output ONLY the next-stage Python action block "
+            "starting with line-1 `# TRIGGER: <visual condition>`."
+        ),
+    ),
+    SlotSpec(
+        slot_id=3,
+        branch_type="contingency_misalign",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=512,
+        allow_fast_nominal_override=False,
+        scenario_label="minor_misalignment",
+        scenario_prompt=(
+            "Assume the current motion finishes with a small 1-3cm positional offset or stops slightly short of target. "
+            "Output ONLY a corrective fine-alignment Python action block starting with `# TRIGGER: <visual condition>`."
+        ),
+    ),
+    SlotSpec(
+        slot_id=4,
+        branch_type="contingency_recovery",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=512,
+        allow_fast_nominal_override=False,
+        scenario_label="contact_failure_retry",
+        scenario_prompt=(
+            "Assume the current motion encounters slip, blocked contact, or an empty grasp. Output ONLY a safe "
+            "retract-and-retry Python action block starting with `# TRIGGER: <visual condition>`."
+        ),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class LiveObsSnapshot:
+    obs_epoch: int = 0
+    hard_epoch: int = 0
+    turn_seq: int = 0
+    motion_seq: int = 0
+    committed_seq: int = 0
+    obs_ts: float = 0.0
+    primary_rgb: Any = None
+    wrist_rgb: Any = None
+    left_wrist_rgb: Any = None
+    projectors: Optional[Dict[str, Any]] = None
+    tcp_xyz: Optional[Tuple[float, float, float]] = None
+    arms_tcp: Optional[Dict[str, Tuple[float, float, float]]] = None
+    holding: Optional[bool] = None
+    arms_holding: Optional[Dict[str, Optional[bool]]] = None
+    active_summary: str = ""
+    active_code: str = ""
+    active_actions: Tuple[Dict[str, Any], ...] = ()
+    conv_wire: Tuple[Dict[str, Any], ...] = ()
+    tools: Tuple[Dict[str, Any], ...] = ()
+    task_description: str = ""
+    is_in_motion: bool = False
+
+
+@dataclass
+class CAGCandidate:
+    req_id: str
+    slot_id: int
+    model: str
+    endpoint: str
+    branch_type: str
+    scenario_label: str
+    obs_epoch: int
+    hard_epoch: int
+    motion_seq: int
+    turn_seq: int
+    spawn_ts: float
+    first_tok_ts: Optional[float]
+    done_ts: float
+    obs_ts: float
+    expected_tcp: Optional[Tuple[float, float, float]]
+    tcp_at_spawn: Optional[Tuple[float, float, float]]
+    holding_at_spawn: Optional[bool]
+    arms_holding_at_spawn: Optional[Dict[str, Optional[bool]]]
+    trigger: str
+    code: str
+    reply: Reply
+    kind: str
+    actions: List[Dict[str, Any]] = field(default_factory=list)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
+
+    @property
+    def is_fresh(self) -> bool:
+        return self.branch_type.startswith("live_fresh")
+
+    @property
+    def is_non_nominal_contingency(self) -> bool:
+        return self.branch_type in ("contingency_misalign", "contingency_recovery")
+
+
+@dataclass
+class CAGSelectionResult:
+    hit: bool = False
+    chosen: Optional[CAGCandidate] = None
+    decision: str = "empty"  # hit_fresh | hit_contingency | joined_inflight | replan | low_conf | empty | consec_cap | s1_error | no_s1_client
+    conf: float = 0.0
+    margin: float = 0.0
+    s1_latency_ms: float = 0.0
+    wait_join_s: float = 0.0
+    wall_saved_s: float = 0.0
+    source: str = ""
+    reusable_candidates: List[CAGCandidate] = field(default_factory=list)
+
+
+class CAGTimelineLogger:
+    """Thread-safe multi-lane timeline recorder emitting exact `#653` §4 `cag_timeline.jsonl` schema."""
+
+    def __init__(self, ep_t0: Optional[float] = None) -> None:
+        self._ep_t0 = float(ep_t0 if ep_t0 is not None else time.monotonic())
+        self._lock = threading.Lock()
+        self._records: List[Dict[str, Any]] = []
+        self._last_motion_end_ts: Optional[float] = None
+
+    @property
+    def ep_t0(self) -> float:
+        return self._ep_t0
+
+    def rel_t(self, mono_ts: Optional[float] = None) -> float:
+        ts = time.monotonic() if mono_ts is None else float(mono_ts)
+        return round(max(0.0, ts - self._ep_t0), 4)
+
+    def append(self, rec: Dict[str, Any]) -> None:
+        now_m = time.monotonic()
+        row = dict(rec)
+        row.setdefault("t_rel_s", round(max(0.0, now_m - self._ep_t0), 4))
+        row.setdefault("ts_unix", round(time.time(), 4))
+        if "endpoint" in row and row["endpoint"]:
+            row["endpoint"] = _sanitize_url(str(row["endpoint"]))
+        with self._lock:
+            self._records.append(row)
+
+    def log_s2(
+        self,
+        *,
+        event: str,
+        req_id: str,
+        slot_id: int,
+        model: str,
+        endpoint: str,
+        branch_type: str,
+        obs_epoch: int,
+        hard_epoch: int,
+        motion_seq: int,
+        t_spawn: float,
+        t_first_tok: Optional[float] = None,
+        t_done: Optional[float] = None,
+        status: str = "ok",
+        prompt_tok: int = 0,
+        comp_tok: int = 0,
+        reas_tok: int = 0,
+        has_trigger: bool = False,
+    ) -> None:
+        self.append(
+            {
+                "lane": "s2",
+                "event": str(event),
+                "req_id": str(req_id),
+                "slot_id": int(slot_id),
+                "model": str(model),
+                "endpoint": _sanitize_url(endpoint),
+                "branch_type": str(branch_type),
+                "obs_epoch": int(obs_epoch),
+                "hard_epoch": int(hard_epoch),
+                "motion_seq": int(motion_seq),
+                "t_spawn": self.rel_t(t_spawn),
+                "t_first_tok": (self.rel_t(t_first_tok) if t_first_tok is not None else None),
+                "t_done": (self.rel_t(t_done) if t_done is not None else None),
+                "status": str(status),
+                "prompt_tok": int(prompt_tok),
+                "comp_tok": int(comp_tok),
+                "reas_tok": int(reas_tok),
+                "has_trigger": bool(has_trigger),
+            }
+        )
+
+    def log_s1(
+        self,
+        *,
+        turn_seq: int,
+        obs_epoch: int,
+        t_start: float,
+        t_end: float,
+        backend: str,
+        pool_size_raw: int,
+        candidate_ids: Sequence[str],
+        chosen_id: Optional[str],
+        decision: str,
+        conf: float,
+        margin: float,
+    ) -> None:
+        self.append(
+            {
+                "lane": "s1",
+                "event": "select",
+                "turn_seq": int(turn_seq),
+                "obs_epoch": int(obs_epoch),
+                "t_start": self.rel_t(t_start),
+                "t_end": self.rel_t(t_end),
+                "latency_ms": round(max(0.0, (t_end - t_start) * 1000.0), 2),
+                "backend": str(backend),
+                "pool_size_raw": int(pool_size_raw),
+                "candidate_ids": list(candidate_ids),
+                "chosen_id": chosen_id,
+                "decision": str(decision),
+                "conf": round(float(conf), 4),
+                "margin": round(float(margin), 4),
+            }
+        )
+
+    def log_s0(
+        self,
+        *,
+        event: str,
+        cell_idx: int,
+        turn_seq: int,
+        motion_seq: int,
+        op: str,
+        t_start: float,
+        t_end: float,
+        steps: int,
+        source: str,
+        reached: Optional[bool] = None,
+        blocked: Optional[bool] = None,
+        holding_after: Optional[bool] = None,
+    ) -> None:
+        with self._lock:
+            gap = (
+                round(max(0.0, t_start - self._last_motion_end_ts), 4)
+                if (event == "motion" and self._last_motion_end_ts is not None)
+                else None
+            )
+            if event == "motion":
+                self._last_motion_end_ts = float(t_end)
+            now_m = time.monotonic()
+            self._records.append(
+                {
+                    "lane": "s0",
+                    "event": str(event),
+                    "cell_idx": int(cell_idx),
+                    "turn_seq": int(turn_seq),
+                    "motion_seq": int(motion_seq),
+                    "op": str(op),
+                    "t_start": self.rel_t(t_start),
+                    "t_end": self.rel_t(t_end),
+                    "dur_s": round(max(0.0, t_end - t_start), 4),
+                    "gap_from_prev_s": gap,
+                    "steps": int(steps),
+                    "source": str(source),
+                    "reached": reached,
+                    "blocked": blocked,
+                    "holding_after": holding_after,
+                    "t_rel_s": round(max(0.0, now_m - self._ep_t0), 4),
+                    "ts_unix": round(time.time(), 4),
+                }
+            )
+
+    def records(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._records)
+
+    def write_jsonl(self, ep_dir: Path) -> Path:
+        ep_dir = Path(ep_dir)
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        out = ep_dir / "cag_timeline.jsonl"
+        tmp = ep_dir / f".cag_timeline.{os.getpid()}.{threading.get_ident()}.tmp"
+        if out.is_symlink() or tmp.is_symlink():
+            raise RuntimeError(f"Refusing to write CAG timeline to symlink: {out}")
+        recs = self.records()
+        with open(tmp, "w", encoding="utf-8") as f:
+            for r in recs:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        os.replace(tmp, out)
+        return out
+
+
+class CandidatePool:
+    """Thread-safe rolling candidate pool with pre-pool admission, staleness eviction, IK & 3D dedup."""
+
+    def __init__(self, cfg: CAGConfig, timeline: CAGTimelineLogger) -> None:
+        self._cfg = cfg
+        self._timeline = timeline
+        self._lock = threading.Lock()
+        self._items: List[CAGCandidate] = []
+        self._eviction_hist: Dict[str, int] = {}
+        self._admitted_total = 0
+        self._api_rejected = 0
+        self._syntax_rejected = 0
+        self._non_action_rejected = 0
+        self._ik_rejected = 0
+        self._spatial_dedup_dropped = 0
+        self._replay_rejected = 0
+        self._holding_vetoed = 0
+
+    def _record_evict(self, cand: CAGCandidate, reason: str) -> None:
+        with self._lock:
+            self._eviction_hist[reason] = self._eviction_hist.get(reason, 0) + 1
+        self._timeline.log_s2(
+            event="evict",
+            req_id=cand.req_id,
+            slot_id=cand.slot_id,
+            model=cand.model,
+            endpoint=cand.endpoint,
+            branch_type=cand.branch_type,
+            obs_epoch=cand.obs_epoch,
+            hard_epoch=cand.hard_epoch,
+            motion_seq=cand.motion_seq,
+            t_spawn=cand.spawn_ts,
+            t_first_tok=cand.first_tok_ts,
+            t_done=cand.done_ts,
+            status=reason,
+            prompt_tok=cand.prompt_tokens,
+            comp_tok=cand.completion_tokens,
+            reas_tok=cand.reasoning_tokens,
+            has_trigger=bool(cand.trigger),
+        )
+
+    def admit(self, cand: CAGCandidate) -> Tuple[bool, str]:
+        """Pre-pool static admission (syntax, action check, AST robot API guard). Safe from background thread."""
+        code = str(cand.code or "").strip()
+        if not code:
+            with self._lock:
+                self._non_action_rejected += 1
+            return False, "empty_code"
+        kind = _classify_code_kind(code)
+        cand.kind = kind
+        if kind == "syntax_error":
+            with self._lock:
+                self._syntax_rejected += 1
+            return False, "syntax_error"
+        if kind != "action":
+            with self._lock:
+                self._non_action_rejected += 1
+            return False, f"non_action_{kind}"
+        if _has_invalid_robot_api_usage(code):
+            with self._lock:
+                self._api_rejected += 1
+            return False, "invalid_robot_api"
+
+        evicted: List[CAGCandidate] = []
+        with self._lock:
+            self._items.append(cand)
+            self._admitted_total += 1
+            while len(self._items) > self._cfg.max_pool_size:
+                self._items.sort(key=lambda c: (c.obs_epoch, c.done_ts))
+                evicted.append(self._items.pop(0))
+        for ev in evicted:
+            self._record_evict(ev, "pool_cap")
+        return True, "admitted"
+
+    def flush_all(self, reason: str) -> int:
+        with self._lock:
+            old = list(self._items)
+            self._items.clear()
+        for c in old:
+            self._record_evict(c, reason)
+        return len(old)
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+    @staticmethod
+    def _holding_flipped(
+        cand: CAGCandidate,
+        live_holding: Optional[bool],
+        live_arms_holding: Optional[Mapping[str, Optional[bool]]],
+    ) -> bool:
+        if live_holding is not None and cand.holding_at_spawn is not None and live_holding != cand.holding_at_spawn:
+            return True
+        if live_arms_holding and cand.arms_holding_at_spawn:
+            for arm_k, cur_v in live_arms_holding.items():
+                prev_v = cand.arms_holding_at_spawn.get(arm_k)
+                if cur_v is not None and prev_v is not None and cur_v != prev_v:
+                    return True
+        return False
+
+    @staticmethod
+    def _to_contingency_option(cand: CAGCandidate, option_id: str) -> ContingencyOption:
+        targets: List[Tuple[float, float, float]] = []
+        angles: Optional[Tuple[float, float, float]] = None
+        arm: Optional[str] = None
+        for act in cand.actions:
+            if arm is None and act.get("arm"):
+                arm = str(act.get("arm"))
+            if act.get("fn") == "goto":
+                txyz = act.get("target_xyz")
+                if isinstance(txyz, (list, tuple)) and len(txyz) >= 3:
+                    try:
+                        pt = (float(txyz[0]), float(txyz[1]), float(txyz[2]))
+                        if all(math.isfinite(v) for v in pt):
+                            targets.append(pt)
+                    except (TypeError, ValueError):
+                        pass
+                if angles is None and all(act.get(k) is not None for k in ("pitch", "yaw", "roll")):
+                    try:
+                        angles = (float(act["pitch"]), float(act["yaw"]), float(act["roll"]))
+                    except (TypeError, ValueError):
+                        pass
+        return ContingencyOption(
+            option_id=option_id,
+            scenario_label=cand.scenario_label,
+            scenario_title=cand.branch_type,
+            color_name="GREEN",
+            code=cand.code,
+            reply=cand.reply,
+            kind=cand.kind,
+            extracted_actions=tuple(dict(a) for a in cand.actions),
+            targets_xyz=tuple(targets),
+            angles_deg=angles,
+            arm=arm,
+            obs_timestamp=cand.obs_ts,
+            created_at=cand.done_ts,
+            gen_latency_s=max(0.0, cand.done_ts - cand.spawn_ts),
+            endpoint_url=cand.endpoint,
+            turn_seq=cand.turn_seq,
+            reasoning_tokens=cand.reasoning_tokens,
+            visual_trigger=cand.trigger,
+            has_explicit_trigger=bool(cand.trigger),
+        )
+
+    def select_eligible(
+        self,
+        live_snap: LiveObsSnapshot,
+        *,
+        ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+        allow_fresh: bool = True,
+        allow_stale_contingency: bool = True,
+        active_code: str = "",
+        active_actions: Sequence[Mapping[str, Any]] = (),
+        post_state_info: Optional[Mapping[str, Any]] = None,
+        history_env: Optional[Mapping[str, Any]] = None,
+        max_candidates: int = 4,
+        min_obs_epoch: int = 0,
+    ) -> Tuple[List[CAGCandidate], int]:
+        """Main-thread candidate filtering: TTL, epochs, holding flip/safety, TCP drift, replay, IK, 3D dedup."""
+        now = time.monotonic()
+        with self._lock:
+            raw_items = list(self._items)
+            pool_size_raw = len(raw_items)
+
+        survivors: List[CAGCandidate] = []
+        evicted_pairs: List[Tuple[CAGCandidate, str]] = []
+
+        live_holding = live_snap.holding
+        live_arms_holding = live_snap.arms_holding
+        live_tcp = live_snap.tcp_xyz
+        live_arms_tcp = live_snap.arms_tcp
+        if post_state_info:
+            if live_holding is None and isinstance(post_state_info.get("holding"), bool):
+                live_holding = post_state_info.get("holding")
+            if live_arms_holding is None and isinstance(post_state_info.get("arms_holding"), Mapping):
+                live_arms_holding = dict(post_state_info["arms_holding"])
+            if live_arms_tcp is None and isinstance(post_state_info.get("arms_tcp"), Mapping):
+                live_arms_tcp = dict(post_state_info["arms_tcp"])
+            if (
+                live_tcp is None
+                and isinstance(post_state_info.get("tcp_xyz"), (list, tuple))
+                and len(post_state_info["tcp_xyz"]) >= 3
+            ):
+                try:
+                    live_tcp = (
+                        float(post_state_info["tcp_xyz"][0]),
+                        float(post_state_info["tcp_xyz"][1]),
+                        float(post_state_info["tcp_xyz"][2]),
+                    )
+                except (TypeError, ValueError):
+                    pass
+
+        arms_holding_bool: Optional[Dict[str, bool]] = (
+            {str(k): bool(v) for k, v in live_arms_holding.items() if isinstance(v, bool)}
+            if live_arms_holding
+            else None
+        )
+
+        for c in raw_items:
+            # 1. Hard epoch & TTL & obs age -> permanently evict from pool
+            if c.hard_epoch != live_snap.hard_epoch:
+                evicted_pairs.append((c, "hard_epoch_mismatch"))
+                continue
+            if (now - c.done_ts) > self._cfg.ttl_s:
+                evicted_pairs.append((c, "ttl_expired"))
+                continue
+            if c.obs_ts > 0.0 and (now - c.obs_ts) > self._cfg.max_obs_age_s:
+                evicted_pairs.append((c, "obs_too_old"))
+                continue
+
+            # 2. Holding flip guard on live_fresh_* (spawned pre-flip)
+            if c.is_fresh and self._holding_flipped(c, live_holding, live_arms_holding):
+                evicted_pairs.append((c, "holding_flipped"))
+                continue
+
+            # 3. TCP drift guard on live_fresh_*
+            if c.is_fresh and live_tcp is not None and c.tcp_at_spawn is not None:
+                try:
+                    if math.dist(live_tcp, c.tcp_at_spawn) > self._cfg.max_tcp_drift_m:
+                        evicted_pairs.append((c, "tcp_drift"))
+                        continue
+                except Exception:
+                    pass
+
+            # 4. Replay & holding-safety guards (reuse contingency.py battle-tested filters)
+            opt_c = self._to_contingency_option(c, c.req_id)
+            if _is_stale_replay_option(
+                opt_c,
+                active_code=active_code,
+                active_actions=list(active_actions),
+                post_tcp_xyz=live_tcp,
+                arms_tcp=live_arms_tcp,
+                holding=live_holding,
+            ):
+                with self._lock:
+                    self._replay_rejected += 1
+                evicted_pairs.append((c, "stale_replay"))
+                continue
+
+            if _violates_holding_safety(
+                opt_c,
+                holding=live_holding,
+                post_tcp_xyz=live_tcp,
+                arms_holding=arms_holding_bool,
+                arms_tcp=live_arms_tcp,
+            ):
+                with self._lock:
+                    self._holding_vetoed += 1
+                evicted_pairs.append((c, "holding_safety_veto"))
+                continue
+
+            if (not c.is_fresh) and _is_holding_retry_suppressed(
+                opt_c,
+                holding=live_holding,
+                arms_holding=arms_holding_bool,
+            ):
+                with self._lock:
+                    self._holding_vetoed += 1
+                evicted_pairs.append((c, "holding_retry_suppressed"))
+                continue
+
+            if c.obs_epoch < min_obs_epoch:
+                continue
+            if c.is_fresh and not allow_fresh:
+                continue
+            if (not c.is_fresh) and not allow_stale_contingency:
+                continue
+
+            # 5. Main-thread-only dry_run IK verification
+            if ik_check_fn is not None:
+                ik_ok = True
+                for act in c.actions:
+                    if act.get("fn") != "goto":
+                        continue
+                    txyz = act.get("target_xyz")
+                    if txyz is None:
+                        continue
+                    try:
+                        res = ik_check_fn(
+                            txyz,
+                            pitch=act.get("pitch"),
+                            yaw=act.get("yaw"),
+                            roll=act.get("roll"),
+                            arm=act.get("arm"),
+                        )
+                        if isinstance(res, Mapping) and res.get("reachable") is False:
+                            ik_ok = False
+                            break
+                    except Exception:
+                        continue
+                if not ik_ok:
+                    with self._lock:
+                        self._ik_rejected += 1
+                    evicted_pairs.append((c, "ik_unreachable"))
+                    continue
+
+            survivors.append(c)
+
+        # Remove permanently evicted items without clobbering newly admitted items from background thread
+        evicted_ids = {c.req_id for c, _ in evicted_pairs}
+        if evicted_ids:
+            with self._lock:
+                self._items = [c for c in self._items if c.req_id not in evicted_ids]
+            for c, reason in evicted_pairs:
+                self._record_evict(c, reason)
+
+        if not survivors:
+            return [], pool_size_raw
+
+        # Prefer fresher obs_epoch, then live_fresh over contingency, then deeper reasoning
+        survivors.sort(
+            key=lambda c: (
+                int(c.obs_epoch),
+                1 if c.is_fresh else 0,
+                int(c.reasoning_tokens),
+                float(c.done_ts),
+            ),
+            reverse=True,
+        )
+
+        # 6. 3D spatial deduplication (<1.5cm, <10 deg) so S1 sees genuinely distinct trajectories
+        deduped = self._dedupe_candidates(survivors, live_tcp=live_tcp, live_arms_tcp=live_arms_tcp)
+        return deduped[: max(1, int(max_candidates))], pool_size_raw
+
+    def _dedupe_candidates(
+        self,
+        cands: List[CAGCandidate],
+        *,
+        live_tcp: Optional[Tuple[float, float, float]] = None,
+        live_arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]] = None,
+    ) -> List[CAGCandidate]:
+        if len(cands) <= 1:
+            return cands
+        wrapped: List[ContingencyOption] = []
+        by_id: Dict[str, CAGCandidate] = {}
+        for i, c in enumerate(cands):
+            oid = f"cag_{i}"
+            by_id[oid] = c
+            wrapped.append(self._to_contingency_option(c, oid))
+        kept_opts, dropped = _dedupe_spatially_overlapping_options(
+            wrapped, post_tcp=live_tcp, post_arms_tcp=live_arms_tcp
+        )
+        if dropped > 0:
+            with self._lock:
+                self._spatial_dedup_dropped += int(dropped)
+        return [by_id[o.option_id] for o in kept_opts if o.option_id in by_id]
+
+    def consume(self, req_id: str) -> None:
+        with self._lock:
+            self._items = [c for c in self._items if c.req_id != req_id]
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "cag_pool_size": len(self._items),
+                "cag_admitted_total": self._admitted_total,
+                "cag_api_rejected": self._api_rejected,
+                "cag_syntax_rejected": self._syntax_rejected,
+                "cag_non_action_rejected": self._non_action_rejected,
+                "cag_ik_rejected": self._ik_rejected,
+                "cag_spatial_dedup_dropped": self._spatial_dedup_dropped,
+                "cag_replay_rejected": self._replay_rejected,
+                "cag_holding_vetoed": self._holding_vetoed,
+                "cag_pool_eviction_hist": dict(self._eviction_hist),
+            }
+
+
+@dataclass
+class _InFlightRecord:
+    req_id: str
+    slot_id: int
+    branch_type: str
+    obs_epoch: int
+    hard_epoch: int
+    spawn_ts: float
+    task: Optional[asyncio.Task[Any]] = None
+
+
+class ContinuousS2Scheduler:
+    """Clock 1: True continuous staggered concurrent S2 generator daemon."""
+
+    def __init__(
+        self,
+        cfg: CAGConfig,
+        pool: CandidatePool,
+        timeline: CAGTimelineLogger,
+        *,
+        endpoints: Sequence[str],
+        model: str,
+        api_key: str,
+        ca_file: Optional[str] = None,
+        admission: Any = None,
+        async_transport: Any = None,
+    ) -> None:
+        self._cfg = cfg
+        self._pool = pool
+        self._timeline = timeline
+        self._endpoints = tuple(str(u).strip() for u in endpoints if str(u).strip())
+        self._model = str(model or "").strip()
+        self._api_key = str(api_key or "EMPTY")
+        self._ca_file = ca_file
+        self._admission = admission
+        self._async_transport = async_transport
+
+        # Credential isolation for optional dedicated fast-nominal endpoints (NEVER inherit main api_key!)
+        self._fast_nom_endpoints = cfg.fast_nominal_bases
+        self._fast_nom_model = cfg.fast_nominal_model
+        if self._fast_nom_endpoints:
+            main_origins = {_url_origin(u) for u in self._endpoints}
+            fn_origins = {_url_origin(u) for u in self._fast_nom_endpoints}
+            if cfg.fast_nominal_api_key:
+                self._fast_nom_api_key = cfg.fast_nominal_api_key
+            elif fn_origins and fn_origins.issubset(main_origins):
+                self._fast_nom_api_key = self._api_key
+            else:
+                self._fast_nom_api_key = "EMPTY"
+        else:
+            self._fast_nom_api_key = self._api_key
+
+        self._slots = DEFAULT_SLOT_MATRIX[: max(1, min(len(DEFAULT_SLOT_MATRIX), cfg.concurrency))]
+        self._state_lock = threading.Lock()
+        self._pool_cond = threading.Condition(self._state_lock)
+        self._live_snap = LiveObsSnapshot()
+        self._armed = False  # Armed after Turn 1 completes (preserves Turn-1 Deep-CoT Anchor!)
+        self._closed = False
+        self._req_seq = 0
+        self._rr_slot_cursor = 0
+        self._rr_ep_cursor = 0
+        self._last_spawn_ts = 0.0
+        self._last_spawn_obs_epoch = -1
+        self._inflight: Dict[str, _InFlightRecord] = {}
+        self._inflight_slots: Set[int] = set()
+        self._arrival_seq = 0
+
+        # Telemetry counters
+        self._spawned_total = 0
+        self._completed_total = 0
+        self._cancelled_total = 0
+        self._failed_total = 0
+        self._prompt_tokens_total = 0
+        self._completion_tokens_total = 0
+        self._inflight_samples: List[int] = []
+        self._supply_done_ts: List[float] = []
+
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._wake_event: Optional[asyncio.Event] = None
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        with self._state_lock:
+            if self._closed or self._thread is not None:
+                return
+            self._thread = threading.Thread(target=self._thread_main, name="cag-s2-scheduler", daemon=True)
+            th = self._thread
+        th.start()
+
+    def arm(self) -> None:
+        with self._state_lock:
+            self._armed = True
+        self._notify_loop()
+
+    def pause(self) -> None:
+        with self._state_lock:
+            self._armed = False
+        self._notify_loop()
+
+    @property
+    def armed(self) -> bool:
+        with self._state_lock:
+            return self._armed
+
+    def latest_snapshot(self) -> LiveObsSnapshot:
+        with self._state_lock:
+            return self._live_snap
+
+    def arrival_seq(self) -> int:
+        with self._state_lock:
+            return self._arrival_seq
+
+    def update_conversation_context(
+        self,
+        conv_wire: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]],
+        *,
+        task_description: str = "",
+        turn_seq: int = 0,
+        active_code: str = "",
+        active_summary: str = "",
+        active_actions: Sequence[Mapping[str, Any]] = (),
+        committed: bool = False,
+    ) -> LiveObsSnapshot:
+        """Update conversation wire & active action WITHOUT cancelling healthy staggered in-flight slots."""
+        with self._state_lock:
+            prev = self._live_snap
+            new_committed = prev.committed_seq + (1 if committed else 0)
+            snap = LiveObsSnapshot(
+                obs_epoch=prev.obs_epoch,
+                hard_epoch=prev.hard_epoch,
+                turn_seq=int(turn_seq),
+                motion_seq=prev.motion_seq,
+                committed_seq=new_committed,
+                obs_ts=prev.obs_ts,
+                primary_rgb=prev.primary_rgb,
+                wrist_rgb=prev.wrist_rgb,
+                left_wrist_rgb=prev.left_wrist_rgb,
+                projectors=prev.projectors,
+                tcp_xyz=prev.tcp_xyz,
+                arms_tcp=prev.arms_tcp,
+                holding=prev.holding,
+                arms_holding=prev.arms_holding,
+                active_summary=str(active_summary or prev.active_summary),
+                active_code=str(active_code),
+                active_actions=tuple(dict(a) for a in active_actions),
+                conv_wire=tuple(copy.deepcopy(dict(m)) for m in conv_wire),
+                tools=tuple(copy.deepcopy(dict(t)) for t in tools),
+                task_description=str(task_description or prev.task_description),
+                is_in_motion=prev.is_in_motion,
+            )
+            self._live_snap = snap
+        self._notify_loop()
+        return snap
+
+    def publish_live_obs(
+        self,
+        *,
+        primary_rgb: Any = None,
+        wrist_rgb: Any = None,
+        left_wrist_rgb: Any = None,
+        projectors: Optional[Dict[str, Any]] = None,
+        tcp_xyz: Optional[Tuple[float, float, float]] = None,
+        arms_tcp: Optional[Dict[str, Tuple[float, float, float]]] = None,
+        holding: Optional[bool] = None,
+        arms_holding: Optional[Dict[str, Optional[bool]]] = None,
+        motion_seq: Optional[int] = None,
+        active_summary: Optional[str] = None,
+        is_in_motion: Optional[bool] = None,
+        obs_ts: Optional[float] = None,
+    ) -> LiveObsSnapshot:
+        """Main-thread-only immutable LiveObsSnapshot publication. Bumps obs_epoch; does NOT cancel in-flight."""
+        now = float(obs_ts if obs_ts is not None else time.monotonic())
+        with self._state_lock:
+            prev = self._live_snap
+            snap = LiveObsSnapshot(
+                obs_epoch=prev.obs_epoch + 1,
+                hard_epoch=prev.hard_epoch,
+                turn_seq=prev.turn_seq,
+                motion_seq=int(motion_seq) if motion_seq is not None else prev.motion_seq,
+                committed_seq=prev.committed_seq,
+                obs_ts=now,
+                primary_rgb=primary_rgb if primary_rgb is not None else prev.primary_rgb,
+                wrist_rgb=wrist_rgb if wrist_rgb is not None else prev.wrist_rgb,
+                left_wrist_rgb=left_wrist_rgb if left_wrist_rgb is not None else prev.left_wrist_rgb,
+                projectors=dict(projectors) if projectors is not None else prev.projectors,
+                tcp_xyz=tcp_xyz if tcp_xyz is not None else prev.tcp_xyz,
+                arms_tcp=dict(arms_tcp) if arms_tcp is not None else prev.arms_tcp,
+                holding=holding if holding is not None else prev.holding,
+                arms_holding=dict(arms_holding) if arms_holding is not None else prev.arms_holding,
+                active_summary=str(active_summary) if active_summary is not None else prev.active_summary,
+                active_code=prev.active_code,
+                active_actions=prev.active_actions,
+                conv_wire=prev.conv_wire,
+                tools=prev.tools,
+                task_description=prev.task_description,
+                is_in_motion=bool(is_in_motion) if is_in_motion is not None else prev.is_in_motion,
+            )
+            self._live_snap = snap
+        self._notify_loop()
+        return snap
+
+    def invalidate_hard(self, reason: str) -> int:
+        """Hard invalidation (perception stdout / exception / episode end): bump hard_epoch, flush pool, cancel stale."""
+        with self._state_lock:
+            prev = self._live_snap
+            new_hard = prev.hard_epoch + 1
+            self._live_snap = LiveObsSnapshot(
+                obs_epoch=prev.obs_epoch + 1,
+                hard_epoch=new_hard,
+                turn_seq=prev.turn_seq,
+                motion_seq=prev.motion_seq,
+                committed_seq=prev.committed_seq,
+                obs_ts=prev.obs_ts,
+                primary_rgb=prev.primary_rgb,
+                wrist_rgb=prev.wrist_rgb,
+                left_wrist_rgb=prev.left_wrist_rgb,
+                projectors=prev.projectors,
+                tcp_xyz=prev.tcp_xyz,
+                arms_tcp=prev.arms_tcp,
+                holding=prev.holding,
+                arms_holding=prev.arms_holding,
+                active_summary="",
+                active_code="",
+                active_actions=(),
+                conv_wire=prev.conv_wire,
+                tools=prev.tools,
+                task_description=prev.task_description,
+                is_in_motion=False,
+            )
+            stale_tasks = [
+                rec.task for rec in self._inflight.values() if rec.hard_epoch < new_hard and rec.task is not None
+            ]
+            loop = self._loop
+            self._pool_cond.notify_all()
+        self._pool.flush_all(reason)
+        if loop is not None and stale_tasks:
+            for t in stale_tasks:
+                try:
+                    loop.call_soon_threadsafe(t.cancel)
+                except RuntimeError:
+                    pass
+        self._notify_loop()
+        return new_hard
+
+    def has_healthy_inflight(
+        self,
+        hard_epoch: int,
+        *,
+        min_obs_epoch: int = 0,
+        allowed_branch_prefixes: Optional[Tuple[str, ...]] = None,
+    ) -> bool:
+        with self._state_lock:
+            for rec in self._inflight.values():
+                if rec.hard_epoch != hard_epoch:
+                    continue
+                if rec.obs_epoch < min_obs_epoch:
+                    continue
+                if allowed_branch_prefixes and not any(rec.branch_type.startswith(p) for p in allowed_branch_prefixes):
+                    continue
+                return True
+            return False
+
+    def wait_for_inflight_join(
+        self,
+        hard_epoch: int,
+        timeout_s: float,
+        *,
+        after_seq: Optional[int] = None,
+        min_obs_epoch: int = 0,
+        allowed_branch_prefixes: Optional[Tuple[str, ...]] = None,
+        stop: Callable[[], bool] = lambda: False,
+    ) -> Tuple[bool, int, float]:
+        """Block up to `timeout_s` waiting for the next healthy in-flight staggered S2 request to land."""
+        t0 = time.monotonic()
+        if timeout_s <= 0.0:
+            return False, (after_seq if after_seq is not None else self.arrival_seq()), 0.0
+        deadline = t0 + float(timeout_s)
+        with self._pool_cond:
+            start_seq = self._arrival_seq if after_seq is None else int(after_seq)
+            while True:
+                if self._closed or stop():
+                    return False, self._arrival_seq, max(0.0, time.monotonic() - t0)
+                if self._arrival_seq > start_seq:
+                    return True, self._arrival_seq, max(0.0, time.monotonic() - t0)
+                if self._live_snap.hard_epoch != hard_epoch:
+                    return False, self._arrival_seq, max(0.0, time.monotonic() - t0)
+                any_matching = any(
+                    rec.hard_epoch == hard_epoch
+                    and rec.obs_epoch >= min_obs_epoch
+                    and (
+                        not allowed_branch_prefixes
+                        or any(rec.branch_type.startswith(p) for p in allowed_branch_prefixes)
+                    )
+                    for rec in self._inflight.values()
+                )
+                if not any_matching:
+                    return False, self._arrival_seq, max(0.0, time.monotonic() - t0)
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False, self._arrival_seq, max(0.0, time.monotonic() - t0)
+                self._pool_cond.wait(timeout=min(0.05, rem))
+
+    def close(self) -> None:
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._armed = False
+            self._stop_event.set()
+            loop = self._loop
+            th = self._thread
+            self._pool_cond.notify_all()
+        if loop is not None:
+            self._notify_loop()
+        if th is not None and th.is_alive():
+            th.join(timeout=3.0)
+
+    def _notify_loop(self) -> None:
+        loop = self._loop
+        ev = self._wake_event
+        if loop is not None and ev is not None:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+    def _thread_main(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._wake_event = asyncio.Event()
+        try:
+            loop.run_until_complete(self._scheduler_loop())
+        except Exception:
+            pass
+        finally:
+            try:
+                loop.close()
+            except Exception:
+                pass
+            self._loop = None
+            self._wake_event = None
+
+    def _pick_endpoint(self, slot: SlotSpec) -> Tuple[str, str, str]:
+        """Return `(endpoint_url, model_name, api_key)` respecting admission load and credential isolation."""
+        if slot.allow_fast_nominal_override and self._fast_nom_endpoints and self._fast_nom_model:
+            eps = self._fast_nom_endpoints
+            model = self._fast_nom_model
+            key = self._fast_nom_api_key
+        else:
+            eps = self._endpoints
+            model = self._model
+            key = self._api_key
+        if not eps:
+            return "", model, key
+        if len(eps) == 1:
+            return eps[0], model, key
+        if self._admission is not None:
+            try:
+                ranked = sorted(
+                    eps,
+                    key=lambda u: (
+                        float(self._admission.waiting(u) or 0.0),
+                        float(self._admission.running(u) or 0.0),
+                    ),
+                )
+                return ranked[0], model, key
+            except Exception:
+                pass
+        with self._state_lock:
+            idx = self._rr_ep_cursor % len(eps)
+            self._rr_ep_cursor += 1
+        return eps[idx], model, key
+
+    def _pick_next_slot(self) -> Optional[SlotSpec]:
+        with self._state_lock:
+            n = len(self._slots)
+            for offset in range(n):
+                idx = (self._rr_slot_cursor + offset) % n
+                sl = self._slots[idx]
+                if sl.slot_id not in self._inflight_slots:
+                    self._rr_slot_cursor = (idx + 1) % n
+                    return sl
+            return None
+
+    async def _scheduler_loop(self) -> None:
+        client_kwargs: Dict[str, Any] = {
+            "timeout": None,
+            "trust_env": False,
+            "follow_redirects": False,
+        }
+        if self._async_transport is not None:
+            client_kwargs["transport"] = self._async_transport
+        else:
+            client_kwargs["verify"] = (
+                ssl.create_default_context(cafile=str(Path(self._ca_file).expanduser())) if self._ca_file else True
+            )
+
+        active_tasks: Set[asyncio.Task[Any]] = set()
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            try:
+                while not self._stop_event.is_set():
+                    self._maybe_spawn_one(client, active_tasks)
+                    if self._wake_event is not None:
+                        self._wake_event.clear()
+                        try:
+                            await asyncio.wait_for(self._wake_event.wait(), timeout=0.05)
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(0.05)
+            finally:
+                for t in list(active_tasks):
+                    if not t.done():
+                        t.cancel()
+                if active_tasks:
+                    try:
+                        await asyncio.wait_for(asyncio.gather(*active_tasks, return_exceptions=True), timeout=1.5)
+                    except asyncio.TimeoutError:
+                        pass
+
+    def _maybe_spawn_one(self, client: httpx.AsyncClient, active_tasks: Set[asyncio.Task[Any]]) -> None:
+        now = time.monotonic()
+        with self._state_lock:
+            if self._closed or not self._armed:
+                return
+            snap = self._live_snap
+            if not snap.conv_wire or not snap.tools:
+                return
+            if len(self._inflight) >= self._cfg.concurrency:
+                return
+            elapsed = now - self._last_spawn_ts
+            min_gap = self._cfg.stagger_s * 0.5 if snap.obs_epoch > self._last_spawn_obs_epoch else self._cfg.stagger_s
+            if self._last_spawn_ts > 0.0 and elapsed < min_gap:
+                return
+
+        slot = self._pick_next_slot()
+        if slot is None:
+            return
+        ep_url, model_name, api_key = self._pick_endpoint(slot)
+        if not ep_url or not model_name:
+            return
+
+        with self._state_lock:
+            if self._closed or not self._armed or len(self._inflight) >= self._cfg.concurrency:
+                return
+            if slot.slot_id in self._inflight_slots:
+                return
+            self._req_seq += 1
+            req_id = f"cag-{self._req_seq:04d}-s{slot.slot_id}"
+            self._last_spawn_ts = now
+            self._last_spawn_obs_epoch = snap.obs_epoch
+            self._spawned_total += 1
+            rec = _InFlightRecord(
+                req_id=req_id,
+                slot_id=slot.slot_id,
+                branch_type=slot.branch_type,
+                obs_epoch=snap.obs_epoch,
+                hard_epoch=snap.hard_epoch,
+                spawn_ts=now,
+            )
+            self._inflight[req_id] = rec
+            self._inflight_slots.add(slot.slot_id)
+            self._inflight_samples.append(len(self._inflight))
+
+        self._timeline.log_s2(
+            event="spawn",
+            req_id=req_id,
+            slot_id=slot.slot_id,
+            model=model_name,
+            endpoint=ep_url,
+            branch_type=slot.branch_type,
+            obs_epoch=snap.obs_epoch,
+            hard_epoch=snap.hard_epoch,
+            motion_seq=snap.motion_seq,
+            t_spawn=now,
+            status="in_flight",
+        )
+        task = asyncio.create_task(self._run_slot_request(client, rec, slot, snap, ep_url, model_name, api_key))
+        rec.task = task
+        active_tasks.add(task)
+        task.add_done_callback(active_tasks.discard)
+
+    def _build_slot_messages(self, snap: LiveObsSnapshot, slot: SlotSpec) -> List[Dict[str, Any]]:
+        """Share verbatim `conv_wire` prefix (90%+ KV cache hit) + synthetic Turn-(t-1) + compact live-obs tail."""
+        msgs: List[Dict[str, Any]] = [dict(m) for m in snap.conv_wire]
+        tool_name = _extract_primary_tool_name(snap.tools)
+
+        # Synthetic Turn-(t-1) anti-replay guard (#85/#93): when active_code is executing in S0 and not yet
+        # appended to conv_wire as an assistant+tool pair, inject it so S2 plans the NEXT stage instead of replaying!
+        raw_code = str(snap.active_code or "").strip()
+        if raw_code and msgs:
+            tail_role = str(msgs[-1].get("role") or "").strip().lower()
+            prev_asst_code = _last_assistant_code(msgs)
+            if tail_role != "assistant" and prev_asst_code != raw_code:
+                msgs.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "cag_active",
+                                "type": "function",
+                                "function": {
+                                    "name": tool_name,
+                                    "arguments": json.dumps({"code": raw_code}, ensure_ascii=False),
+                                },
+                            }
+                        ],
+                    }
+                )
+                status_txt = (
+                    f"In progress / latest live state: {snap.active_summary}"
+                    if snap.active_summary
+                    else "Motion executing; use latest live camera images below."
+                )
+                msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": "cag_active",
+                        "content": status_txt,
+                    }
+                )
+
+        state_lines = [f"[CAG Continuous Live Context | obs_epoch={snap.obs_epoch} | slot={slot.branch_type}]"]
+        if snap.tcp_xyz is not None:
+            state_lines.append(
+                f"Live TCP: ({snap.tcp_xyz[0]:.3f}, {snap.tcp_xyz[1]:.3f}, {snap.tcp_xyz[2]:.3f}) | "
+                f"Holding: {snap.holding}"
+            )
+        if snap.arms_tcp:
+            arm_bits = [
+                f"{k}=({v[0]:.3f},{v[1]:.3f},{v[2]:.3f})"
+                for k, v in sorted(snap.arms_tcp.items())
+                if isinstance(v, (list, tuple)) and len(v) >= 3
+            ]
+            if arm_bits:
+                state_lines.append("Arms TCP: " + ", ".join(arm_bits))
+        if snap.active_summary:
+            state_lines.append(f"CURRENTLY EXECUTING: {snap.active_summary}")
+        state_lines.append(slot.scenario_prompt)
+        if self._cfg.macro_chunk:
+            state_lines.append(MACRO_CHUNK_GUIDANCE)
+
+        parts: List[Dict[str, Any]] = [{"type": "text", "text": "\n".join(state_lines)}]
+        for label, rgb in (
+            ("primary", snap.primary_rgb),
+            ("wrist", snap.wrist_rgb),
+            ("left_wrist", snap.left_wrist_rgb),
+        ):
+            data_url = _encode_rgb_jpeg_data_url(
+                rgb, max_side=self._cfg.image_max_side, quality=self._cfg.image_quality
+            )
+            if data_url:
+                parts.append({"type": "text", "text": f"[live_{label}_rgb]"})
+                parts.append({"type": "image_url", "image_url": {"url": data_url}})
+        if msgs and str(msgs[-1].get("role") or "").strip().lower() == "user":
+            tail_u = dict(msgs[-1])
+            prev_c = tail_u.get("content")
+            if isinstance(prev_c, list):
+                tail_u["content"] = list(prev_c) + parts
+            elif isinstance(prev_c, str) and prev_c:
+                tail_u["content"] = [{"type": "text", "text": prev_c}] + parts
+            else:
+                tail_u["content"] = parts
+            msgs[-1] = tail_u
+        else:
+            msgs.append({"role": "user", "content": parts})
+        return msgs
+
+    async def _run_slot_request(
+        self,
+        client: httpx.AsyncClient,
+        rec: _InFlightRecord,
+        slot: SlotSpec,
+        snap: LiveObsSnapshot,
+        ep_url: str,
+        model_name: str,
+        api_key: str,
+    ) -> None:
+        t_first_tok: Optional[float] = None
+        status = "ok"
+        prompt_tok = comp_tok = reas_tok = 0
+        has_trigger = False
+        admitted_cand: Optional[CAGCandidate] = None
+        tool_name = _extract_primary_tool_name(snap.tools)
+
+        try:
+            msgs = self._build_slot_messages(snap, slot)
+            payload: Dict[str, Any] = {
+                "model": model_name,
+                "messages": msgs,
+                "tools": list(snap.tools),
+                "tool_choice": "auto",
+                "max_tokens": int(slot.max_tokens),
+                "temperature": 0.4 if slot.branch_type.startswith("live_fresh") else 0.2,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            if not slot.enable_thinking:
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            elif slot.reasoning_effort:
+                payload["chat_template_kwargs"] = {"reasoning_effort": slot.reasoning_effort}
+
+            url = ep_url.rstrip("/") + "/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            }
+
+            content_parts: List[str] = []
+            reasoning_parts: List[str] = []
+            tc_acc: Dict[int, Dict[str, str]] = {}
+            finish_reason: Optional[str] = None
+            raw_usage: Dict[str, Any] = {}
+            saw_done = False
+
+            async with client.stream(
+                "POST",
+                url,
+                json=payload,
+                headers=headers,
+                timeout=self._cfg.request_timeout_s,
+            ) as resp:
+                resp.raise_for_status()
+                ctype = str(resp.headers.get("content-type") or "").lower()
+                if "event-stream" not in ctype:
+                    body_bytes = await resp.aread()
+                    obj = json.loads(body_bytes.decode("utf-8", "replace"))
+                    if not isinstance(obj, dict):
+                        raise RuntimeError("non_dict_json_response")
+                    if "error" in obj and obj["error"]:
+                        raise RuntimeError(f"api_error:{obj['error']}")
+                    t_first_tok = time.monotonic()
+                    self._timeline.log_s2(
+                        event="first_tok",
+                        req_id=rec.req_id,
+                        slot_id=slot.slot_id,
+                        model=model_name,
+                        endpoint=ep_url,
+                        branch_type=slot.branch_type,
+                        obs_epoch=snap.obs_epoch,
+                        hard_epoch=snap.hard_epoch,
+                        motion_seq=snap.motion_seq,
+                        t_spawn=rec.spawn_ts,
+                        t_first_tok=t_first_tok,
+                        status="streaming",
+                    )
+                    if isinstance(obj.get("usage"), dict):
+                        raw_usage = dict(obj["usage"])
+                    choices = obj.get("choices") or []
+                    if choices and isinstance(choices[0], dict):
+                        c0 = choices[0]
+                        finish_reason = c0.get("finish_reason") or "stop"
+                        msg0 = c0.get("message") or {}
+                        if isinstance(msg0.get("content"), str):
+                            content_parts.append(msg0["content"])
+                        if msg0.get("reasoning_content") or msg0.get("reasoning"):
+                            reasoning_parts.append(str(msg0.get("reasoning_content") or msg0.get("reasoning")))
+                        for idx_t, tc in enumerate(msg0.get("tool_calls") or []):
+                            if isinstance(tc, dict):
+                                fn0 = tc.get("function") or {}
+                                tc_acc[idx_t] = {
+                                    "id": str(tc.get("id") or f"{rec.req_id}_tc{idx_t}"),
+                                    "name": str(fn0.get("name") or tool_name),
+                                    "arguments": str(fn0.get("arguments") or ""),
+                                }
+                    saw_done = True
+                else:
+                    async for line in resp.aiter_lines():
+                        if self._stop_event.is_set():
+                            raise asyncio.CancelledError()
+                        s = line.strip()
+                        if not s or not s.startswith("data:"):
+                            continue
+                        data_s = s[5:].strip()
+                        if data_s == "[DONE]":
+                            saw_done = True
+                            break
+                        obj = json.loads(data_s)
+                        if not isinstance(obj, dict):
+                            continue
+                        if "error" in obj and obj["error"]:
+                            raise RuntimeError(f"sse_error:{obj['error']}")
+                        u = obj.get("usage")
+                        if isinstance(u, dict):
+                            raw_usage = dict(u)
+                        choices = obj.get("choices") or []
+                        if not choices or not isinstance(choices[0], dict):
+                            continue
+                        c0 = choices[0]
+                        if c0.get("finish_reason"):
+                            finish_reason = str(c0["finish_reason"])
+                        delta = c0.get("delta") or {}
+                        if not isinstance(delta, dict):
+                            continue
+                        c_txt = delta.get("content") or ""
+                        r_txt = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                        tcs = delta.get("tool_calls") or []
+                        if c_txt or r_txt or tcs:
+                            if t_first_tok is None:
+                                t_first_tok = time.monotonic()
+                                self._timeline.log_s2(
+                                    event="first_tok",
+                                    req_id=rec.req_id,
+                                    slot_id=slot.slot_id,
+                                    model=model_name,
+                                    endpoint=ep_url,
+                                    branch_type=slot.branch_type,
+                                    obs_epoch=snap.obs_epoch,
+                                    hard_epoch=snap.hard_epoch,
+                                    motion_seq=snap.motion_seq,
+                                    t_spawn=rec.spawn_ts,
+                                    t_first_tok=t_first_tok,
+                                    status="streaming",
+                                )
+                            if c_txt:
+                                content_parts.append(str(c_txt))
+                            if r_txt:
+                                reasoning_parts.append(str(r_txt))
+                            for tc in tcs:
+                                if not isinstance(tc, dict):
+                                    continue
+                                ti = int(tc.get("index") or 0)
+                                ent = tc_acc.setdefault(ti, {"id": "", "name": "", "arguments": ""})
+                                if tc.get("id"):
+                                    ent["id"] = str(tc["id"])
+                                fn = tc.get("function") or {}
+                                if isinstance(fn, dict):
+                                    if fn.get("name"):
+                                        ent["name"] += str(fn["name"])
+                                    if fn.get("arguments"):
+                                        ent["arguments"] += str(fn["arguments"])
+
+            if not saw_done and finish_reason is None:
+                raise RuntimeError("truncated_sse_stream")
+
+            done_ts = time.monotonic()
+            parsed_calls: List[Dict[str, Any]] = []
+            for ti in sorted(tc_acc):
+                ent = tc_acc[ti]
+                raw_args = ent["arguments"]
+                nm = ent["name"] or tool_name
+                # Validate or normalize JSON arguments for OpenAI/HexaShell tool_calls wire schema
+                try:
+                    arg_obj = json.loads(raw_args) if raw_args.strip() else {}
+                    args_str = json.dumps(arg_obj, ensure_ascii=False)
+                except Exception:
+                    args_str = json.dumps({"code": raw_args}, ensure_ascii=False) if raw_args.strip() else "{}"
+                parsed_calls.append(
+                    {
+                        "id": ent["id"] or f"{rec.req_id}_tc{ti}",
+                        "type": "function",
+                        "function": {"name": nm, "arguments": args_str},
+                    }
+                )
+
+            full_text = "".join(content_parts)
+            full_reas = "".join(reasoning_parts)
+            usage = read_usage(raw_usage) if raw_usage else {}
+            prompt_tok = int(usage.get("prompt", 0) or raw_usage.get("prompt_tokens", 0) or 0)
+            comp_tok = int(usage.get("completion", 0) or raw_usage.get("completion_tokens", 0) or 0)
+            det = raw_usage.get("completion_tokens_details") or {}
+            reas_tok = int((det.get("reasoning_tokens") if isinstance(det, dict) else 0) or usage.get("reasoning", 0) or 0)
+            if reas_tok == 0 and full_reas:
+                reas_tok = max(1, len(full_reas) // 4)
+            norm_usage = {"prompt": prompt_tok, "completion": comp_tok, "reasoning": reas_tok}
+
+            raw_msg: Dict[str, Any] = {"role": "assistant", "content": full_text}
+            if full_reas:
+                raw_msg["reasoning_content"] = full_reas
+            if parsed_calls:
+                raw_msg["tool_calls"] = parsed_calls
+
+            reply = Reply(
+                text=full_text,
+                calls=parsed_calls,
+                finish_reason=finish_reason or "stop",
+                usage=norm_usage,
+                reasoning=(full_reas or None),
+                attempts=1,
+                seconds=max(0.0, done_ts - rec.spawn_ts),
+                raw_message=raw_msg,
+            )
+            code = _extract_code_from_reply(reply)
+            if not reply.calls and code:
+                syn_call = {
+                    "id": f"{rec.req_id}_tc0",
+                    "type": "function",
+                    "function": {"name": tool_name, "arguments": json.dumps({"code": code}, ensure_ascii=False)},
+                }
+                reply.calls = [syn_call]
+                reply.raw_message["tool_calls"] = [syn_call]
+
+            trigger, has_trigger = _extract_visual_trigger(code)
+            actions = list(extract_structured_actions(code)) if code else []
+            exp_tcp = _extract_first_goto_xyz(actions)
+
+            with self._state_lock:
+                still_valid_epoch = (not self._closed) and (self._live_snap.hard_epoch == rec.hard_epoch)
+
+            if not still_valid_epoch:
+                status = "stale_hard_epoch"
+            else:
+                cand = CAGCandidate(
+                    req_id=rec.req_id,
+                    slot_id=slot.slot_id,
+                    model=model_name,
+                    endpoint=_sanitize_url(ep_url),
+                    branch_type=slot.branch_type,
+                    scenario_label=slot.scenario_label,
+                    obs_epoch=snap.obs_epoch,
+                    hard_epoch=snap.hard_epoch,
+                    motion_seq=snap.motion_seq,
+                    turn_seq=snap.turn_seq,
+                    spawn_ts=rec.spawn_ts,
+                    first_tok_ts=t_first_tok,
+                    done_ts=done_ts,
+                    obs_ts=snap.obs_ts,
+                    expected_tcp=exp_tcp,
+                    tcp_at_spawn=snap.tcp_xyz,
+                    holding_at_spawn=snap.holding,
+                    arms_holding_at_spawn=(dict(snap.arms_holding) if snap.arms_holding else None),
+                    trigger=trigger,
+                    code=code,
+                    reply=reply,
+                    kind="action",
+                    actions=actions,
+                    prompt_tokens=prompt_tok,
+                    completion_tokens=comp_tok,
+                    reasoning_tokens=reas_tok,
+                )
+                ok_adm, adm_reason = self._pool.admit(cand)
+                if ok_adm:
+                    admitted_cand = cand
+                    status = "admitted"
+                else:
+                    status = f"rejected_{adm_reason}"
+
+            self._timeline.log_s2(
+                event="done",
+                req_id=rec.req_id,
+                slot_id=slot.slot_id,
+                model=model_name,
+                endpoint=ep_url,
+                branch_type=slot.branch_type,
+                obs_epoch=snap.obs_epoch,
+                hard_epoch=snap.hard_epoch,
+                motion_seq=snap.motion_seq,
+                t_spawn=rec.spawn_ts,
+                t_first_tok=t_first_tok,
+                t_done=done_ts,
+                status=status,
+                prompt_tok=prompt_tok,
+                comp_tok=comp_tok,
+                reas_tok=reas_tok,
+                has_trigger=has_trigger,
+            )
+            with self._state_lock:
+                self._completed_total += 1
+                self._prompt_tokens_total += prompt_tok
+                self._completion_tokens_total += comp_tok
+                if admitted_cand is not None:
+                    self._supply_done_ts.append(done_ts)
+        except asyncio.CancelledError:
+            self._timeline.log_s2(
+                event="cancel",
+                req_id=rec.req_id,
+                slot_id=slot.slot_id,
+                model=model_name,
+                endpoint=ep_url,
+                branch_type=slot.branch_type,
+                obs_epoch=snap.obs_epoch,
+                hard_epoch=snap.hard_epoch,
+                motion_seq=snap.motion_seq,
+                t_spawn=rec.spawn_ts,
+                t_first_tok=t_first_tok,
+                t_done=time.monotonic(),
+                status="cancelled",
+            )
+            with self._state_lock:
+                self._cancelled_total += 1
+        except Exception as exc:
+            self._timeline.log_s2(
+                event="done",
+                req_id=rec.req_id,
+                slot_id=slot.slot_id,
+                model=model_name,
+                endpoint=ep_url,
+                branch_type=slot.branch_type,
+                obs_epoch=snap.obs_epoch,
+                hard_epoch=snap.hard_epoch,
+                motion_seq=snap.motion_seq,
+                t_spawn=rec.spawn_ts,
+                t_first_tok=t_first_tok,
+                t_done=time.monotonic(),
+                status=f"error:{type(exc).__name__}",
+            )
+            with self._state_lock:
+                self._failed_total += 1
+        finally:
+            with self._pool_cond:
+                self._inflight.pop(rec.req_id, None)
+                self._inflight_slots.discard(slot.slot_id)
+                if admitted_cand is not None:
+                    self._arrival_seq += 1
+                self._pool_cond.notify_all()
+            self._notify_loop()
+
+    def stats(self) -> Dict[str, Any]:
+        with self._state_lock:
+            avg_inf = (
+                round(sum(self._inflight_samples) / len(self._inflight_samples), 3)
+                if self._inflight_samples
+                else 0.0
+            )
+            dts = [
+                self._supply_done_ts[i] - self._supply_done_ts[i - 1]
+                for i in range(1, len(self._supply_done_ts))
+                if self._supply_done_ts[i] >= self._supply_done_ts[i - 1]
+            ]
+            supply_p50 = round(sorted(dts)[len(dts) // 2], 3) if dts else 0.0
+            return {
+                "cag_spawned": self._spawned_total,
+                "cag_completed": self._completed_total,
+                "cag_cancelled": self._cancelled_total,
+                "cag_failed": self._failed_total,
+                "cag_avg_s2_inflight": avg_inf,
+                "cag_supply_interval_p50_s": supply_p50,
+                "cag_prompt_tokens": self._prompt_tokens_total,
+                "cag_completion_tokens": self._completion_tokens_total,
+            }
+
+
+class ContinuousS1Consumer:
+    """Clock 2: Zero-wait / sub-second visual candidate discriminator with in-flight join & fast replan."""
+
+    def __init__(
+        self,
+        cfg: CAGConfig,
+        scheduler: ContinuousS2Scheduler,
+        pool: CandidatePool,
+        timeline: CAGTimelineLogger,
+        *,
+        decision2_client: Any = None,
+        run_coro_fn: Optional[Callable[[Any], Any]] = None,
+        render_contingency_overlay_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+        ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+    ) -> None:
+        self._cfg = cfg
+        self._scheduler = scheduler
+        self._pool = pool
+        self._timeline = timeline
+        self._d2 = decision2_client
+        self._run_coro_fn = run_coro_fn
+        self._render_overlay_fn = render_contingency_overlay_fn
+        self._ik_check_fn = ik_check_fn
+
+        self._lock = threading.Lock()
+        self._fresh_consec = 0
+        self._stale_consec = 0
+        self._zero_progress_consec = 0
+        self._last_commit_tcp: Optional[Tuple[float, float, float]] = None
+        self._last_holding: Optional[bool] = None
+
+        # Telemetry
+        self._rounds = 0
+        self._hits_fresh = 0
+        self._hits_contingency = 0
+        self._hits_joined = 0
+        self._replans = 0
+        self._low_conf = 0
+        self._empty_misses = 0
+        self._consec_cap_resets = 0
+        self._s1_calls = 0
+        self._s1_errors = 0
+        self._s1_latencies_ms: List[float] = []
+        self._wall_saved_s = 0.0
+
+    def reset_consec(self) -> None:
+        with self._lock:
+            self._fresh_consec = 0
+            self._stale_consec = 0
+            self._zero_progress_consec = 0
+
+    def select_or_join(
+        self,
+        *,
+        turn_seq: int,
+        active_code: str = "",
+        active_actions: Sequence[Mapping[str, Any]] = (),
+        post_state_info: Optional[Mapping[str, Any]] = None,
+        history_env: Optional[Mapping[str, Any]] = None,
+        estimated_live_s2_s: float = 5.0,
+        deadline: Optional[float] = None,
+        stop: Callable[[], bool] = lambda: False,
+    ) -> CAGSelectionResult:
+        """Consume best ready candidate from pool or join earliest healthy in-flight staggered S2."""
+        self._rounds += 1
+        snap = self._scheduler.latest_snapshot()
+
+        # Check holding flip & 2-consecutive zero-progress safety valve
+        cur_holding = (post_state_info or {}).get("holding", snap.holding)
+        cur_tcp = (post_state_info or {}).get("tcp_xyz", snap.tcp_xyz)
+        with self._lock:
+            if (
+                isinstance(cur_holding, bool)
+                and isinstance(self._last_holding, bool)
+                and cur_holding != self._last_holding
+            ):
+                self._fresh_consec = 0
+                self._stale_consec = 0
+            if isinstance(cur_holding, bool):
+                self._last_holding = cur_holding
+            if (
+                isinstance(cur_tcp, (list, tuple))
+                and len(cur_tcp) >= 3
+                and self._last_commit_tcp is not None
+            ):
+                try:
+                    d_m = math.dist((float(cur_tcp[0]), float(cur_tcp[1]), float(cur_tcp[2])), self._last_commit_tcp)
+                    if d_m < 0.015:
+                        self._zero_progress_consec += 1
+                    else:
+                        self._zero_progress_consec = 0
+                except Exception:
+                    pass
+            if isinstance(cur_tcp, (list, tuple)) and len(cur_tcp) >= 3:
+                try:
+                    self._last_commit_tcp = (float(cur_tcp[0]), float(cur_tcp[1]), float(cur_tcp[2]))
+                except (TypeError, ValueError):
+                    pass
+
+            if self._zero_progress_consec >= 2:
+                self._zero_progress_consec = 0
+                self._fresh_consec = 0
+                self._stale_consec = 0
+                self._consec_cap_resets += 1
+                return CAGSelectionResult(hit=False, decision="consec_cap")
+
+            allow_fresh = self._fresh_consec < self._cfg.max_fresh_consec
+            allow_stale = self._stale_consec < self._cfg.max_stale_consec
+
+        if not allow_fresh and not allow_stale:
+            with self._lock:
+                self._consec_cap_resets += 1
+            return CAGSelectionResult(hit=False, decision="consec_cap")
+
+        # 1. Immediate zero-wait pool pull
+        seq_before = self._scheduler.arrival_seq()
+        cands, raw_sz = self._pool.select_eligible(
+            snap,
+            ik_check_fn=self._ik_check_fn,
+            allow_fresh=allow_fresh,
+            allow_stale_contingency=allow_stale,
+            active_code=active_code,
+            active_actions=active_actions,
+            post_state_info=post_state_info,
+            history_env=history_env,
+        )
+
+        joined_inflight = False
+        wait_join_s = 0.0
+
+        # 2. Empty-pool in-flight join loop up to join_wait_s (never cold-start K=5 when staggered S2 is almost done!)
+        if not cands and self._cfg.join_wait_s > 0.0 and not stop():
+            allowed_pref = tuple(
+                p
+                for p, ok in (
+                    ("live_fresh", allow_fresh),
+                    ("contingency_nominal", allow_stale),
+                )
+                if ok
+            )
+            join_t0 = time.monotonic()
+            join_deadline = join_t0 + self._cfg.join_wait_s
+            cur_seq = seq_before
+            while allowed_pref and not cands and not stop():
+                rem = join_deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                if not self._scheduler.has_healthy_inflight(snap.hard_epoch, allowed_branch_prefixes=allowed_pref):
+                    break
+                got_new, cur_seq, _dt = self._scheduler.wait_for_inflight_join(
+                    snap.hard_epoch,
+                    rem,
+                    after_seq=cur_seq,
+                    allowed_branch_prefixes=allowed_pref,
+                    stop=stop,
+                )
+                wait_join_s = max(0.0, time.monotonic() - join_t0)
+                if not got_new:
+                    break
+                snap = self._scheduler.latest_snapshot()
+                cands, raw_sz = self._pool.select_eligible(
+                    snap,
+                    ik_check_fn=self._ik_check_fn,
+                    allow_fresh=allow_fresh,
+                    allow_stale_contingency=allow_stale,
+                    active_code=active_code,
+                    active_actions=active_actions,
+                    post_state_info=post_state_info,
+                    history_env=history_env,
+                )
+                if cands:
+                    joined_inflight = True
+                    break
+
+        if not cands:
+            self._empty_misses += 1
+            t_now = time.monotonic()
+            self._timeline.log_s1(
+                turn_seq=turn_seq,
+                obs_epoch=snap.obs_epoch,
+                t_start=t_now,
+                t_end=t_now,
+                backend="none",
+                pool_size_raw=raw_sz,
+                candidate_ids=[],
+                chosen_id=None,
+                decision="empty",
+                conf=0.0,
+                margin=0.0,
+            )
+            return CAGSelectionResult(hit=False, decision="empty", wait_join_s=wait_join_s)
+
+        # 3. Visual discrimination via Decision2Client / LocalVLMDecisionClient (`select_contingency`)
+        if self._d2 is None or not hasattr(self._d2, "select_contingency"):
+            self._empty_misses += 1
+            return CAGSelectionResult(
+                hit=False,
+                decision="no_s1_client",
+                wait_join_s=wait_join_s,
+                reusable_candidates=cands,
+            )
+
+        if stop():
+            return CAGSelectionResult(hit=False, decision="empty", wait_join_s=wait_join_s)
+        eff_s1_timeout = self._cfg.s1_timeout_s
+        if deadline is not None:
+            rem_budget = float(deadline) - time.monotonic() - 0.5
+            if rem_budget <= 0.15:
+                return CAGSelectionResult(hit=False, decision="empty", wait_join_s=wait_join_s)
+            eff_s1_timeout = min(eff_s1_timeout, rem_budget)
+
+        t_s1_start = time.monotonic()
+        letters = ["A", "B", "C", "D"]
+        colors = ["GREEN", "BLUE", "ORANGE", "CYAN"]
+        shown = cands[: len(letters)]
+        opt_by_key: Dict[str, CAGCandidate] = {}
+        overlay_metas: List[Dict[str, Any]] = []
+        d2_options: List[Dict[str, Any]] = []
+        for idx, c in enumerate(shown):
+            let = letters[idx]
+            col = colors[idx]
+            key = f"opt_{let.lower()}"
+            opt_by_key[key] = c
+            proj_targets: List[List[float]] = []
+            arm_hint: Optional[str] = None
+            for act in c.actions:
+                if act.get("arm") and arm_hint is None:
+                    arm_hint = str(act.get("arm"))
+                if act.get("fn") == "goto" and act.get("target_xyz") is not None:
+                    xyz = act.get("target_xyz")
+                    if isinstance(xyz, (list, tuple)) and len(xyz) >= 3:
+                        try:
+                            pt = [float(xyz[0]), float(xyz[1]), float(xyz[2])]
+                            if all(math.isfinite(v) for v in pt):
+                                proj_targets.append(pt)
+                        except (TypeError, ValueError):
+                            pass
+            overlay_metas.append(
+                {
+                    "option_id": let,
+                    "scenario_label": c.scenario_label,
+                    "color_name": col,
+                    "code": c.code,
+                    "targets_xyz": proj_targets,
+                    "arm": arm_hint,
+                }
+            )
+            d2_options.append(
+                {
+                    "option_key": key,
+                    "option_id": let,
+                    "scenario_label": c.scenario_label,
+                    "scenario_title": c.branch_type,
+                    "color_name": col,
+                    "match_hint": "",
+                    "visual_trigger": c.trigger or c.branch_type,
+                    "code": c.code,
+                    "summary": _extract_code_summary(c.code, max_len=140),
+                    "targets_xyz": proj_targets,
+                    "arm": arm_hint,
+                    "ik_status": "IK_OK",
+                }
+            )
+
+        overlay_rgb: Any = None
+        if self._render_overlay_fn is not None:
+            try:
+                overlay_rgb = self._render_overlay_fn(overlay_metas)
+            except Exception:
+                overlay_rgb = None
+        if isinstance(overlay_rgb, dict) and "_overlay_meta" in overlay_rgb:
+            overlay_rgb = {k: v for k, v in overlay_rgb.items() if k != "_overlay_meta"}
+        if overlay_rgb is None:
+            fallback_imgs: Dict[str, Any] = {}
+            if snap.primary_rgb is not None:
+                fallback_imgs["primary"] = snap.primary_rgb
+            if snap.wrist_rgb is not None:
+                fallback_imgs["wrist"] = snap.wrist_rgb
+            if snap.left_wrist_rgb is not None:
+                fallback_imgs["left_wrist"] = snap.left_wrist_rgb
+            overlay_rgb = fallback_imgs if fallback_imgs else None
+
+        # F08 Hard RGB Gate: NEVER call S1 or accept a CAG hit with 0 live RGB images!
+        if not overlay_rgb:
+            self._empty_misses += 1
+            t_now = time.monotonic()
+            self._timeline.log_s1(
+                turn_seq=turn_seq,
+                obs_epoch=snap.obs_epoch,
+                t_start=t_now,
+                t_end=t_now,
+                backend="none",
+                pool_size_raw=raw_sz,
+                candidate_ids=[c.req_id for c in shown],
+                chosen_id=None,
+                decision="no_rgb_images",
+                conf=0.0,
+                margin=0.0,
+            )
+            return CAGSelectionResult(
+                hit=False,
+                decision="no_rgb_images",
+                wait_join_s=wait_join_s,
+                reusable_candidates=shown,
+            )
+
+        post_state_summary = str((post_state_info or {}).get("summary") or "")
+        self._s1_calls += 1
+        backend_name = str(getattr(getattr(self._d2, "config", None), "backend", "local_vllm") or "local_vllm")
+        try:
+            d2_kwargs: Dict[str, Any] = {
+                "overlay_rgb": overlay_rgb,
+                "timeout_s": eff_s1_timeout,
+            }
+            try:
+                sig = inspect.signature(self._d2.select_contingency)
+                if "post_state_summary" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    d2_kwargs["post_state_summary"] = post_state_summary
+            except (TypeError, ValueError):
+                d2_kwargs["post_state_summary"] = post_state_summary
+
+            maybe_verdict = self._d2.select_contingency(
+                snap.task_description,
+                snap.active_summary or _extract_code_summary(active_code),
+                d2_options,
+                **d2_kwargs,
+            )
+            if inspect.iscoroutine(maybe_verdict):
+                if self._run_coro_fn is not None:
+                    verdict = self._run_coro_fn(maybe_verdict)
+                else:
+                    verdict = asyncio.run(maybe_verdict)
+            else:
+                verdict = maybe_verdict
+        except Exception:
+            self._s1_errors += 1
+            t_s1_end = time.monotonic()
+            self._timeline.log_s1(
+                turn_seq=turn_seq,
+                obs_epoch=snap.obs_epoch,
+                t_start=t_s1_start,
+                t_end=t_s1_end,
+                backend=backend_name,
+                pool_size_raw=raw_sz,
+                candidate_ids=[c.req_id for c in shown],
+                chosen_id=None,
+                decision="s1_error",
+                conf=0.0,
+                margin=0.0,
+            )
+            return CAGSelectionResult(
+                hit=False,
+                decision="s1_error",
+                s1_latency_ms=(t_s1_end - t_s1_start) * 1000.0,
+                wait_join_s=wait_join_s,
+                reusable_candidates=shown,
+            )
+
+        t_s1_end = time.monotonic()
+        s1_ms = max(0.0, (t_s1_end - t_s1_start) * 1000.0)
+        self._s1_latencies_ms.append(s1_ms)
+
+        choice = str(getattr(verdict, "choice", "none_replan") or "none_replan").strip().lower()
+        probs = dict(getattr(verdict, "probs", {}) or {})
+        conf = float(probs.get(choice, getattr(verdict, "confidence", 0.0)) or 0.0)
+        other_probs = [float(v) for k, v in probs.items() if k != choice]
+        margin = conf - (max(other_probs) if other_probs else 0.0)
+
+        # 4. Evaluate S1 verdict
+        if choice in opt_by_key:
+            chosen = opt_by_key[choice]
+            req_prob = (
+                self._cfg.non_nominal_min_prob if chosen.is_non_nominal_contingency else self._cfg.min_prob
+            )
+            req_margin = (
+                self._cfg.non_nominal_min_margin if chosen.is_non_nominal_contingency else self._cfg.min_margin
+            )
+            if conf >= req_prob and margin >= req_margin:
+                self._pool.consume(chosen.req_id)
+                if joined_inflight:
+                    decision = "joined_inflight"
+                    source = "cag_joined_inflight"
+                    self._hits_joined += 1
+                elif chosen.is_fresh:
+                    decision = "hit_fresh"
+                    source = "cag_hit_fresh"
+                    self._hits_fresh += 1
+                else:
+                    decision = "hit_contingency"
+                    source = "cag_hit_contingency"
+                    self._hits_contingency += 1
+
+                with self._lock:
+                    if chosen.is_fresh:
+                        self._fresh_consec += 1
+                        self._stale_consec = 0
+                    else:
+                        self._stale_consec += 1
+                        self._fresh_consec = 0
+
+                wall_saved = max(0.0, float(estimated_live_s2_s) - wait_join_s - (s1_ms / 1000.0))
+                self._wall_saved_s += wall_saved
+                self._timeline.log_s1(
+                    turn_seq=turn_seq,
+                    obs_epoch=snap.obs_epoch,
+                    t_start=t_s1_start,
+                    t_end=t_s1_end,
+                    backend=backend_name,
+                    pool_size_raw=raw_sz,
+                    candidate_ids=[c.req_id for c in shown],
+                    chosen_id=chosen.req_id,
+                    decision=decision,
+                    conf=conf,
+                    margin=margin,
+                )
+                return CAGSelectionResult(
+                    hit=True,
+                    chosen=chosen,
+                    decision=decision,
+                    conf=conf,
+                    margin=margin,
+                    s1_latency_ms=s1_ms,
+                    wait_join_s=wait_join_s,
+                    wall_saved_s=wall_saved,
+                    source=source,
+                )
+
+            self._low_conf += 1
+            self._timeline.log_s1(
+                turn_seq=turn_seq,
+                obs_epoch=snap.obs_epoch,
+                t_start=t_s1_start,
+                t_end=t_s1_end,
+                backend=backend_name,
+                pool_size_raw=raw_sz,
+                candidate_ids=[c.req_id for c in shown],
+                chosen_id=None,
+                decision="low_conf",
+                conf=conf,
+                margin=margin,
+            )
+            return CAGSelectionResult(
+                hit=False,
+                decision="low_conf",
+                conf=conf,
+                margin=margin,
+                s1_latency_ms=s1_ms,
+                wait_join_s=wait_join_s,
+                reusable_candidates=shown,
+            )
+
+        # 5. S1 chose `none_replan`: join any NEWER live_fresh_* in-flight slot as head-start merge!
+        self._replans += 1
+        max_shown_obs = max((c.obs_epoch for c in shown), default=0)
+        replan_reusable: List[CAGCandidate] = []
+        if self._cfg.replan_join_wait_s > 0.0 and not stop():
+            rep_deadline = time.monotonic() + self._cfg.replan_join_wait_s
+            cur_seq = self._scheduler.arrival_seq()
+            # First check if a newer live_fresh already landed during S1 call
+            newer_snap = self._scheduler.latest_snapshot()
+            replan_reusable, _ = self._pool.select_eligible(
+                newer_snap,
+                ik_check_fn=self._ik_check_fn,
+                allow_fresh=True,
+                allow_stale_contingency=False,
+                active_code=active_code,
+                active_actions=active_actions,
+                post_state_info=post_state_info,
+                history_env=history_env,
+                min_obs_epoch=max_shown_obs + 1,
+            )
+            while not replan_reusable and not stop():
+                rem = rep_deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                if not self._scheduler.has_healthy_inflight(
+                    snap.hard_epoch,
+                    min_obs_epoch=max_shown_obs + 1,
+                    allowed_branch_prefixes=("live_fresh",),
+                ):
+                    break
+                got_newer, cur_seq, _w = self._scheduler.wait_for_inflight_join(
+                    snap.hard_epoch,
+                    rem,
+                    after_seq=cur_seq,
+                    min_obs_epoch=max_shown_obs + 1,
+                    allowed_branch_prefixes=("live_fresh",),
+                    stop=stop,
+                )
+                if not got_newer:
+                    break
+                newer_snap = self._scheduler.latest_snapshot()
+                replan_reusable, _ = self._pool.select_eligible(
+                    newer_snap,
+                    ik_check_fn=self._ik_check_fn,
+                    allow_fresh=True,
+                    allow_stale_contingency=False,
+                    active_code=active_code,
+                    active_actions=active_actions,
+                    post_state_info=post_state_info,
+                    history_env=history_env,
+                    min_obs_epoch=max_shown_obs + 1,
+                )
+
+        self._timeline.log_s1(
+            turn_seq=turn_seq,
+            obs_epoch=snap.obs_epoch,
+            t_start=t_s1_start,
+            t_end=t_s1_end,
+            backend=backend_name,
+            pool_size_raw=raw_sz,
+            candidate_ids=[c.req_id for c in shown],
+            chosen_id=None,
+            decision="replan",
+            conf=conf,
+            margin=margin,
+        )
+        return CAGSelectionResult(
+            hit=False,
+            decision="replan",
+            conf=conf,
+            margin=margin,
+            s1_latency_ms=s1_ms,
+            wait_join_s=wait_join_s,
+            reusable_candidates=replan_reusable,
+        )
+
+    def stats(self) -> Dict[str, Any]:
+        tot_hits = self._hits_fresh + self._hits_contingency + self._hits_joined
+        p50_ms = (
+            round(sorted(self._s1_latencies_ms)[len(self._s1_latencies_ms) // 2], 1)
+            if self._s1_latencies_ms
+            else 0.0
+        )
+        return {
+            "cag_rounds": self._rounds,
+            "cag_hits": tot_hits,
+            "cag_hits_fresh": self._hits_fresh,
+            "cag_hits_contingency": self._hits_contingency,
+            "cag_hits_joined": self._hits_joined,
+            "cag_hit_rate": round(tot_hits / max(1, self._rounds), 4),
+            "cag_replans": self._replans,
+            "cag_low_conf": self._low_conf,
+            "cag_empty_misses": self._empty_misses,
+            "cag_consec_cap_resets": self._consec_cap_resets,
+            "cag_s1_calls": self._s1_calls,
+            "cag_s1_errors": self._s1_errors,
+            "cag_s1_latency_ms": p50_ms,
+            "cag_wall_saved_s": round(self._wall_saved_s, 3),
+        }
+
+
+class CAGEngine:
+    """Facade uniting Clock 1 (`ContinuousS2Scheduler`), Clock 2 (`ContinuousS1Consumer`), Pool & Timeline."""
+
+    def __init__(
+        self,
+        cfg: CAGConfig,
+        *,
+        endpoints: Sequence[str],
+        model: str,
+        api_key: str,
+        ca_file: Optional[str] = None,
+        admission: Any = None,
+        decision2_client: Any = None,
+        run_coro_fn: Optional[Callable[[Any], Any]] = None,
+        render_contingency_overlay_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+        ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+        async_transport: Any = None,
+        ep_t0: Optional[float] = None,
+    ) -> None:
+        self.config = cfg
+        self.timeline = CAGTimelineLogger(ep_t0=ep_t0)
+        self.pool = CandidatePool(cfg, self.timeline)
+        self.scheduler = ContinuousS2Scheduler(
+            cfg,
+            self.pool,
+            self.timeline,
+            endpoints=endpoints,
+            model=model,
+            api_key=api_key,
+            ca_file=ca_file,
+            admission=admission,
+            async_transport=async_transport,
+        )
+        self.consumer = ContinuousS1Consumer(
+            cfg,
+            self.scheduler,
+            self.pool,
+            self.timeline,
+            decision2_client=decision2_client,
+            run_coro_fn=run_coro_fn,
+            render_contingency_overlay_fn=render_contingency_overlay_fn,
+            ik_check_fn=ik_check_fn,
+        )
+        self._last_cell_source = "live_s2_bok"
+        self._last_turn_seq = 0
+        self._cell_idx = 0
+        self._motion_seq = 0
+        self._meta_lock = threading.Lock()
+        if cfg.enabled:
+            self.scheduler.start()
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.config.enabled)
+
+    @property
+    def _current_turn_seq(self) -> int:
+        return int(self.scheduler.latest_snapshot().turn_seq)
+
+    def note_cell_committed(self, *, turn_seq: int, source: str) -> int:
+        with self._meta_lock:
+            self._cell_idx += 1
+            self._last_turn_seq = int(turn_seq)
+            self._last_cell_source = str(source)
+            return self._cell_idx
+
+    def next_motion_seq(self) -> Tuple[int, int, int, str]:
+        with self._meta_lock:
+            self._motion_seq += 1
+            return self._motion_seq, self._cell_idx, self._last_turn_seq, self._last_cell_source
+
+    def on_non_motion_op(self, op: str) -> None:
+        if str(op or "").strip().lower() in _HARD_INVALID_PERC_OPS:
+            self.scheduler.invalidate_hard(f"perception_op:{op}")
+            self.consumer.reset_consec()
+
+    def on_motion_exception(self, reason: str = "motion_exception") -> None:
+        self.scheduler.invalidate_hard(reason)
+        self.consumer.reset_consec()
+
+    def on_partial_move(self) -> None:
+        """Recoverable partial move (short_of_target / blocked): keep pool so fresh/misalign/recovery can assist."""
+        return
+
+    def write_timeline(self, ep_dir: Path) -> Path:
+        return self.timeline.write_jsonl(ep_dir)
+
+    def close(self) -> None:
+        self.scheduler.close()
+
+    def telemetry(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "cag_enabled": bool(self.config.enabled),
+            "cag_concurrency": int(self.config.concurrency),
+            "cag_stagger_s": float(self.config.stagger_s),
+            "cag_macro_chunk": bool(self.config.macro_chunk),
+        }
+        out.update(self.scheduler.stats())
+        out.update(self.pool.stats())
+        out.update(self.consumer.stats())
+        return out

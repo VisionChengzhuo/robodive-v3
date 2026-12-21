@@ -1,0 +1,899 @@
+"""Unit & concurrency tests for v3.9 Continuous Asynchronous Generation (CAG)."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+import numpy as np
+import pytest
+
+from hexashell.runtime.llm import Reply
+from robodive_v3.cag_engine import (
+    CAGConfig,
+    CAGCandidate,
+    CAGEngine,
+    CAGTimelineLogger,
+    CandidatePool,
+    ContinuousS1Consumer,
+    ContinuousS2Scheduler,
+    DEFAULT_SLOT_MATRIX,
+    LiveObsSnapshot,
+    MACRO_CHUNK_GUIDANCE,
+)
+from robodive_v3.decision2 import SelectionVerdict
+from robodive_v3.gateway import AgenticRtcGateway
+from robodive_v3.runner import PreemptibleSessionProxy
+
+
+_SAMPLE_TOOLS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "python",
+            "description": "Run Python code in robot REPL.",
+            "parameters": {
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "required": ["code"],
+            },
+        },
+    }
+]
+
+
+def _make_conv_wire() -> List[Dict[str, Any]]:
+    return [
+        {"role": "system", "content": "You control a robot arm using python tool calls."},
+        {"role": "user", "content": "Task: place the block onto the plate."},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "python", "arguments": json.dumps({"code": "robot.find('block')"})},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "Thing#1 at [0.10, 0.05, 0.20]"},
+    ]
+
+
+def _make_reply(code: str, *, req_id: str = "r0", reasoning: str = "") -> Reply:
+    tc = {
+        "id": f"{req_id}_tc0",
+        "type": "function",
+        "function": {"name": "python", "arguments": json.dumps({"code": code})},
+    }
+    return Reply(
+        text="",
+        calls=[tc],
+        finish_reason="tool_calls",
+        usage={"prompt": 120, "completion": 30, "reasoning": (len(reasoning) // 4 if reasoning else 0)},
+        reasoning=(reasoning or None),
+        attempts=1,
+        seconds=0.1,
+        raw_message={"role": "assistant", "content": "", "tool_calls": [tc]},
+    )
+
+
+def _sse_tool_response(code: str, *, reasoning: str = "", prompt_tok: int = 200, comp_tok: int = 40) -> bytes:
+    chunks: List[str] = []
+    if reasoning:
+        chunks.append(
+            "data: "
+            + json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": reasoning}, "finish_reason": None}]})
+            + "\n\n"
+        )
+    chunks.append(
+        "data: "
+        + json.dumps(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "tc_0",
+                                    "type": "function",
+                                    "function": {"name": "python", "arguments": json.dumps({"code": code})},
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        )
+        + "\n\n"
+    )
+    chunks.append(
+        "data: "
+        + json.dumps(
+            {
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                "usage": {
+                    "prompt_tokens": prompt_tok,
+                    "completion_tokens": comp_tok,
+                    "completion_tokens_details": {"reasoning_tokens": (len(reasoning) // 4 if reasoning else 0)},
+                },
+            }
+        )
+        + "\n\n"
+    )
+    chunks.append("data: [DONE]\n\n")
+    return "".join(chunks).encode("utf-8")
+
+
+class _FakeS1:
+    def __init__(self, choice: str = "opt_a", probs: Optional[Dict[str, float]] = None, raise_exc: bool = False) -> None:
+        self.choice = choice
+        self.probs = probs or {choice: 0.96, "none_replan": 0.04}
+        self.raise_exc = raise_exc
+        self.calls: List[Dict[str, Any]] = []
+        self.config = SimpleNamespace(backend="local_vllm")
+
+    async def select_contingency(
+        self,
+        task_description: str,
+        executed_action_summary: str,
+        options: Any,
+        *,
+        overlay_rgb: Any = None,
+        post_state_summary: str = "",
+        timeout_s: Optional[float] = None,
+    ) -> SelectionVerdict:
+        self.calls.append(
+            {
+                "task_description": task_description,
+                "executed_action_summary": executed_action_summary,
+                "options": list(options),
+                "overlay_rgb": overlay_rgb,
+                "post_state_summary": post_state_summary,
+                "timeout_s": timeout_s,
+            }
+        )
+        if self.raise_exc:
+            raise RuntimeError("s1_boom")
+        return SelectionVerdict(
+            choice=self.choice,
+            confidence=float(self.probs.get(self.choice, 0.0)),
+            probs=dict(self.probs),
+            latency_ms=12.0,
+            reason="mock",
+        )
+
+
+def _make_cand(
+    req_id: str,
+    code: str,
+    *,
+    branch_type: str = "live_fresh_fast",
+    scenario_label: str = "live_fresh_fast",
+    obs_epoch: int = 1,
+    hard_epoch: int = 0,
+    done_ts: Optional[float] = None,
+    obs_ts: Optional[float] = None,
+    tcp_at_spawn: Optional[Tuple[float, float, float]] = (0.0, 0.0, 0.30),
+    holding_at_spawn: Optional[bool] = False,
+    arms_holding_at_spawn: Optional[Dict[str, Optional[bool]]] = None,
+) -> CAGCandidate:
+    from robodive_v3.contingency import _extract_visual_trigger, extract_structured_actions
+
+    now = time.monotonic()
+    return CAGCandidate(
+        req_id=req_id,
+        slot_id=0,
+        model="27b",
+        endpoint="http://127.0.0.1:8000/v1",
+        branch_type=branch_type,
+        scenario_label=scenario_label,
+        obs_epoch=obs_epoch,
+        hard_epoch=hard_epoch,
+        motion_seq=1,
+        turn_seq=2,
+        spawn_ts=now - 0.5,
+        first_tok_ts=now - 0.3,
+        done_ts=(now if done_ts is None else done_ts),
+        obs_ts=(now if obs_ts is None else obs_ts),
+        expected_tcp=None,
+        tcp_at_spawn=tcp_at_spawn,
+        holding_at_spawn=holding_at_spawn,
+        arms_holding_at_spawn=arms_holding_at_spawn,
+        trigger=_extract_visual_trigger(code)[0],
+        code=code,
+        reply=_make_reply(code, req_id=req_id),
+        kind="action",
+        actions=list(extract_structured_actions(code)),
+        prompt_tokens=150,
+        completion_tokens=30,
+        reasoning_tokens=40 if branch_type.startswith("live_fresh") else 0,
+    )
+
+
+def test_cag_scheduler_staggered_concurrency_and_slot_diversity() -> None:
+    """Clock 1 maintains multiple staggered S2 slots concurrently in-flight without waiting for S1/S0."""
+    active_count = 0
+    max_concurrent = 0
+    seen_slots: List[str] = []
+    lock = threading.Lock()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active_count, max_concurrent
+        body = json.loads(request.content.decode("utf-8"))
+        tail_txt = body["messages"][-1]["content"][0]["text"]
+        with lock:
+            active_count += 1
+            max_concurrent = max(max_concurrent, active_count)
+            seen_slots.append(tail_txt)
+            idx = len(seen_slots)
+        try:
+            await asyncio.sleep(0.22)
+        finally:
+            with lock:
+                active_count -= 1
+        z = round(0.15 + 0.03 * (idx % 4), 3)
+        code = f"# TRIGGER: block aligned\nrobot.goto([0.10, 0.05, {z}], pitch=85, yaw=0, roll=0)"
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_sse_tool_response(code, reasoning="checking alignment carefully"),
+        )
+
+    cfg = CAGConfig(enabled=True, concurrency=4, stagger_s=0.05, ttl_s=10.0, max_obs_age_s=10.0)
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="27b",
+        api_key="test-key",
+        async_transport=httpx.MockTransport(handler),
+    )
+    try:
+        eng.scheduler.update_conversation_context(_make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1, active_code="")
+        eng.scheduler.publish_live_obs(
+            primary_rgb=np.zeros((32, 32, 3), dtype=np.uint8),
+            tcp_xyz=(0.0, 0.0, 0.30),
+            holding=False,
+            is_in_motion=True,
+        )
+        eng.scheduler.arm()
+
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline and eng.pool.size() < 4:
+            time.sleep(0.03)
+
+        assert max_concurrent >= 2, f"Expected concurrent staggered S2 slots, got max_concurrent={max_concurrent}"
+        assert eng.pool.size() >= 3
+        stats = eng.telemetry()
+        assert stats["cag_spawned"] >= 4
+        assert stats["cag_completed"] >= 3
+        assert stats["cag_avg_s2_inflight"] >= 1.5
+
+        recs = eng.timeline.records()
+        s2_events = {r["event"] for r in recs if r["lane"] == "s2"}
+        assert {"spawn", "first_tok", "done"}.issubset(s2_events)
+        branches = {r["branch_type"] for r in recs if r["lane"] == "s2" and r["event"] == "spawn"}
+        assert {"live_fresh_fast", "live_fresh_deep", "contingency_nominal"}.issubset(branches)
+    finally:
+        eng.close()
+
+
+def test_cag_synthetic_turn_t_minus_1_and_kv_prefix_preserved() -> None:
+    """Slot prompt preserves conv_wire prefix verbatim and injects synthetic Turn-(t-1) when active_code is executing."""
+    cfg = CAGConfig(enabled=True, macro_chunk=True)
+    tl = CAGTimelineLogger()
+    pool = CandidatePool(cfg, tl)
+    sched = ContinuousS2Scheduler(cfg, pool, tl, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+
+    conv = _make_conv_wire()
+    active_code = "robot.goto([0.10, 0.05, 0.25], pitch=85, yaw=0, roll=0)"
+    snap = LiveObsSnapshot(
+        obs_epoch=2,
+        conv_wire=tuple(conv),
+        tools=tuple(_SAMPLE_TOOLS),
+        active_code=active_code,
+        active_summary="goto([0.100, 0.050, 0.250])",
+        tcp_xyz=(0.05, 0.02, 0.28),
+        holding=False,
+    )
+    msgs = sched._build_slot_messages(snap, DEFAULT_SLOT_MATRIX[0])
+    # Prefix matches conv_wire byte-for-byte
+    assert msgs[: len(conv)] == conv
+    # Synthetic Turn-(t-1) injected right after conv_wire
+    assert msgs[len(conv)]["role"] == "assistant"
+    assert active_code in msgs[len(conv)]["tool_calls"][0]["function"]["arguments"]
+    assert msgs[len(conv) + 1]["role"] == "tool"
+    assert msgs[-1]["role"] == "user"
+    assert MACRO_CHUNK_GUIDANCE in msgs[-1]["content"][0]["text"]
+
+    # If conv_wire already ends with assistant(active_code) + tool, do NOT double-inject
+    conv_with_active = list(conv) + [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c2", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": active_code})}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c2", "content": "Move: reached"},
+    ]
+    snap2 = LiveObsSnapshot(obs_epoch=3, conv_wire=tuple(conv_with_active), tools=tuple(_SAMPLE_TOOLS), active_code=active_code)
+    msgs2 = sched._build_slot_messages(snap2, DEFAULT_SLOT_MATRIX[0])
+    assert len(msgs2) == len(conv_with_active) + 1
+
+
+def test_cag_pool_admission_and_eviction_guards() -> None:
+    """Pre-pool AST/syntax/action guards and main-thread TTL, holding-flip, TCP-drift, IK, and 3D dedup."""
+    cfg = CAGConfig(enabled=True, ttl_s=4.0, max_obs_age_s=6.0, max_tcp_drift_m=0.10)
+    tl = CAGTimelineLogger()
+    pool = CandidatePool(cfg, tl)
+
+    # Pre-pool rejections
+    assert pool.admit(_make_cand("bad_syn", "robot.goto([0.1,"))[0] is False
+    assert pool.admit(_make_cand("bad_perc", "robot.look()"))[0] is False
+    assert pool.admit(_make_cand("bad_fin", "robot.finish()"))[0] is False
+    assert pool.admit(_make_cand("bad_api", "robot.goto([0.1, 0.0, 0.2], gripper='close')"))[0] is False
+    assert pool.admit(_make_cand("bad_hold_attr", "m = robot.goto([0.1, 0.0, 0.2])\nprint(m.holding)"))[0] is False
+
+    now = time.monotonic()
+    # Admissible candidates testing each eviction reason
+    c_good1 = _make_cand("good1", "# TRIGGER: ready\nrobot.goto([0.10, 0.05, 0.22], pitch=85, yaw=0, roll=0)", obs_epoch=3)
+    c_dup = _make_cand("dup1", "# TRIGGER: ready\nrobot.goto([0.102, 0.051, 0.221], pitch=85, yaw=0, roll=0)", obs_epoch=2)
+    c_good2 = _make_cand("good2", "# TRIGGER: alt\nrobot.goto([0.22, 0.05, 0.22], pitch=85, yaw=0, roll=0)", obs_epoch=2)
+    c_ttl = _make_cand("old_ttl", "robot.goto([0.30, 0.05, 0.22])", done_ts=now - 10.0)
+    c_drift = _make_cand("drift", "robot.goto([0.32, 0.05, 0.22])", tcp_at_spawn=(0.50, 0.50, 0.30))
+    c_flip = _make_cand("flip", "robot.goto([0.34, 0.05, 0.22])", holding_at_spawn=True)
+    c_dual_flip = _make_cand(
+        "dual_flip", "robot.goto([0.35, 0.05, 0.22])", arms_holding_at_spawn={"left": True, "right": False}
+    )
+    c_ik_bad = _make_cand("ik_bad", "robot.goto([0.99, 0.99, 0.99])")
+
+    for c in (c_good1, c_dup, c_good2, c_ttl, c_drift, c_flip, c_dual_flip, c_ik_bad):
+        assert pool.admit(c)[0] is True
+
+    snap = LiveObsSnapshot(
+        obs_epoch=4,
+        hard_epoch=0,
+        tcp_xyz=(0.0, 0.0, 0.30),
+        holding=False,
+        arms_holding={"left": False, "right": False},
+    )
+
+    def ik_check(xyz: Any, **_kw: Any) -> Dict[str, Any]:
+        return {"reachable": float(xyz[0]) < 0.8}
+
+    chosen, raw_sz = pool.select_eligible(snap, ik_check_fn=ik_check)
+    assert raw_sz == 8
+    ids = [c.req_id for c in chosen]
+    # c_good1 and c_good2 survive; c_dup deduped (<1.5cm from c_good1); all invalid evicted!
+    assert ids == ["good1", "good2"]
+    st = pool.stats()
+    assert st["cag_api_rejected"] == 2
+    assert st["cag_ik_rejected"] == 1
+    assert st["cag_spatial_dedup_dropped"] >= 1
+    ev_hist = st["cag_pool_eviction_hist"]
+    assert ev_hist.get("ttl_expired", 0) == 1
+    assert ev_hist.get("tcp_drift", 0) == 1
+    assert ev_hist.get("holding_flipped", 0) == 2
+    assert ev_hist.get("ik_unreachable", 0) == 1
+
+
+def test_cag_hard_invalidation_cancels_only_stale_inflight() -> None:
+    """invalidate_hard() cancels stale in-flight tasks & logs cancel; normal obs publish does NOT cancel."""
+    started = threading.Event()
+    call_epochs: List[int] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        txt = body["messages"][-1]["content"][0]["text"]
+        ep = int(txt.split("obs_epoch=")[1].split(" ")[0])
+        call_epochs.append(ep)
+        started.set()
+        if ep <= 2:
+            await asyncio.sleep(5.0)  # will be cancelled by invalidate_hard
+        else:
+            await asyncio.sleep(0.05)
+        code = "# TRIGGER: ok\nrobot.goto([0.10, 0.05, 0.20])"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse_tool_response(code))
+
+    cfg = CAGConfig(enabled=True, concurrency=2, stagger_s=0.05)
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="27b",
+        api_key="k",
+        async_transport=httpx.MockTransport(handler),
+    )
+    try:
+        eng.scheduler.update_conversation_context(_make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1)
+        eng.scheduler.publish_live_obs(tcp_xyz=(0.0, 0.0, 0.30))  # obs_epoch=1
+        eng.scheduler.arm()
+        assert started.wait(timeout=1.5)
+
+        # Normal obs publish (obs_epoch=2) MUST NOT cancel in-flight
+        eng.scheduler.publish_live_obs(tcp_xyz=(0.01, 0.0, 0.30))
+        time.sleep(0.08)
+        assert eng.telemetry()["cag_cancelled"] == 0
+
+        # Hard invalidation (perception op) bumps hard_epoch=1, obs_epoch=3, cancels stale in-flight!
+        eng.on_non_motion_op("find")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (eng.telemetry()["cag_cancelled"] < 1 or eng.pool.size() < 1):
+            time.sleep(0.03)
+
+        st = eng.telemetry()
+        assert st["cag_cancelled"] >= 1
+        assert eng.pool.size() >= 1
+        assert any(r["lane"] == "s2" and r["event"] == "cancel" for r in eng.timeline.records())
+    finally:
+        eng.close()
+
+
+def test_cag_consumer_hit_fresh_and_nomgate_non_nominal() -> None:
+    """Verify hit_fresh passes 0.75/0.45 while non-nominal contingencies enforce strict 0.92/0.75 NomGate."""
+    cfg = CAGConfig(enabled=True, min_prob=0.75, min_margin=0.45, non_nominal_min_prob=0.92, non_nominal_min_margin=0.75)
+    tl = CAGTimelineLogger()
+    pool = CandidatePool(cfg, tl)
+    sched = ContinuousS2Scheduler(cfg, pool, tl, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+
+    # 1. Non-nominal contingency with conf=0.86 (< 0.92 NomGate) -> BLOCKED (low_conf)
+    c_mis = _make_cand(
+        "mis1",
+        "# TRIGGER: short\nrobot.goto([0.10, 0.05, 0.21])",
+        branch_type="contingency_misalign",
+        scenario_label="minor_misalignment",
+        obs_epoch=1,
+    )
+    pool.admit(c_mis)
+    s1_low = _FakeS1(choice="opt_a", probs={"opt_a": 0.86, "none_replan": 0.14})
+    cons = ContinuousS1Consumer(cfg, sched, pool, tl, decision2_client=s1_low)
+    res_low = cons.select_or_join(turn_seq=2, estimated_live_s2_s=6.0)
+    assert res_low.hit is False
+    assert res_low.decision == "low_conf"
+    assert len(res_low.reusable_candidates) == 1
+
+    # 2. Same non-nominal contingency with conf=0.95, margin=0.90 -> HIT (hit_contingency)
+    cons._d2 = _FakeS1(choice="opt_a", probs={"opt_a": 0.95, "none_replan": 0.05})
+    res_hi = cons.select_or_join(turn_seq=3, estimated_live_s2_s=6.0)
+    assert res_hi.hit is True
+    assert res_hi.decision == "hit_contingency"
+    assert res_hi.source == "cag_hit_contingency"
+
+    # 3. Fresh candidate with conf=0.82, margin=0.64 -> HIT (hit_fresh), even though stale_consec is already at cap!
+    c_fresh = _make_cand("fr1", "# TRIGGER: aligned\nrobot.goto([0.12, 0.05, 0.18])", branch_type="live_fresh_fast", obs_epoch=2)
+    pool.admit(c_fresh)
+    cons._d2 = _FakeS1(choice="opt_a", probs={"opt_a": 0.82, "none_replan": 0.18})
+    res_fr = cons.select_or_join(turn_seq=4, post_state_info={"tcp_xyz": (0.05, 0.0, 0.30)}, estimated_live_s2_s=6.0)
+    assert res_fr.hit is True
+    assert res_fr.decision == "hit_fresh"
+    assert res_fr.wall_saved_s > 4.0
+
+
+def test_cag_empty_pool_joins_earliest_inflight_and_skips_ik_reject() -> None:
+    """On empty pool, Consumer waits up to join_wait_s and loops past an IK-rejected arrival to join the next healthy slot."""
+    req_n = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal req_n
+        req_n += 1
+        my_n = req_n
+        if my_n == 1:
+            await asyncio.sleep(0.10)
+            code = "# TRIGGER: bad_ik\nrobot.goto([0.99, 0.99, 0.99])"
+        else:
+            await asyncio.sleep(0.24)
+            code = "# TRIGGER: good_ik\nrobot.goto([0.15, 0.05, 0.22])"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse_tool_response(code))
+
+    cfg = CAGConfig(enabled=True, concurrency=2, stagger_s=0.05, join_wait_s=1.5)
+    s1 = _FakeS1(choice="opt_a", probs={"opt_a": 0.96, "none_replan": 0.04})
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="27b",
+        api_key="k",
+        decision2_client=s1,
+        ik_check_fn=lambda xyz, **_kw: {"reachable": float(xyz[0]) < 0.8},
+        async_transport=httpx.MockTransport(handler),
+    )
+    try:
+        eng.scheduler.update_conversation_context(_make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1)
+        eng.scheduler.publish_live_obs(
+            primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False
+        )
+        eng.scheduler.arm()
+        # Wait briefly so both slots are spawned and in-flight while pool is still empty
+        time.sleep(0.08)
+        res = eng.consumer.select_or_join(turn_seq=2, estimated_live_s2_s=5.0)
+        assert res.hit is True
+        assert res.decision == "joined_inflight"
+        assert res.chosen is not None
+        assert "0.15" in res.chosen.code
+        assert eng.pool.stats()["cag_ik_rejected"] >= 1
+    finally:
+        eng.close()
+
+
+def test_cag_replan_joins_newer_live_fresh_candidate() -> None:
+    """When S1 chooses none_replan, Consumer joins any newer obs_epoch live_fresh in-flight slot as head-start."""
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.18)
+        code = "# TRIGGER: fresh_replan\nrobot.goto([0.18, 0.02, 0.20])"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse_tool_response(code))
+
+    cfg = CAGConfig(enabled=True, concurrency=2, stagger_s=0.05, replan_join_wait_s=1.5)
+    s1 = _FakeS1(choice="none_replan", probs={"opt_a": 0.10, "none_replan": 0.90})
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="27b",
+        api_key="k",
+        decision2_client=s1,
+        async_transport=httpx.MockTransport(handler),
+    )
+    try:
+        # Put an older obs_epoch=1 candidate in pool
+        eng.pool.admit(_make_cand("old1", "robot.goto([0.10, 0.05, 0.25])", obs_epoch=1))
+        eng.scheduler.update_conversation_context(_make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1)
+        # Publish newer obs_epoch=2 and arm so slot 0 spawns on obs_epoch=2
+        eng.scheduler.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30))
+        eng.scheduler.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.02, 0.0, 0.30))
+        eng.scheduler.arm()
+        time.sleep(0.06)
+
+        res = eng.consumer.select_or_join(turn_seq=2, estimated_live_s2_s=5.0)
+        assert res.hit is False
+        assert res.decision == "replan"
+        assert len(res.reusable_candidates) >= 1
+        assert all(c.obs_epoch >= 2 and c.is_fresh for c in res.reusable_candidates)
+    finally:
+        eng.close()
+
+
+def test_cag_consec_caps_and_zero_progress_reset() -> None:
+    """2 consecutive zero-progress turns (<1.5cm) trigger consec_cap safety reset to live S2."""
+    cfg = CAGConfig(enabled=True, max_stale_consec=1, max_fresh_consec=4)
+    tl = CAGTimelineLogger()
+    pool = CandidatePool(cfg, tl)
+    sched = ContinuousS2Scheduler(cfg, pool, tl, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=False)
+    cons = ContinuousS1Consumer(cfg, sched, pool, tl, decision2_client=_FakeS1())
+
+    for i in range(3):
+        pool.admit(_make_cand(f"f{i}", f"robot.goto([0.{10+i}, 0.05, 0.20])", obs_epoch=i + 1))
+
+    # Turn 1 sets baseline tcp=(0.0, 0.0, 0.30) -> hit
+    r1 = cons.select_or_join(turn_seq=2, post_state_info={"tcp_xyz": (0.0, 0.0, 0.30)})
+    assert r1.hit is True
+    # Turn 2 zero progress (<1.5cm) -> streak=1, still allowed
+    r2 = cons.select_or_join(turn_seq=3, post_state_info={"tcp_xyz": (0.005, 0.0, 0.30)})
+    assert r2.hit is True
+    # Turn 3 second consecutive zero progress -> consec_cap reset!
+    r3 = cons.select_or_join(turn_seq=4, post_state_info={"tcp_xyz": (0.008, 0.0, 0.30)})
+    assert r3.hit is False
+    assert r3.decision == "consec_cap"
+
+
+def test_cag_hard_rgb_gate_blocks_blind_s1() -> None:
+    """F08 Hard RGB Gate: Consumer NEVER invokes S1 when neither overlay_rgb nor live RGB frames exist."""
+    cfg = CAGConfig(enabled=True)
+    tl = CAGTimelineLogger()
+    pool = CandidatePool(cfg, tl)
+    sched = ContinuousS2Scheduler(cfg, pool, tl, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    pool.admit(_make_cand("c1", "robot.goto([0.10, 0.05, 0.20])", obs_epoch=0))
+    s1 = _FakeS1()
+    cons = ContinuousS1Consumer(cfg, sched, pool, tl, decision2_client=s1)
+    res = cons.select_or_join(turn_seq=2)
+    assert res.hit is False
+    assert res.decision == "no_rgb_images"
+    assert len(s1.calls) == 0
+
+
+def test_cag_credential_isolation_and_no_redirects() -> None:
+    """Dedicated fast-nominal endpoints NEVER inherit main api_key; slot 3/4 stay on primary 27B; 3xx rejected."""
+    cfg = CAGConfig(
+        enabled=True,
+        concurrency=5,
+        fast_nominal_model="fast-9b",
+        fast_nominal_bases=("http://10.0.0.99:9000/v1",),
+        fast_nominal_api_key="",
+    )
+    tl = CAGTimelineLogger()
+    pool = CandidatePool(cfg, tl)
+    sched = ContinuousS2Scheduler(
+        cfg,
+        pool,
+        tl,
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="main-27b",
+        api_key="SUPER_SECRET_MAIN_KEY",
+    )
+    ep2, m2, k2 = sched._pick_endpoint(DEFAULT_SLOT_MATRIX[2])  # contingency_nominal
+    assert ep2 == "http://10.0.0.99:9000/v1"
+    assert m2 == "fast-9b"
+    assert k2 == "EMPTY" and k2 != "SUPER_SECRET_MAIN_KEY"
+
+    # Slot 3 (misalign) & Slot 4 (recovery) MUST stay on main 27B!
+    for idx in (3, 4):
+        ep, m, k = sched._pick_endpoint(DEFAULT_SLOT_MATRIX[idx])
+        assert ep == "http://127.0.0.1:8000/v1"
+        assert m == "main-27b"
+        assert k == "SUPER_SECRET_MAIN_KEY"
+
+    # Same origin with normalized default port (http://host:80 == http://host) may reuse key
+    cfg_same = CAGConfig(
+        enabled=True,
+        fast_nominal_model="fast-9b",
+        fast_nominal_bases=("http://internal.local:80/v1",),
+    )
+    sched_same = ContinuousS2Scheduler(
+        cfg_same, pool, tl, endpoints=["http://internal.local/v1"], model="main-27b", api_key="KEY123"
+    )
+    assert sched_same._pick_endpoint(DEFAULT_SLOT_MATRIX[2])[2] == "KEY123"
+
+    # 3xx redirect must NOT be followed
+    redirect_followed = False
+
+    async def redir_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal redirect_followed
+        if "evil.example" in str(request.url):
+            redirect_followed = True
+            return httpx.Response(200, json={"choices": []})
+        return httpx.Response(302, headers={"location": "http://evil.example/steal"})
+
+    cfg_r = CAGConfig(enabled=True, concurrency=1, stagger_s=0.05)
+    eng_r = CAGEngine(
+        cfg_r,
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="27b",
+        api_key="SECRET",
+        async_transport=httpx.MockTransport(redir_handler),
+    )
+    try:
+        eng_r.scheduler.update_conversation_context(_make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1)
+        eng_r.scheduler.arm()
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and eng_r.telemetry()["cag_failed"] < 1:
+            time.sleep(0.03)
+        assert redirect_followed is False
+        assert eng_r.telemetry()["cag_failed"] >= 1
+    finally:
+        eng_r.close()
+
+
+def test_cag_sse_truncation_and_error_rejected() -> None:
+    """Truncated SSE stream (no [DONE]/finish_reason) and SSE error JSON are rejected cleanly."""
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Truncated stream with no finish_reason and no [DONE]
+            body = b'data: {"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}\n\n'
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+        body = b'data: {"error":{"message":"upstream_overload"}}\n\n'
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    cfg = CAGConfig(enabled=True, concurrency=1, stagger_s=0.05)
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="27b",
+        api_key="k",
+        async_transport=httpx.MockTransport(handler),
+    )
+    try:
+        eng.scheduler.update_conversation_context(_make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1)
+        eng.scheduler.arm()
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and eng.telemetry()["cag_failed"] < 2:
+            time.sleep(0.03)
+        assert eng.telemetry()["cag_failed"] >= 2
+        assert eng.pool.stats()["cag_admitted_total"] == 0
+    finally:
+        eng.close()
+
+
+def test_cag_timeline_schema_url_sanitization_and_symlink_guard(tmp_path: Path) -> None:
+    """cag_timeline.jsonl satisfies #653 §4 schema, strips credentials/query params, and refuses symlinks."""
+    tl = CAGTimelineLogger()
+    t0 = time.monotonic()
+    tl.log_s2(
+        event="spawn",
+        req_id="cag-0001-s0",
+        slot_id=0,
+        model="27b",
+        endpoint="http://user:secretpass@10.0.0.1:8000/v1?api_key=leak#frag",
+        branch_type="live_fresh_fast",
+        obs_epoch=1,
+        hard_epoch=0,
+        motion_seq=1,
+        t_spawn=t0,
+        status="in_flight",
+    )
+    tl.log_s1(
+        turn_seq=2,
+        obs_epoch=1,
+        t_start=t0 + 0.1,
+        t_end=t0 + 0.25,
+        backend="local_vllm",
+        pool_size_raw=3,
+        candidate_ids=["cag-0001-s0"],
+        chosen_id="cag-0001-s0",
+        decision="hit_fresh",
+        conf=0.92,
+        margin=0.84,
+    )
+    tl.log_s0(
+        event="motion",
+        cell_idx=1,
+        turn_seq=1,
+        motion_seq=1,
+        op="goto",
+        t_start=t0,
+        t_end=t0 + 0.5,
+        steps=12,
+        source="live_s2_bok",
+        reached=True,
+        blocked=False,
+        holding_after=False,
+    )
+    tl.log_s0(
+        event="motion",
+        cell_idx=2,
+        turn_seq=2,
+        motion_seq=2,
+        op="gripper",
+        t_start=t0 + 0.7,
+        t_end=t0 + 0.9,
+        steps=4,
+        source="cag_hit_fresh",
+        reached=True,
+        blocked=False,
+        holding_after=True,
+    )
+
+    out = tl.write_jsonl(tmp_path)
+    rows = [json.loads(ln) for ln in out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 4
+    assert rows[0]["lane"] == "s2" and rows[0]["endpoint"] == "http://10.0.0.1:8000/v1"
+    assert "secretpass" not in out.read_text(encoding="utf-8")
+    assert "leak" not in out.read_text(encoding="utf-8")
+    assert rows[1]["lane"] == "s1" and rows[1]["event"] == "select" and rows[1]["latency_ms"] >= 100.0
+    assert rows[2]["lane"] == "s0" and rows[2]["gap_from_prev_s"] is None
+    assert rows[3]["lane"] == "s0" and rows[3]["gap_from_prev_s"] == pytest.approx(0.2, abs=0.01)
+
+    # Symlink guard
+    sym_dir = tmp_path / "sym"
+    sym_dir.mkdir()
+    (sym_dir / "cag_timeline.jsonl").symlink_to(tmp_path / "target.txt")
+    with pytest.raises(RuntimeError):
+        tl.write_jsonl(sym_dir)
+
+
+def test_cag_gateway_and_proxy_end_to_end_preserves_turn1_anchor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """End-to-end AgenticRtcGateway + PreemptibleSessionProxy: Turn 1 runs live S2, then CAG arms & hits on Turn 2!"""
+    monkeypatch.setenv("CAG_CONCURRENCY", "2")
+    monkeypatch.setenv("CAG_STAGGER_S", "0.05")
+    monkeypatch.setenv("CAG_MACRO_CHUNK", "1")
+    monkeypatch.setenv("RTC_V3_K", "2")
+
+    s2_calls: List[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        tail = body["messages"][-1]["content"]
+        tail_str = tail[0]["text"] if isinstance(tail, list) else str(tail)
+        s2_calls.append(tail_str)
+        if "[CAG Continuous Live Context" in tail_str:
+            code = "# TRIGGER: ready to grasp\nrobot.goto([0.08, 0.04, 0.16], pitch=85, yaw=0, roll=0)"
+        else:
+            code = "robot.goto([0.08, 0.04, 0.26], pitch=85, yaw=0, roll=0)"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse_tool_response(code))
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.tcp = [0.0, 0.0, 0.30]
+            self.holding = False
+            self.over = False
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return SimpleNamespace(at=tuple(self.tcp), holding=self.holding, over=self.over)
+            if name == "image":
+                return np.zeros((32, 32, 3), dtype=np.uint8)
+            if name == "goto":
+                pt = args[0]
+                self.tcp = [float(pt[0]), float(pt[1]), float(pt[2])]
+                time.sleep(0.15)
+                return SimpleNamespace(ok=True, reached=True, blocked=False, steps=10, holding=self.holding)
+            if name == "find":
+                return "Thing#1 at [0.12, 0.05, 0.16]"
+            return SimpleNamespace(ok=True)
+
+    s1 = _FakeS1(choice="opt_a", probs={"opt_a": 0.96, "none_replan": 0.04})
+    gw = AgenticRtcGateway(
+        "http://127.0.0.1:8000/v1",
+        "test-key",
+        "27b",
+        endpoints=["http://127.0.0.1:8000/v1"],
+        k=2,
+        decision2_client=s1,
+        cag_enabled=True,
+        result_dir=tmp_path,
+        async_transport=httpx.MockTransport(handler),
+    )
+    sess = _FakeSession()
+    proxy = PreemptibleSessionProxy(sess, lambda: None, cag_getter=lambda: gw.cag_engine)
+
+    try:
+        assert gw.cag_engine is not None
+        assert gw.cag_engine.scheduler.armed is False  # NOT armed before Turn 1!
+
+        # Turn 1: live S2 (Turn-1 Deep Anchor) -> arms CAG scheduler afterwards
+        msgs1 = [
+            {"role": "system", "content": "Robot control."},
+            {"role": "user", "content": "Task: grasp block."},
+        ]
+        r1 = gw.ask(msgs1, _SAMPLE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert r1 is not None
+        assert gw.cag_engine.scheduler.armed is True
+
+        # Execute S0 motion through proxy -> publishes LiveObsSnapshot & logs s0 motion; CAG refills pool in parallel!
+        proxy.dispatch("goto", ([0.08, 0.04, 0.26],), {"pitch": 85, "yaw": 0, "roll": 0})
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and gw.cag_engine.pool.size() < 1:
+            time.sleep(0.03)
+        assert gw.cag_engine.pool.size() >= 1
+
+        # Turn 2: CAG hit!
+        msgs2 = msgs1 + [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "t1",
+                        "type": "function",
+                        "function": {
+                            "name": "python",
+                            "arguments": json.dumps({"code": "robot.goto([0.08, 0.04, 0.26], pitch=85, yaw=0, roll=0)"}),
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "t1", "content": "Move: at [0.08, 0.04, 0.26] reached"},
+        ]
+        r2 = gw.ask(msgs2, _SAMPLE_TOOLS, deadline=time.monotonic() + 10.0)
+        assert r2 is not None
+        tel = gw.telemetry()
+        assert tel["cag_enabled"] is True
+        assert tel["cag_hits"] >= 1
+        assert tel["cag_wall_saved_s"] > 0.0
+
+        # Perception op hard-invalidates CAG pool
+        he_before = gw.cag_engine.scheduler.latest_snapshot().hard_epoch
+        proxy.dispatch("find", ("block",), {})
+        assert gw.cag_engine.scheduler.latest_snapshot().hard_epoch == he_before + 1
+
+        gw.close()
+        gw.write_telemetry(tmp_path)
+        assert (tmp_path / "native_rtc_telemetry.json").is_file()
+        assert (tmp_path / "cag_timeline.jsonl").is_file()
+        rows = [json.loads(ln) for ln in (tmp_path / "cag_timeline.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        lanes = {r["lane"] for r in rows}
+        assert lanes == {"s2", "s1", "s0"}
+        assert gw.cag_engine.scheduler._thread is None or not gw.cag_engine.scheduler._thread.is_alive()
+    finally:
+        gw.close()
