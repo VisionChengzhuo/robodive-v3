@@ -1375,7 +1375,12 @@ class PreemptibleSessionProxy:
                     prep.invalidate_wave()
                 if cag is not None:
                     cag.on_non_motion_op(op)
-            return self._session.dispatch(name, args, kwargs)
+            try:
+                return self._session.dispatch(name, args, kwargs)
+            except BaseException:
+                if cag is not None:
+                    cag.on_motion_exception("passive_op_exc")
+                raise
 
         if op != "goto":
             return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep, cag=cag)

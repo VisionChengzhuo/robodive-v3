@@ -33,7 +33,10 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import ssl
+import stat
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -75,6 +78,59 @@ _HARD_INVALID_PERC_OPS: Set[str] = {
     "things",
     "task",
 }
+
+_SAFE_STATUS_TOKENS: Set[str] = {
+    "ok",
+    "in_flight",
+    "streaming",
+    "admitted",
+    "cancelled",
+    "stale_hard_epoch",
+    "pool_cap",
+    "hard_epoch_mismatch",
+    "ttl_expired",
+    "obs_too_old",
+    "holding_flipped",
+    "tcp_drift",
+    "stale_replay",
+    "holding_safety_veto",
+    "holding_retry_suppressed",
+    "ik_unreachable",
+    "trailing_error_or_perception",
+    "motion_exception",
+    "early_stop",
+    "look_exception",
+    "passive_op_exc",
+    "episode_end",
+    "exception",
+    "rejected_empty_code",
+    "rejected_syntax_error",
+    "rejected_non_action_perception",
+    "rejected_non_action_finish",
+    "rejected_non_action_no_tool",
+    "rejected_invalid_robot_api",
+    "rejected_invalid_tool_call",
+}
+
+_SAFE_EXC_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,39}$")
+
+
+def _sanitize_status_reason(reason: str) -> str:
+    """Restrict persisted JSONL status/reason values to a strict safe allowlist (never leak URLs/secrets)."""
+    raw = str(reason or "").strip()
+    if raw in _SAFE_STATUS_TOKENS:
+        return raw
+    if raw.startswith("perception_op:"):
+        op = raw.split(":", 1)[1].strip().lower()
+        if op in _HARD_INVALID_PERC_OPS:
+            return f"perception_op:{op}"
+        return "perception_op:other"
+    if raw.startswith("error:"):
+        cls_nm = raw.split(":", 1)[1].strip()
+        if _SAFE_EXC_NAME_RE.match(cls_nm):
+            return f"error:{cls_nm}"
+        return "error:Exception"
+    return "exception"
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -136,12 +192,48 @@ def _url_origin(url: str) -> Tuple[str, str, Optional[int]]:
     return (scheme, host, port)
 
 
+def _copy_rgb(rgb: Any) -> Any:
+    """Make an immutable private copy of camera RGB arrays/images so driver buffer reuse cannot mutate snapshots."""
+    if rgb is None:
+        return None
+    try:
+        if isinstance(rgb, np.ndarray):
+            return np.array(rgb, copy=True)
+        if isinstance(rgb, Image.Image):
+            return rgb.copy()
+        if hasattr(rgb, "copy") and callable(rgb.copy):
+            return rgb.copy()
+    except Exception:
+        pass
+    return copy.deepcopy(rgb)
+
+
+def _has_valid_rgb_image(obj: Any) -> bool:
+    """Return True iff `obj` contains at least one non-empty RGB image array, PIL image, or image bytes."""
+    if obj is None:
+        return False
+    if isinstance(obj, np.ndarray):
+        return obj.ndim == 3 and obj.shape[0] > 0 and obj.shape[1] > 0 and obj.shape[2] >= 3
+    if isinstance(obj, Image.Image):
+        w, h = obj.size
+        return w > 0 and h > 0
+    if isinstance(obj, (bytes, bytearray)):
+        return len(obj) > 0
+    if isinstance(obj, str):
+        return len(obj.strip()) > 0
+    if isinstance(obj, Mapping):
+        return any(_has_valid_rgb_image(v) for k, v in obj.items() if str(k) != "_overlay_meta")
+    if isinstance(obj, (list, tuple)):
+        return any(_has_valid_rgb_image(v) for v in obj)
+    return False
+
+
 def _encode_rgb_jpeg_data_url(rgb: Any, *, max_side: int = 448, quality: int = 85) -> Optional[str]:
     if rgb is None:
         return None
     try:
         arr = np.asarray(rgb)
-        if arr.ndim != 3 or arr.shape[2] < 3:
+        if arr.ndim != 3 or arr.shape[0] <= 0 or arr.shape[1] <= 0 or arr.shape[2] < 3:
             return None
         if arr.dtype != np.uint8:
             arr = np.clip(arr, 0, 255).astype(np.uint8)
@@ -170,29 +262,36 @@ def _extract_primary_tool_name(tools: Sequence[Mapping[str, Any]]) -> str:
     return "python"
 
 
-def _extract_code_from_tool_call(tc: Mapping[str, Any]) -> str:
+def _extract_code_from_tool_call(tc: Mapping[str, Any]) -> Optional[str]:
+    """Extract Python `code` from a tool call; returns None if arguments are malformed/non-dict JSON."""
     fn = tc.get("function")
     raw_args: Any = fn.get("arguments") if isinstance(fn, Mapping) else tc.get("arguments")
     if isinstance(raw_args, Mapping):
         code = raw_args.get("code")
-        return str(code).strip() if isinstance(code, str) else ""
+        return str(code).strip() if isinstance(code, str) else None
     if isinstance(raw_args, str) and raw_args.strip():
         try:
             parsed = json.loads(raw_args)
             if isinstance(parsed, Mapping) and isinstance(parsed.get("code"), str):
                 return parsed["code"].strip()
         except Exception:
-            return ""
-    return ""
+            return None
+    return None
 
 
-def _extract_code_from_reply(reply: Reply) -> str:
+def _extract_all_codes_from_reply(reply: Reply) -> Tuple[List[str], bool]:
+    """Return `(codes, all_calls_valid)` covering EVERY tool call in `reply.calls`."""
     calls = getattr(reply, "calls", None) or []
-    for tc in calls:
-        if isinstance(tc, Mapping):
+    if calls:
+        codes: List[str] = []
+        for tc in calls:
+            if not isinstance(tc, Mapping):
+                return [], False
             code = _extract_code_from_tool_call(tc)
-            if code:
-                return code
+            if not code:
+                return [], False
+            codes.append(code)
+        return codes, True
     txt = str(getattr(reply, "text", "") or "").strip()
     if "```" in txt:
         parts = txt.split("```")
@@ -202,8 +301,17 @@ def _extract_code_from_reply(reply: Reply) -> str:
                 blk = blk[6:]
             elif blk.startswith("py"):
                 blk = blk[2:]
-            return blk.strip()
-    return ""
+            blk = blk.strip()
+            if blk:
+                return [blk], True
+    return [], True
+
+
+def _extract_code_from_reply(reply: Reply) -> str:
+    codes, ok = _extract_all_codes_from_reply(reply)
+    if not ok or not codes:
+        return ""
+    return "\n".join(codes)
 
 
 def _classify_code_kind(code: str) -> str:
@@ -255,6 +363,18 @@ def _last_assistant_code(conv_wire: Sequence[Mapping[str, Any]]) -> str:
                         return code
             return ""
     return ""
+
+
+def _ends_with_unresolved_tool_call(conv_wire: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True if `conv_wire` ends with an `assistant` message carrying unresolved `tool_calls`."""
+    if not conv_wire:
+        return False
+    tail = conv_wire[-1]
+    if str(tail.get("role") or "").strip().lower() == "assistant":
+        tcs = tail.get("tool_calls")
+        if isinstance(tcs, (list, tuple)) and len(tcs) > 0:
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -399,6 +519,7 @@ class LiveObsSnapshot:
     motion_seq: int = 0
     committed_seq: int = 0
     obs_ts: float = 0.0
+    rgb_ts: float = 0.0
     primary_rgb: Any = None
     wrist_rgb: Any = None
     left_wrist_rgb: Any = None
@@ -441,6 +562,9 @@ class CAGCandidate:
     reply: Reply
     kind: str
     actions: List[Dict[str, Any]] = field(default_factory=list)
+    rgb_ts: float = 0.0
+    arms_tcp_at_spawn: Optional[Dict[str, Tuple[float, float, float]]] = None
+    ik_verified: bool = False
     prompt_tokens: int = 0
     completion_tokens: int = 0
     reasoning_tokens: int = 0
@@ -458,7 +582,7 @@ class CAGCandidate:
 class CAGSelectionResult:
     hit: bool = False
     chosen: Optional[CAGCandidate] = None
-    decision: str = "empty"  # hit_fresh | hit_contingency | joined_inflight | replan | low_conf | empty | consec_cap | s1_error | no_s1_client
+    decision: str = "empty"
     conf: float = 0.0
     margin: float = 0.0
     s1_latency_ms: float = 0.0
@@ -492,6 +616,8 @@ class CAGTimelineLogger:
         row.setdefault("ts_unix", round(time.time(), 4))
         if "endpoint" in row and row["endpoint"]:
             row["endpoint"] = _sanitize_url(str(row["endpoint"]))
+        if "status" in row and row["status"]:
+            row["status"] = _sanitize_status_reason(str(row["status"]))
         with self._lock:
             self._records.append(row)
 
@@ -531,7 +657,7 @@ class CAGTimelineLogger:
                 "t_spawn": self.rel_t(t_spawn),
                 "t_first_tok": (self.rel_t(t_first_tok) if t_first_tok is not None else None),
                 "t_done": (self.rel_t(t_done) if t_done is not None else None),
-                "status": str(status),
+                "status": _sanitize_status_reason(status),
                 "prompt_tok": int(prompt_tok),
                 "comp_tok": int(comp_tok),
                 "reas_tok": int(reas_tok),
@@ -625,17 +751,53 @@ class CAGTimelineLogger:
             return list(self._records)
 
     def write_jsonl(self, ep_dir: Path) -> Path:
+        """Atomically write `cag_timeline.jsonl` with strict symlink, hardlink, and O_EXCL temp-file safety."""
         ep_dir = Path(ep_dir)
+        if ep_dir.is_symlink():
+            raise RuntimeError(f"Refusing to write CAG timeline into symlinked directory: {ep_dir}")
         ep_dir.mkdir(parents=True, exist_ok=True)
+        # Re-check directory itself after mkdir
+        dir_st = os.lstat(ep_dir)
+        if not stat.S_ISDIR(dir_st.st_mode) or stat.S_ISLNK(dir_st.st_mode):
+            raise RuntimeError(f"Invalid CAG timeline directory: {ep_dir}")
+
         out = ep_dir / "cag_timeline.jsonl"
-        tmp = ep_dir / f".cag_timeline.{os.getpid()}.{threading.get_ident()}.tmp"
-        if out.is_symlink() or tmp.is_symlink():
-            raise RuntimeError(f"Refusing to write CAG timeline to symlink: {out}")
+        try:
+            out_st = os.lstat(out)
+            if stat.S_ISLNK(out_st.st_mode) or not stat.S_ISREG(out_st.st_mode) or out_st.st_nlink > 1:
+                raise RuntimeError(f"Refusing to overwrite symlink/hardlink/non-regular timeline target: {out}")
+        except FileNotFoundError:
+            pass
+
         recs = self.records()
-        with open(tmp, "w", encoding="utf-8") as f:
-            for r in recs:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        os.replace(tmp, out)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(ep_dir),
+                prefix=".cag_timeline.",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                tmp_path = Path(f.name)
+                for r in recs:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            # Re-verify target right before atomic replace
+            try:
+                out_st2 = os.lstat(out)
+                if stat.S_ISLNK(out_st2.st_mode) or not stat.S_ISREG(out_st2.st_mode) or out_st2.st_nlink > 1:
+                    raise RuntimeError(f"Refusing to overwrite symlink/hardlink timeline target: {out}")
+            except FileNotFoundError:
+                pass
+            os.replace(tmp_path, out)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
         return out
 
 
@@ -658,8 +820,9 @@ class CandidatePool:
         self._holding_vetoed = 0
 
     def _record_evict(self, cand: CAGCandidate, reason: str) -> None:
+        safe_reason = _sanitize_status_reason(reason)
         with self._lock:
-            self._eviction_hist[reason] = self._eviction_hist.get(reason, 0) + 1
+            self._eviction_hist[safe_reason] = self._eviction_hist.get(safe_reason, 0) + 1
         self._timeline.log_s2(
             event="evict",
             req_id=cand.req_id,
@@ -673,7 +836,7 @@ class CandidatePool:
             t_spawn=cand.spawn_ts,
             t_first_tok=cand.first_tok_ts,
             t_done=cand.done_ts,
-            status=reason,
+            status=safe_reason,
             prompt_tok=cand.prompt_tokens,
             comp_tok=cand.completion_tokens,
             reas_tok=cand.reasoning_tokens,
@@ -681,26 +844,36 @@ class CandidatePool:
         )
 
     def admit(self, cand: CAGCandidate) -> Tuple[bool, str]:
-        """Pre-pool static admission (syntax, action check, AST robot API guard). Safe from background thread."""
-        code = str(cand.code or "").strip()
-        if not code:
-            with self._lock:
-                self._non_action_rejected += 1
-            return False, "empty_code"
-        kind = _classify_code_kind(code)
-        cand.kind = kind
-        if kind == "syntax_error":
-            with self._lock:
-                self._syntax_rejected += 1
-            return False, "syntax_error"
-        if kind != "action":
-            with self._lock:
-                self._non_action_rejected += 1
-            return False, f"non_action_{kind}"
-        if _has_invalid_robot_api_usage(code):
+        """Pre-pool static admission screening EVERY tool call in `cand.reply` (syntax, action, AST robot API guard)."""
+        codes, calls_valid = _extract_all_codes_from_reply(cand.reply)
+        if not calls_valid:
             with self._lock:
                 self._api_rejected += 1
-            return False, "invalid_robot_api"
+            return False, "invalid_tool_call"
+        if not codes:
+            raw_code = str(cand.code or "").strip()
+            if not raw_code:
+                with self._lock:
+                    self._non_action_rejected += 1
+                return False, "empty_code"
+            codes = [raw_code]
+
+        for c_part in codes:
+            k_part = _classify_code_kind(c_part)
+            if k_part == "syntax_error":
+                with self._lock:
+                    self._syntax_rejected += 1
+                return False, "syntax_error"
+            if k_part != "action":
+                with self._lock:
+                    self._non_action_rejected += 1
+                return False, f"non_action_{k_part}"
+            if _has_invalid_robot_api_usage(c_part):
+                with self._lock:
+                    self._api_rejected += 1
+                return False, "invalid_robot_api"
+
+        cand.kind = "action"
 
         evicted: List[CAGCandidate] = []
         with self._lock:
@@ -713,12 +886,26 @@ class CandidatePool:
             self._record_evict(ev, "pool_cap")
         return True, "admitted"
 
+    def drain_below_hard_epoch(self, new_hard_epoch: int) -> List[CAGCandidate]:
+        """Atomically remove all candidates with `hard_epoch < new_hard_epoch` (caller logs evictions outside locks)."""
+        with self._lock:
+            keep: List[CAGCandidate] = []
+            removed: List[CAGCandidate] = []
+            for c in self._items:
+                if c.hard_epoch < new_hard_epoch:
+                    removed.append(c)
+                else:
+                    keep.append(c)
+            self._items = keep
+            return removed
+
     def flush_all(self, reason: str) -> int:
+        safe_reason = _sanitize_status_reason(reason)
         with self._lock:
             old = list(self._items)
             self._items.clear()
         for c in old:
-            self._record_evict(c, reason)
+            self._record_evict(c, safe_reason)
         return len(old)
 
     def size(self) -> int:
@@ -738,6 +925,30 @@ class CandidatePool:
                 prev_v = cand.arms_holding_at_spawn.get(arm_k)
                 if cur_v is not None and prev_v is not None and cur_v != prev_v:
                     return True
+        return False
+
+    @staticmethod
+    def _tcp_drifted(
+        cand: CAGCandidate,
+        live_tcp: Optional[Tuple[float, float, float]],
+        live_arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]],
+        max_drift_m: float,
+    ) -> bool:
+        if live_tcp is not None and cand.tcp_at_spawn is not None:
+            try:
+                if math.dist(live_tcp, cand.tcp_at_spawn) > max_drift_m:
+                    return True
+            except Exception:
+                return True
+        if live_arms_tcp and cand.arms_tcp_at_spawn:
+            for ak, cur_pt in live_arms_tcp.items():
+                prev_pt = cand.arms_tcp_at_spawn.get(ak)
+                if cur_pt is not None and prev_pt is not None:
+                    try:
+                        if math.dist(cur_pt, prev_pt) > max_drift_m:
+                            return True
+                    except Exception:
+                        return True
         return False
 
     @staticmethod
@@ -798,7 +1009,7 @@ class CandidatePool:
         max_candidates: int = 4,
         min_obs_epoch: int = 0,
     ) -> Tuple[List[CAGCandidate], int]:
-        """Main-thread candidate filtering: TTL, epochs, holding flip/safety, TCP drift, replay, IK, 3D dedup."""
+        """Main-thread candidate filtering: TTL, rgb_ts age, epochs, holding flip/safety, dual-arm TCP drift, replay, fail-closed IK, 3D dedup."""
         now = time.monotonic()
         with self._lock:
             raw_items = list(self._items)
@@ -839,30 +1050,29 @@ class CandidatePool:
         )
 
         for c in raw_items:
-            # 1. Hard epoch & TTL & obs age -> permanently evict from pool
+            # 1. Hard epoch & TTL & RGB/obs age -> permanently evict from pool
             if c.hard_epoch != live_snap.hard_epoch:
                 evicted_pairs.append((c, "hard_epoch_mismatch"))
                 continue
             if (now - c.done_ts) > self._cfg.ttl_s:
                 evicted_pairs.append((c, "ttl_expired"))
                 continue
+            if c.rgb_ts > 0.0 and (now - c.rgb_ts) > self._cfg.max_obs_age_s:
+                evicted_pairs.append((c, "obs_too_old"))
+                continue
             if c.obs_ts > 0.0 and (now - c.obs_ts) > self._cfg.max_obs_age_s:
                 evicted_pairs.append((c, "obs_too_old"))
                 continue
 
-            # 2. Holding flip guard on live_fresh_* (spawned pre-flip)
+            # 2. Holding flip guard on live_fresh_* (single & dual-arm)
             if c.is_fresh and self._holding_flipped(c, live_holding, live_arms_holding):
                 evicted_pairs.append((c, "holding_flipped"))
                 continue
 
-            # 3. TCP drift guard on live_fresh_*
-            if c.is_fresh and live_tcp is not None and c.tcp_at_spawn is not None:
-                try:
-                    if math.dist(live_tcp, c.tcp_at_spawn) > self._cfg.max_tcp_drift_m:
-                        evicted_pairs.append((c, "tcp_drift"))
-                        continue
-                except Exception:
-                    pass
+            # 3. Single-arm & dual-arm TCP drift guard on live_fresh_*
+            if c.is_fresh and self._tcp_drifted(c, live_tcp, live_arms_tcp, self._cfg.max_tcp_drift_m):
+                evicted_pairs.append((c, "tcp_drift"))
+                continue
 
             # 4. Replay & holding-safety guards (reuse contingency.py battle-tested filters)
             opt_c = self._to_contingency_option(c, c.req_id)
@@ -908,15 +1118,19 @@ class CandidatePool:
             if (not c.is_fresh) and not allow_stale_contingency:
                 continue
 
-            # 5. Main-thread-only dry_run IK verification
+            # 5. Main-thread-only fail-closed dry_run IK verification
+            c.ik_verified = False
             if ik_check_fn is not None:
                 ik_ok = True
+                checked_any_goto = False
                 for act in c.actions:
                     if act.get("fn") != "goto":
                         continue
+                    checked_any_goto = True
                     txyz = act.get("target_xyz")
                     if txyz is None:
-                        continue
+                        ik_ok = False
+                        break
                     try:
                         res = ik_check_fn(
                             txyz,
@@ -925,20 +1139,22 @@ class CandidatePool:
                             roll=act.get("roll"),
                             arm=act.get("arm"),
                         )
-                        if isinstance(res, Mapping) and res.get("reachable") is False:
-                            ik_ok = False
-                            break
                     except Exception:
-                        continue
+                        ik_ok = False
+                        break
+                    if not isinstance(res, Mapping) or res.get("reachable") is not True:
+                        ik_ok = False
+                        break
                 if not ik_ok:
                     with self._lock:
                         self._ik_rejected += 1
                     evicted_pairs.append((c, "ik_unreachable"))
                     continue
+                if checked_any_goto:
+                    c.ik_verified = True
 
             survivors.append(c)
 
-        # Remove permanently evicted items without clobbering newly admitted items from background thread
         evicted_ids = {c.req_id for c, _ in evicted_pairs}
         if evicted_ids:
             with self._lock:
@@ -949,7 +1165,6 @@ class CandidatePool:
         if not survivors:
             return [], pool_size_raw
 
-        # Prefer fresher obs_epoch, then live_fresh over contingency, then deeper reasoning
         survivors.sort(
             key=lambda c: (
                 int(c.obs_epoch),
@@ -987,9 +1202,36 @@ class CandidatePool:
                 self._spatial_dedup_dropped += int(dropped)
         return [by_id[o.option_id] for o in kept_opts if o.option_id in by_id]
 
-    def consume(self, req_id: str) -> None:
+    def consume(
+        self,
+        req_id: str,
+        *,
+        expected_hard_epoch: Optional[int] = None,
+        now: Optional[float] = None,
+    ) -> Optional[CAGCandidate]:
+        """Atomically pop and re-verify presence, hard_epoch, TTL, and RGB age right before returning a hit."""
+        ts = time.monotonic() if now is None else float(now)
+        evicted_reason: Optional[str] = None
+        found: Optional[CAGCandidate] = None
         with self._lock:
-            self._items = [c for c in self._items if c.req_id != req_id]
+            for idx, c in enumerate(self._items):
+                if c.req_id == req_id:
+                    found = self._items.pop(idx)
+                    break
+        if found is None:
+            return None
+        if expected_hard_epoch is not None and found.hard_epoch != expected_hard_epoch:
+            evicted_reason = "hard_epoch_mismatch"
+        elif (ts - found.done_ts) > self._cfg.ttl_s:
+            evicted_reason = "ttl_expired"
+        elif found.rgb_ts > 0.0 and (ts - found.rgb_ts) > self._cfg.max_obs_age_s:
+            evicted_reason = "obs_too_old"
+        elif found.obs_ts > 0.0 and (ts - found.obs_ts) > self._cfg.max_obs_age_s:
+            evicted_reason = "obs_too_old"
+        if evicted_reason is not None:
+            self._record_evict(found, evicted_reason)
+            return None
+        return found
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
@@ -1064,7 +1306,10 @@ class ContinuousS2Scheduler:
         self._pool_cond = threading.Condition(self._state_lock)
         self._live_snap = LiveObsSnapshot()
         self._armed = False  # Armed after Turn 1 completes (preserves Turn-1 Deep-CoT Anchor!)
+        self._context_invalidated = False  # Pauses spawning after hard_invalidate until fresh conv arrives!
         self._closed = False
+        self._disabled_due_to_error = False
+        self._init_error = ""
         self._req_seq = 0
         self._rr_slot_cursor = 0
         self._rr_ep_cursor = 0
@@ -1089,17 +1334,29 @@ class ContinuousS2Scheduler:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
+    @property
+    def disabled_due_to_error(self) -> bool:
+        with self._state_lock:
+            return self._disabled_due_to_error
+
+    @property
+    def init_error(self) -> str:
+        with self._state_lock:
+            return self._init_error
+
     def start(self) -> None:
         with self._state_lock:
-            if self._closed or self._thread is not None:
+            if self._closed or self._disabled_due_to_error or self._thread is not None:
                 return
+            self._stop_event.clear()
             self._thread = threading.Thread(target=self._thread_main, name="cag-s2-scheduler", daemon=True)
             th = self._thread
         th.start()
 
     def arm(self) -> None:
         with self._state_lock:
-            self._armed = True
+            if not self._closed and not self._disabled_due_to_error:
+                self._armed = True
         self._notify_loop()
 
     def pause(self) -> None:
@@ -1143,6 +1400,7 @@ class ContinuousS2Scheduler:
                 motion_seq=prev.motion_seq,
                 committed_seq=new_committed,
                 obs_ts=prev.obs_ts,
+                rgb_ts=prev.rgb_ts,
                 primary_rgb=prev.primary_rgb,
                 wrist_rgb=prev.wrist_rgb,
                 left_wrist_rgb=prev.left_wrist_rgb,
@@ -1153,13 +1411,14 @@ class ContinuousS2Scheduler:
                 arms_holding=prev.arms_holding,
                 active_summary=str(active_summary or prev.active_summary),
                 active_code=str(active_code),
-                active_actions=tuple(dict(a) for a in active_actions),
+                active_actions=tuple(copy.deepcopy(dict(a)) for a in active_actions),
                 conv_wire=tuple(copy.deepcopy(dict(m)) for m in conv_wire),
                 tools=tuple(copy.deepcopy(dict(t)) for t in tools),
                 task_description=str(task_description or prev.task_description),
                 is_in_motion=prev.is_in_motion,
             )
             self._live_snap = snap
+            self._context_invalidated = False
         self._notify_loop()
         return snap
 
@@ -1179,8 +1438,23 @@ class ContinuousS2Scheduler:
         is_in_motion: Optional[bool] = None,
         obs_ts: Optional[float] = None,
     ) -> LiveObsSnapshot:
-        """Main-thread-only immutable LiveObsSnapshot publication. Bumps obs_epoch; does NOT cancel in-flight."""
+        """Main-thread-only immutable LiveObsSnapshot publication. Deep-copies RGB & dicts; tracks separate `rgb_ts`."""
         now = float(obs_ts if obs_ts is not None else time.monotonic())
+        has_new_rgb = any(x is not None for x in (primary_rgb, wrist_rgb, left_wrist_rgb))
+        c_primary = _copy_rgb(primary_rgb) if primary_rgb is not None else None
+        c_wrist = _copy_rgb(wrist_rgb) if wrist_rgb is not None else None
+        c_left_wrist = _copy_rgb(left_wrist_rgb) if left_wrist_rgb is not None else None
+        c_proj = copy.deepcopy(dict(projectors)) if projectors is not None else None
+        c_arms_tcp = (
+            {str(k): (float(v[0]), float(v[1]), float(v[2])) for k, v in arms_tcp.items() if len(v) >= 3}
+            if arms_tcp is not None
+            else None
+        )
+        c_arms_hold = (
+            {str(k): (bool(v) if isinstance(v, bool) else None) for k, v in arms_holding.items()}
+            if arms_holding is not None
+            else None
+        )
         with self._state_lock:
             prev = self._live_snap
             snap = LiveObsSnapshot(
@@ -1190,14 +1464,15 @@ class ContinuousS2Scheduler:
                 motion_seq=int(motion_seq) if motion_seq is not None else prev.motion_seq,
                 committed_seq=prev.committed_seq,
                 obs_ts=now,
-                primary_rgb=primary_rgb if primary_rgb is not None else prev.primary_rgb,
-                wrist_rgb=wrist_rgb if wrist_rgb is not None else prev.wrist_rgb,
-                left_wrist_rgb=left_wrist_rgb if left_wrist_rgb is not None else prev.left_wrist_rgb,
-                projectors=dict(projectors) if projectors is not None else prev.projectors,
+                rgb_ts=(now if has_new_rgb else prev.rgb_ts),
+                primary_rgb=c_primary if c_primary is not None else prev.primary_rgb,
+                wrist_rgb=c_wrist if c_wrist is not None else prev.wrist_rgb,
+                left_wrist_rgb=c_left_wrist if c_left_wrist is not None else prev.left_wrist_rgb,
+                projectors=c_proj if c_proj is not None else prev.projectors,
                 tcp_xyz=tcp_xyz if tcp_xyz is not None else prev.tcp_xyz,
-                arms_tcp=dict(arms_tcp) if arms_tcp is not None else prev.arms_tcp,
+                arms_tcp=c_arms_tcp if c_arms_tcp is not None else prev.arms_tcp,
                 holding=holding if holding is not None else prev.holding,
-                arms_holding=dict(arms_holding) if arms_holding is not None else prev.arms_holding,
+                arms_holding=c_arms_hold if c_arms_hold is not None else prev.arms_holding,
                 active_summary=str(active_summary) if active_summary is not None else prev.active_summary,
                 active_code=prev.active_code,
                 active_actions=prev.active_actions,
@@ -1211,7 +1486,8 @@ class ContinuousS2Scheduler:
         return snap
 
     def invalidate_hard(self, reason: str) -> int:
-        """Hard invalidation (perception stdout / exception / episode end): bump hard_epoch, flush pool, cancel stale."""
+        """Hard invalidation: bump hard_epoch, pause spawns until fresh conv arrives, drain pool atomically, cancel stale."""
+        safe_reason = _sanitize_status_reason(reason)
         with self._state_lock:
             prev = self._live_snap
             new_hard = prev.hard_epoch + 1
@@ -1222,9 +1498,10 @@ class ContinuousS2Scheduler:
                 motion_seq=prev.motion_seq,
                 committed_seq=prev.committed_seq,
                 obs_ts=prev.obs_ts,
-                primary_rgb=prev.primary_rgb,
-                wrist_rgb=prev.wrist_rgb,
-                left_wrist_rgb=prev.left_wrist_rgb,
+                rgb_ts=0.0,
+                primary_rgb=None,
+                wrist_rgb=None,
+                left_wrist_rgb=None,
                 projectors=prev.projectors,
                 tcp_xyz=prev.tcp_xyz,
                 arms_tcp=prev.arms_tcp,
@@ -1238,12 +1515,16 @@ class ContinuousS2Scheduler:
                 task_description=prev.task_description,
                 is_in_motion=False,
             )
+            self._context_invalidated = True
+            # Lock order: _state_lock -> _pool._lock (strict DAG, zero cycle)
+            removed = self._pool.drain_below_hard_epoch(new_hard)
             stale_tasks = [
                 rec.task for rec in self._inflight.values() if rec.hard_epoch < new_hard and rec.task is not None
             ]
             loop = self._loop
             self._pool_cond.notify_all()
-        self._pool.flush_all(reason)
+        for c in removed:
+            self._pool._record_evict(c, safe_reason)
         if loop is not None and stale_tasks:
             for t in stale_tasks:
                 try:
@@ -1281,15 +1562,17 @@ class ContinuousS2Scheduler:
         allowed_branch_prefixes: Optional[Tuple[str, ...]] = None,
         stop: Callable[[], bool] = lambda: False,
     ) -> Tuple[bool, int, float]:
-        """Block up to `timeout_s` waiting for the next healthy in-flight staggered S2 request to land."""
+        """Block up to `timeout_s` waiting for the next healthy in-flight staggered S2 request (NEVER calls `stop()` under lock)."""
         t0 = time.monotonic()
+        start_seq = self.arrival_seq() if after_seq is None else int(after_seq)
         if timeout_s <= 0.0:
-            return False, (after_seq if after_seq is not None else self.arrival_seq()), 0.0
+            return False, start_seq, 0.0
         deadline = t0 + float(timeout_s)
-        with self._pool_cond:
-            start_seq = self._arrival_seq if after_seq is None else int(after_seq)
-            while True:
-                if self._closed or stop():
+        while True:
+            if stop():
+                return False, self.arrival_seq(), max(0.0, time.monotonic() - t0)
+            with self._pool_cond:
+                if self._closed or self._disabled_due_to_error:
                     return False, self._arrival_seq, max(0.0, time.monotonic() - t0)
                 if self._arrival_seq > start_seq:
                     return True, self._arrival_seq, max(0.0, time.monotonic() - t0)
@@ -1313,9 +1596,8 @@ class ContinuousS2Scheduler:
 
     def close(self) -> None:
         with self._state_lock:
-            if self._closed:
+            if self._closed and (self._thread is None or not self._thread.is_alive()):
                 return
-            self._closed = True
             self._armed = False
             self._stop_event.set()
             loop = self._loop
@@ -1325,6 +1607,10 @@ class ContinuousS2Scheduler:
             self._notify_loop()
         if th is not None and th.is_alive():
             th.join(timeout=3.0)
+        with self._state_lock:
+            if th is None or not th.is_alive():
+                self._closed = True
+                self._thread = None
 
     def _notify_loop(self) -> None:
         loop = self._loop
@@ -1342,15 +1628,22 @@ class ContinuousS2Scheduler:
         self._wake_event = asyncio.Event()
         try:
             loop.run_until_complete(self._scheduler_loop())
-        except Exception:
-            pass
+        except Exception as exc:
+            with self._state_lock:
+                self._init_error = type(exc).__name__
+                self._disabled_due_to_error = True
+                self._armed = False
+                self._pool_cond.notify_all()
         finally:
             try:
                 loop.close()
             except Exception:
                 pass
-            self._loop = None
-            self._wake_event = None
+            with self._state_lock:
+                self._loop = None
+                self._wake_event = None
+                if self._disabled_due_to_error:
+                    self._thread = None
 
     def _pick_endpoint(self, slot: SlotSpec) -> Tuple[str, str, str]:
         """Return `(endpoint_url, model_name, api_key)` respecting admission load and credential isolation."""
@@ -1433,10 +1726,13 @@ class ContinuousS2Scheduler:
     def _maybe_spawn_one(self, client: httpx.AsyncClient, active_tasks: Set[asyncio.Task[Any]]) -> None:
         now = time.monotonic()
         with self._state_lock:
-            if self._closed or not self._armed:
+            if self._closed or self._disabled_due_to_error or not self._armed or self._context_invalidated:
                 return
             snap = self._live_snap
             if not snap.conv_wire or not snap.tools:
+                return
+            # P1-12: Never append user context directly after an unresolved assistant tool call
+            if _ends_with_unresolved_tool_call(snap.conv_wire):
                 return
             if len(self._inflight) >= self._cfg.concurrency:
                 return
@@ -1453,9 +1749,19 @@ class ContinuousS2Scheduler:
             return
 
         with self._state_lock:
-            if self._closed or not self._armed or len(self._inflight) >= self._cfg.concurrency:
+            if (
+                self._closed
+                or self._disabled_due_to_error
+                or not self._armed
+                or self._context_invalidated
+                or len(self._inflight) >= self._cfg.concurrency
+            ):
                 return
             if slot.slot_id in self._inflight_slots:
+                return
+            # Re-read latest snapshot atomically under lock
+            snap = self._live_snap
+            if not snap.conv_wire or not snap.tools or _ends_with_unresolved_tool_call(snap.conv_wire):
                 return
             self._req_seq += 1
             req_id = f"cag-{self._req_seq:04d}-s{slot.slot_id}"
@@ -1494,11 +1800,10 @@ class ContinuousS2Scheduler:
 
     def _build_slot_messages(self, snap: LiveObsSnapshot, slot: SlotSpec) -> List[Dict[str, Any]]:
         """Share verbatim `conv_wire` prefix (90%+ KV cache hit) + synthetic Turn-(t-1) + compact live-obs tail."""
-        msgs: List[Dict[str, Any]] = [dict(m) for m in snap.conv_wire]
+        msgs: List[Dict[str, Any]] = [copy.deepcopy(dict(m)) for m in snap.conv_wire]
         tool_name = _extract_primary_tool_name(snap.tools)
 
-        # Synthetic Turn-(t-1) anti-replay guard (#85/#93): when active_code is executing in S0 and not yet
-        # appended to conv_wire as an assistant+tool pair, inject it so S2 plans the NEXT stage instead of replaying!
+        # Synthetic Turn-(t-1) anti-replay guard (#85/#93)
         raw_code = str(snap.active_code or "").strip()
         if raw_code and msgs:
             tail_role = str(msgs[-1].get("role") or "").strip().lower()
@@ -1579,6 +1884,165 @@ class ContinuousS2Scheduler:
             msgs.append({"role": "user", "content": parts})
         return msgs
 
+    async def _stream_slot_http(
+        self,
+        client: httpx.AsyncClient,
+        rec: _InFlightRecord,
+        slot: SlotSpec,
+        snap: LiveObsSnapshot,
+        ep_url: str,
+        model_name: str,
+        api_key: str,
+        tool_name: str,
+    ) -> Tuple[Optional[float], List[str], List[str], Dict[int, Dict[str, str]], Optional[str], Dict[str, Any], bool]:
+        msgs = self._build_slot_messages(snap, slot)
+        payload: Dict[str, Any] = {
+            "model": model_name,
+            "messages": msgs,
+            "tools": list(snap.tools),
+            "tool_choice": "auto",
+            "max_tokens": int(slot.max_tokens),
+            "temperature": 0.4 if slot.branch_type.startswith("live_fresh") else 0.2,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if not slot.enable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        elif slot.reasoning_effort:
+            payload["chat_template_kwargs"] = {"reasoning_effort": slot.reasoning_effort}
+
+        url = ep_url.rstrip("/") + "/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+        t_first_tok: Optional[float] = None
+        content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        tc_acc: Dict[int, Dict[str, str]] = {}
+        finish_reason: Optional[str] = None
+        raw_usage: Dict[str, Any] = {}
+        saw_done = False
+
+        async with client.stream(
+            "POST",
+            url,
+            json=payload,
+            headers=headers,
+            timeout=self._cfg.request_timeout_s,
+        ) as resp:
+            resp.raise_for_status()
+            ctype = str(resp.headers.get("content-type") or "").lower()
+            if "event-stream" not in ctype:
+                body_bytes = await resp.aread()
+                obj = json.loads(body_bytes.decode("utf-8", "replace"))
+                if not isinstance(obj, dict):
+                    raise RuntimeError("non_dict_json_response")
+                if "error" in obj and obj["error"]:
+                    raise RuntimeError("api_error")
+                t_first_tok = time.monotonic()
+                self._timeline.log_s2(
+                    event="first_tok",
+                    req_id=rec.req_id,
+                    slot_id=slot.slot_id,
+                    model=model_name,
+                    endpoint=ep_url,
+                    branch_type=slot.branch_type,
+                    obs_epoch=snap.obs_epoch,
+                    hard_epoch=snap.hard_epoch,
+                    motion_seq=snap.motion_seq,
+                    t_spawn=rec.spawn_ts,
+                    t_first_tok=t_first_tok,
+                    status="streaming",
+                )
+                if isinstance(obj.get("usage"), dict):
+                    raw_usage = dict(obj["usage"])
+                choices = obj.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    c0 = choices[0]
+                    finish_reason = c0.get("finish_reason")
+                    msg0 = c0.get("message") or {}
+                    if isinstance(msg0.get("content"), str):
+                        content_parts.append(msg0["content"])
+                    if msg0.get("reasoning_content") or msg0.get("reasoning"):
+                        reasoning_parts.append(str(msg0.get("reasoning_content") or msg0.get("reasoning")))
+                    for idx_t, tc in enumerate(msg0.get("tool_calls") or []):
+                        if isinstance(tc, dict):
+                            fn0 = tc.get("function") or {}
+                            tc_acc[idx_t] = {
+                                "id": str(tc.get("id") or f"{rec.req_id}_tc{idx_t}"),
+                                "name": str(fn0.get("name") or tool_name),
+                                "arguments": str(fn0.get("arguments") or ""),
+                            }
+                saw_done = True
+            else:
+                async for line in resp.aiter_lines():
+                    if self._stop_event.is_set():
+                        raise asyncio.CancelledError()
+                    s = line.strip()
+                    if not s or not s.startswith("data:"):
+                        continue
+                    data_s = s[5:].strip()
+                    if data_s == "[DONE]":
+                        saw_done = True
+                        break
+                    obj = json.loads(data_s)
+                    if not isinstance(obj, dict):
+                        continue
+                    if "error" in obj and obj["error"]:
+                        raise RuntimeError("sse_error")
+                    u = obj.get("usage")
+                    if isinstance(u, dict):
+                        raw_usage = dict(u)
+                    choices = obj.get("choices") or []
+                    if not choices or not isinstance(choices[0], dict):
+                        continue
+                    c0 = choices[0]
+                    if c0.get("finish_reason"):
+                        finish_reason = str(c0["finish_reason"])
+                    delta = c0.get("delta") or {}
+                    if not isinstance(delta, dict):
+                        continue
+                    c_txt = delta.get("content") or ""
+                    r_txt = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    tcs = delta.get("tool_calls") or []
+                    if c_txt or r_txt or tcs:
+                        if t_first_tok is None:
+                            t_first_tok = time.monotonic()
+                            self._timeline.log_s2(
+                                event="first_tok",
+                                req_id=rec.req_id,
+                                slot_id=slot.slot_id,
+                                model=model_name,
+                                endpoint=ep_url,
+                                branch_type=slot.branch_type,
+                                obs_epoch=snap.obs_epoch,
+                                hard_epoch=snap.hard_epoch,
+                                motion_seq=snap.motion_seq,
+                                t_spawn=rec.spawn_ts,
+                                t_first_tok=t_first_tok,
+                                status="streaming",
+                            )
+                        if c_txt:
+                            content_parts.append(str(c_txt))
+                        if r_txt:
+                            reasoning_parts.append(str(r_txt))
+                        for tc in tcs:
+                            if not isinstance(tc, dict):
+                                continue
+                            ti = int(tc.get("index") or 0)
+                            ent = tc_acc.setdefault(ti, {"id": "", "name": "", "arguments": ""})
+                            if tc.get("id"):
+                                ent["id"] = str(tc["id"])
+                            fn = tc.get("function") or {}
+                            if isinstance(fn, dict):
+                                if fn.get("name"):
+                                    ent["name"] += str(fn["name"])
+                                if fn.get("arguments"):
+                                    ent["arguments"] += str(fn["arguments"])
+        return t_first_tok, content_parts, reasoning_parts, tc_acc, finish_reason, raw_usage, saw_done
+
     async def _run_slot_request(
         self,
         client: httpx.AsyncClient,
@@ -1597,154 +2061,23 @@ class ContinuousS2Scheduler:
         tool_name = _extract_primary_tool_name(snap.tools)
 
         try:
-            msgs = self._build_slot_messages(snap, slot)
-            payload: Dict[str, Any] = {
-                "model": model_name,
-                "messages": msgs,
-                "tools": list(snap.tools),
-                "tool_choice": "auto",
-                "max_tokens": int(slot.max_tokens),
-                "temperature": 0.4 if slot.branch_type.startswith("live_fresh") else 0.2,
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            }
-            if not slot.enable_thinking:
-                payload["chat_template_kwargs"] = {"enable_thinking": False}
-            elif slot.reasoning_effort:
-                payload["chat_template_kwargs"] = {"reasoning_effort": slot.reasoning_effort}
-
-            url = ep_url.rstrip("/") + "/chat/completions"
-            headers = {
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            }
-
-            content_parts: List[str] = []
-            reasoning_parts: List[str] = []
-            tc_acc: Dict[int, Dict[str, str]] = {}
-            finish_reason: Optional[str] = None
-            raw_usage: Dict[str, Any] = {}
-            saw_done = False
-
-            async with client.stream(
-                "POST",
-                url,
-                json=payload,
-                headers=headers,
+            # P1-05: Overall per-request wall deadline (prevents SSE keepalives from pinning slots indefinitely!)
+            (
+                t_first_tok,
+                content_parts,
+                reasoning_parts,
+                tc_acc,
+                finish_reason,
+                raw_usage,
+                saw_done,
+            ) = await asyncio.wait_for(
+                self._stream_slot_http(client, rec, slot, snap, ep_url, model_name, api_key, tool_name),
                 timeout=self._cfg.request_timeout_s,
-            ) as resp:
-                resp.raise_for_status()
-                ctype = str(resp.headers.get("content-type") or "").lower()
-                if "event-stream" not in ctype:
-                    body_bytes = await resp.aread()
-                    obj = json.loads(body_bytes.decode("utf-8", "replace"))
-                    if not isinstance(obj, dict):
-                        raise RuntimeError("non_dict_json_response")
-                    if "error" in obj and obj["error"]:
-                        raise RuntimeError(f"api_error:{obj['error']}")
-                    t_first_tok = time.monotonic()
-                    self._timeline.log_s2(
-                        event="first_tok",
-                        req_id=rec.req_id,
-                        slot_id=slot.slot_id,
-                        model=model_name,
-                        endpoint=ep_url,
-                        branch_type=slot.branch_type,
-                        obs_epoch=snap.obs_epoch,
-                        hard_epoch=snap.hard_epoch,
-                        motion_seq=snap.motion_seq,
-                        t_spawn=rec.spawn_ts,
-                        t_first_tok=t_first_tok,
-                        status="streaming",
-                    )
-                    if isinstance(obj.get("usage"), dict):
-                        raw_usage = dict(obj["usage"])
-                    choices = obj.get("choices") or []
-                    if choices and isinstance(choices[0], dict):
-                        c0 = choices[0]
-                        finish_reason = c0.get("finish_reason") or "stop"
-                        msg0 = c0.get("message") or {}
-                        if isinstance(msg0.get("content"), str):
-                            content_parts.append(msg0["content"])
-                        if msg0.get("reasoning_content") or msg0.get("reasoning"):
-                            reasoning_parts.append(str(msg0.get("reasoning_content") or msg0.get("reasoning")))
-                        for idx_t, tc in enumerate(msg0.get("tool_calls") or []):
-                            if isinstance(tc, dict):
-                                fn0 = tc.get("function") or {}
-                                tc_acc[idx_t] = {
-                                    "id": str(tc.get("id") or f"{rec.req_id}_tc{idx_t}"),
-                                    "name": str(fn0.get("name") or tool_name),
-                                    "arguments": str(fn0.get("arguments") or ""),
-                                }
-                    saw_done = True
-                else:
-                    async for line in resp.aiter_lines():
-                        if self._stop_event.is_set():
-                            raise asyncio.CancelledError()
-                        s = line.strip()
-                        if not s or not s.startswith("data:"):
-                            continue
-                        data_s = s[5:].strip()
-                        if data_s == "[DONE]":
-                            saw_done = True
-                            break
-                        obj = json.loads(data_s)
-                        if not isinstance(obj, dict):
-                            continue
-                        if "error" in obj and obj["error"]:
-                            raise RuntimeError(f"sse_error:{obj['error']}")
-                        u = obj.get("usage")
-                        if isinstance(u, dict):
-                            raw_usage = dict(u)
-                        choices = obj.get("choices") or []
-                        if not choices or not isinstance(choices[0], dict):
-                            continue
-                        c0 = choices[0]
-                        if c0.get("finish_reason"):
-                            finish_reason = str(c0["finish_reason"])
-                        delta = c0.get("delta") or {}
-                        if not isinstance(delta, dict):
-                            continue
-                        c_txt = delta.get("content") or ""
-                        r_txt = delta.get("reasoning_content") or delta.get("reasoning") or ""
-                        tcs = delta.get("tool_calls") or []
-                        if c_txt or r_txt or tcs:
-                            if t_first_tok is None:
-                                t_first_tok = time.monotonic()
-                                self._timeline.log_s2(
-                                    event="first_tok",
-                                    req_id=rec.req_id,
-                                    slot_id=slot.slot_id,
-                                    model=model_name,
-                                    endpoint=ep_url,
-                                    branch_type=slot.branch_type,
-                                    obs_epoch=snap.obs_epoch,
-                                    hard_epoch=snap.hard_epoch,
-                                    motion_seq=snap.motion_seq,
-                                    t_spawn=rec.spawn_ts,
-                                    t_first_tok=t_first_tok,
-                                    status="streaming",
-                                )
-                            if c_txt:
-                                content_parts.append(str(c_txt))
-                            if r_txt:
-                                reasoning_parts.append(str(r_txt))
-                            for tc in tcs:
-                                if not isinstance(tc, dict):
-                                    continue
-                                ti = int(tc.get("index") or 0)
-                                ent = tc_acc.setdefault(ti, {"id": "", "name": "", "arguments": ""})
-                                if tc.get("id"):
-                                    ent["id"] = str(tc["id"])
-                                fn = tc.get("function") or {}
-                                if isinstance(fn, dict):
-                                    if fn.get("name"):
-                                        ent["name"] += str(fn["name"])
-                                    if fn.get("arguments"):
-                                        ent["arguments"] += str(fn["arguments"])
+            )
 
-            if not saw_done and finish_reason is None:
-                raise RuntimeError("truncated_sse_stream")
+            # P1-07: Strict completion check — require saw_done AND finish_reason in ("stop", "tool_calls")!
+            if not saw_done or finish_reason not in ("stop", "tool_calls"):
+                raise RuntimeError("incomplete_or_truncated_stream")
 
             done_ts = time.monotonic()
             parsed_calls: List[Dict[str, Any]] = []
@@ -1752,17 +2085,18 @@ class ContinuousS2Scheduler:
                 ent = tc_acc[ti]
                 raw_args = ent["arguments"]
                 nm = ent["name"] or tool_name
-                # Validate or normalize JSON arguments for OpenAI/HexaShell tool_calls wire schema
+                # P1-08: Require valid JSON object arguments (NEVER reinterpret malformed JSON as Python!)
                 try:
-                    arg_obj = json.loads(raw_args) if raw_args.strip() else {}
-                    args_str = json.dumps(arg_obj, ensure_ascii=False)
-                except Exception:
-                    args_str = json.dumps({"code": raw_args}, ensure_ascii=False) if raw_args.strip() else "{}"
+                    arg_obj = json.loads(raw_args) if raw_args.strip() else None
+                except Exception as exc:
+                    raise RuntimeError("invalid_tool_call_json") from exc
+                if not isinstance(arg_obj, dict) or not isinstance(arg_obj.get("code"), str) or not arg_obj["code"].strip():
+                    raise RuntimeError("invalid_tool_call_args")
                 parsed_calls.append(
                     {
                         "id": ent["id"] or f"{rec.req_id}_tc{ti}",
                         "type": "function",
-                        "function": {"name": nm, "arguments": args_str},
+                        "function": {"name": nm, "arguments": json.dumps(arg_obj, ensure_ascii=False)},
                     }
                 )
 
@@ -1772,7 +2106,9 @@ class ContinuousS2Scheduler:
             prompt_tok = int(usage.get("prompt", 0) or raw_usage.get("prompt_tokens", 0) or 0)
             comp_tok = int(usage.get("completion", 0) or raw_usage.get("completion_tokens", 0) or 0)
             det = raw_usage.get("completion_tokens_details") or {}
-            reas_tok = int((det.get("reasoning_tokens") if isinstance(det, dict) else 0) or usage.get("reasoning", 0) or 0)
+            reas_tok = int(
+                (det.get("reasoning_tokens") if isinstance(det, dict) else 0) or usage.get("reasoning", 0) or 0
+            )
             if reas_tok == 0 and full_reas:
                 reas_tok = max(1, len(full_reas) // 4)
             norm_usage = {"prompt": prompt_tok, "completion": comp_tok, "reasoning": reas_tok}
@@ -1786,7 +2122,7 @@ class ContinuousS2Scheduler:
             reply = Reply(
                 text=full_text,
                 calls=parsed_calls,
-                finish_reason=finish_reason or "stop",
+                finish_reason=finish_reason,
                 usage=norm_usage,
                 reasoning=(full_reas or None),
                 attempts=1,
@@ -1807,46 +2143,53 @@ class ContinuousS2Scheduler:
             actions = list(extract_structured_actions(code)) if code else []
             exp_tcp = _extract_first_goto_xyz(actions)
 
-            with self._state_lock:
-                still_valid_epoch = (not self._closed) and (self._live_snap.hard_epoch == rec.hard_epoch)
+            cand = CAGCandidate(
+                req_id=rec.req_id,
+                slot_id=slot.slot_id,
+                model=model_name,
+                endpoint=_sanitize_url(ep_url),
+                branch_type=slot.branch_type,
+                scenario_label=slot.scenario_label,
+                obs_epoch=snap.obs_epoch,
+                hard_epoch=snap.hard_epoch,
+                motion_seq=snap.motion_seq,
+                turn_seq=snap.turn_seq,
+                spawn_ts=rec.spawn_ts,
+                first_tok_ts=t_first_tok,
+                done_ts=done_ts,
+                obs_ts=snap.obs_ts,
+                rgb_ts=snap.rgb_ts,
+                expected_tcp=exp_tcp,
+                tcp_at_spawn=snap.tcp_xyz,
+                arms_tcp_at_spawn=(dict(snap.arms_tcp) if snap.arms_tcp else None),
+                holding_at_spawn=snap.holding,
+                arms_holding_at_spawn=(dict(snap.arms_holding) if snap.arms_holding else None),
+                trigger=trigger,
+                code=code,
+                reply=reply,
+                kind="action",
+                actions=actions,
+                prompt_tokens=prompt_tok,
+                completion_tokens=comp_tok,
+                reasoning_tokens=reas_tok,
+            )
 
-            if not still_valid_epoch:
-                status = "stale_hard_epoch"
-            else:
-                cand = CAGCandidate(
-                    req_id=rec.req_id,
-                    slot_id=slot.slot_id,
-                    model=model_name,
-                    endpoint=_sanitize_url(ep_url),
-                    branch_type=slot.branch_type,
-                    scenario_label=slot.scenario_label,
-                    obs_epoch=snap.obs_epoch,
-                    hard_epoch=snap.hard_epoch,
-                    motion_seq=snap.motion_seq,
-                    turn_seq=snap.turn_seq,
-                    spawn_ts=rec.spawn_ts,
-                    first_tok_ts=t_first_tok,
-                    done_ts=done_ts,
-                    obs_ts=snap.obs_ts,
-                    expected_tcp=exp_tcp,
-                    tcp_at_spawn=snap.tcp_xyz,
-                    holding_at_spawn=snap.holding,
-                    arms_holding_at_spawn=(dict(snap.arms_holding) if snap.arms_holding else None),
-                    trigger=trigger,
-                    code=code,
-                    reply=reply,
-                    kind="action",
-                    actions=actions,
-                    prompt_tokens=prompt_tok,
-                    completion_tokens=comp_tok,
-                    reasoning_tokens=reas_tok,
+            # P1-03: Atomic hard_epoch check + pool admission under single critical section (_state_lock -> _pool._lock)
+            with self._state_lock:
+                still_valid_epoch = (
+                    (not self._closed)
+                    and (not self._context_invalidated)
+                    and (self._live_snap.hard_epoch == rec.hard_epoch)
                 )
-                ok_adm, adm_reason = self._pool.admit(cand)
-                if ok_adm:
-                    admitted_cand = cand
-                    status = "admitted"
+                if not still_valid_epoch:
+                    status = "stale_hard_epoch"
                 else:
-                    status = f"rejected_{adm_reason}"
+                    ok_adm, adm_reason = self._pool.admit(cand)
+                    if ok_adm:
+                        admitted_cand = cand
+                        status = "admitted"
+                    else:
+                        status = f"rejected_{adm_reason}"
 
             self._timeline.log_s2(
                 event="done",
@@ -1940,6 +2283,7 @@ class ContinuousS2Scheduler:
                 "cag_supply_interval_p50_s": supply_p50,
                 "cag_prompt_tokens": self._prompt_tokens_total,
                 "cag_completion_tokens": self._completion_tokens_total,
+                "cag_init_error": self._init_error,
             }
 
 
@@ -1993,6 +2337,8 @@ class ContinuousS1Consumer:
             self._fresh_consec = 0
             self._stale_consec = 0
             self._zero_progress_consec = 0
+            self._last_commit_tcp = None
+            self._last_holding = None
 
     def select_or_join(
         self,
@@ -2010,9 +2356,19 @@ class ContinuousS1Consumer:
         self._rounds += 1
         snap = self._scheduler.latest_snapshot()
 
-        # Check holding flip & 2-consecutive zero-progress safety valve
+        # Check holding flip & 2-consecutive zero-progress safety valve (update _last_commit_tcp ONLY on committed hits!)
         cur_holding = (post_state_info or {}).get("holding", snap.holding)
-        cur_tcp = (post_state_info or {}).get("tcp_xyz", snap.tcp_xyz)
+        raw_tcp = (post_state_info or {}).get("tcp_xyz", snap.tcp_xyz)
+        cur_tcp_tuple: Optional[Tuple[float, float, float]] = None
+        if isinstance(raw_tcp, (list, tuple)) and len(raw_tcp) >= 3:
+            try:
+                pt = (float(raw_tcp[0]), float(raw_tcp[1]), float(raw_tcp[2]))
+                if all(math.isfinite(v) for v in pt):
+                    cur_tcp_tuple = pt
+            except (TypeError, ValueError):
+                cur_tcp_tuple = None
+
+        zero_progress_now = False
         with self._lock:
             if (
                 isinstance(cur_holding, bool)
@@ -2021,31 +2377,18 @@ class ContinuousS1Consumer:
             ):
                 self._fresh_consec = 0
                 self._stale_consec = 0
-            if isinstance(cur_holding, bool):
-                self._last_holding = cur_holding
-            if (
-                isinstance(cur_tcp, (list, tuple))
-                and len(cur_tcp) >= 3
-                and self._last_commit_tcp is not None
-            ):
+                self._zero_progress_consec = 0
+            if cur_tcp_tuple is not None and self._last_commit_tcp is not None:
                 try:
-                    d_m = math.dist((float(cur_tcp[0]), float(cur_tcp[1]), float(cur_tcp[2])), self._last_commit_tcp)
-                    if d_m < 0.015:
-                        self._zero_progress_consec += 1
-                    else:
-                        self._zero_progress_consec = 0
+                    d_m = math.dist(cur_tcp_tuple, self._last_commit_tcp)
+                    zero_progress_now = d_m < 0.015
                 except Exception:
-                    pass
-            if isinstance(cur_tcp, (list, tuple)) and len(cur_tcp) >= 3:
-                try:
-                    self._last_commit_tcp = (float(cur_tcp[0]), float(cur_tcp[1]), float(cur_tcp[2]))
-                except (TypeError, ValueError):
-                    pass
-
-            if self._zero_progress_consec >= 2:
+                    zero_progress_now = False
+            if zero_progress_now and (self._zero_progress_consec + 1) >= 2:
                 self._zero_progress_consec = 0
                 self._fresh_consec = 0
                 self._stale_consec = 0
+                self._last_commit_tcp = None
                 self._consec_cap_resets += 1
                 return CAGSelectionResult(hit=False, decision="consec_cap")
 
@@ -2057,7 +2400,7 @@ class ContinuousS1Consumer:
                 self._consec_cap_resets += 1
             return CAGSelectionResult(hit=False, decision="consec_cap")
 
-        # 1. Immediate zero-wait pool pull
+        # P1-14: Capture arrival_seq BEFORE pool scan to eliminate lost-arrival races!
         seq_before = self._scheduler.arrival_seq()
         cands, raw_sz = self._pool.select_eligible(
             snap,
@@ -2073,24 +2416,48 @@ class ContinuousS1Consumer:
         joined_inflight = False
         wait_join_s = 0.0
 
-        # 2. Empty-pool in-flight join loop up to join_wait_s (never cold-start K=5 when staggered S2 is almost done!)
+        # P1-15 & P1-16: Empty-pool in-flight join matching all allowed branch prefixes and clamped to caller deadline!
         if not cands and self._cfg.join_wait_s > 0.0 and not stop():
             allowed_pref = tuple(
                 p
                 for p, ok in (
                     ("live_fresh", allow_fresh),
-                    ("contingency_nominal", allow_stale),
+                    ("contingency_", allow_stale),
                 )
                 if ok
             )
             join_t0 = time.monotonic()
             join_deadline = join_t0 + self._cfg.join_wait_s
+            if deadline is not None:
+                join_deadline = min(join_deadline, float(deadline) - 0.8)
             cur_seq = seq_before
             while allowed_pref and not cands and not stop():
                 rem = join_deadline - time.monotonic()
                 if rem <= 0.0:
                     break
+                # Re-check pool immediately if an arrival already landed since cur_seq
+                latest_seq = self._scheduler.arrival_seq()
+                if latest_seq > cur_seq:
+                    cur_seq = latest_seq
+                    snap = self._scheduler.latest_snapshot()
+                    cands, raw_sz = self._pool.select_eligible(
+                        snap,
+                        ik_check_fn=self._ik_check_fn,
+                        allow_fresh=allow_fresh,
+                        allow_stale_contingency=allow_stale,
+                        active_code=active_code,
+                        active_actions=active_actions,
+                        post_state_info=post_state_info,
+                        history_env=history_env,
+                    )
+                    if cands:
+                        joined_inflight = True
+                        break
+                    continue
                 if not self._scheduler.has_healthy_inflight(snap.hard_epoch, allowed_branch_prefixes=allowed_pref):
+                    # Lost-arrival guard: check once more if an arrival finished right as inflight cleared
+                    if self._scheduler.arrival_seq() > cur_seq:
+                        continue
                     break
                 got_new, cur_seq, _dt = self._scheduler.wait_for_inflight_join(
                     snap.hard_epoch,
@@ -2203,7 +2570,7 @@ class ContinuousS1Consumer:
                     "summary": _extract_code_summary(c.code, max_len=140),
                     "targets_xyz": proj_targets,
                     "arm": arm_hint,
-                    "ik_status": "IK_OK",
+                    "ik_status": ("IK_OK" if c.ik_verified else "IK_UNVERIFIED"),
                 }
             )
 
@@ -2215,18 +2582,18 @@ class ContinuousS1Consumer:
                 overlay_rgb = None
         if isinstance(overlay_rgb, dict) and "_overlay_meta" in overlay_rgb:
             overlay_rgb = {k: v for k, v in overlay_rgb.items() if k != "_overlay_meta"}
-        if overlay_rgb is None:
+        if not _has_valid_rgb_image(overlay_rgb):
             fallback_imgs: Dict[str, Any] = {}
-            if snap.primary_rgb is not None:
+            if _has_valid_rgb_image(snap.primary_rgb):
                 fallback_imgs["primary"] = snap.primary_rgb
-            if snap.wrist_rgb is not None:
+            if _has_valid_rgb_image(snap.wrist_rgb):
                 fallback_imgs["wrist"] = snap.wrist_rgb
-            if snap.left_wrist_rgb is not None:
+            if _has_valid_rgb_image(snap.left_wrist_rgb):
                 fallback_imgs["left_wrist"] = snap.left_wrist_rgb
             overlay_rgb = fallback_imgs if fallback_imgs else None
 
-        # F08 Hard RGB Gate: NEVER call S1 or accept a CAG hit with 0 live RGB images!
-        if not overlay_rgb:
+        # P1-13 / F08 Hard RGB Gate: require >= 1 real non-empty RGB image array/bytes!
+        if not _has_valid_rgb_image(overlay_rgb):
             self._empty_misses += 1
             t_now = time.monotonic()
             self._timeline.log_s1(
@@ -2279,6 +2646,25 @@ class ContinuousS1Consumer:
                     verdict = asyncio.run(maybe_verdict)
             else:
                 verdict = maybe_verdict
+
+            # P1-19: Guarded S1 probability & margin parsing (reject NaN / inf / out-of-range!)
+            choice = str(getattr(verdict, "choice", "none_replan") or "none_replan").strip().lower()
+            raw_probs = getattr(verdict, "probs", None)
+            probs: Dict[str, float] = {}
+            if isinstance(raw_probs, Mapping):
+                for pk, pv in raw_probs.items():
+                    fv = float(pv)
+                    if not (math.isfinite(fv) and 0.0 <= fv <= 1.0):
+                        raise ValueError("non_finite_s1_prob")
+                    probs[str(pk).strip().lower()] = fv
+            raw_conf = probs.get(choice, getattr(verdict, "confidence", 0.0))
+            conf = float(raw_conf if raw_conf is not None else 0.0)
+            if not (math.isfinite(conf) and 0.0 <= conf <= 1.0):
+                raise ValueError("non_finite_s1_conf")
+            other_probs = [v for k, v in probs.items() if k != choice]
+            margin = conf - (max(other_probs) if other_probs else 0.0)
+            if not math.isfinite(margin):
+                raise ValueError("non_finite_s1_margin")
         except Exception:
             self._s1_errors += 1
             t_s1_end = time.monotonic()
@@ -2307,12 +2693,6 @@ class ContinuousS1Consumer:
         s1_ms = max(0.0, (t_s1_end - t_s1_start) * 1000.0)
         self._s1_latencies_ms.append(s1_ms)
 
-        choice = str(getattr(verdict, "choice", "none_replan") or "none_replan").strip().lower()
-        probs = dict(getattr(verdict, "probs", {}) or {})
-        conf = float(probs.get(choice, getattr(verdict, "confidence", 0.0)) or 0.0)
-        other_probs = [float(v) for k, v in probs.items() if k != choice]
-        margin = conf - (max(other_probs) if other_probs else 0.0)
-
         # 4. Evaluate S1 verdict
         if choice in opt_by_key:
             chosen = opt_by_key[choice]
@@ -2323,12 +2703,42 @@ class ContinuousS1Consumer:
                 self._cfg.non_nominal_min_margin if chosen.is_non_nominal_contingency else self._cfg.min_margin
             )
             if conf >= req_prob and margin >= req_margin:
-                self._pool.consume(chosen.req_id)
+                # P1-11: Re-verify stop(), hard_epoch, presence, and TTL atomically in consume()!
+                live_after = self._scheduler.latest_snapshot()
+                consumed = (
+                    None
+                    if (stop() or live_after.hard_epoch != snap.hard_epoch)
+                    else self._pool.consume(chosen.req_id, expected_hard_epoch=live_after.hard_epoch)
+                )
+                if consumed is None:
+                    self._replans += 1
+                    self._timeline.log_s1(
+                        turn_seq=turn_seq,
+                        obs_epoch=live_after.obs_epoch,
+                        t_start=t_s1_start,
+                        t_end=t_s1_end,
+                        backend=backend_name,
+                        pool_size_raw=raw_sz,
+                        candidate_ids=[c.req_id for c in shown],
+                        chosen_id=None,
+                        decision="stale_after_s1",
+                        conf=conf,
+                        margin=margin,
+                    )
+                    return CAGSelectionResult(
+                        hit=False,
+                        decision="stale_after_s1",
+                        conf=conf,
+                        margin=margin,
+                        s1_latency_ms=s1_ms,
+                        wait_join_s=wait_join_s,
+                    )
+
                 if joined_inflight:
                     decision = "joined_inflight"
                     source = "cag_joined_inflight"
                     self._hits_joined += 1
-                elif chosen.is_fresh:
+                elif consumed.is_fresh:
                     decision = "hit_fresh"
                     source = "cag_hit_fresh"
                     self._hits_fresh += 1
@@ -2337,13 +2747,22 @@ class ContinuousS1Consumer:
                     source = "cag_hit_contingency"
                     self._hits_contingency += 1
 
+                # P1-18: Update _last_commit_tcp, _last_holding, and zero_progress_consec ONLY on committed hits!
                 with self._lock:
-                    if chosen.is_fresh:
+                    if consumed.is_fresh:
                         self._fresh_consec += 1
                         self._stale_consec = 0
                     else:
                         self._stale_consec += 1
                         self._fresh_consec = 0
+                    if zero_progress_now:
+                        self._zero_progress_consec += 1
+                    else:
+                        self._zero_progress_consec = 0
+                    if cur_tcp_tuple is not None:
+                        self._last_commit_tcp = cur_tcp_tuple
+                    if isinstance(cur_holding, bool):
+                        self._last_holding = cur_holding
 
                 wall_saved = max(0.0, float(estimated_live_s2_s) - wait_join_s - (s1_ms / 1000.0))
                 self._wall_saved_s += wall_saved
@@ -2355,14 +2774,14 @@ class ContinuousS1Consumer:
                     backend=backend_name,
                     pool_size_raw=raw_sz,
                     candidate_ids=[c.req_id for c in shown],
-                    chosen_id=chosen.req_id,
+                    chosen_id=consumed.req_id,
                     decision=decision,
                     conf=conf,
                     margin=margin,
                 )
                 return CAGSelectionResult(
                     hit=True,
-                    chosen=chosen,
+                    chosen=consumed,
                     decision=decision,
                     conf=conf,
                     margin=margin,
@@ -2396,19 +2815,21 @@ class ContinuousS1Consumer:
                 reusable_candidates=shown,
             )
 
-        # 5. S1 chose `none_replan`: join any NEWER live_fresh_* in-flight slot as head-start merge!
+        # 5. S1 chose `none_replan`: join any NEWER live_fresh_* in-flight slot (respecting allow_fresh & deadline!)
         self._replans += 1
         max_shown_obs = max((c.obs_epoch for c in shown), default=0)
         replan_reusable: List[CAGCandidate] = []
-        if self._cfg.replan_join_wait_s > 0.0 and not stop():
+        if allow_fresh and self._cfg.replan_join_wait_s > 0.0 and not stop():
             rep_deadline = time.monotonic() + self._cfg.replan_join_wait_s
+            if deadline is not None:
+                rep_deadline = min(rep_deadline, float(deadline) - 0.8)
+            # P1-14: Capture arrival_seq BEFORE pool scan
             cur_seq = self._scheduler.arrival_seq()
-            # First check if a newer live_fresh already landed during S1 call
             newer_snap = self._scheduler.latest_snapshot()
             replan_reusable, _ = self._pool.select_eligible(
                 newer_snap,
                 ik_check_fn=self._ik_check_fn,
-                allow_fresh=True,
+                allow_fresh=allow_fresh,
                 allow_stale_contingency=False,
                 active_code=active_code,
                 active_actions=active_actions,
@@ -2420,11 +2841,31 @@ class ContinuousS1Consumer:
                 rem = rep_deadline - time.monotonic()
                 if rem <= 0.0:
                     break
+                latest_seq = self._scheduler.arrival_seq()
+                if latest_seq > cur_seq:
+                    cur_seq = latest_seq
+                    newer_snap = self._scheduler.latest_snapshot()
+                    replan_reusable, _ = self._pool.select_eligible(
+                        newer_snap,
+                        ik_check_fn=self._ik_check_fn,
+                        allow_fresh=allow_fresh,
+                        allow_stale_contingency=False,
+                        active_code=active_code,
+                        active_actions=active_actions,
+                        post_state_info=post_state_info,
+                        history_env=history_env,
+                        min_obs_epoch=max_shown_obs + 1,
+                    )
+                    if replan_reusable:
+                        break
+                    continue
                 if not self._scheduler.has_healthy_inflight(
                     snap.hard_epoch,
                     min_obs_epoch=max_shown_obs + 1,
                     allowed_branch_prefixes=("live_fresh",),
                 ):
+                    if self._scheduler.arrival_seq() > cur_seq:
+                        continue
                     break
                 got_newer, cur_seq, _w = self._scheduler.wait_for_inflight_join(
                     snap.hard_epoch,
@@ -2440,7 +2881,7 @@ class ContinuousS1Consumer:
                 replan_reusable, _ = self._pool.select_eligible(
                     newer_snap,
                     ik_check_fn=self._ik_check_fn,
-                    allow_fresh=True,
+                    allow_fresh=allow_fresh,
                     allow_stale_contingency=False,
                     active_code=active_code,
                     active_actions=active_actions,
@@ -2550,7 +2991,7 @@ class CAGEngine:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.config.enabled)
+        return bool(self.config.enabled and not self.scheduler.disabled_due_to_error)
 
     @property
     def _current_turn_seq(self) -> int:
@@ -2569,12 +3010,13 @@ class CAGEngine:
             return self._motion_seq, self._cell_idx, self._last_turn_seq, self._last_cell_source
 
     def on_non_motion_op(self, op: str) -> None:
-        if str(op or "").strip().lower() in _HARD_INVALID_PERC_OPS:
-            self.scheduler.invalidate_hard(f"perception_op:{op}")
+        norm = str(op or "").strip().lower()
+        if norm in _HARD_INVALID_PERC_OPS:
+            self.scheduler.invalidate_hard(f"perception_op:{norm}")
             self.consumer.reset_consec()
 
     def on_motion_exception(self, reason: str = "motion_exception") -> None:
-        self.scheduler.invalidate_hard(reason)
+        self.scheduler.invalidate_hard(_sanitize_status_reason(reason))
         self.consumer.reset_consec()
 
     def on_partial_move(self) -> None:
@@ -2589,7 +3031,7 @@ class CAGEngine:
 
     def telemetry(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
-            "cag_enabled": bool(self.config.enabled),
+            "cag_enabled": bool(self.enabled),
             "cag_concurrency": int(self.config.concurrency),
             "cag_stagger_s": float(self.config.stagger_s),
             "cag_macro_chunk": bool(self.config.macro_chunk),

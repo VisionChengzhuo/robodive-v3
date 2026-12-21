@@ -424,10 +424,22 @@ def test_cag_hard_invalidation_cancels_only_stale_inflight() -> None:
         time.sleep(0.08)
         assert eng.telemetry()["cag_cancelled"] == 0
 
-        # Hard invalidation (perception op) bumps hard_epoch=1, obs_epoch=3, cancels stale in-flight!
+        # Hard invalidation (perception op) bumps hard_epoch=1, pauses spawning until fresh context arrives, and cancels stale in-flight!
         eng.on_non_motion_op("find")
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and (eng.telemetry()["cag_cancelled"] < 1 or eng.pool.size() < 1):
+        while time.monotonic() < deadline and eng.telemetry()["cag_cancelled"] < 1:
+            time.sleep(0.03)
+        assert eng.telemetry()["cag_cancelled"] >= 1
+        # Confirm paused while context_invalidated is True (no spawn with stale conv_wire)
+        spawned_while_invalid = eng.telemetry()["cag_spawned"]
+        time.sleep(0.12)
+        assert eng.telemetry()["cag_spawned"] == spawned_while_invalid
+
+        # Fresh conversation context + RGB resumes spawning on hard_epoch=1
+        eng.scheduler.update_conversation_context(_make_conv_wire(), _SAMPLE_TOOLS, turn_seq=2)
+        eng.scheduler.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.01, 0.0, 0.30))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and eng.pool.size() < 1:
             time.sleep(0.03)
 
         st = eng.telemetry()
@@ -585,18 +597,132 @@ def test_cag_consec_caps_and_zero_progress_reset() -> None:
 
 
 def test_cag_hard_rgb_gate_blocks_blind_s1() -> None:
-    """F08 Hard RGB Gate: Consumer NEVER invokes S1 when neither overlay_rgb nor live RGB frames exist."""
+    """F08 Hard RGB Gate: Consumer NEVER invokes S1 when neither overlay_rgb nor live RGB frames exist (incl. empty dicts)."""
     cfg = CAGConfig(enabled=True)
     tl = CAGTimelineLogger()
     pool = CandidatePool(cfg, tl)
     sched = ContinuousS2Scheduler(cfg, pool, tl, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
     pool.admit(_make_cand("c1", "robot.goto([0.10, 0.05, 0.20])", obs_epoch=0))
     s1 = _FakeS1()
-    cons = ContinuousS1Consumer(cfg, sched, pool, tl, decision2_client=s1)
+    cons = ContinuousS1Consumer(
+        cfg,
+        sched,
+        pool,
+        tl,
+        decision2_client=s1,
+        render_contingency_overlay_fn=lambda _m: {"primary": None, "wrist": np.zeros((0, 0, 3), dtype=np.uint8)},
+    )
     res = cons.select_or_join(turn_seq=2)
     assert res.hit is False
     assert res.decision == "no_rgb_images"
     assert len(s1.calls) == 0
+
+
+def test_cag_astra_hardening_invariants(tmp_path: Path) -> None:
+    """Verify P0-01/02, P1-01/02/04/07/08/09/10/11/12/19, and runner passive-op exception hard invalidation."""
+    # P0-01: Hardlink target & symlinked parent dir rejected
+    tl = CAGTimelineLogger()
+    hard_src = tmp_path / "other.txt"
+    hard_src.write_text("x", encoding="utf-8")
+    hl_dir = tmp_path / "hl"
+    hl_dir.mkdir()
+    import os as _os
+    _os.link(hard_src, hl_dir / "cag_timeline.jsonl")
+    with pytest.raises(RuntimeError):
+        tl.write_jsonl(hl_dir)
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(tmp_path)
+    with pytest.raises(RuntimeError):
+        tl.write_jsonl(sym_parent)
+
+    # P0-02: Unsanitized secret-bearing reason maps to safe enum
+    cfg = CAGConfig(enabled=False)
+    eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k")
+    eng.pool.admit(_make_cand("s1", "robot.goto([0.1, 0.0, 0.2])"))
+    eng.on_motion_exception("http://user:TOPSECRET@evil/path?token=LEAK")
+    raw_recs = json.dumps(eng.timeline.records())
+    assert "TOPSECRET" not in raw_recs and "LEAK" not in raw_recs
+    assert any(r.get("status") == "exception" for r in eng.timeline.records())
+
+    # P1-01 & P1-02: RGB array deep-copied; state-only publish does NOT refresh rgb_ts
+    buf = np.ones((16, 16, 3), dtype=np.uint8) * 42
+    s_rgb = eng.scheduler.publish_live_obs(primary_rgb=buf, tcp_xyz=(0.0, 0.0, 0.30))
+    buf[:] = 0
+    assert int(s_rgb.primary_rgb[0, 0, 0]) == 42
+    t_rgb = s_rgb.rgb_ts
+    time.sleep(0.02)
+    s_state_only = eng.scheduler.publish_live_obs(tcp_xyz=(0.01, 0.0, 0.30))
+    assert s_state_only.rgb_ts == t_rgb and s_state_only.obs_ts > t_rgb
+
+    # P1-04: stop() callback reading latest_snapshot() during wait_for_inflight_join must not deadlock
+    called_stop = False
+    def _reentrant_stop() -> bool:
+        nonlocal called_stop
+        called_stop = True
+        _ = eng.scheduler.latest_snapshot()
+        return True
+    ok_j, _sq, _dt = eng.scheduler.wait_for_inflight_join(0, 0.5, stop=_reentrant_stop)
+    assert called_stop is True and ok_j is False
+
+    # P1-08: Multi-tool Reply where 2nd call has invalid API is rejected pre-pool
+    tc_ok = {"id": "a", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": "robot.goto([0.1,0,0.2])"})}}
+    tc_bad = {"id": "b", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": "robot.goto([0.1,0,0.2], gripper='close')"})}}
+    c_multi = _make_cand("multi_bad", "robot.goto([0.1,0,0.2])")
+    c_multi.reply = Reply(text="", calls=[tc_ok, tc_bad], finish_reason="tool_calls", usage={})
+    assert eng.pool.admit(c_multi)[0] is False
+
+    # P1-09 & P1-10: Dual-arm arms_tcp drift rejected; IK exception fails closed
+    c_dual = _make_cand("dual_drift", "robot.goto('left', [0.1, 0.0, 0.2])", hard_epoch=eng.scheduler.latest_snapshot().hard_epoch)
+    c_dual.arms_tcp_at_spawn = {"left": (0.0, 0.0, 0.30), "right": (0.0, 0.0, 0.30)}
+    assert eng.pool.admit(c_dual)[0] is True
+    snap_drift = LiveObsSnapshot(
+        obs_epoch=10,
+        hard_epoch=c_dual.hard_epoch,
+        arms_tcp={"left": (0.40, 0.0, 0.30), "right": (0.0, 0.0, 0.30)},
+    )
+    elig_d, _ = eng.pool.select_eligible(snap_drift)
+    assert elig_d == []
+
+    c_ik = _make_cand("ik_exc", "robot.goto([0.1, 0.0, 0.2])", hard_epoch=c_dual.hard_epoch)
+    assert eng.pool.admit(c_ik)[0] is True
+    def _boom_ik(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("ik_solver_crash")
+    elig_ik, _ = eng.pool.select_eligible(LiveObsSnapshot(obs_epoch=10, hard_epoch=c_dual.hard_epoch), ik_check_fn=_boom_ik)
+    assert elig_ik == [] and eng.pool.stats()["cag_ik_rejected"] >= 1
+
+    # P1-11 & P1-19: NaN S1 prob rejected as s1_error; invalidation during S1 rejected in consume()
+    c_live = _make_cand("live_ok", "robot.goto([0.12, 0.0, 0.20])", hard_epoch=c_dual.hard_epoch, obs_epoch=2)
+    assert eng.pool.admit(c_live)[0] is True
+    eng.scheduler.publish_live_obs(primary_rgb=np.ones((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30))
+    eng.consumer._d2 = _FakeS1(choice="opt_a", probs={"opt_a": float("nan")})
+    r_nan = eng.consumer.select_or_join(turn_seq=3)
+    assert r_nan.hit is False and r_nan.decision == "s1_error"
+
+    class _InvalidateMidS1:
+        config = SimpleNamespace(backend="local_vllm")
+        async def select_contingency(self, *_a: Any, **_k: Any) -> SelectionVerdict:
+            eng.scheduler.invalidate_hard("perception_op:find")
+            return SelectionVerdict(choice="opt_a", confidence=0.98, probs={"opt_a": 0.98, "none_replan": 0.02})
+
+    eng.consumer._d2 = _InvalidateMidS1()
+    r_stale = eng.consumer.select_or_join(turn_seq=4)
+    assert r_stale.hit is False and r_stale.decision == "stale_after_s1"
+
+    # Part B P1-1: Passive op exception in PreemptibleSessionProxy hard-invalidates CAG
+    class _PassiveBoomSess:
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                raise RuntimeError("driver_disconnect")
+            return None
+    eng_p = CAGEngine(CAGConfig(enabled=True), endpoints=[], model="27b", api_key="k")
+    try:
+        proxy_p = PreemptibleSessionProxy(_PassiveBoomSess(), lambda: None, cag_getter=lambda: eng_p)
+        he0 = eng_p.scheduler.latest_snapshot().hard_epoch
+        with pytest.raises(RuntimeError):
+            proxy_p.dispatch("state", (), {})
+        assert eng_p.scheduler.latest_snapshot().hard_epoch == he0 + 1
+    finally:
+        eng_p.close()
 
 
 def test_cag_credential_isolation_and_no_redirects() -> None:
