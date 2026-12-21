@@ -516,7 +516,7 @@ class PreemptibleSessionProxy:
             self._sample_live_slot(None, arm=arm, motion_seq=m_seq, is_in_motion=False)
         if exc_raised or early_stopped:
             try:
-                cag.on_motion_exception("early_stop" if early_stopped else "motion_exception")
+                cag.on_motion_exception("early_stop" if early_stopped else ("episode_end" if _is_session_over(self._session) else "motion_exception"))
             except Exception:
                 pass
         elif _is_recoverable_partial_move(res, early_stopped=early_stopped, exc_raised=exc_raised):

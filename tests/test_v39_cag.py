@@ -368,8 +368,8 @@ def test_cag_pool_admission_and_eviction_guards() -> None:
         arms_holding={"left": False, "right": False},
     )
 
-    def ik_check(xyz: Any, **_kw: Any) -> Dict[str, Any]:
-        return {"reachable": float(xyz[0]) < 0.8}
+    def ik_check(xyz: Any, angles: Any = None, arm: Any = None) -> Dict[str, Any]:
+        return {"ok": float(xyz[0]) < 0.8}
 
     chosen, raw_sz = pool.select_eligible(snap, ik_check_fn=ik_check)
     assert raw_sz == 8
@@ -517,7 +517,7 @@ def test_cag_empty_pool_joins_earliest_inflight_and_skips_ik_reject() -> None:
         model="27b",
         api_key="k",
         decision2_client=s1,
-        ik_check_fn=lambda xyz, **_kw: {"reachable": float(xyz[0]) < 0.8},
+        ik_check_fn=lambda xyz, angles=None, arm=None: {"ok": float(xyz[0]) < 0.8},
         async_transport=httpx.MockTransport(handler),
     )
     try:
@@ -840,7 +840,7 @@ def test_cag_astra_round2_fixes() -> None:
     eng_cam.scheduler.update_conversation_context(_make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1)
     eng_cam.scheduler.publish_live_obs(wrist_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=now_t - 20.0)
     s_fresh = eng_cam.scheduler.publish_live_obs(primary_rgb=np.zeros((8, 8, 3), dtype=np.uint8), obs_ts=now_t)
-    msgs_cam, used_ts = eng_cam.scheduler._build_slot_messages_with_rgb_ts(s_fresh, DEFAULT_SLOT_MATRIX[0])
+    msgs_cam, used_ts = eng_cam.scheduler._build_slot_messages_with_rgb_ts(s_fresh, DEFAULT_SLOT_MATRIX[1])
     tail_parts = msgs_cam[-1]["content"]
     part_texts = [p.get("text", "") for p in tail_parts if isinstance(p, dict)]
     assert "[live_primary_rgb]" in part_texts
@@ -913,6 +913,111 @@ def test_cag_chat_completions_url_normalization_and_perception_pause() -> None:
         eng.close()
 
 
+def test_v391_real_vision_ik_live_pause_and_anti_replay() -> None:
+    """v3.9.1 integration test: real build_session_ik_checker (+ relative by=), live-S2 pause, active_target_tcp, trailing look(), and EpisodeOver label."""
+    from robodive_v3.vision_ik import build_session_ik_checker
+
+    class _RealIkSess:
+        def __init__(self) -> None:
+            self.over = False
+            self.dry_calls: List[Tuple[tuple, dict]] = []
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "goto" and kwargs.get("dry_run"):
+                self.dry_calls.append((args, dict(kwargs)))
+                pt = args[0]
+                ok = float(pt[0]) < 0.8 and float(pt[2]) < 0.8
+                return SimpleNamespace(ok=ok, reached=ok, reach={"ok": ok, "err_mm": 1.2})
+            if name == "goto":
+                self.over = True
+                raise RuntimeError("EpisodeOver")
+            if name == "state":
+                return SimpleNamespace(at=(0.10, 0.05, 0.20), holding=False, over=self.over)
+            if name == "image":
+                return np.zeros((16, 16, 3), dtype=np.uint8)
+            return SimpleNamespace(ok=True)
+
+    sess = _RealIkSess()
+    real_ik = build_session_ik_checker(sess)
+    assert real_ik is not None
+
+    cfg = CAGConfig(enabled=False, max_tcp_drift_m=0.12, max_obs_age_s=5.0, ttl_s=10.0)
+    eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:8000/v1"], model="27b", api_key="k", ik_check_fn=real_ik)
+
+    # 1. Real build_session_ik_checker passes absolute goto + trailing look() AND relative goto(by=...)!
+    c_abs = _make_cand(
+        "abs_look",
+        "# TRIGGER: ready\nrobot.goto([0.20, 0.05, 0.22], pitch=85, yaw=0, roll=0)\nrobot.look('all')",
+        obs_epoch=2,
+    )
+    c_abs.active_target_tcp = (0.30, 0.05, 0.22)  # simulating normal >12cm approach move!
+    c_abs.tcp_at_spawn = (0.0, 0.0, 0.30)
+    c_rel = _make_cand("rel_lift", "# TRIGGER: grasped\nrobot.goto(by=(0.0, 0.0, 0.12))", obs_epoch=2)
+    c_rel.tcp_at_spawn = (0.28, 0.05, 0.22)
+    # Active-turn contingency_nominal with old rgb_ts survives obs_too_old while within ttl_s!
+    c_cont = _make_cand(
+        "cont_nom",
+        "# TRIGGER: nominal\nrobot.goto([0.35, 0.05, 0.25], pitch=85, yaw=0, roll=0)",
+        branch_type="contingency_nominal",
+        scenario_label="nominal_success",
+        obs_epoch=1,
+        obs_ts=time.monotonic() - 30.0,
+    )
+    c_cont.turn_seq = 2
+    assert eng.pool.admit(c_abs)[0] is True
+    assert eng.pool.admit(c_rel)[0] is True
+    assert eng.pool.admit(c_cont)[0] is True
+
+    snap_live = LiveObsSnapshot(obs_epoch=3, hard_epoch=0, turn_seq=2, tcp_xyz=(0.28, 0.05, 0.22), holding=False)
+    elig, _ = eng.pool.select_eligible(snap_live, ik_check_fn=real_ik)
+    elig_ids = {c.req_id for c in elig}
+    assert {"abs_look", "rel_lift", "cont_nom"}.issubset(elig_ids)
+    assert all(c.ik_verified for c in elig)
+    assert len(sess.dry_calls) >= 3
+
+    # 2. pause_for_live_s2() suppresses background spawns until resume_after_live_s2()
+    async def ok_handler(request: httpx.Request) -> httpx.Response:
+        code = "# TRIGGER: next\nrobot.goto([0.15, 0.05, 0.22], pitch=85, yaw=0, roll=0)"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse_tool_response(code))
+
+    eng2 = CAGEngine(
+        CAGConfig(enabled=True, concurrency=2, stagger_s=0.05),
+        endpoints=["http://127.0.0.1:8000/v1"],
+        model="27b",
+        api_key="k",
+        async_transport=httpx.MockTransport(ok_handler),
+    )
+    try:
+        eng2.scheduler.update_conversation_context(
+            _make_conv_wire(), _SAMPLE_TOOLS, turn_seq=1, active_code="robot.goto([0.1, 0, 0.28])", committed=True
+        )
+        eng2.scheduler.pause_for_live_s2()
+        eng2.scheduler.arm()
+        time.sleep(0.12)
+        assert eng2.telemetry()["cag_spawned"] == 0
+        eng2.scheduler.resume_after_live_s2()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and eng2.pool.size() < 1:
+            time.sleep(0.03)
+        assert eng2.pool.size() >= 1
+        # Slot 0 (contingency_nominal) launched FIRST!
+        spawns = [r for r in eng2.timeline.records() if r["lane"] == "s2" and r["event"] == "spawn"]
+        assert spawns and spawns[0]["branch_type"] == "contingency_nominal"
+    finally:
+        eng2.close()
+
+    # 3. EpisodeOver logs "episode_end" (not "motion_exception")
+    eng3 = CAGEngine(CAGConfig(enabled=True), endpoints=[], model="27b", api_key="k")
+    try:
+        eng3.pool.admit(_make_cand("ep_over_c", "robot.goto([0.1, 0, 0.2])"))
+        proxy = PreemptibleSessionProxy(sess, lambda: None, cag_getter=lambda: eng3)
+        with pytest.raises(RuntimeError):
+            proxy.dispatch("goto", ([0.15, 0.05, 0.20],), {})
+        assert any(r.get("status") == "episode_end" for r in eng3.timeline.records())
+    finally:
+        eng3.close()
+
+
 def test_cag_credential_isolation_and_no_redirects() -> None:
     """Dedicated fast-nominal endpoints NEVER inherit main api_key; slot 3/4 stay on primary 27B; 3xx rejected."""
     cfg = CAGConfig(
@@ -932,13 +1037,13 @@ def test_cag_credential_isolation_and_no_redirects() -> None:
         model="main-27b",
         api_key="SUPER_SECRET_MAIN_KEY",
     )
-    ep2, m2, k2 = sched._pick_endpoint(DEFAULT_SLOT_MATRIX[2])  # contingency_nominal
+    ep2, m2, k2 = sched._pick_endpoint(DEFAULT_SLOT_MATRIX[0])  # contingency_nominal (Slot 0 fastest-first!)
     assert ep2 == "http://10.0.0.99:9000/v1"
     assert m2 == "fast-9b"
     assert k2 == "EMPTY" and k2 != "SUPER_SECRET_MAIN_KEY"
 
-    # Slot 3 (misalign) & Slot 4 (recovery) MUST stay on main 27B!
-    for idx in (3, 4):
+    # Slot 2 (misalign) & Slot 4 (recovery) MUST stay on main 27B!
+    for idx in (2, 4):
         ep, m, k = sched._pick_endpoint(DEFAULT_SLOT_MATRIX[idx])
         assert ep == "http://127.0.0.1:8000/v1"
         assert m == "main-27b"
@@ -953,7 +1058,7 @@ def test_cag_credential_isolation_and_no_redirects() -> None:
     sched_same = ContinuousS2Scheduler(
         cfg_same, pool, tl, endpoints=["http://internal.local/v1"], model="main-27b", api_key="KEY123"
     )
-    assert sched_same._pick_endpoint(DEFAULT_SLOT_MATRIX[2])[2] == "KEY123"
+    assert sched_same._pick_endpoint(DEFAULT_SLOT_MATRIX[0])[2] == "KEY123"
 
     # 3xx redirect must NOT be followed
     redirect_followed = False

@@ -2263,6 +2263,9 @@ class AgenticRtcGateway(Gateway):
             t0 = time.monotonic()
             prev_override = getattr(self._thread_local, "compaction_override", None)
             prev_ctx_ov = getattr(self._thread_local, "ctx_max_tokens_override", None)
+            _cag_paused_single = self._cag_engine is not None and getattr(self._cag_engine, "enabled", False)
+            if _cag_paused_single:
+                self._cag_engine.scheduler.pause_for_live_s2()
             try:
                 if is_compaction:
                     # #71/#72/#74/#79/#119/#120 Compaction Guard: disable thinking tokens + cap <=2048 so compaction
@@ -2296,6 +2299,8 @@ class AgenticRtcGateway(Gateway):
             finally:
                 self._thread_local.compaction_override = prev_override
                 self._thread_local.ctx_max_tokens_override = prev_ctx_ov
+                if _cag_paused_single and self._cag_engine is not None:
+                    self._cag_engine.scheduler.resume_after_live_s2()
             el_s = max(0.0, time.monotonic() - t0)
             self._native_rtc_turns += 1
             self._llm_race_wall_s += el_s
@@ -2337,17 +2342,24 @@ class AgenticRtcGateway(Gateway):
         t0 = time.monotonic()
         base_body = dict(self.body(messages, tools, tool_choice))
         try:
-            reply = self._run_on_persistent_loop(
-                self._ask_parallel_async(
-                    messages,
-                    tools,
-                    base_body,
-                    deadline,
-                    stop,
-                    tool_choice,
-                    head_start_actions=head_start_actions,
+            _cag_paused_par = self._cag_engine is not None and getattr(self._cag_engine, "enabled", False)
+            if _cag_paused_par:
+                self._cag_engine.scheduler.pause_for_live_s2()
+            try:
+                reply = self._run_on_persistent_loop(
+                    self._ask_parallel_async(
+                        messages,
+                        tools,
+                        base_body,
+                        deadline,
+                        stop,
+                        tool_choice,
+                        head_start_actions=head_start_actions,
+                    )
                 )
-            )
+            finally:
+                if _cag_paused_par and self._cag_engine is not None:
+                    self._cag_engine.scheduler.resume_after_live_s2()
             el_s = max(0.0, time.monotonic() - t0)
             cls_live = classify_reply(reply, history_env=_extract_history_bindings(messages))
             reply_code = cls_live.code
