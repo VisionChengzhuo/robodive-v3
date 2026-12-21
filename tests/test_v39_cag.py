@@ -1154,6 +1154,16 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
     assert _derive_expected_holding(dual_pick, {"left": True, "right": False}, holding_at_spawn=True, branch_type="live_fresh_fast") == (True, {"right": True})
     assert _derive_expected_holding(dual_pick, {"left": False, "right": True}, holding_at_spawn=True, branch_type="live_fresh_fast") == (None, None)
     assert _derive_expected_holding(dual_pick, None, holding_at_spawn=False, branch_type="live_fresh_fast") == (None, None)
+    # P1-01: Incomplete dual-arm telemetry & partial both->right fail closed!
+    assert _derive_expected_holding(dual_pick, {"left": None, "right": False}, holding_at_spawn=True, branch_type="live_fresh_fast") == (None, None)
+    assert _derive_expected_holding(dual_pick, {"right": False}, holding_at_spawn=True, branch_type="live_fresh_fast") == (None, None)
+    assert _derive_expected_holding(
+        [{"fn": "gripper", "arm": "both", "grip_cmd": "open"}, {"fn": "gripper", "arm": "right", "grip_cmd": "close"}],
+        {"left": False, "right": False},
+        holding_at_spawn=False,
+        branch_type="live_fresh_fast",
+    ) == (None, None)
+    assert _derive_expected_holding(pick_open_close, {"right": False}, holding_at_spawn=False, branch_type="live_fresh_fast") == (None, None)
     # 1d. Non-monotonic close -> open -> close, close -> open, or open alone -> ALL fail-closed (None, None)!
     assert _derive_expected_holding(
         [{"fn": "gripper", "grip_cmd": "close"}, {"fn": "goto", "grip_cmd": "open"}, {"fn": "gripper", "grip_cmd": "close"}],
@@ -1181,6 +1191,27 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
     pool_oc.admit(c_oc_miss)
     got_miss, _ = sched_oc.atomic_consume_candidate("oc_commit_miss", expected_hard_epoch=s_oc_miss.hard_epoch, expected_obs_epoch=s_oc_miss.obs_epoch)
     assert got_miss is None and pool_oc.size() == 0
+    # P1-01 commit-level compensating-grasp negative test: left=None, right=False + left drops while right grasps -> EVICTED!
+    eh_cg, eah_cg = _derive_expected_holding(dual_pick, {"left": None, "right": False}, holding_at_spawn=True, branch_type="live_fresh_fast")
+    assert (eh_cg, eah_cg) == (None, None)
+    s_cg = sched_oc.publish_live_obs(
+        primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8),
+        tcp_xyz=(0.20, -0.10, 0.16),
+        holding=True,
+        arms_holding={"left": False, "right": True},
+    )
+    c_cg = _make_cand(
+        "oc_comp_grasp",
+        "robot.goto('right', (0.30, 0.0, 0.16))",
+        branch_type="live_fresh_fast",
+        holding_at_spawn=True,
+        arms_holding_at_spawn={"left": None, "right": False},
+        obs_epoch=s_cg.obs_epoch,
+    )
+    c_cg.expected_holding, c_cg.expected_arms_holding = eh_cg, eah_cg
+    pool_oc.admit(c_cg)
+    got_cg, _ = sched_oc.atomic_consume_candidate("oc_comp_grasp", expected_hard_epoch=s_cg.hard_epoch, expected_obs_epoch=s_cg.obs_epoch)
+    assert got_cg is None and pool_oc.size() == 0
 
     # 2. P1-03: Multi-step synthetic Turn-(t-1) phrasing & bounds (max 8 steps / 512B; live_fresh says IN-FLIGHT planned, NOT completed!)
     cfg = CAGConfig(enabled=True)

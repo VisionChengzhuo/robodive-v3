@@ -565,7 +565,12 @@ def _derive_expected_holding(
         if not all(v is True for v in arm_state.values()):
             return None, None
         if arm_saw_open:
-            if not arms_holding_at_spawn:
+            # P1-01: Require complete known boolean dual-arm telemetry so an untracked arm cannot mask a drop!
+            if (
+                not arms_holding_at_spawn
+                or any(type(arms_holding_at_spawn.get(a)) is not bool for a in ("left", "right"))
+                or any(type(v) is not bool for v in arms_holding_at_spawn.values())
+            ):
                 return None, None
             for t_arm in arm_saw_open:
                 if arms_holding_at_spawn.get(t_arm) is not False:
@@ -576,7 +581,10 @@ def _derive_expected_holding(
         if unqual_saw_open:
             if holding_at_spawn is not False:
                 return None, None
-            if arms_holding_at_spawn and any(v is not False for v in arms_holding_at_spawn.values()):
+            if arms_holding_at_spawn and (
+                any(arms_holding_at_spawn.get(a) is not False for a in ("left", "right"))
+                or any(v is not False for v in arms_holding_at_spawn.values())
+            ):
                 return None, None
         return True, None
 
