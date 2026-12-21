@@ -659,6 +659,7 @@ class ContingencyWave:
     active_inflight: int = 0
     early_launched: bool = False
     motion_confirmed: bool = True
+    partial_move_occurred: bool = False
 
 
 @dataclass(frozen=True)
@@ -1046,6 +1047,7 @@ def _is_stale_replay_option(
     post_tcp_xyz: Optional[Tuple[float, float, float]] = None,
     arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]] = None,
     holding: Optional[bool] = None,
+    partial_move: bool = False,
 ) -> bool:
     """Hard anti-replay filter (#85/#86/#93): reject options that repeat Turn `t-1` instead of advancing,
     while allowing non-identical corrective retry/re-grasp recovery when live grasp actually missed (`holding is False`)."""
@@ -1060,9 +1062,10 @@ def _is_stale_replay_option(
     if opt_acts and act_non_look and opt_acts == act_non_look:
         return True
 
-    # #93 P1-3: When live post-motion state confirms a missed/empty grasp (`holding is False`),
-    # permit non-identical corrective recovery / re-grasp branches instead of blocking small 1-2cm retries!
-    if holding is False and opt.scenario_label in _RECOVERY_SCENARIO_LABELS:
+    # #93 P1-3 / v3.8.1 (#577): When live post-motion state confirms a missed/empty grasp (`holding is False`)
+    # OR a recoverable partial move (`partial_move=True`, e.g. Move short of target / BLOCKED),
+    # permit non-identical corrective recovery / re-approach branches (exact replays are still rejected above!).
+    if (holding is False or partial_move) and opt.scenario_label in _RECOVERY_SCENARIO_LABELS:
         return False
 
     if not opt_acts:
@@ -1830,6 +1833,7 @@ class ContingencyPreparer:
         self._mc_holding_vetoed: int = 0
         self._mc_holding_retry_suppressed: int = 0
         self._mc_consec_cap_skipped: int = 0
+        self._mc_partial_move_kept: int = 0
         self._mc_s1_errors: int = 0
         self._mc_s1_latency_sum_ms: float = 0.0
         self._mc_s1_calls: int = 0
@@ -1875,6 +1879,31 @@ class ContingencyPreparer:
                 return False
             w.motion_confirmed = True
             return True
+
+    def mark_partial_move(self, turn_seq: Optional[int] = None) -> bool:
+        """Mark the active confirmed wave on the current turn as kept after a recoverable partial move (v3.8.1)."""
+        if not self.enabled:
+            return False
+        with self._ctx_lock:
+            req_tseq = self._current_turn_seq if turn_seq is None else int(turn_seq)
+        with self._wave_cond:
+            w = self._active_wave
+            if w is None or w.turn_seq != req_tseq or not w.motion_confirmed:
+                return False
+            if not ((w.active_inflight > 0) or bool(w.options)):
+                return False
+            w.partial_move_occurred = True
+            return True
+
+    def has_partial_move_wave(self, turn_seq: Optional[int] = None) -> bool:
+        """Return True if the active confirmed wave on `turn_seq` was kept after a recoverable partial move (v3.8.1)."""
+        if not self.enabled:
+            return False
+        with self._ctx_lock:
+            req_tseq = self._current_turn_seq if turn_seq is None else int(turn_seq)
+        with self._wave_cond:
+            w = self._active_wave
+            return bool(w is not None and w.turn_seq == req_tseq and w.motion_confirmed and w.partial_move_occurred)
 
     def update_context(
         self,
@@ -2707,6 +2736,9 @@ class ContingencyPreparer:
 
         # Always stop stragglers and consume this wave once we begin S1 arbitration
         self.invalidate_wave()
+        if wave.partial_move_occurred:
+            with self._tel_lock:
+                self._mc_partial_move_kept += 1
 
         def _record_replan(
             reason: str,
@@ -2727,19 +2759,20 @@ class ContingencyPreparer:
                     self._mc_explicit_replans += 1
                 elif reason in ("s1_below_threshold", "s1_replan_veto"):
                     self._mc_low_conf_fallbacks += 1
-                self._mc_samples.append(
-                    {
-                        "wave_id": wave.wave_id,
-                        "hit": False,
-                        "choice": choice,
-                        "reason": reason,
-                        "conf": round(conf, 4),
-                        "margin": round(margin, 4),
-                        "shown": shown,
-                        "budget": wave.branch_budget,
-                        "s1_ms": round(s1_ms, 1),
-                    }
-                )
+                sample_rec: Dict[str, Any] = {
+                    "wave_id": wave.wave_id,
+                    "hit": False,
+                    "choice": choice,
+                    "reason": reason,
+                    "conf": round(conf, 4),
+                    "margin": round(margin, 4),
+                    "shown": shown,
+                    "budget": wave.branch_budget,
+                    "s1_ms": round(s1_ms, 1),
+                }
+                if wave.partial_move_occurred:
+                    sample_rec["partial_move"] = True
+                self._mc_samples.append(sample_rec)
                 if len(self._mc_samples) > 10:
                     self._mc_samples = self._mc_samples[-10:]
             return ContingencySelectionResult(
@@ -2807,6 +2840,7 @@ class ContingencyPreparer:
                 post_tcp_xyz=post_tcp,
                 arms_tcp=post_arms_tcp,
                 holding=post_holding,
+                partial_move=wave.partial_move_occurred,
             ):
                 replay_rej += 1
                 continue
@@ -3137,21 +3171,22 @@ class ContingencyPreparer:
             self._mc_hit_conf_sum += p_best
             self._mc_wall_saved_s += wall_saved_s
             self._mc_branch_hist[chosen.scenario_label] = self._mc_branch_hist.get(chosen.scenario_label, 0) + 1
-            self._mc_samples.append(
-                {
-                    "wave_id": wave.wave_id,
-                    "hit": True,
-                    "choice": choice,
-                    "option_id": chosen.option_id,
-                    "scenario": chosen.scenario_label,
-                    "conf": round(p_best, 4),
-                    "margin": round(margin, 4),
-                    "shown": len(dedup_opts),
-                    "budget": wave.branch_budget,
-                    "s1_ms": round(s1_ms, 1),
-                    "saved_s": round(wall_saved_s, 2),
-                }
-            )
+            hit_rec: Dict[str, Any] = {
+                "wave_id": wave.wave_id,
+                "hit": True,
+                "choice": choice,
+                "option_id": chosen.option_id,
+                "scenario": chosen.scenario_label,
+                "conf": round(p_best, 4),
+                "margin": round(margin, 4),
+                "shown": len(dedup_opts),
+                "budget": wave.branch_budget,
+                "s1_ms": round(s1_ms, 1),
+                "saved_s": round(wall_saved_s, 2),
+            }
+            if wave.partial_move_occurred:
+                hit_rec["partial_move"] = True
+            self._mc_samples.append(hit_rec)
             if len(self._mc_samples) > 10:
                 self._mc_samples = self._mc_samples[-10:]
 
@@ -3225,6 +3260,7 @@ class ContingencyPreparer:
                 "mc_holding_vetoed": self._mc_holding_vetoed,
                 "mc_holding_retry_suppressed": self._mc_holding_retry_suppressed,
                 "mc_consec_cap_skipped": self._mc_consec_cap_skipped,
+                "mc_partial_move_kept": self._mc_partial_move_kept,
                 "mc_max_consec_hits": self._max_consec_hits,
                 "mc_s1_calls": self._mc_s1_calls,
                 "mc_s1_errors": self._mc_s1_errors,

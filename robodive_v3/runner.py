@@ -225,6 +225,17 @@ def resolve_endpoints(
 
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name, "").strip()
     if not raw:
@@ -233,6 +244,67 @@ def _env_float(name: str, default: float) -> float:
         return float(raw)
     except ValueError:
         return default
+
+
+_PARTIAL_MOVE_HARD_FAIL_TOKENS = (
+    "refused",
+    "dropped",
+    "not executed",
+    "notexecuted",
+    "not reachable",
+    "not closed",
+    "out of reach",
+    "unreachable",
+    "error",
+    "exception",
+    "traceback",
+    "invalid",
+    "timeout",
+)
+_PARTIAL_MOVE_IK_WORD_RE = re.compile(r"(?<![a-z0-9])ik(?![a-z0-9])")
+
+
+def _text_has_hard_fail_marker(text: str) -> bool:
+    low = str(text or "").strip().lower()
+    if not low:
+        return False
+    if any(tok in low for tok in _PARTIAL_MOVE_HARD_FAIL_TOKENS):
+        return True
+    return bool(_PARTIAL_MOVE_IK_WORD_RE.search(low))
+
+
+def _is_recoverable_partial_move(
+    res: Any,
+    *,
+    early_stopped: bool = False,
+    exc_raised: bool = False,
+) -> bool:
+    """Return True ONLY for a non-exception, non-early-stopped partial physical move (`reached=False` or `blocked=True`)
+    where the robot actually moved and did not drop, refuse, or report hard-failure markers in `why`/`notes` (v3.8.1 `#577`/`#582`)."""
+    if exc_raised or early_stopped or res is None:
+        return False
+    if bool(getattr(res, "early_stopped", False)):
+        return False
+    if bool(getattr(res, "refused", False)) or bool(getattr(res, "dropped", False)):
+        return False
+    if getattr(res, "error", None):
+        return False
+    if getattr(res, "moved", None) is False:
+        return False
+    reached = getattr(res, "reached", None)
+    blocked = bool(getattr(res, "blocked", False))
+    if not (reached is False or blocked):
+        return False
+    if _text_has_hard_fail_marker(str(getattr(res, "why", "") or "")):
+        return False
+    notes = getattr(res, "notes", None)
+    if isinstance(notes, str):
+        if _text_has_hard_fail_marker(notes):
+            return False
+    elif isinstance(notes, (list, tuple)):
+        if any(_text_has_hard_fail_marker(str(n or "")) for n in notes):
+            return False
+    return True
 
 
 _MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "arc", "push_arc"})
@@ -273,6 +345,7 @@ class PreemptibleSessionProxy:
         max_chunks: Optional[int] = None,
         max_switches_per_goto: int = 3,
         inflight_sample_period_s: Optional[float] = None,
+        keep_mc_on_partial_move: Optional[bool] = None,
     ) -> None:
         self._session = session
         self._streamer_getter = streamer_getter
@@ -300,6 +373,12 @@ class PreemptibleSessionProxy:
         self._is_dual = _is_dual_arm_session(session)
         self._cell_motion_idx = 0
         self._cell_turn_seq = -1
+        self._keep_mc_on_partial_move: bool = (
+            bool(keep_mc_on_partial_move)
+            if keep_mc_on_partial_move is not None
+            else _env_bool("RTC_MC_KEEP_ON_PARTIAL_MOVE", False)
+        )
+        self._partial_move_turn_seq: int = -1
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._session, name)
@@ -407,6 +486,16 @@ class PreemptibleSessionProxy:
     ) -> None:
         if prep is None:
             return
+        # v3.8.1 (#577): If an earlier sub-motion in THIS SAME cell ended in a partial move where
+        # wave invalidation was deferred, strictly invalidate that stale wave now before sub-motion 2 starts fresh!
+        cur_tseq = int(getattr(prep, "_current_turn_seq", 0))
+        if self._partial_move_turn_seq == cur_tseq and cur_tseq >= 0:
+            self._partial_move_turn_seq = -1
+            force_restart = True
+            try:
+                prep.invalidate_wave()
+            except Exception:
+                pass
         # Cell-level wave lifecycle (#36) & v3.8 Early-Launch MC handoff (#472 P1-02):
         # Single atomic check-and-confirm keeps warm/early wave alive across sub-motions without race windows;
         # falls through to `start_wave()` if no live/ready wave exists for the current turn!
@@ -438,6 +527,7 @@ class PreemptibleSessionProxy:
             )
             prep.start_wave(slot, ctx, action_summary=action_summary or op_name)
         except Exception:
+            self._partial_move_turn_seq = -1
             try:
                 prep.invalidate_wave()
             except Exception:
@@ -462,6 +552,39 @@ class PreemptibleSessionProxy:
             except Exception:
                 pass
         return failed
+
+    def _finalize_contingency_motion(
+        self,
+        prep: Any,
+        res: Any,
+        *,
+        early_stopped: bool = False,
+        exc_raised: bool = False,
+    ) -> None:
+        """Finalize contingency wave after physical motion: optionally keep wave on recoverable partial move (v3.8.1)."""
+        if prep is None:
+            return
+        failed = self._record_contingency_result(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
+        keep_partial = (
+            failed
+            and self._keep_mc_on_partial_move
+            and _is_recoverable_partial_move(res, early_stopped=early_stopped, exc_raised=exc_raised)
+        )
+        try:
+            if keep_partial:
+                cur_tseq = int(getattr(prep, "_current_turn_seq", 0))
+                mark_fn = getattr(prep, "mark_partial_move", None)
+                marked = bool(mark_fn()) if callable(mark_fn) else True
+                self._partial_move_turn_seq = cur_tseq if marked else -1
+                prep.stop_wave(keep_ready=True, drain_inflight=True)
+            elif failed:
+                self._partial_move_turn_seq = -1
+                prep.invalidate_wave()
+            else:
+                self._partial_move_turn_seq = -1
+                prep.stop_wave(keep_ready=True, drain_inflight=True)
+        except Exception:
+            pass
 
     def _publish_in_step_robodojo_obs(self, streamer: Any, host: Any, driver: Any, arm: Optional[str]) -> float:
         """Zero-step-tax live RGB + FK + Camera snapshot directly from RoboDojo `host.snap` during `Driver.transmit`."""
@@ -958,6 +1081,7 @@ class PreemptibleSessionProxy:
             if act in ("early_stop", "slow_thinking"):
                 self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
                 if prep is not None:
+                    self._partial_move_turn_seq = -1
                     prep.record_motion_outcome(success=False, early_stopped=True)
                     prep.invalidate_wave()
                 if op == "gripper":
@@ -993,15 +1117,7 @@ class PreemptibleSessionProxy:
             exc_raised = True
             raise
         finally:
-            if prep is not None:
-                failed = self._record_contingency_result(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
-                try:
-                    if failed:
-                        prep.invalidate_wave()
-                    else:
-                        prep.stop_wave(keep_ready=True, drain_inflight=True)
-                except Exception:
-                    pass
+            self._finalize_contingency_motion(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
             if streamer is not None:
                 keep = (not early_stopped) and (not exc_raised)
                 self._stop_motion_safe(streamer, keep_fresh=keep, drain_inflight=keep)
@@ -1026,11 +1142,19 @@ class PreemptibleSessionProxy:
             if op == "look" and not any(kwargs.get(k) for k in ("crop", "zoom", "marks", "masks", "grid")):
                 owner = streamer if streamer is not None else prep
                 cur_tseq = int(getattr(owner, "_current_turn_seq", 0))
-                if self._cell_turn_seq == cur_tseq and self._cell_motion_idx > 0:
+                prep_tseq = int(getattr(prep, "_current_turn_seq", cur_tseq)) if prep is not None else cur_tseq
+                has_pm_fn = getattr(prep, "has_partial_move_wave", None) if prep is not None else None
+                partial_active = (
+                    (self._partial_move_turn_seq == prep_tseq and prep_tseq >= 0)
+                    or bool(callable(has_pm_fn) and has_pm_fn(prep_tseq))
+                )
+                # #582 P1-1: Never preserve a partial-move wave across ANY post-motion `look()`!
+                if (not partial_active) and self._cell_turn_seq == cur_tseq and self._cell_motion_idx > 0:
                     try:
                         res_look = self._session.dispatch(name, args, kwargs)
                     except BaseException:
                         self._cell_motion_idx = 0
+                        self._partial_move_turn_seq = -1
                         if streamer is not None:
                             self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
                         if prep is not None:
@@ -1041,6 +1165,7 @@ class PreemptibleSessionProxy:
                     return res_look
             if op not in _PASSIVE_READONLY_OPS:
                 self._cell_motion_idx = 0
+                self._partial_move_turn_seq = -1
                 if streamer is not None:
                     self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
                 if prep is not None:
@@ -1093,6 +1218,7 @@ class PreemptibleSessionProxy:
                 if act in ("early_stop", "slow_thinking"):
                     self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
                     if prep is not None:
+                        self._partial_move_turn_seq = -1
                         prep.record_motion_outcome(success=False, early_stopped=True)
                         prep.invalidate_wave()
                     return self._make_early_stop_move(arm, tcp, cur_angles, eff_target, steps=0)
@@ -1220,15 +1346,7 @@ class PreemptibleSessionProxy:
                 exc_raised = True
                 raise
             finally:
-                if prep is not None:
-                    failed = self._record_contingency_result(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
-                    try:
-                        if failed:
-                            prep.invalidate_wave()
-                        else:
-                            prep.stop_wave(keep_ready=True, drain_inflight=True)
-                    except Exception:
-                        pass
+                self._finalize_contingency_motion(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
                 if streamer is not None:
                     keep = (not early_stopped) and (not exc_raised)
                     self._stop_motion_safe(streamer, keep_fresh=keep, drain_inflight=keep)
@@ -1260,6 +1378,7 @@ class PreemptibleSessionProxy:
             if pre_act in ("early_stop", "slow_thinking"):
                 self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
                 if prep is not None:
+                    self._partial_move_turn_seq = -1
                     prep.record_motion_outcome(success=False, early_stopped=True)
                     prep.invalidate_wave()
                 return self._make_early_stop_move(arm, tcp, cur_angles, target_xyz, steps=0)
@@ -1477,15 +1596,7 @@ class PreemptibleSessionProxy:
             exc_raised = True
             raise
         finally:
-            if prep is not None:
-                failed = self._record_contingency_result(prep, last_move, early_stopped=early_stopped, exc_raised=exc_raised)
-                try:
-                    if failed:
-                        prep.invalidate_wave()
-                    else:
-                        prep.stop_wave(keep_ready=True, drain_inflight=True)
-                except Exception:
-                    pass
+            self._finalize_contingency_motion(prep, last_move, early_stopped=early_stopped, exc_raised=exc_raised)
             if streamer is not None:
                 keep = (not early_stopped) and (not exc_raised)
                 self._stop_motion_safe(streamer, keep_fresh=keep, drain_inflight=keep)

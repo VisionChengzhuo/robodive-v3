@@ -4368,3 +4368,205 @@ def test_v38_static_ast_api_guard_rejects_r0_slips_with_zero_false_positives() -
         prep.close()
         loop.close()
         base_gw.close()
+
+
+def test_v381_keep_mc_on_partial_move_opt_in_and_strict_guards(monkeypatch: Any) -> None:
+    """v3.8.1 (#577): Opt-in `RTC_MC_KEEP_ON_PARTIAL_MOVE=1` keeps warm MC wave alive on cell-final
+    non-exception partial moves (`Move(reached=False, moved=True)` / `BLOCKED`) so S1 can immediately
+    select Option B/C recovery, while strictly invalidating on default `0`, mid-cell sub-motion 1 before
+    sub-motion 2, Python exceptions, `early_stop`, `moved=False`/`refused`/`dropped`, and post-motion perception."""
+    from types import SimpleNamespace
+    import pytest
+    from hexashell.runtime.llm import Gateway as BaseGateway
+    from robodive_v3.contingency import ContingencyPreparer
+    from robodive_v3.runner import PreemptibleSessionProxy, _is_recoverable_partial_move
+
+    monkeypatch.delenv("RTC_MC_KEEP_ON_PARTIAL_MOVE", raising=False)
+
+    # 1. Unit-level `_is_recoverable_partial_move` classification
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, blocked=False)) is True
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, blocked=True)) is True
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=False, why="out of reach")) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, refused=True)) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, dropped=True)) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["object dropped"])) is False
+    # #582 P1-2: Reject ALL hard-failure markers in `why` AND `notes` independent of stdout!
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, why="not reachable")) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, why="not closed")) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["not executed"])) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["command timeout"])) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, why="IK_FAILED")) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["no_ik"])) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, notes=["likely slight contact"])) is True
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True, early_stopped=True)) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=True, moved=True, blocked=False)) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True), early_stopped=True) is False
+    assert _is_recoverable_partial_move(SimpleNamespace(ok=False, reached=False, moved=True), exc_raised=True) is False
+
+    # 2. Shared mock S2 MC branches + mock S1 selecting Option B (`minor_misalignment`)
+    def s2_mc_handler(req: httpx.Request) -> httpx.Response:
+        txt = str(json.loads(req.content.decode("utf-8"))["messages"][-1]["content"][0]["text"])
+        if "Option A" in txt:
+            code = "# TRIGGER: reached cleanly\nrobot.goto((0.53, 0.17, 0.28))"
+        else:
+            code = "# TRIGGER: arm stopped short -> nudge 2cm down\nrobot.goto((0.532, 0.171, 0.082))"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FastSSE(_sse_code(code), delay_s=0.01))
+
+    def d2_opt_b_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"answers": {"select_contingency": {"probabilities": {"opt_a": 0.04, "opt_b": 0.92, "none_replan": 0.04}}}},
+        )
+
+    class _FakePartialSess:
+        def __init__(self, next_res: Any = None, raise_exc: Optional[BaseException] = None) -> None:
+            self.next_res = next_res
+            self.raise_exc = raise_exc
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return SimpleNamespace(at=(0.50, 0.17, 0.14), holding=True)
+            if name == "image":
+                return np.zeros((24, 24, 3), dtype=np.uint8)
+            if name == "goto":
+                if self.raise_exc is not None:
+                    raise self.raise_exc
+                return self.next_res
+            if name == "gripper":
+                return SimpleNamespace(ok=True, holding=True, width_m=0.03, opening=0.3, steps=5)
+            return SimpleNamespace(ok=True)
+
+    d2 = Decision2Client(Decision2Config(url="http://mock-d2/v1beta/decisions", backend="decision2"), transport=httpx.MockTransport(d2_opt_b_handler))
+    base_gw = BaseGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b")
+    loop = asyncio.new_event_loop()
+
+    def _make_prep() -> ContingencyPreparer:
+        return ContingencyPreparer(
+            endpoints=["http://ep0:18400/v1/chat/completions"],
+            api_key="dummy",
+            body_builder=base_gw.body,
+            pieces_factory=base_gw.pieces,
+            run_coro_fn=loop.run_until_complete,
+            decision2_client=d2,
+            mc_mode="fixed",
+            fixed_b=2,
+            drain_s=2.0,
+            grace_s=0.3,
+            max_consec_hits=0,
+            async_transport=httpx.MockTransport(s2_mc_handler),
+        )
+
+    try:
+        # 2a. Default (RTC_MC_KEEP_ON_PARTIAL_MOVE=0): partial move STRICTLY invalidates wave!
+        prep_off = _make_prep()
+        try:
+            sess_off = _FakePartialSess(SimpleNamespace(ok=False, reached=False, moved=True, blocked=False, steps=15))
+            proxy_off = PreemptibleSessionProxy(sess_off, lambda: None, contingency_getter=lambda: prep_off)
+            assert proxy_off._keep_mc_on_partial_move is False
+            prep_off.update_context(_msgs(), NATIVE_TOOLS, turn_seq=1, active_reply_code="robot.goto((0.532, 0.171, 0.074))")
+            proxy_off.dispatch("goto", ((0.532, 0.171, 0.074),), {})
+            time.sleep(0.05)
+            assert prep_off.has_active_wave(turn_seq=1) is False
+            assert prep_off.has_partial_move_wave(turn_seq=1) is False
+        finally:
+            prep_off.close()
+
+        # 2b. Opt-in (RTC_MC_KEEP_ON_PARTIAL_MOVE=1): cell-final partial move KEEPS wave -> Gateway + S1 hits Option B!
+        monkeypatch.setenv("RTC_MC_KEEP_ON_PARTIAL_MOVE", "1")
+        prep_on = _make_prep()
+        gw_on = AgenticRtcGateway(
+            "http://ep0:18400/v1",
+            "dummy",
+            "sensenova-roborosi-27b",
+            decision2_client=d2,
+            contingency_preparer=prep_on,
+            render_overlay_fn=lambda _c: {"primary": np.zeros((24, 24, 3), dtype=np.uint8)},
+            async_transport=httpx.MockTransport(s2_mc_handler),
+        )
+        try:
+            assert gw_on.telemetry()["keep_mc_on_partial_move"] is True
+            sess_on = _FakePartialSess(SimpleNamespace(ok=False, reached=False, moved=True, blocked=False, steps=18))
+            proxy_on = PreemptibleSessionProxy(sess_on, lambda: None, contingency_getter=lambda: prep_on)
+            assert proxy_on._keep_mc_on_partial_move is True
+
+            gw_on._turn_seq = 1
+            prep_on.update_context(_msgs(), NATIVE_TOOLS, turn_seq=1, active_reply_code="robot.goto((0.532, 0.171, 0.074))")
+            proxy_on.dispatch("goto", ((0.532, 0.171, 0.074),), {})
+            time.sleep(0.08)
+            assert prep_on.has_active_wave(turn_seq=1) is True
+            assert prep_on.has_partial_move_wave(turn_seq=1) is True
+
+            # Gateway allows trailing "Move: short of target" ONLY because `has_partial_move_wave(1)` is True!
+            msgs_short = _msgs_with_prev("robot.goto((0.532, 0.171, 0.074))")
+            msgs_short[-1] = {
+                "role": "tool",
+                "tool_call_id": "prev_call",
+                "content": "Move: short of target - at (0.541, 0.175, 0.104), 32 mm / 4° from target  18 steps",
+            }
+            rep, code, _reused = gw_on._try_consume_contingency(msgs_short, deadline=time.monotonic() + 5.0)
+            assert rep is not None and "0.082" in code, f"Expected S1 Option B recovery hit on partial move, got rep={rep}, code={code}"
+            tel_on = prep_on.telemetry()
+            assert tel_on["mc_partial_move_kept"] == 1 and tel_on["mc_hits"] == 1
+            assert tel_on["mc_samples"][-1].get("partial_move") is True
+
+            # 2c. Mid-cell sub-motion 1 (partial move) -> sub-motion 2 (clean gripper) MUST invalidate wave 1 & start fresh wave 2!
+            gw_on._turn_seq = 2
+            prep_on.update_context(_msgs(), NATIVE_TOOLS, turn_seq=2, active_reply_code="robot.goto((0.532, 0.171, 0.074))\nrobot.gripper('close')")
+            proxy_on.dispatch("goto", ((0.532, 0.171, 0.074),), {})
+            w1_id = prep_on._active_wave.wave_id
+            assert prep_on.has_partial_move_wave(turn_seq=2) is True
+            proxy_on.dispatch("gripper", ("close",), {})
+            assert prep_on._active_wave is not None and prep_on._active_wave.wave_id > w1_id
+            assert prep_on.has_partial_move_wave(turn_seq=2) is False
+            # Clean wave 2 has `has_partial_move_wave=False`, so trailing `"short of target"` in tool output is rejected!
+            rep_mid, _c_mid, _ = gw_on._try_consume_contingency(msgs_short, deadline=time.monotonic() + 5.0)
+            assert rep_mid is None
+
+            # 2d. Strict invalidation preserved on plain `look()` (#582 P1-1), silent hard-fail `notes` (#582 P1-2),
+            # post-motion perception, Python exception, and trailing Traceback!
+            gw_on._turn_seq = 3
+            prep_on.update_context(_msgs(), NATIVE_TOOLS, turn_seq=3, active_reply_code="robot.goto((0.532, 0.171, 0.074))\nrobot.look('wrist')")
+            proxy_on.dispatch("goto", ((0.532, 0.171, 0.074),), {})
+            assert prep_on.has_partial_move_wave(turn_seq=3) is True
+            proxy_on.dispatch("look", ("wrist",), {})
+            assert prep_on.has_active_wave(turn_seq=3) is False and prep_on.has_partial_move_wave(turn_seq=3) is False
+
+            gw_on._turn_seq = 31
+            sess_on.next_res = SimpleNamespace(ok=False, reached=False, moved=True, blocked=False, notes=["not executed"])
+            prep_on.update_context(_msgs(), NATIVE_TOOLS, turn_seq=31, active_reply_code="r = robot.goto((0.532, 0.171, 0.074))")
+            proxy_on.dispatch("goto", ((0.532, 0.171, 0.074),), {})
+            assert prep_on.has_active_wave(turn_seq=31) is False and prep_on.has_partial_move_wave(turn_seq=31) is False
+            sess_on.next_res = SimpleNamespace(ok=False, reached=False, moved=True, blocked=False, steps=18)
+
+            gw_on._turn_seq = 32
+            prep_on.update_context(_msgs(), NATIVE_TOOLS, turn_seq=32, active_reply_code="robot.goto((0.532, 0.171, 0.074))")
+            proxy_on.dispatch("goto", ((0.532, 0.171, 0.074),), {})
+            assert prep_on.has_partial_move_wave(turn_seq=32) is True
+            proxy_on.dispatch("find", ("target",), {})
+            assert prep_on.has_active_wave(turn_seq=32) is False and prep_on.has_partial_move_wave(turn_seq=32) is False
+
+            gw_on._turn_seq = 4
+            prep_on.update_context(_msgs(), NATIVE_TOOLS, turn_seq=4, active_reply_code="robot.goto((0.532, 0.171, 0.074))")
+            proxy_on.dispatch("goto", ((0.532, 0.171, 0.074),), {})
+            assert prep_on.has_partial_move_wave(turn_seq=4) is True
+            msgs_tb = list(msgs_short)
+            msgs_tb[-1] = {
+                "role": "tool",
+                "tool_call_id": "prev_call",
+                "content": "Move: short of target - at (0.541, 0.175, 0.104)\nTraceback (cell lines):\nRuntimeError: boom",
+            }
+            rep_tb, _c_tb, _ = gw_on._try_consume_contingency(msgs_tb, deadline=time.monotonic() + 5.0)
+            assert rep_tb is None and prep_on.has_active_wave(turn_seq=4) is False
+
+            gw_on._turn_seq = 5
+            sess_on.raise_exc = RuntimeError("sim boom")
+            prep_on.update_context(_msgs(), NATIVE_TOOLS, turn_seq=5, active_reply_code="robot.goto((0.532, 0.171, 0.074))")
+            with pytest.raises(RuntimeError, match="sim boom"):
+                proxy_on.dispatch("goto", ((0.532, 0.171, 0.074),), {})
+            assert prep_on.has_active_wave(turn_seq=5) is False
+        finally:
+            gw_on.close()
+            prep_on.close()
+    finally:
+        loop.close()
+        base_gw.close()
