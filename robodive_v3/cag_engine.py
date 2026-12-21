@@ -1319,7 +1319,7 @@ class CandidatePool:
                 continue
             # v3.9.1 (P1-03): Restrict obs_too_old exemption STRICTLY to synthetic no-RGB active-turn contingency slots!
             active_turn_contingency = (
-                bool(c.used_synthetic_no_rgb)
+                (c.used_synthetic_no_rgb is True)
                 and (not c.is_fresh)
                 and c.turn_seq > 0
                 and (c.turn_seq == live_snap.turn_seq)
@@ -1446,7 +1446,7 @@ class CandidatePool:
                                 break
                             try:
                                 fv = float(raw_v)
-                            except (TypeError, ValueError):
+                            except (TypeError, ValueError, OverflowError):
                                 targets_valid = False
                                 break
                             if not math.isfinite(fv):
@@ -1562,7 +1562,7 @@ class CandidatePool:
             if found is None:
                 return None
             active_turn_cont = (
-                bool(found.used_synthetic_no_rgb)
+                (found.used_synthetic_no_rgb is True)
                 and (not found.is_fresh)
                 and found.turn_seq > 0
                 and (current_turn_seq is not None)
