@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_上游-0_行改动-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/视觉输入-纯_RGB_(无深度)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/单元测试-181_项全通过-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/单元测试-190_项全通过-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -35,8 +35,9 @@
   - **首轮深思考锚定（Turn-1 Deep Anchor）**：防止首轮浅思考（`<50` tokens）引发的整局上下文锁死（首轮深思考率从基线 `65.6%` 提至 **`92.7–95.8%`**）。
   - **动作轮并发 DeepBoK（`K=5`，`M=3` 收割）+ 纯感知快路径**：动作轮并发生成多路候选并交由 S1 择优，非首轮纯感知（`look`/`find`/`measure`）走低延迟快通道。
   - **100% 无损 BF16 + N-Gram 投机解码**：在多模态前缀 LRU 缓存（`--mm-processor-cache-gb 4`）、NVLink Custom All-Reduce 与 Chunked Prefill 基础上叠加 **100% 数学无损 N-Gram 投机解码**，对机器人 Python 动作代码提速 `~1.4–1.6×` 且零精度损失。
-- **System 1 — 纯开源本地 Delta-S1 与云端视觉判别器（`robodive_v3/decision2.py`、`robodive_v3/vision_ik.py`）**
-  - **单 Token Logprobs Softmax + 纯 AST 动作摘要**：结合最新多视角纯 RGB 画面与彩色 3D 轨迹投影叠加图（`max_tokens=1, logprobs=20, enable_thinking=False`）以及精简 AST 动作坐标摘要（默认 `RTC_BOK_PROMPT_MODE=lean`，可选 `xray` 结构化遥测模式），在 **`55–285 ms`** 内完成判别、`$0` 云端成本，超过 **`10,000`** 次真实调用稳定性 **`99.96–100%`**，同时支持按需接入云端视觉判别器。
+- **System 1 — 混合双后端与极速本地 Delta-S1 视觉判别器（`robodive_v3/decision2.py`、`robodive_v3/vision_ik.py`）**
+  - **混合双后端 S1 路由**：将延迟敏感的 **运动中 CAG 衔接判别（`RTC_CAG_S1_BACKEND=local_vllm`）** 留在本地隔离 `27B` VLM（`55–182 ms`，`$0` 云端），同时按需将高杠杆的 **空闲 Best-of-K 轨迹择优（`RTC_BOK_S1_BACKEND=decision2`）** 路由至异源更强云端视觉判别器（异常时自动平滑回退本地 `27B`）。
+  - **单 Token Logprobs Softmax + 纯 AST 动作摘要**：结合最新多视角纯 RGB 画面与彩色 3D 轨迹投影叠加图（`max_tokens=1, logprobs=20, enable_thinking=False`）以及精简 AST 动作坐标摘要（默认 `RTC_BOK_PROMPT_MODE=lean`，可选 `xray` 结构化遥测模式），超过 **`10,000`** 次真实调用稳定性 **`99.96–100%`**。
 - **S2 服务于 S1 — 运动期多路异步预判选择题（`robodive_v3/contingency.py`）**
   - 动作返回瞬间即拉起多路异步分支（物理起动时经 `confirm_motion_started` 原子确认），覆盖 `nominal_success`、`minor_misalignment` 与 `contact_failure_retry`，入池前强制通过 `# TRIGGER:`、IK 逆解、重复轨迹拦截、3D 空间去重（`<1.5 cm` / `<10°`）与 0ms 静态 AST API 守卫。
 - **System 0 — 抢占式执行运行时（`robodive_v3/runner.py`、`robodive_v3/async_rtc.py`、`robodive_v3/admission.py`）**
@@ -121,7 +122,7 @@
 
 - **无损 BF16 + N-Gram 对比无校准动态 FP8（`n = 48 vs. 48`）**：无校准动态 FP8 显著损伤 3D 空间与动态定位能力（`14.6%` vs. `29.2%`），而 **100% 数学无损 BF16 + N-Gram 投机解码** 可显著加速机器人 Python 代码生成且零精度损失。
 - **消除 Live BoK 饥饿与精简 S1 提示词**：后台 CAG 槽位不能挤占实时 BoK 多路规划（`bok_skip` 升高会拉低零命中局成功率）；同时，单 token 本地 `27B` S1 在精简纯 AST 动作摘要（默认 `RTC_BOK_PROMPT_MODE=lean`）下表现最稳健，冗余清单提示词易引入候选序号偏置。
-- **具身本地 `S1` 对比云端 `S1`**：将 `S1` 路由至具身 `27B BF16`（`55–285 ms`，`$0` 成本）可消除通用 `9B` S1 高达 `74–84%` 的拒选偏置，在 LIBERO-Pro 2.0 上表现优异；而在双臂长视野 RoboDojo 上云端视觉判别仍具备高命中率（`34.7%`）。
+- **混合双后端 S1 分工**：运动中 CAG 判别留在具身本地 `27B`（`55–182 ms`，`$0`）保证无缝丝滑，空闲 BoK 择优按需路由至异源强视觉判别器打破同源盲区。
 
 ---
 
@@ -138,12 +139,12 @@
 │   ├── cag_engine.py                           # 精简三时钟错峰 CAG 调度与无饥饿 BoK 协同
 │   ├── contingency.py                          # S2-服务-S1 异步多路预判与 AST API 守卫
 │   ├── decision2.py                            # LocalVLMDecisionClient（55-285ms 本地 S1）、lean/结构化提示与云端 S1
-│   ├── gateway.py                              # DeepBoK 并发赛跑、首轮深度锚定与快感知路由
+│   ├── gateway.py                              # DeepBoK 并发赛跑、首轮深度锚定与混合双后端 S1 路由
 │   ├── runner.py                               # PreemptibleSessionProxy、双臂状态追踪与原子安全守卫
 │   ├── async_rtc.py                            # 异步 RTC 运行时与候选生命周期管理
 │   ├── vision_ik.py                            # 多视角纯 RGB 3D 轨迹投影叠加与 IK 预检
 │   └── admission.py                            # 请求准入与预算控制
-├── tests/                                      # 单元与回归测试集（181 项 RoboDive v3 测试全通过）
+├── tests/                                      # 单元与回归测试集（190 项 RoboDive v3 测试全通过）
 ├── hexashell/                                  # 未修改的上游 HexaShell（Apache-2.0，0 diff）
 ├── robodive_v2/                                # 保留的 RoboDive v2 基线模块
 ├── README.md                                   # 英文 README
@@ -184,6 +185,7 @@ vllm serve /path/to/SenseNova-RoboRSI-27B \
 | `CAG_JOIN_WAIT_S` / `CAG_REPLAN_JOIN_WAIT_S` | `2.0` / `1.5` | 在途候选聚合等待预算（FastJoin 推荐 `1.0` / `0.0` 进一步降墙钟） |
 | `CAG_CANCEL_INFLIGHT_ON_LIVE_S2` | `0` | 设为 `1` 在实时 BoK 启动时立即取消过期后台 CAG 请求（双臂 RoboDojo 推荐） |
 | `CAG_BOK_SOLO_GRACE_S` | `0.0` | 收割第 2 路 BoK 候选的宽限窗口（如 `1.5s`），避免过早单路回退 |
+| `RTC_BOK_S1_BACKEND` / `RTC_CAG_S1_BACKEND` | 继承默认 | 混合双后端 S1 路由：例如空闲 BoK 走 `decision2`、运动中 CAG 走 `local_vllm`（`55–182 ms`） |
 | `RTC_BOK_PROMPT_MODE` | `lean` | BoK 提示词模式（默认 `lean` 精简 AST 摘要；可选 `xray` 结构化状态+AST） |
 | `CAG_MACRO_CHUNK` | `0` | 设为 `1` 允许在双臂长视野任务中输出连续多原语宏动作块 |
 | `RTC_V373_TURN1_DEEP_ANCHOR` | `1` | 保持首轮深度推理（`>=50` tokens），防止浅思考锁死 |

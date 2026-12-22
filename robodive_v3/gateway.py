@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import concurrent.futures
 import copy
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -654,6 +656,195 @@ _ALLOWED_LEDGER_OUTCOMES = frozenset(
     }
 )
 
+_ALLOWED_S1_BACKENDS = frozenset({"decision2", "cloud", "local_vllm", "vllm_logprobs", "auto", "mock"})
+
+
+def _sanitize_s1_backend(raw: Any) -> str:
+    if type(raw) is not str:
+        return ""
+    norm = raw.strip().lower()
+    return norm if norm in _ALLOWED_S1_BACKENDS else ""
+
+
+_CANONICAL_ERR_REASONS = frozenset(
+    {
+        "TimeoutError",
+        "EmptyVerdict",
+        "NoPrimaryClient",
+        "CancelledError",
+        "ConnectionError",
+        "ConnectError",
+        "ReadTimeout",
+        "WriteTimeout",
+        "ConnectTimeout",
+        "PoolTimeout",
+        "HTTP_429",
+        "HTTP_5XX",
+        "HTTP_4XX",
+        "HTTP_Error",
+        "DailyQuotaExhausted",
+        "NoLocalVLM",
+        "InvalidTimeout",
+        "BackendError",
+    }
+)
+
+
+def _sanitize_err_reason(raw: Any, default: str = "BackendError") -> str:
+    """GW-P1-05: Map arbitrary error/reason strings to a closed allowlist of canonical tokens (zero secret/URL leakage)."""
+    fallback = default if default in _CANONICAL_ERR_REASONS else "BackendError"
+    if not isinstance(raw, str):
+        return fallback
+    tok = raw.strip()
+    if not tok:
+        return fallback
+    if tok in _CANONICAL_ERR_REASONS:
+        return tok
+    low = tok.lower()
+    if low == "http_429":
+        return "HTTP_429"
+    if re.fullmatch(r"http_5\d\d", low):
+        return "HTTP_5XX"
+    if re.fullmatch(r"http_4\d\d", low):
+        return "HTTP_4XX"
+    if low.startswith("http_") or "httpstatuserror" in low or "httperror" in low:
+        return "HTTP_Error"
+    if low in ("no_local_vlm", "nolocalvlm"):
+        return "NoLocalVLM"
+    if low in ("invalid_timeout", "invalidtimeout"):
+        return "InvalidTimeout"
+    if "daily_quota" in low or "dailyquota" in low:
+        return "DailyQuotaExhausted"
+    if "cancel" in low:
+        return "CancelledError"
+    if "readtimeout" in low:
+        return "ReadTimeout"
+    if "writetimeout" in low:
+        return "WriteTimeout"
+    if "connecttimeout" in low:
+        return "ConnectTimeout"
+    if "pooltimeout" in low:
+        return "PoolTimeout"
+    if "timeout" in low:
+        return "TimeoutError"
+    if "connect" in low or "network" in low or "remoteprotocol" in low:
+        return "ConnectionError"
+    return fallback
+
+
+def _summarize_action_ast_calls(code: str, max_len: int = 160) -> str:
+    """GW-P1-04: Pure-AST fallback summary strictly over straight-line top-level statements (`Expr`/`Assign`/`AnnAssign`
+    and direct `print(...)` wrappers). Never descends into `If`/`IfExp`/`BoolOp`/`For`/`While`/`Try`/`With`/
+    comprehensions/`GeneratorExp`/`FunctionDef`/`AsyncFunctionDef`/`ClassDef`/`Lambda`, rejects `**kwargs` and
+    non-constant `dry_run` conservatively, emits zero raw strings/comments, and avoids mid-call slicing."""
+    src = str(code or "").strip()
+    if not src:
+        return ""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return ""
+
+    def _extract_direct_calls(expr: Optional[ast.expr]) -> List[ast.Call]:
+        if not isinstance(expr, ast.Call):
+            return []
+        if isinstance(expr.func, ast.Name) and expr.func.id == "print":
+            if any(kw.arg is None for kw in expr.keywords):
+                return []
+            found: List[ast.Call] = []
+            for arg in expr.args[:8]:
+                if isinstance(arg, ast.Call):
+                    found.append(arg)
+            return found
+        return [expr]
+
+    parts: List[str] = []
+    for stmt in tree.body[:32]:
+        if len(parts) >= 3:
+            break
+        if isinstance(stmt, ast.Expr):
+            expr_val: Optional[ast.expr] = stmt.value
+        elif isinstance(stmt, ast.Assign):
+            expr_val = stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            expr_val = stmt.value
+        else:
+            # GW-P1-04: Stop immediately at any non-straight-line statement (raise/if/for/while/try/return/def/etc.)
+            break
+        for call_node in _extract_direct_calls(expr_val):
+            if len(parts) >= 3:
+                break
+            fn_name = ""
+            arm_tag = ""
+            func = call_node.func
+            if isinstance(func, ast.Attribute):
+                fn_name = str(func.attr or "").strip().lower()
+                if isinstance(func.value, ast.Name) and func.value.id.lower() in ("left", "right"):
+                    arm_tag = f"[{func.value.id.lower()}]"
+                elif isinstance(func.value, ast.Attribute) and func.value.attr.lower() in ("left", "right"):
+                    arm_tag = f"[{func.value.attr.lower()}]"
+            elif isinstance(func, ast.Name):
+                fn_name = str(func.id or "").strip().lower()
+            if fn_name not in ("goto", "gripper", "open_gripper", "close_gripper", "both", "home"):
+                continue
+            # Reject **kwargs unpacking conservatively (could hide dry_run=True or alter target/arm)
+            if any(kw.arg is None for kw in call_node.keywords):
+                continue
+            grip = ""
+            dry_run_state = "false"  # "false" | "true" | "unknown"
+            for kw in call_node.keywords:
+                if kw.arg == "grip" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    gv = kw.value.value.strip().lower()
+                    if gv in ("open", "close"):
+                        grip = gv
+                elif kw.arg == "arm" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    av = kw.value.value.strip().lower()
+                    if av in ("left", "right"):
+                        arm_tag = f"[{av}]"
+                elif kw.arg == "dry_run":
+                    if isinstance(kw.value, ast.Constant) and type(kw.value.value) is bool:
+                        dry_run_state = "true" if kw.value.value else "false"
+                    else:
+                        dry_run_state = "unknown"
+            if dry_run_state == "unknown":
+                continue
+            dr_part = ", dry_run=True" if dry_run_state == "true" else ""
+            if fn_name == "goto":
+                g_part = f", grip='{grip}'" if grip else ""
+                parts.append(f"goto{arm_tag}(...{g_part}{dr_part})")
+            elif fn_name in ("gripper", "open_gripper", "close_gripper"):
+                if not grip:
+                    if fn_name == "open_gripper":
+                        grip = "open"
+                    elif fn_name == "close_gripper":
+                        grip = "close"
+                    elif call_node.args and isinstance(call_node.args[0], ast.Constant) and isinstance(call_node.args[0].value, str):
+                        gv = call_node.args[0].value.strip().lower()
+                        if gv in ("open", "close"):
+                            grip = gv
+                if grip:
+                    parts.append(f"gripper{arm_tag}('{grip}'{dr_part})")
+                elif dr_part:
+                    parts.append(f"gripper{arm_tag}(dry_run=True)")
+                else:
+                    parts.append(f"gripper{arm_tag}()")
+            else:
+                parts.append(f"{fn_name}{arm_tag}(dry_run=True)" if dr_part else f"{fn_name}{arm_tag}()")
+
+    if not parts:
+        return ""
+    out_parts: List[str] = []
+    cur_len = 0
+    for p in parts:
+        add_len = len(p) + (4 if out_parts else 0)
+        if out_parts and (cur_len + add_len) > max_len:
+            break
+        if not out_parts and len(p) > max_len:
+            return ""
+        out_parts.append(p)
+        cur_len += add_len
+    return " -> ".join(out_parts)
+
 
 def _summarize_action_code_ast(
     code: str,
@@ -843,6 +1034,10 @@ class AgenticRtcGateway(Gateway):
         bok_solo_grace_s: Optional[float] = None,
         admission: Optional[LoadAdmissionController] = None,
         decision2_client: Any = None,
+        cag_decision2_client: Any = None,
+        bok_fallback_client: Any = None,
+        bok_s1_backend: str = "",
+        cag_s1_backend: str = "",
         decision2_init_ok: Optional[bool] = None,
         decision2_init_error: str = "",
         render_overlay_fn: Optional[Callable[[Sequence[Dict[str, Any]]], Any]] = None,
@@ -997,7 +1192,19 @@ class AgenticRtcGateway(Gateway):
 
         self._admission = admission
         self._decision2_client = decision2_client
-        self._decision2_init_ok = bool(decision2_client is not None) if decision2_init_ok is None else bool(decision2_init_ok)
+        self._cag_decision2_client = cag_decision2_client if cag_decision2_client is not None else decision2_client
+        self._bok_fallback_client = (
+            bok_fallback_client
+            if (bok_fallback_client is not None and bok_fallback_client is not decision2_client)
+            else None
+        )
+        self._bok_s1_backend = _sanitize_s1_backend(bok_s1_backend)
+        self._cag_s1_backend = _sanitize_s1_backend(cag_s1_backend)
+        self._decision2_init_ok = (
+            bool(self._decision2_client is not None or self._bok_fallback_client is not None)
+            if decision2_init_ok is None
+            else bool(decision2_init_ok)
+        )
         self._decision2_init_error = str(decision2_init_error or "")
         self._render_overlay_fn = render_overlay_fn
         self._ik_check_fn = ik_check_fn
@@ -1006,6 +1213,10 @@ class AgenticRtcGateway(Gateway):
 
         self._loop_lock = threading.Lock()
         self._event_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._closed_s1_client_ids: set[int] = set()
+        self._pending_s1_close_handles: Dict[int, concurrent.futures.Future[None]] = {}
+        self._owner_batch_future: Optional[concurrent.futures.Future[None]] = None
+        self._s1_close_errors = 0
         self._thread_local = threading.local()
 
         # Telemetry counters (non-silent, zero secrets)
@@ -1018,6 +1229,10 @@ class AgenticRtcGateway(Gateway):
         self._action_bok_c0_chosen = 0
         self._action_bok_below_margin = 0
         self._action_bok_overruled_fastest = 0
+        self._action_bok_primary_failures = 0
+        self._action_bok_fallback_calls = 0
+        self._action_bok_fallback_ok = 0
+        self._action_bok_last_fallback_reason = ""
         self._action_bok_samples: List[Dict[str, Any]] = []
         self._syntax_rejected = 0
         self._no_tool_rejected = 0
@@ -1098,7 +1313,7 @@ class AgenticRtcGateway(Gateway):
                     api_key=self._api_key,
                     ca_file=self._ca_file,
                     admission=self._admission,
-                    decision2_client=self._decision2_client,
+                    decision2_client=self._cag_decision2_client,
                     run_coro_fn=self._run_on_persistent_loop,
                     render_contingency_overlay_fn=self._render_contingency_overlay_fn,
                     ik_check_fn=self._ik_check_fn,
@@ -1121,7 +1336,7 @@ class AgenticRtcGateway(Gateway):
                 body_builder=self.body,
                 pieces_factory=self.pieces,
                 run_coro_fn=self._run_on_persistent_loop,
-                decision2_client=self._decision2_client,
+                decision2_client=self._cag_decision2_client,
                 admission=self._admission,
                 mc_mode=eff_mc_mode,
                 fixed_b=mc_fixed_b,
@@ -1148,7 +1363,7 @@ class AgenticRtcGateway(Gateway):
                 classify_fn=classify_reply,
                 history_bindings_fn=_extract_history_bindings,
                 run_coro_fn=self._run_on_persistent_loop,
-                decision2_client=self._decision2_client,
+                decision2_client=self._cag_decision2_client,
                 admission=self._admission,
                 bok_timeout_s=self._bok_timeout_s,
                 inflight_drain_s=self._inflight_drain_s,
@@ -1214,6 +1429,18 @@ class AgenticRtcGateway(Gateway):
             "action_bok_c0_chosen": self._action_bok_c0_chosen,
             "action_bok_below_margin": self._action_bok_below_margin,
             "action_bok_overruled_fastest": self._action_bok_overruled_fastest,
+            "action_bok_primary_failures": self._action_bok_primary_failures,
+            "action_bok_fallback_calls": self._action_bok_fallback_calls,
+            "action_bok_fallback_ok": self._action_bok_fallback_ok,
+            "action_bok_last_fallback_reason": self._action_bok_last_fallback_reason,
+            "s1_close_errors": self._s1_close_errors,
+            "bok_s1_backend": self._bok_s1_backend,
+            "cag_s1_backend": self._cag_s1_backend,
+            "hybrid_s1_enabled": bool(
+                self._decision2_client is not None
+                and self._cag_decision2_client is not None
+                and self._decision2_client is not self._cag_decision2_client
+            ),
             "action_bok_samples": list(self._action_bok_samples[-10:]),
             "syntax_rejected": self._syntax_rejected,
             "no_tool_rejected": self._no_tool_rejected,
@@ -1248,7 +1475,9 @@ class AgenticRtcGateway(Gateway):
             "prefetch_headstart_merges": self._prefetch_headstart_merges,
             "prefetch_discarded_stale": self._prefetch_discarded_stale,
             "perc_fast_returns": self._perc_fast_returns,
-            "d2_429_retries": int(getattr(self._decision2_client, "d2_429_retries", 0) or 0),
+            "d2_429_retries": sum(
+                int(getattr(c, "d2_429_retries", 0) or 0) for c in self._iter_unique_s1_clients()
+            ),
             "slow_thinking_turns": self._slow_thinking_turns,
             "prefetch_low_conf_rejects": self._prefetch_low_conf_rejects,
             "compaction_guard_applied": self._compaction_guard_applied,
@@ -1408,22 +1637,452 @@ class AgenticRtcGateway(Gateway):
             self.write_telemetry()
         except Exception:
             pass
-        with self._loop_lock:
-            loop = self._event_loop
-            self._event_loop = None
-            if loop is not None and not loop.is_closed():
-                if self._decision2_client is not None and hasattr(self._decision2_client, "close"):
-                    try:
-                        res = self._decision2_client.close()
-                        if asyncio.iscoroutine(res):
-                            loop.run_until_complete(res)
-                    except Exception:
-                        pass
+        async def _await_res(aw: Any) -> None:
+            await aw
+
+        gw_log = logging.getLogger(__name__)
+
+        def _finish_ok(cid: int, cf: concurrent.futures.Future[None]) -> None:
+            with self._loop_lock:
+                if self._pending_s1_close_handles.get(cid) is cf:
+                    self._pending_s1_close_handles.pop(cid, None)
+                self._closed_s1_client_ids.add(cid)
+            if not cf.done():
+                cf.set_result(None)
+
+        def _finish_err(cid: int, cf: concurrent.futures.Future[None], exc: BaseException) -> None:
+            with self._loop_lock:
+                if self._pending_s1_close_handles.get(cid) is cf:
+                    self._pending_s1_close_handles.pop(cid, None)
+                self._s1_close_errors += 1
+            gw_log.warning("Gateway S1 client close failed (%s)", type(exc).__name__)
+            if not cf.done():
+                cf.set_exception(exc if isinstance(exc, Exception) else RuntimeError(type(exc).__name__))
+
+        def _bind_handle(handle: Any, cid: int, cf: concurrent.futures.Future[None]) -> None:
+            def _on_done(h: Any) -> None:
+                if h.cancelled():
+                    _finish_err(cid, cf, asyncio.CancelledError())
+                    return
                 try:
-                    loop.close()
-                except Exception:
-                    pass
+                    exc = h.exception()
+                except BaseException as inner_exc:
+                    _finish_err(cid, cf, inner_exc)
+                    return
+                if exc is not None:
+                    _finish_err(cid, cf, exc)
+                else:
+                    _finish_ok(cid, cf)
+
+            handle.add_done_callback(_on_done)
+
+        try:
+            running_loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        # GW-P1-11 & GW-P1-11a: Initialize loop locals upfront & wait for any in-flight stopped-owner batch!
+        loop: Optional[asyncio.AbstractEventLoop] = None
+        loop_alive = False
+        loop_stopped = False
+        loop_running = False
+        gate_timed_out = False
+        batch_gate: Optional[concurrent.futures.Future[None]] = None
+        claimed: List[Tuple[int, Any, concurrent.futures.Future[None]]] = []
+        while True:
+            with self._loop_lock:
+                active_gate = self._owner_batch_future
+                if active_gate is None:
+                    loop = self._event_loop
+                    loop_alive = loop is not None and not loop.is_closed()
+                    loop_stopped = loop_alive and not loop.is_running()
+                    loop_running = loop_alive and loop.is_running()
+                    for c in self._iter_unique_s1_clients():
+                        cid = id(c)
+                        if cid not in self._closed_s1_client_ids and cid not in self._pending_s1_close_handles:
+                            cf: concurrent.futures.Future[None] = concurrent.futures.Future()
+                            self._pending_s1_close_handles[cid] = cf
+                            claimed.append((cid, c, cf))
+                    if loop_stopped and claimed:
+                        batch_gate = concurrent.futures.Future()
+                        self._owner_batch_future = batch_gate
+                    break
+            try:
+                active_gate.result(timeout=10.0)
+            except Exception as gate_exc:
+                gate_timed_out = True
+                with self._loop_lock:
+                    self._s1_close_errors += 1
+                gw_log.warning("Gateway close timed out waiting for owner batch (%s)", type(gate_exc).__name__)
+                break
+
+        def _release_batch_gate() -> None:
+            if batch_gate is None:
+                return
+            with self._loop_lock:
+                if self._owner_batch_future is batch_gate:
+                    self._owner_batch_future = None
+            if not batch_gate.done():
+                batch_gate.set_result(None)
+
+        stopped_owner_batch: List[Tuple[int, Any, concurrent.futures.Future[None]]] = []
+        all_owner_closed = not gate_timed_out
+        gate_handed_off = False
+        try:
+            for cid, s1_client, cf in claimed:
+                if not hasattr(s1_client, "close"):
+                    _finish_ok(cid, cf)
+                    continue
+                try:
+                    res = s1_client.close()
+                    if not inspect.isawaitable(res):
+                        _finish_ok(cid, cf)
+                        continue
+                    if loop_stopped and loop is not None:
+                        stopped_owner_batch.append((cid, res, cf))
+                    elif loop_running and loop is not None:
+                        if running_loop is loop:
+                            task = loop.create_task(res if inspect.iscoroutine(res) else _await_res(res))
+                            _bind_handle(task, cid, cf)
+                        else:
+                            fut = asyncio.run_coroutine_threadsafe(_await_res(res), loop)
+                            _bind_handle(fut, cid, cf)
+                    elif running_loop is not None:
+                        task = running_loop.create_task(res if inspect.iscoroutine(res) else _await_res(res))
+                        _bind_handle(task, cid, cf)
+                    else:
+                        asyncio.run(_await_res(res))
+                        _finish_ok(cid, cf)
+                except (Exception, asyncio.CancelledError) as exc:
+                    all_owner_closed = False
+                    _finish_err(cid, cf, exc)
+
+            # P1-06c & GW-P1-09: Serialize ALL stopped-owner-loop closes in ONE batch & aggregate per-client failures!
+            if stopped_owner_batch and loop is not None:
+                batch_ok = [True]
+
+                async def _run_batch() -> None:
+                    for b_cid, b_aw, b_cf in stopped_owner_batch:
+                        try:
+                            await b_aw
+                            _finish_ok(b_cid, b_cf)
+                        except (Exception, asyncio.CancelledError) as b_exc:
+                            batch_ok[0] = False
+                            _finish_err(b_cid, b_cf, b_exc)
+
+                if running_loop is None:
+                    try:
+                        loop.run_until_complete(_run_batch())
+                    except (Exception, asyncio.CancelledError) as exc:
+                        batch_ok[0] = False
+                        all_owner_closed = False
+                        for b_cid, _, b_cf in stopped_owner_batch:
+                            if not b_cf.done():
+                                _finish_err(b_cid, b_cf, exc)
+                    all_owner_closed = all_owner_closed and batch_ok[0]
+                else:
+                    # Worker thread keeps b_cf & batch_gate active until worker actually exits!
+                    def _worker() -> None:
+                        try:
+                            loop.run_until_complete(_run_batch())
+                        except BaseException as exc:
+                            batch_ok[0] = False
+                            for b_cid, _, b_cf in stopped_owner_batch:
+                                if not b_cf.done():
+                                    _finish_err(b_cid, b_cf, exc)
+                        finally:
+                            _release_batch_gate()
+
+                    try:
+                        th = threading.Thread(target=_worker, daemon=True)
+                        th.start()
+                        gate_handed_off = True
+                    except Exception as start_exc:
+                        batch_ok[0] = False
+                        all_owner_closed = False
+                        for b_cid, b_aw, b_cf in stopped_owner_batch:
+                            if inspect.iscoroutine(b_aw):
+                                try:
+                                    b_aw.close()
+                                except Exception:
+                                    pass
+                            if not b_cf.done():
+                                _finish_err(b_cid, b_cf, start_exc)
+                    if gate_handed_off:
+                        th.join(timeout=10.0)
+                        if th.is_alive():
+                            all_owner_closed = False
+                            gw_log.warning("Gateway stopped-owner-loop close worker still running after timeout")
+                        else:
+                            all_owner_closed = all_owner_closed and batch_ok[0]
+        finally:
+            if not gate_handed_off:
+                _release_batch_gate()
+
+        if loop_stopped and loop is not None and all_owner_closed and self._try_detach_stopped_owner_loop(loop):
+            try:
+                loop.close()
+            except Exception as exc:
+                with self._loop_lock:
+                    self._s1_close_errors += 1
+                gw_log.warning("Gateway loop close failed (%s)", type(exc).__name__)
         super().close()
+
+    async def aclose(self) -> None:
+        """GW-P1-06a/b/c: Async cleanup with atomic cid reservation, serialized stopped-owner-loop batch,
+        and Future-safe asyncio.wait draining (zero create_task(wrap_future) TypeErrors)."""
+        async def _await_res(aw: Any) -> None:
+            await aw
+
+        cur_loop = asyncio.get_running_loop()
+        gw_log = logging.getLogger(__name__)
+
+        def _finish_ok(cid: int, cf: concurrent.futures.Future[None]) -> None:
+            with self._loop_lock:
+                if self._pending_s1_close_handles.get(cid) is cf:
+                    self._pending_s1_close_handles.pop(cid, None)
+                self._closed_s1_client_ids.add(cid)
+            if not cf.done():
+                cf.set_result(None)
+
+        def _finish_err(cid: int, cf: concurrent.futures.Future[None], exc: BaseException) -> None:
+            with self._loop_lock:
+                if self._pending_s1_close_handles.get(cid) is cf:
+                    self._pending_s1_close_handles.pop(cid, None)
+                self._s1_close_errors += 1
+            gw_log.warning("Gateway S1 client aclose failed (%s)", type(exc).__name__)
+            if not cf.done():
+                cf.set_exception(exc if isinstance(exc, Exception) else RuntimeError(type(exc).__name__))
+
+        # GW-P1-11: Wait for any in-flight stopped-owner batch before inspecting loop.is_running() or claiming clients!
+        batch_gate: Optional[concurrent.futures.Future[None]] = None
+        pre_existing: List[concurrent.futures.Future[None]] = []
+        claimed: List[Tuple[int, Any, concurrent.futures.Future[None]]] = []
+        while True:
+            with self._loop_lock:
+                active_gate = self._owner_batch_future
+                if active_gate is None:
+                    loop = self._event_loop
+                    loop_alive = loop is not None and not loop.is_closed()
+                    loop_stopped = loop_alive and not loop.is_running()
+                    loop_running = loop_alive and loop.is_running()
+                    pre_existing = list(self._pending_s1_close_handles.values())
+                    for c in self._iter_unique_s1_clients():
+                        cid = id(c)
+                        if cid not in self._closed_s1_client_ids and cid not in self._pending_s1_close_handles:
+                            cf: concurrent.futures.Future[None] = concurrent.futures.Future()
+                            self._pending_s1_close_handles[cid] = cf
+                            claimed.append((cid, c, cf))
+                    if loop_stopped and loop is not cur_loop and claimed:
+                        batch_gate = concurrent.futures.Future()
+                        self._owner_batch_future = batch_gate
+                    break
+            await asyncio.shield(asyncio.wrap_future(active_gate, loop=cur_loop))
+
+        def _release_batch_gate() -> None:
+            if batch_gate is None:
+                return
+            with self._loop_lock:
+                if self._owner_batch_future is batch_gate:
+                    self._owner_batch_future = None
+            if not batch_gate.done():
+                batch_gate.set_result(None)
+
+        stopped_owner_batch: List[Tuple[int, Any, concurrent.futures.Future[None]]] = []
+        started_cids: set[int] = set()
+        owner_driven_cids: set[int] = set()
+        all_owner_closed = True
+        gate_handed_off = False
+        try:
+            for cid, s1_client, cf in claimed:
+                started_cids.add(cid)
+                if not hasattr(s1_client, "close"):
+                    _finish_ok(cid, cf)
+                    continue
+                try:
+                    res = s1_client.close()
+                    if not inspect.isawaitable(res):
+                        _finish_ok(cid, cf)
+                        continue
+                    if loop_alive and loop is not None and loop is not cur_loop:
+                        if loop_stopped:
+                            # Remain unsettled until serialized batch executes (still tracked in claimed if cancelled before batch!)
+                            started_cids.discard(cid)
+                            stopped_owner_batch.append((cid, res, cf))
+                        elif loop_running:
+                            # GW-P1-08: Owner-loop cfut completion callback exclusively owns settling (cid, cf);
+                            # waiter CancelledError during shield() NEVER pops the reservation while cfut is live!
+                            cfut = asyncio.run_coroutine_threadsafe(_await_res(res), loop)
+                            owner_driven_cids.add(cid)
+
+                            def _on_cfut_done(
+                                f: Any,
+                                _cid: int = cid,
+                                _cf: concurrent.futures.Future[None] = cf,
+                            ) -> None:
+                                if f.cancelled():
+                                    _finish_err(_cid, _cf, asyncio.CancelledError())
+                                    return
+                                try:
+                                    exc_f = f.exception()
+                                except BaseException as inner_exc:
+                                    _finish_err(_cid, _cf, inner_exc)
+                                    return
+                                if exc_f is not None:
+                                    _finish_err(_cid, _cf, exc_f)
+                                else:
+                                    _finish_ok(_cid, _cf)
+
+                            cfut.add_done_callback(_on_cfut_done)
+                            await asyncio.shield(asyncio.wrap_future(cfut, loop=cur_loop))
+                        else:
+                            await res
+                            _finish_ok(cid, cf)
+                    else:
+                        await res
+                        _finish_ok(cid, cf)
+                except Exception as exc:
+                    all_owner_closed = False
+                    if cid not in owner_driven_cids:
+                        _finish_err(cid, cf, exc)
+                except asyncio.CancelledError as exc:
+                    all_owner_closed = False
+                    if cid not in owner_driven_cids:
+                        _finish_err(cid, cf, exc)
+                    raise
+
+            # P1-06c & GW-P1-11: Serialize ALL stopped-owner-loop closes in ONE executor batch & release batch_gate strictly on exit!
+            if stopped_owner_batch and loop is not None:
+                for b_cid, _, _ in stopped_owner_batch:
+                    started_cids.add(b_cid)
+                    owner_driven_cids.add(b_cid)
+
+                async def _run_batch_async() -> None:
+                    for b_cid, b_aw, b_cf in stopped_owner_batch:
+                        try:
+                            await b_aw
+                            _finish_ok(b_cid, b_cf)
+                        except (Exception, asyncio.CancelledError) as b_exc:
+                            _finish_err(b_cid, b_cf, b_exc)
+
+                batch_state = ["queued"]  # GW-P1-12: queued -> running -> done | abandoned (under _loop_lock)
+
+                def _run_batch_sync() -> None:
+                    with self._loop_lock:
+                        if batch_state[0] != "queued":
+                            return
+                        batch_state[0] = "running"
+                    try:
+                        loop.run_until_complete(_run_batch_async())
+                    except BaseException as exc:
+                        for b_cid, _, b_cf in stopped_owner_batch:
+                            if not b_cf.done():
+                                _finish_err(b_cid, b_cf, exc)
+                    finally:
+                        with self._loop_lock:
+                            batch_state[0] = "done"
+                        _release_batch_gate()
+
+                try:
+                    batch_fut = cur_loop.run_in_executor(None, _run_batch_sync)
+                    gate_handed_off = True
+
+                    def _on_batch_done(f: Any) -> None:
+                        with self._loop_lock:
+                            can_settle = batch_state[0] != "running"
+                            if batch_state[0] == "queued":
+                                batch_state[0] = "abandoned"
+                        if not can_settle:
+                            return
+                        _release_batch_gate()
+                        if f.cancelled():
+                            err_b: BaseException = asyncio.CancelledError()
+                        else:
+                            try:
+                                exc_b = f.exception()
+                            except BaseException as inner_exc:
+                                exc_b = inner_exc
+                            err_b = exc_b if exc_b is not None else RuntimeError("UnsettledBatchClose")
+                        for b_cid, _, b_cf in stopped_owner_batch:
+                            if not b_cf.done():
+                                _finish_err(b_cid, b_cf, err_b)
+
+                    batch_fut.add_done_callback(_on_batch_done)
+                    await asyncio.shield(batch_fut)
+                except Exception as exc:
+                    all_owner_closed = False
+                    with self._loop_lock:
+                        abandoned = batch_state[0] == "queued"
+                        if abandoned:
+                            batch_state[0] = "abandoned"
+                        elif batch_state[0] == "running":
+                            gate_handed_off = True
+                    if abandoned:
+                        gate_handed_off = False
+                        for b_cid, b_aw, b_cf in stopped_owner_batch:
+                            if inspect.iscoroutine(b_aw):
+                                try:
+                                    b_aw.close()
+                                except Exception:
+                                    pass
+                            if not b_cf.done():
+                                _finish_err(b_cid, b_cf, exc)
+                if any((not b_cf.done()) or b_cf.exception() is not None for _, _, b_cf in stopped_owner_batch):
+                    all_owner_closed = False
+        finally:
+            if not gate_handed_off:
+                _release_batch_gate()
+            # GW-P1-07: If aclose() exits early (e.g. CancelledError mid-loop), settle EVERY unstarted reservation!
+            for u_cid, _, u_cf in claimed:
+                if u_cid not in started_cids and not u_cf.done():
+                    _finish_err(u_cid, u_cf, asyncio.CancelledError())
+
+        # P1-06a: Drain pre-existing concurrent.futures.Futures via wrap_future directly into asyncio.wait (NO create_task!)
+        if pre_existing:
+            drain_futs: List[asyncio.Future[Any]] = [asyncio.wrap_future(h, loop=cur_loop) for h in pre_existing]
+            await asyncio.wait(drain_futs)
+            for f in drain_futs:
+                if f.cancelled() or f.exception() is not None:
+                    all_owner_closed = False
+
+        if (
+            loop_stopped
+            and loop is not None
+            and loop is not cur_loop
+            and all_owner_closed
+            and self._try_detach_stopped_owner_loop(loop)
+        ):
+            try:
+                loop.close()
+            except Exception as exc:
+                with self._loop_lock:
+                    self._s1_close_errors += 1
+                gw_log.warning("Gateway loop close failed (%s)", type(exc).__name__)
+
+    def _iter_unique_s1_clients(self) -> List[Any]:
+        seen: set[int] = set()
+        out: List[Any] = []
+        for client in (self._decision2_client, self._cag_decision2_client, self._bok_fallback_client):
+            if client is not None and id(client) not in seen:
+                seen.add(id(client))
+                out.append(client)
+        return out
+
+    def _try_detach_stopped_owner_loop(self, loop: asyncio.AbstractEventLoop) -> bool:
+        """GW-P1-10: Atomically authorize detaching & closing owner loop ONLY when identity matches,
+        zero pending close handles exist, and EVERY unique S1 client is confirmed closed."""
+        with self._loop_lock:
+            if (
+                self._event_loop is loop
+                and not loop.is_closed()
+                and not loop.is_running()
+                and self._owner_batch_future is None
+                and not self._pending_s1_close_handles
+                and all(id(c) in self._closed_s1_client_ids for c in self._iter_unique_s1_clients())
+            ):
+                self._event_loop = None
+                return True
+            return False
 
     def _pick_race_endpoints(self, count: int) -> List[str]:
         eps = list(self._endpoints)
@@ -1583,7 +2242,7 @@ class AgenticRtcGateway(Gateway):
 
         # Case A: >= prefetch_min_bok_cands fresh post-motion ACTION cands -> S1 confidence-gated Visual BoK!
         # NEVER bypass S1 visual verification when `prefetch_min_bok_cands >= 2`.
-        if self._decision2_client is None or len(surv) < 2:
+        if (self._decision2_client is None and self._bok_fallback_client is None) or len(surv) < 2:
             if self._prefetch_min_bok_cands >= 2:
                 self._streamer.cancel_draining()
                 self._streamer.clear_pool()
@@ -2778,7 +3437,7 @@ class AgenticRtcGateway(Gateway):
             if self._action_m >= 2:
                 self._bok_skipped_insufficient_cands += 1
             return None if allow_reject_none else action_cands[0]
-        if self._decision2_client is None:
+        if self._decision2_client is None and self._bok_fallback_client is None:
             self._bok_skipped_no_client += 1
             return None if allow_reject_none else _select_fallback(action_cands, self._fallback_strategy)[1]
 
@@ -2794,7 +3453,11 @@ class AgenticRtcGateway(Gateway):
                     elif c.ik_result.get("ok") is False:
                         err_mm = c.ik_result.get("err_mm")
                         ik_tag = f"[IK: UNREACHABLE err={float(err_mm):.1f}mm]" if err_mm is not None else "[IK: UNREACHABLE]"
-                ast_summary = _summarize_action_code_ast(c.code, history_env=hist_env, max_len=160) or "action()"
+                ast_summary = (
+                    _summarize_action_code_ast(c.code, history_env=hist_env, max_len=160)
+                    or _summarize_action_ast_calls(c.code, max_len=160)
+                    or "action()"
+                )
                 overlay_meta.append(
                     {"candidate_id": f"cand_{idx}", "index": idx, "code": c.code, "targets_xyz": [list(xyz) for xyz in c.targets_xyz], "arm": c.arm}
                 )
@@ -2911,96 +3574,241 @@ class AgenticRtcGateway(Gateway):
                     last_action_summary = _summarize_action_code_ast("\n".join(prev_code_parts), history_env=hist_env, max_len=160)
                 break
 
-            self._action_bok_calls += 1
-            t_d2 = time.monotonic()
-            eff_bok_to = min(self._bok_timeout_s, max(0.5, deadline - time.monotonic())) if deadline is not None else self._bok_timeout_s
-            # P1-01: Inspect `select_best_idle` signature upfront and invoke EXACTLY ONCE (never mask internal TypeErrors via retry!)
-            select_fn = self._decision2_client.select_best_idle
-            select_kwargs: Dict[str, Any] = {
-                "overlay_rgb": overlay_rgb,
-                "timeout_s": eff_bok_to,
-            }
-            try:
-                sig = inspect.signature(select_fn)
-                params = sig.parameters
-                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            except (TypeError, ValueError):
-                params = {}
-                has_varkw = False
-            if has_varkw or "include_none_replan" in params:
-                select_kwargs["include_none_replan"] = allow_reject_none
-            if has_varkw or "post_state_summary" in params:
-                select_kwargs["post_state_summary"] = post_state_summary
-            if has_varkw or "last_action_summary" in params:
-                select_kwargs["last_action_summary"] = last_action_summary
-            if has_varkw or "state_telemetry" in params:
-                select_kwargs["state_telemetry"] = (state_telemetry or None)
-            verdict = await select_fn(_extract_task(messages), d2_cands, **select_kwargs)
-            d2_ms = round(max(0.0, (time.monotonic() - t_d2) * 1000.0), 1)
-            timed_out = bool(getattr(verdict, "timed_out", False))
-            sel_opt, overruled = _select_action_unbiased(
-                verdict, len(action_cands), idle_margin=self._idle_margin, idle_min_prob=self._idle_min_prob
-            )
-            probs = getattr(verdict, "probs", None)
-            choice_str = str(getattr(verdict, "choice", "cand_0") or "cand_0").strip().lower()
-            p_c0 = _as_finite_float(probs.get("cand_0")) if isinstance(probs, Mapping) else None
-            p_ch = _as_finite_float(probs.get(choice_str)) if isinstance(probs, Mapping) else None
-            p_none = _as_finite_float(probs.get("none_replan")) if isinstance(probs, Mapping) else None
-            margin_v = round(p_ch - p_c0, 4) if (p_ch is not None and p_c0 is not None) else None
+            task_desc = _extract_task(messages)
 
-            rejected_for_replan = False
-            if timed_out:
-                self._action_bok_errors += 1
-                self._action_bok_last_error_type = str(getattr(verdict, "reason", "") or "TimeoutError")[:40]
-                if allow_reject_none:
+            async def _invoke_bok_once(client: Any, req_timeout_s: float) -> Any:
+                # P1-01: Inspect `select_best_idle` signature upfront and invoke EXACTLY ONCE (never mask internal TypeErrors via retry!)
+                select_fn = client.select_best_idle
+                select_kwargs: Dict[str, Any] = {
+                    "overlay_rgb": overlay_rgb,
+                    "timeout_s": req_timeout_s,
+                }
+                try:
+                    sig = inspect.signature(select_fn)
+                    params = sig.parameters
+                    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                except (TypeError, ValueError):
+                    params = {}
+                    has_varkw = False
+                if has_varkw or "include_none_replan" in params:
+                    select_kwargs["include_none_replan"] = allow_reject_none
+                if has_varkw or "post_state_summary" in params:
+                    select_kwargs["post_state_summary"] = post_state_summary
+                if has_varkw or "last_action_summary" in params:
+                    select_kwargs["last_action_summary"] = last_action_summary
+                if has_varkw or "state_telemetry" in params:
+                    select_kwargs["state_telemetry"] = (state_telemetry or None)
+                return await select_fn(task_desc, d2_cands, **select_kwargs)
+
+            # GW-P1-02 & GW-P1-03: Single shared deadline budget + centralized logical-call accounting invariant
+            call_started = True
+            self._action_bok_calls += 1
+            bok_outcome = "error"
+            bok_err_tok = "BackendError"
+            t_d2 = time.monotonic()
+            budget_end = t_d2 + self._bok_timeout_s
+            if deadline is not None:
+                budget_end = min(budget_end, deadline)
+            verdict: Any = None
+            primary_failed = False
+            primary_err_reason = ""
+            fallback_used = False
+
+            async def _await_bok_bounded(coro: Any, timeout_s: float, attempt_deadline: float) -> Any:
+                """GW-P1-02: Enforce hard deadline without hanging on uncooperative cancel and reject late verdicts."""
+                task = asyncio.create_task(coro)
+
+                def _consume_exc(t: asyncio.Task[Any]) -> None:
+                    if not t.cancelled():
+                        try:
+                            t.exception()
+                        except Exception:
+                            pass
+
+                try:
+                    done, pending = await asyncio.wait({task}, timeout=max(0.0, float(timeout_s)))
+                    if pending:
+                        task.cancel()
+                        task.add_done_callback(_consume_exc)
+                        raise asyncio.TimeoutError()
+                    res = task.result()
+                    if time.monotonic() > attempt_deadline:
+                        raise asyncio.TimeoutError()
+                    return res
+                except asyncio.CancelledError:
+                    if not task.done():
+                        task.cancel()
+                        task.add_done_callback(_consume_exc)
+                    raise
+
+            min_attempt_rem = min(0.5, self._bok_timeout_s * 0.5)
+            try:
+                rem_primary = budget_end - time.monotonic()
+                if self._decision2_client is None:
+                    primary_failed = True
+                    primary_err_reason = "NoPrimaryClient"
+                elif rem_primary < min_attempt_rem or rem_primary <= 0.0:
+                    primary_failed = True
+                    primary_err_reason = "TimeoutError"
+                else:
+                    try:
+                        verdict = await _await_bok_bounded(
+                            _invoke_bok_once(self._decision2_client, rem_primary),
+                            rem_primary,
+                            budget_end,
+                        )
+                        if verdict is None:
+                            primary_failed = True
+                            primary_err_reason = "EmptyVerdict"
+                        elif bool(getattr(verdict, "timed_out", False)):
+                            primary_failed = True
+                            primary_err_reason = _sanitize_err_reason(
+                                getattr(verdict, "reason", "") or "TimeoutError",
+                                default="TimeoutError",
+                            )
+                    except asyncio.TimeoutError:
+                        primary_failed = True
+                        primary_err_reason = "TimeoutError"
+                        verdict = None
+                    except asyncio.CancelledError:
+                        bok_err_tok = "CancelledError"
+                        raise
+                    except Exception as exc:
+                        primary_failed = True
+                        primary_err_reason = _sanitize_err_reason(type(exc).__name__, default="BackendError")
+                        verdict = None
+
+                if primary_failed:
+                    self._action_bok_primary_failures += 1
+                if primary_failed and self._bok_fallback_client is not None:
+                    self._action_bok_last_fallback_reason = primary_err_reason
+                    now_fb = time.monotonic()
+                    rem_fb = budget_end - now_fb
+                    if rem_fb >= min_attempt_rem and rem_fb > 0.0:
+                        fb_to = min(3.0, rem_fb)
+                        fb_deadline = min(budget_end, now_fb + fb_to)
+                        self._action_bok_fallback_calls += 1
+                        fallback_used = True
+                        try:
+                            fb_verdict = await _await_bok_bounded(
+                                _invoke_bok_once(self._bok_fallback_client, fb_to),
+                                fb_to,
+                                fb_deadline,
+                            )
+                            verdict = fb_verdict
+                            if fb_verdict is None:
+                                primary_err_reason = "EmptyVerdict"
+                            elif not bool(getattr(fb_verdict, "timed_out", False)):
+                                self._action_bok_fallback_ok += 1
+                            else:
+                                primary_err_reason = _sanitize_err_reason(
+                                    getattr(fb_verdict, "reason", "") or "TimeoutError",
+                                    default="TimeoutError",
+                                )
+                        except asyncio.TimeoutError:
+                            verdict = None
+                            primary_err_reason = "TimeoutError"
+                        except asyncio.CancelledError:
+                            bok_err_tok = "CancelledError"
+                            raise
+                        except Exception as fb_exc:
+                            verdict = None
+                            primary_err_reason = _sanitize_err_reason(type(fb_exc).__name__, default="BackendError")
+
+                d2_ms = round(max(0.0, (time.monotonic() - t_d2) * 1000.0), 1)
+                timed_out = (verdict is None) or bool(getattr(verdict, "timed_out", False))
+                if verdict is not None:
+                    sel_opt, overruled = _select_action_unbiased(
+                        verdict, len(action_cands), idle_margin=self._idle_margin, idle_min_prob=self._idle_min_prob
+                    )
+                    probs = getattr(verdict, "probs", None)
+                    choice_str = str(getattr(verdict, "choice", "cand_0") or "cand_0").strip().lower()
+                    p_c0 = _as_finite_float(probs.get("cand_0")) if isinstance(probs, Mapping) else None
+                    p_ch = _as_finite_float(probs.get(choice_str)) if isinstance(probs, Mapping) else None
+                    p_none = _as_finite_float(probs.get("none_replan")) if isinstance(probs, Mapping) else None
+                    margin_v = round(p_ch - p_c0, 4) if (p_ch is not None and p_c0 is not None) else None
+                else:
+                    sel_opt, overruled = None, False
+                    choice_str = "cand_0"
+                    p_c0 = p_ch = p_none = margin_v = None
+
+                rejected_for_replan = False
+                if timed_out:
+                    bok_outcome = "error"
+                    bok_err_tok = (
+                        _sanitize_err_reason(
+                            getattr(verdict, "reason", "") or primary_err_reason or "TimeoutError",
+                            default="TimeoutError",
+                        )
+                        if verdict is not None
+                        else _sanitize_err_reason(primary_err_reason or "TimeoutError", default="TimeoutError")
+                    )
+                    if allow_reject_none:
+                        rejected_for_replan = True
+                        sel_idx, chosen = -1, None
+                    else:
+                        sel_idx, chosen = _select_fallback(action_cands, self._fallback_strategy)
+                elif allow_reject_none and (
+                    choice_str == "none_replan"
+                    or (p_none is not None and p_none >= 0.35)
+                    or sel_opt is None
+                    or (min_conf_for_accept is not None and (p_ch is None or p_ch < float(min_conf_for_accept)))
+                ):
+                    bok_outcome = "ok"
                     rejected_for_replan = True
                     sel_idx, chosen = -1, None
+                elif sel_opt is not None:
+                    bok_outcome = "ok"
+                    sel_idx, chosen = sel_opt, action_cands[sel_opt]
+                    if overruled:
+                        self._action_bok_overruled_fastest += 1
+                    else:
+                        self._action_bok_c0_chosen += 1
                 else:
+                    bok_outcome = "ok"
+                    if choice_str == "cand_0" or not choice_str.startswith("cand_"):
+                        self._action_bok_c0_chosen += 1
+                    else:
+                        self._action_bok_below_margin += 1
                     sel_idx, chosen = _select_fallback(action_cands, self._fallback_strategy)
-            elif allow_reject_none and (
-                choice_str == "none_replan"
-                or (p_none is not None and p_none >= 0.35)
-                or sel_opt is None
-                or (min_conf_for_accept is not None and (p_ch is None or p_ch < float(min_conf_for_accept)))
-            ):
-                self._action_bok_ok += 1
-                rejected_for_replan = True
-                sel_idx, chosen = -1, None
-            elif sel_opt is not None:
-                self._action_bok_ok += 1
-                sel_idx, chosen = sel_opt, action_cands[sel_opt]
-                if overruled:
-                    self._action_bok_overruled_fastest += 1
-                else:
-                    self._action_bok_c0_chosen += 1
-            else:
-                self._action_bok_ok += 1
-                if choice_str == "cand_0" or not choice_str.startswith("cand_"):
-                    self._action_bok_c0_chosen += 1
-                else:
-                    self._action_bok_below_margin += 1
-                sel_idx, chosen = _select_fallback(action_cands, self._fallback_strategy)
 
-            self._action_bok_samples.append(
-                {
-                    "chosen_idx": sel_idx,
-                    "raw_choice": choice_str[:16],
-                    "p_c0": round(p_c0, 4) if p_c0 is not None else None,
-                    "p_choice": round(p_ch, 4) if p_ch is not None else None,
-                    "margin": margin_v,
-                    "overruled": bool(overruled),
-                    "timed_out": timed_out,
-                    "latency_ms": d2_ms,
-                }
-            )
-            if len(self._action_bok_samples) > 10:
-                self._action_bok_samples = self._action_bok_samples[-10:]
-            if rejected_for_replan:
-                return None
-            return chosen
-        except Exception as exc:
-            self._action_bok_errors += 1
-            self._action_bok_last_error_type = type(exc).__name__
+                self._action_bok_samples.append(
+                    {
+                        "chosen_idx": sel_idx,
+                        "raw_choice": choice_str[:16],
+                        "p_c0": round(p_c0, 4) if p_c0 is not None else None,
+                        "p_choice": round(p_ch, 4) if p_ch is not None else None,
+                        "margin": margin_v,
+                        "overruled": bool(overruled),
+                        "timed_out": timed_out,
+                        "fallback_used": bool(fallback_used),
+                        "latency_ms": d2_ms,
+                    }
+                )
+                if len(self._action_bok_samples) > 10:
+                    self._action_bok_samples = self._action_bok_samples[-10:]
+                if rejected_for_replan:
+                    return None
+                return chosen
+            except asyncio.CancelledError:
+                bok_outcome = "error"
+                bok_err_tok = "CancelledError"
+                raise
+            except Exception as exc:
+                bok_outcome = "error"
+                bok_err_tok = _sanitize_err_reason(type(exc).__name__, default="BackendError")
+                return None if allow_reject_none else _select_fallback(action_cands, self._fallback_strategy)[1]
+            finally:
+                if call_started:
+                    if bok_outcome == "ok":
+                        self._action_bok_ok += 1
+                    else:
+                        self._action_bok_errors += 1
+                        self._action_bok_last_error_type = bok_err_tok
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Pre-call preparation failure before logical call started: return fallback without skewing call/error invariant
             return None if allow_reject_none else _select_fallback(action_cands, self._fallback_strategy)[1]
 
     async def _cancel_losers(self, pending: set["asyncio.Task[Any]"], task_eps: Mapping["asyncio.Task[Any]", str]) -> None:

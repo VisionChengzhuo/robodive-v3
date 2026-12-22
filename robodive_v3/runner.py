@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import logging
 import math
 import numbers
 import os
@@ -2686,6 +2687,176 @@ def _build_session_state_reader(session: Any) -> Callable[[], Dict[str, Any]]:
     return _read
 
 
+_ALLOWED_S1_BACKENDS = frozenset({"decision2", "cloud", "local_vllm", "vllm_logprobs", "auto", "mock"})
+
+
+def _parse_s1_backend_strict(raw: Any) -> Tuple[bool, str]:
+    """Validate optional S1 backend name against a closed allowlist (fail-closed on unknown values)."""
+    if raw is None:
+        return True, ""
+    if type(raw) is not str:
+        return False, ""
+    norm = raw.strip().lower()
+    if not norm:
+        return True, ""
+    if norm in _ALLOWED_S1_BACKENDS:
+        return True, norm
+    return False, ""
+
+
+def _is_local_s1_backend(backend: str) -> bool:
+    return backend in ("local_vllm", "vllm_logprobs")
+
+
+def _is_cloud_s1_backend(backend: str) -> bool:
+    return backend in ("decision2", "cloud", "auto")
+
+
+def _resolve_cag_s1_timeout_s(fallback_s: float) -> float:
+    for env_k in ("CAG_S1_TIMEOUT_S", "DECISION2_LOCAL_TIMEOUT_S"):
+        raw = os.environ.get(env_k, "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                if math.isfinite(val):
+                    return max(0.5, min(30.0, val))
+            except ValueError:
+                pass
+    base = float(fallback_s) if math.isfinite(float(fallback_s)) else 5.0
+    return max(0.5, min(30.0, min(base, 5.0)))
+
+
+def _select_raw_s1_backend(explicit_val: Any, env_key: str) -> Any:
+    """RUN-P1-01: Preserve falsey invalid values (False/0/[]/{}) so they fail closed instead of inheriting env."""
+    if explicit_val is None or (type(explicit_val) is str and explicit_val == ""):
+        return os.environ.get(env_key, "")
+    return explicit_val
+
+
+_RUNNER_LOG = logging.getLogger(__name__)
+_PENDING_CLOSE_LOCK = threading.Lock()
+_PENDING_CLOSE_TASKS: set[Any] = set()
+
+
+def _append_init_error(existing: str, token: str) -> str:
+    tok = str(token or "").strip()
+    if not tok:
+        return existing
+    if not existing:
+        return tok
+    parts = [p for p in existing.split(";") if p]
+    if tok not in parts:
+        parts.append(tok)
+    return ";".join(parts)
+
+
+async def _await_any(aw: Any) -> None:
+    await aw
+
+
+async def _aclose_decision2_client(client: Any) -> bool:
+    """RUN-P1-04: Async S1 client cleanup for callers inside an active event loop (handles any awaitable)."""
+    if client is None or not hasattr(client, "close"):
+        return True
+    try:
+        res = client.close()
+        if inspect.isawaitable(res):
+            await res
+        return True
+    except Exception as exc:
+        _RUNNER_LOG.warning("Decision2 async close failed (%s)", type(exc).__name__)
+        return False
+
+
+async def aclose_pending_decision2_clients(clients: Sequence[Any] = ()) -> bool:
+    """RUN-P1-04a: Drain all explicit & pending scheduled close futures via asyncio.wait (wrap_future passed
+    directly as Future, stopped foreign loops serialized per loop, individual cancellations isolated)."""
+    all_ok = True
+    cur_loop = asyncio.get_running_loop()
+    drain_futs: List[asyncio.Future[Any]] = []
+    for cli in clients:
+        drain_futs.append(cur_loop.create_task(_aclose_decision2_client(cli)))
+    with _PENDING_CLOSE_LOCK:
+        pending = list(_PENDING_CLOSE_TASKS)
+    stopped_by_loop: Dict[int, Tuple[asyncio.AbstractEventLoop, List[asyncio.Future[Any]]]] = {}
+    for task in pending:
+        if isinstance(task, asyncio.Future):
+            t_loop = task.get_loop()
+            if t_loop is cur_loop:
+                drain_futs.append(task)
+            elif t_loop.is_running():
+                cfut = asyncio.run_coroutine_threadsafe(_await_any(task), t_loop)
+                drain_futs.append(asyncio.wrap_future(cfut, loop=cur_loop))
+            elif not t_loop.is_closed():
+                entry = stopped_by_loop.get(id(t_loop))
+                if entry is None:
+                    stopped_by_loop[id(t_loop)] = (t_loop, [task])
+                else:
+                    entry[1].append(task)
+    for f_loop, f_tasks in stopped_by_loop.values():
+        async def _drain_stopped_group(_group: List[asyncio.Future[Any]] = f_tasks) -> bool:
+            await asyncio.wait(_group)
+            return all((not ft.cancelled()) and (ft.exception() is None) for ft in _group)
+
+        drain_futs.append(cur_loop.create_task(asyncio.to_thread(f_loop.run_until_complete, _drain_stopped_group())))
+    if not drain_futs:
+        return True
+    await asyncio.wait(drain_futs)
+    for t in drain_futs:
+        if t.cancelled():
+            all_ok = False
+            _RUNNER_LOG.warning("Decision2 pending close task cancelled")
+        else:
+            exc = t.exception()
+            if exc is not None:
+                all_ok = False
+                _RUNNER_LOG.warning("Decision2 pending close task failed (%s)", type(exc).__name__)
+            elif t.result() is False:
+                all_ok = False
+    return all_ok
+
+
+def _close_decision2_client_sync(client: Any) -> str:
+    """RUN-P1-04b: Execute S1 client cleanup without cross-loop worker threads; isolates CancelledError so
+    subsequent clients in finally: still get closed."""
+    if client is None or not hasattr(client, "close"):
+        return "closed"
+    try:
+        res = client.close()
+        if inspect.isawaitable(res):
+            try:
+                running_loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is None:
+                asyncio.run(_await_any(res))
+                return "closed"
+            task = running_loop.create_task(res if inspect.iscoroutine(res) else _await_any(res))
+            with _PENDING_CLOSE_LOCK:
+                _PENDING_CLOSE_TASKS.add(task)
+
+            def _log_close_done(t: asyncio.Task[Any]) -> None:
+                with _PENDING_CLOSE_LOCK:
+                    _PENDING_CLOSE_TASKS.discard(t)
+                if t.cancelled():
+                    _RUNNER_LOG.warning("Decision2 scheduled close cancelled")
+                    return
+                try:
+                    exc = t.exception()
+                except Exception as inner_exc:
+                    _RUNNER_LOG.warning("Decision2 scheduled close inspection failed (%s)", type(inner_exc).__name__)
+                    return
+                if exc is not None:
+                    _RUNNER_LOG.warning("Decision2 scheduled close failed (%s)", type(exc).__name__)
+
+            task.add_done_callback(_log_close_done)
+            return "scheduled"
+        return "closed"
+    except (Exception, asyncio.CancelledError) as exc:
+        _RUNNER_LOG.warning("Decision2 sync close failed (%s)", type(exc).__name__)
+        return "failed"
+
+
 def run_episode(
     session: Any,
     settings: Any,
@@ -2697,9 +2868,13 @@ def run_episode(
     decision2_url: str = "",
     decision2_model: str = "gemini-decision-2",
     decision2_backend: str = "",
+    bok_s1_backend: str = "",
+    cag_s1_backend: str = "",
     decision2_timeout_s: Optional[float] = None,
     async_transport: Any = None,
     decision2_transport: Any = None,
+    bok_decision2_transport: Any = None,
+    cag_decision2_transport: Any = None,
 ) -> Dict[str, Any]:
     """Execute one HexaShell episode in `--mode baseline` or `--mode v3` (0-line `hexashell/` diff)."""
     from hexashell.runtime.episode import Episode  # type: ignore[import]
@@ -2794,109 +2969,214 @@ def run_episode(
         or "gemini-decision-2"
     ).strip()
 
-    d2_client: Optional[Decision2Client] = None
-    d2_init_ok = False
-    d2_init_error = ""
-    if d2_url or d2_backend in ("mock", "local_vllm", "vllm_logprobs", "auto"):
+    raw_bok_b = _select_raw_s1_backend(bok_s1_backend, "RTC_BOK_S1_BACKEND")
+    raw_cag_b = _select_raw_s1_backend(cag_s1_backend, "RTC_CAG_S1_BACKEND")
+    bok_b_ok, parsed_bok_b = _parse_s1_backend_strict(raw_bok_b)
+    cag_b_ok, parsed_cag_b = _parse_s1_backend_strict(raw_cag_b)
+    eff_bok_backend = (parsed_bok_b or d2_backend) if bok_b_ok else ""
+    eff_cag_backend = (parsed_cag_b or d2_backend) if cag_b_ok else ""
+    eff_cag_timeout = _resolve_cag_s1_timeout_s(eff_d2_timeout)
+    local_fb_model = str(getattr(settings, "model", "") or "")
+
+    def _build_s1_client(
+        backend_name: str,
+        timeout_s: float,
+        transport_obj: Any,
+    ) -> Tuple[Optional[Decision2Client], bool, str]:
+        if not backend_name:
+            return None, False, "InvalidS1Backend"
+        if not (d2_url or backend_name in ("mock", "local_vllm", "vllm_logprobs", "auto")):
+            return None, False, ""
         try:
-            d2_cfg = Decision2Config(
+            cfg = Decision2Config(
                 url=d2_url,
                 model=d2_model,
-                backend=d2_backend,
-                timeout_s=eff_d2_timeout,
+                backend=backend_name,
+                timeout_s=timeout_s,
                 local_fallback_bases=tuple(endpoint_urls),
-                local_fallback_model=str(getattr(settings, "model", "") or ""),
+                local_fallback_model=local_fb_model,
             )
-            d2_client = Decision2Client(d2_cfg, transport=decision2_transport)
-            d2_init_ok = True
+            return Decision2Client(cfg, transport=transport_obj), True, ""
         except Exception as exc:
-            d2_client = None
-            d2_init_ok = False
-            d2_init_error = type(exc).__name__
+            return None, False, type(exc).__name__
 
-    overlay_fn = build_session_rgb_overlay_renderer(session)
-    contingency_overlay_fn = (
-        build_session_contingency_overlay_renderer(session) if (use_contingency or use_cag) else None
+    d2_bok_client: Optional[Decision2Client] = None
+    d2_cag_client: Optional[Decision2Client] = None
+    d2_bok_fallback_client: Optional[Decision2Client] = None
+    d2_init_ok = False
+    d2_init_error = ""
+    explicit_bok_fallback = _env_bool("RTC_BOK_LOCAL_FALLBACK", False)
+    hybrid_s1_split = (
+        (not bok_b_ok)
+        or (not cag_b_ok)
+        or (eff_bok_backend != eff_cag_backend)
+        or (bok_decision2_transport is not None)
+        or (cag_decision2_transport is not None)
     )
-    in_motion_overlay_fn = build_session_in_motion_overlay_renderer(session) if use_async_rtc else None
-    ik_check_fn = build_session_ik_checker(session)
-    state_reader_fn = _build_session_state_reader(session) if (use_async_rtc or use_contingency or use_cag) else None
     created_gateways: List[AgenticRtcGateway] = []
-    ep_session: Any = (
-        PreemptibleSessionProxy(
-            session,
-            lambda: (getattr(created_gateways[-1], "streamer", None) if created_gateways else None),
-            contingency_getter=(
-                (lambda: (getattr(created_gateways[-1], "contingency_preparer", None) if created_gateways else None))
-                if use_contingency
-                else None
-            ),
-            cag_getter=(
-                (lambda: (getattr(created_gateways[-1], "cag_engine", None) if created_gateways else None))
-                if use_cag
-                else None
-            ),
-            gateway_getter=(lambda: (created_gateways[-1] if created_gateways else None)),
-            ik_check_fn=ik_check_fn,
-            in_motion_overlay_fn=in_motion_overlay_fn,
-            step_limit=int(getattr(settings, "max_steps", 0) or 0),
-        )
-        if (use_async_rtc or use_contingency or use_cag)
-        else session
-    )
+    ep: Any = None
 
-    def _gateway_factory(
-        base_url: str,
-        api_key: str,
-        model: str,
-        *,
-        reasoning_effort: Optional[str] = "medium",
-        max_tokens: Optional[int] = 8192,
-        request_timeout_s: float = 900.0,
-        retries: int = 40,
-        stream: bool = True,
-        log: Optional[Callable[[Dict[str, Any]], None]] = None,
-        ca_file: Optional[str] = None,
-        **extra_kwargs: Any,
-    ) -> AgenticRtcGateway:
-        gw = AgenticRtcGateway(
-            base_url,
-            api_key,
-            model,
-            endpoints=endpoint_urls or [base_url],
-            reasoning_effort=reasoning_effort,
-            max_tokens=max_tokens,
-            request_timeout_s=request_timeout_s,
-            retries=retries,
-            stream=stream,
-            log=log,
-            ca_file=ca_file,
-            bok_timeout_s=eff_d2_timeout,
-            admission=admission,
-            decision2_client=d2_client,
-            decision2_init_ok=d2_init_ok,
-            decision2_init_error=d2_init_error,
-            render_overlay_fn=overlay_fn,
-            render_contingency_overlay_fn=contingency_overlay_fn,
-            state_reader_fn=state_reader_fn,
-            ik_check_fn=ik_check_fn,
-            async_rtc_enabled=use_async_rtc,
-            mc_mode=eff_mc_mode,
-            cag_enabled=use_cag,
-            result_dir=Path(result_dir),
-            async_transport=async_transport,
-            **extra_kwargs,
-        )
-        created_gateways.append(gw)
-        return gw
-
+    # RUN-P1-03: Outer try/finally covers client construction, overlay/proxy setup, and Episode execution
     try:
+        if not hybrid_s1_split:
+            d2_bok_client, d2_init_ok, d2_init_error = _build_s1_client(
+                eff_bok_backend,
+                eff_d2_timeout,
+                decision2_transport,
+            )
+            d2_cag_client = d2_bok_client
+            if explicit_bok_fallback and _is_cloud_s1_backend(eff_bok_backend):
+                if endpoint_urls or os.environ.get("DECISION2_LOCAL_API_BASES", "").strip():
+                    d2_bok_fallback_client, _, _ = _build_s1_client(
+                        "local_vllm",
+                        eff_cag_timeout,
+                        cag_decision2_transport,
+                    )
+        else:
+            eff_bok_transport = bok_decision2_transport if bok_decision2_transport is not None else decision2_transport
+            if cag_decision2_transport is not None:
+                eff_cag_transport = cag_decision2_transport
+            elif _is_local_s1_backend(eff_cag_backend) == _is_local_s1_backend(eff_bok_backend):
+                eff_cag_transport = decision2_transport
+            else:
+                eff_cag_transport = None
+
+            if bok_b_ok:
+                d2_bok_client, d2_init_ok, d2_init_error = _build_s1_client(
+                    eff_bok_backend,
+                    eff_d2_timeout,
+                    eff_bok_transport,
+                )
+            else:
+                d2_init_ok = False
+                d2_init_error = "InvalidBokS1Backend"
+
+            cag_init_healthy = False
+            if cag_b_ok:
+                d2_cag_client, cag_ok, cag_err = _build_s1_client(
+                    eff_cag_backend,
+                    eff_cag_timeout,
+                    eff_cag_transport,
+                )
+                if cag_ok and d2_cag_client is not None:
+                    cag_init_healthy = True
+                    if (
+                        bok_b_ok
+                        and (not d2_init_ok)
+                        and _is_cloud_s1_backend(eff_bok_backend)
+                        and _is_local_s1_backend(eff_cag_backend)
+                    ):
+                        d2_init_ok = True
+                else:
+                    # RUN-P1-05: Fail-closed when hybrid CAG client construction fails (never leave use_cag=True with None client)
+                    d2_cag_client = None
+                    use_cag = False
+                    d2_init_ok = False
+                    d2_init_error = _append_init_error(d2_init_error, cag_err or "CagS1InitFailed")
+            else:
+                # RUN-P1-02: Fail-closed on invalid RTC_CAG_S1_BACKEND — disable CAG route & preserve any BOK error too
+                d2_cag_client = None
+                use_cag = False
+                d2_init_ok = False
+                d2_init_error = _append_init_error(d2_init_error, "InvalidCagS1Backend")
+
+            if bok_b_ok and (_is_cloud_s1_backend(eff_bok_backend) or explicit_bok_fallback):
+                if d2_cag_client is not None and _is_local_s1_backend(eff_cag_backend):
+                    d2_bok_fallback_client = d2_cag_client
+                elif endpoint_urls or os.environ.get("DECISION2_LOCAL_API_BASES", "").strip():
+                    d2_bok_fallback_client, _, _ = _build_s1_client(
+                        "local_vllm",
+                        eff_cag_timeout,
+                        cag_decision2_transport,
+                    )
+            if bok_b_ok and cag_init_healthy and d2_bok_client is None and d2_bok_fallback_client is not None:
+                d2_init_ok = True
+
+        overlay_fn = build_session_rgb_overlay_renderer(session)
+        contingency_overlay_fn = (
+            build_session_contingency_overlay_renderer(session) if (use_contingency or use_cag) else None
+        )
+        in_motion_overlay_fn = build_session_in_motion_overlay_renderer(session) if use_async_rtc else None
+        ik_check_fn = build_session_ik_checker(session)
+        state_reader_fn = _build_session_state_reader(session) if (use_async_rtc or use_contingency or use_cag) else None
+        ep_session: Any = (
+            PreemptibleSessionProxy(
+                session,
+                lambda: (getattr(created_gateways[-1], "streamer", None) if created_gateways else None),
+                contingency_getter=(
+                    (lambda: (getattr(created_gateways[-1], "contingency_preparer", None) if created_gateways else None))
+                    if use_contingency
+                    else None
+                ),
+                cag_getter=(
+                    (lambda: (getattr(created_gateways[-1], "cag_engine", None) if created_gateways else None))
+                    if use_cag
+                    else None
+                ),
+                gateway_getter=(lambda: (created_gateways[-1] if created_gateways else None)),
+                ik_check_fn=ik_check_fn,
+                in_motion_overlay_fn=in_motion_overlay_fn,
+                step_limit=int(getattr(settings, "max_steps", 0) or 0),
+            )
+            if (use_async_rtc or use_contingency or use_cag)
+            else session
+        )
+
+        def _gateway_factory(
+            base_url: str,
+            api_key: str,
+            model: str,
+            *,
+            reasoning_effort: Optional[str] = "medium",
+            max_tokens: Optional[int] = 8192,
+            request_timeout_s: float = 900.0,
+            retries: int = 40,
+            stream: bool = True,
+            log: Optional[Callable[[Dict[str, Any]], None]] = None,
+            ca_file: Optional[str] = None,
+            **extra_kwargs: Any,
+        ) -> AgenticRtcGateway:
+            gw = AgenticRtcGateway(
+                base_url,
+                api_key,
+                model,
+                endpoints=endpoint_urls or [base_url],
+                reasoning_effort=reasoning_effort,
+                max_tokens=max_tokens,
+                request_timeout_s=request_timeout_s,
+                retries=retries,
+                stream=stream,
+                log=log,
+                ca_file=ca_file,
+                bok_timeout_s=eff_d2_timeout,
+                admission=admission,
+                decision2_client=d2_bok_client,
+                cag_decision2_client=d2_cag_client,
+                bok_fallback_client=d2_bok_fallback_client,
+                bok_s1_backend=eff_bok_backend,
+                cag_s1_backend=eff_cag_backend,
+                decision2_init_ok=d2_init_ok,
+                decision2_init_error=d2_init_error,
+                render_overlay_fn=overlay_fn,
+                render_contingency_overlay_fn=contingency_overlay_fn,
+                state_reader_fn=state_reader_fn,
+                ik_check_fn=ik_check_fn,
+                async_rtc_enabled=use_async_rtc,
+                mc_mode=eff_mc_mode,
+                cag_enabled=use_cag,
+                result_dir=Path(result_dir),
+                async_transport=async_transport,
+                **extra_kwargs,
+            )
+            created_gateways.append(gw)
+            return gw
+
         with local_vllm_parity_context(settings):
             with patch_episode_gateway(_gateway_factory):
                 ep = Episode(ep_session, settings, Path(result_dir))
                 ep.run()
     finally:
-        rec = getattr(ep, "rec", None)
+        rec = getattr(ep, "rec", None) if ep is not None else None
         ep_dir = Path(rec.dir) if getattr(rec, "dir", None) is not None else None
         ep_success = False
         if ep_dir is not None and (ep_dir / "result.json").is_file():
@@ -2927,16 +3207,11 @@ def run_episode(
                     gw.close()
                 except Exception:
                     pass
-        if d2_client is not None and hasattr(d2_client, "close"):
-            try:
-                res = d2_client.close()
-                if inspect.iscoroutine(res):
-                    try:
-                        asyncio.run(res)
-                    except RuntimeError:
-                        res.close()
-            except Exception:
-                pass
+        seen_d2_ids: set[int] = set()
+        for s1_cli in (d2_bok_client, d2_cag_client, d2_bok_fallback_client):
+            if s1_cli is not None and id(s1_cli) not in seen_d2_ids:
+                seen_d2_ids.add(id(s1_cli))
+                _close_decision2_client_sync(s1_cli)
 
     turns_done = int(getattr(ep, "turns", 0) or 0)
     if created_gateways:
@@ -2980,6 +3255,8 @@ def play_robodojo(bridge: Any, info: Dict[str, Any], cfg: Dict[str, Any], result
         decision2_url=str(cfg.get("decision2_url") or os.environ.get("V3_DECISION2_URL") or ""),
         decision2_model=str(cfg.get("decision2_model") or os.environ.get("V3_DECISION2_MODEL") or "gemini-decision-2"),
         decision2_backend=str(cfg.get("decision2_backend") or ""),
+        bok_s1_backend=cfg.get("bok_s1_backend", ""),
+        cag_s1_backend=cfg.get("cag_s1_backend", ""),
     )
 
 
@@ -3021,6 +3298,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--endpoints-file", default="")
     ap.add_argument(
         "--decision2-backend",
+        default="",
+        choices=("", "decision2", "cloud", "local_vllm", "vllm_logprobs", "auto", "mock"),
+    )
+    ap.add_argument(
+        "--bok-s1-backend",
+        default="",
+        choices=("", "decision2", "cloud", "local_vllm", "vllm_logprobs", "auto", "mock"),
+    )
+    ap.add_argument(
+        "--cag-s1-backend",
         default="",
         choices=("", "decision2", "cloud", "local_vllm", "vllm_logprobs", "auto", "mock"),
     )
@@ -3085,6 +3372,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         decision2_url=args.decision2_url,
         decision2_model=args.decision2_model,
         decision2_backend=args.decision2_backend,
+        bok_s1_backend=args.bok_s1_backend,
+        cag_s1_backend=args.cag_s1_backend,
         decision2_timeout_s=args.decision2_timeout_s,
     )
     print(json.dumps(summary, ensure_ascii=False))

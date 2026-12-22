@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_Upstream-0_Lines_Diff-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/Observation-Pure_RGB_(No_Depth)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/Tests-181_Passing-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-190_Passing-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -35,8 +35,9 @@ Standard turn-based robot coding agents freeze the robot for `6–16s` on every 
   - **Turn-1 Deep-CoT Anchor**: Prevents shallow reasoning (`<50` tokens) in-context lock-in on the initial planning turn (`92.7–95.8%` deep Turn-1 rate vs. `65.6%` baseline).
   - **Parallel DeepBoK (`K=5`, `M=3` harvest)**: Races parallel action candidates on manipulation turns and delegates visual trajectory selection to `S1`, while fast-pathing read-only perception turns (`look`/`find`/`measure`).
   - **100% Lossless BF16 + N-Gram Speculative Decoding**: Combines prefix-friendly multimodal LRU caching (`--mm-processor-cache-gb 4`), NVLink custom all-reduce, chunked prefill, and **100% mathematically lossless N-Gram speculative decoding** (`--speculative-config '{"method":"ngram",...}'`) on `SenseNova-RoboRSI-27B`, accelerating Python action code generation by `~1.4–1.6×` with zero accuracy loss.
-- **System 1 — Open-Source Local Delta-S1 & Cloud Visual Discriminator (`robodive_v3/decision2.py`, `robodive_v3/vision_ik.py`)**
-  - **Single-Token Logprobs Softmax + Pure-AST Action Summaries**: Evaluates fresh multi-view pure-RGB frames overlaid with colored 3D projected end-effector trajectories (`max_tokens=1, logprobs=20, enable_thinking=False`) plus concise AST-parsed robot-API summaries (`RTC_BOK_PROMPT_MODE=lean` default, optional `xray` telemetry mode) in **`55–285 ms`** at `$0` cloud cost and **`99.96–100%`** reliability across `>10,000` live calls, with optional cloud discriminator routing for long-horizon tasks.
+- **System 1 — Hybrid Dual-Backend & Local Delta-S1 Visual Discriminator (`robodive_v3/decision2.py`, `robodive_v3/vision_ik.py`)**
+  - **Hybrid Dual-Backend S1 Routing**: Routes latency-critical in-flight **CAG continuation selection (`RTC_CAG_S1_BACKEND=local_vllm`)** to an isolated local `27B` VLM (`55–182 ms`, `$0` cloud) while optionally routing high-leverage **idle Best-of-K trajectory selection (`RTC_BOK_S1_BACKEND=decision2`)** to a stronger heterogeneous cloud visual discriminator (with automatic clean fallback to local `27B`).
+  - **Single-Token Logprobs Softmax + Pure-AST Action Summaries**: Evaluates fresh multi-view pure-RGB frames overlaid with colored 3D projected end-effector trajectories (`max_tokens=1, logprobs=20, enable_thinking=False`) plus concise AST-parsed robot-API summaries (`RTC_BOK_PROMPT_MODE=lean` default, optional `xray` telemetry mode) at **`99.96–100%`** reliability across `>10,000` live calls.
 - **S2-Serves-S1 — Speculative Contingency Multiple-Choice (`robodive_v3/contingency.py`)**
   - Immediately upon action reply commit (atomically bound to physical execution via `confirm_motion_started`), prepares structured `nominal_success`, `minor_misalignment`, and `contact_failure_retry` options carrying explicit visual triggers (`# TRIGGER:`), kinematic IK validation, replay guards, 3D spatial deduplication (`<1.5 cm` / `<10°`), and zero-cost static AST robot-API checks.
 - **System 0 — Preemptible Session Runtime (`robodive_v3/runner.py`, `robodive_v3/async_rtc.py`, `robodive_v3/admission.py`)**
@@ -121,7 +122,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 
 - **Lossless BF16 + N-Gram vs. Uncalibrated Dynamic FP8 (`n = 48 vs. 48`)**: Uncalibrated dynamic FP8 severely degrades 3D spatial/dynamic grounding (`14.6%` vs. `29.2%`), whereas **100% lossless BF16 + N-Gram speculative decoding** accelerates Python code token generation with zero mathematical drift.
 - **Unstarving Live BoK & Concise S1 Prompts**: Background CAG slots must never starve live multi-candidate BoK planning (`bok_skip` crashes zero-hit SR when elevated); meanwhile, 1-token local `27B` S1 performs best with concise pure-AST action summaries (`RTC_BOK_PROMPT_MODE=lean`), whereas verbose checklist prompts induce candidate-index bias.
-- **Embodied Local `S1` vs. Cloud `S1`**: Routing `S1` to embodied `27B BF16` (`55–285 ms`, `$0` cost) removes the `74–84%` `none_replan` bias seen on generic `9B` S1 and excels on LIBERO-Pro 2.0, while cloud visual discrimination remains strong on long-horizon dual-arm RoboDojo (`34.7%` hit rate).
+- **Hybrid Dual-Backend S1**: Keeping in-flight CAG selection on embodied local `27B` (`55–182 ms`, `$0`) preserves fluid robot continuity while allowing idle BoK decisions to leverage a stronger heterogeneous cloud visual discriminator to break same-model blind spots.
 
 ---
 
@@ -138,12 +139,12 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 │   ├── cag_engine.py                           # Streamlined 3-clock staggered CAG scheduler & unstarved BoK handoff
 │   ├── contingency.py                          # S2-Serves-S1 speculative multiple-choice manager & AST API guard
 │   ├── decision2.py                            # LocalVLMDecisionClient (55-285ms S1), lean/structured prompts & cloud S1
-│   ├── gateway.py                              # DeepBoK K-way race, Turn-1 Deep Anchor & Fast Perception router
+│   ├── gateway.py                              # DeepBoK K-way race, Turn-1 Deep Anchor & Hybrid Dual-Backend S1 router
 │   ├── runner.py                               # PreemptibleSessionProxy, dual-arm state tracking & atomic guards
 │   ├── async_rtc.py                            # Async RTC runtime & candidate lifecycle management
 │   ├── vision_ik.py                            # Multi-view pure-RGB 3D trajectory overlay projection & IK checks
 │   └── admission.py                            # Request admission & budget controls
-├── tests/                                      # Unit & regression test suite (181 RoboDive v3 tests passing)
+├── tests/                                      # Unit & regression test suite (190 RoboDive v3 tests passing)
 ├── hexashell/                                  # Unmodified upstream HexaShell (Apache-2.0, 0 diff)
 ├── robodive_v2/                                # Preserved RoboDive v2 baseline modules
 ├── README.md                                   # English README (this file)
@@ -184,6 +185,7 @@ vllm serve /path/to/SenseNova-RoboRSI-27B \
 | `CAG_JOIN_WAIT_S` / `CAG_REPLAN_JOIN_WAIT_S` | `2.0` / `1.5` | In-flight join wait budget (FastJoin: `1.0` / `0.0` for lower wall latency) |
 | `CAG_CANCEL_INFLIGHT_ON_LIVE_S2` | `0` | Set `1` to cancel stale background CAG requests immediately when live BoK starts (recommended on dual-arm RoboDojo) |
 | `CAG_BOK_SOLO_GRACE_S` | `0.0` | Grace window (e.g., `1.5s`) to harvest a second BoK candidate before falling back to solo execution |
+| `RTC_BOK_S1_BACKEND` / `RTC_CAG_S1_BACKEND` | inherit | Hybrid Dual-Backend S1 routing: e.g., `decision2` for idle BoK + `local_vllm` for `55–182 ms` in-flight CAG |
 | `RTC_BOK_PROMPT_MODE` | `lean` | BoK prompt format (`lean` concise AST summaries by default; `xray` structured state+AST) |
 | `CAG_MACRO_CHUNK` | `0` | Set `1` to allow multi-primitive macro-blocks on long-horizon dual-arm tasks |
 | `RTC_V373_TURN1_DEEP_ANCHOR` | `1` | Keeps Turn-1 reasoning deep (`>=50` tokens) to prevent shallow lock-in |
