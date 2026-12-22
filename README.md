@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_Upstream-0_Lines_Diff-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/Observation-Pure_RGB_(No_Depth)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/Tests-288_Passing-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-298_Passing-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -148,7 +148,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 │   ├── async_rtc.py                            # Async RTC runtime & candidate lifecycle management
 │   ├── vision_ik.py                            # Multi-view pure-RGB 3D trajectory overlay projection & IK checks
 │   └── admission.py                            # Request admission & budget controls
-├── tests/                                      # Unit & regression test suite (288 RoboDive v3 tests passing, 100% offline)
+├── tests/                                      # Unit & regression test suite (298 RoboDive v3 tests passing, 100% offline)
 ├── hexashell/                                  # Unmodified upstream HexaShell (Apache-2.0, 0 diff)
 ├── robodive_v2/                                # Preserved RoboDive v2 baseline modules
 ├── README.md                                   # English README (this file)
@@ -187,6 +187,7 @@ vllm serve /path/to/SenseNova-RoboRSI-27B \
 | `RTC_CAG_ENABLED` | `0` | Set `1` to enable Continuous Asynchronous Generation (3-clock decoupled pipeline) |
 | `CAG_CONCURRENCY` / `CAG_STAGGER_S` | `4` / `0.35` | Number of concurrent staggered `S2` slots (`4–5`) and stagger interval (seconds) |
 | `CAG_JOIN_WAIT_S` / `CAG_REPLAN_JOIN_WAIT_S` | `2.0` / `1.5` | In-flight join wait budget (FastJoin: `1.0` / `0.0` for lower wall latency) |
+| `CAG_STREAMING_JOIN_CAP_S` | `0.0` | Optional streaming-progress-aware join cap (e.g., `2.2s`, bounded `<=2.5s`) to capture near-complete NoThink CAG candidates instead of cancelling for a slow live miss |
 | `CAG_CANCEL_INFLIGHT_ON_LIVE_S2` | `0` | Set `1` to cancel stale background CAG requests immediately when live BoK starts (recommended on dual-arm RoboDojo) |
 | `CAG_BOK_SOLO_GRACE_S` | `0.0` | Grace window (e.g., `1.5s`) to harvest a second BoK candidate before falling back to solo execution |
 | `RTC_BOK_S1_BACKEND` / `RTC_CAG_S1_BACKEND` | inherit | Hybrid Dual-Backend S1 routing: e.g., `decision2` for idle BoK + `local_vllm` for `55–182 ms` in-flight CAG |

@@ -1546,6 +1546,25 @@ _EARLY_RGB_KEYS: Tuple[str, ...] = (
     "left_wrist_rgb",
 )
 
+# Wave-7.2 Track 7.2A: Strictly closed key set for Early Live-S2 rejection telemetry (bounded cardinality <= 13).
+_EARLY_S2_REJECT_REASONS: frozenset[str] = frozenset(
+    {
+        "launch_disabled",
+        "launch_eta_too_large",
+        "launch_predict_no_miss",
+        "launch_dedup_or_epoch",
+        "launch_obs_invalid",
+        "consume_closed_or_stopped",
+        "consume_tool_completion",
+        "consume_outcome_seq",
+        "consume_holding",
+        "consume_drift",
+        "consume_insufficient_cands",
+        "consume_s1_replan",
+        "consume_precommit_drift",
+    }
+)
+
 
 def _encode_rgb_uint8_data_url(arr: Any, quality: int = 85) -> Optional[str]:
     """Strictly encode a valid uint8 (H, W, 3) pure RGB ndarray to a JPEG data URL (rejects depth/float/2D)."""
@@ -1979,6 +1998,7 @@ class AgenticRtcGateway(Gateway):
         self._early_live_s2_rejected_stale = 0
         self._early_live_s2_s1_rejected = 0
         self._early_live_s2_wall_saved_s = 0.0
+        self._early_live_s2_reject_hist: Dict[str, int] = {}
         self._action_bok_samples: List[Dict[str, Any]] = []
         self._syntax_rejected = 0
         self._no_tool_rejected = 0
@@ -2147,6 +2167,7 @@ class AgenticRtcGateway(Gateway):
             early_rejected_stale_snap = self._early_live_s2_rejected_stale
             early_s1_rejected_snap = self._early_live_s2_s1_rejected
             early_wall_saved_snap = self._early_live_s2_wall_saved_s
+            early_reject_hist_snap = dict(self._early_live_s2_reject_hist)
         tier_lat_summary = _summarize_tier_latencies(tier_lat_snap)
         mc_tel = (
             self._contingency_preparer.telemetry()
@@ -2217,6 +2238,7 @@ class AgenticRtcGateway(Gateway):
             "early_live_s2_rejected_stale": early_rejected_stale_snap,
             "early_live_s2_s1_rejected": early_s1_rejected_snap,
             "early_live_s2_wall_saved_s": round(early_wall_saved_snap, 3),
+            "early_live_s2_reject_hist": early_reject_hist_snap,
             "s1_close_errors": self._s1_close_errors,
             "bok_s1_backend": self._bok_s1_backend,
             "cag_s1_backend": self._cag_s1_backend,
@@ -4185,6 +4207,16 @@ class AgenticRtcGateway(Gateway):
                     pass
         return True
 
+    def _record_early_s2_reject(self, reason: str, *, _locked: bool = False) -> None:
+        """Wave-7.2 Track 7.2A: Thread-safe bounded-key rejection counter for Early Live-S2 diagnostics."""
+        if reason not in _EARLY_S2_REJECT_REASONS:
+            return
+        if _locked:
+            self._early_live_s2_reject_hist[reason] = self._early_live_s2_reject_hist.get(reason, 0) + 1
+            return
+        with self._early_s2_lock:
+            self._early_live_s2_reject_hist[reason] = self._early_live_s2_reject_hist.get(reason, 0) + 1
+
     def maybe_prelaunch_early_live_s2(
         self,
         eta_rem_s: float,
@@ -4195,21 +4227,27 @@ class AgenticRtcGateway(Gateway):
         """Wave-7 Track 7A P0-2: Speculatively pre-launch Live-S2 BoK when motion nears completion (`eta_rem_s <= lead_s`)
         and CAG predicts a likely miss (`predict_likely_miss()`). Thread-safe, deduped per `(turn_seq, hard_epoch)`, Pure RGB."""
         if (not self._early_live_s2_enabled) or self._k < 2 or self._native_rtc_turns < 1:
+            self._record_early_s2_reject("launch_disabled")
             return False
         # P1-04: Never touch/close an externally owned loop-bound async_transport on a separate worker loop!
         if self._async_transport is not None and self._early_s2_transport_factory is None:
+            self._record_early_s2_reject("launch_disabled")
             return False
         # P0-01: Never pre-launch if live S1 verification or overlay rendering is unavailable!
         if (self._decision2_client is None and self._bok_fallback_client is None) or self._render_overlay_fn is None:
+            self._record_early_s2_reject("launch_disabled")
             return False
         eta_f = _as_finite_float(eta_rem_s)
         if eta_f is None or eta_f < 0.0 or eta_f > self._early_live_s2_lead_s:
+            self._record_early_s2_reject("launch_eta_too_large")
             return False
         with self._early_s2_lock:
             if self._early_s2_closed or self._in_live_ask:
+                self._record_early_s2_reject("launch_disabled", _locked=True)
                 return False
 
         if not self._check_cag_predict_likely_miss(eta_f):
+            self._record_early_s2_reject("launch_predict_no_miss")
             return False
 
         with self._conv_lock:
@@ -4217,26 +4255,32 @@ class AgenticRtcGateway(Gateway):
             last_tools = self._last_tools
             cur_turn_seq = self._turn_seq
         if not last_msgs or not last_tools:
+            self._record_early_s2_reject("launch_dedup_or_epoch")
             return False
 
         # P0-02: Fail closed if CAG hard_epoch cannot be authoritatively read!
         hard_epoch = self._read_cag_hard_epoch()
         if hard_epoch is None:
+            self._record_early_s2_reject("launch_dedup_or_epoch")
             return False
 
         dedup_key = (cur_turn_seq, hard_epoch)
         with self._early_s2_lock:
             if self._early_s2_closed or self._in_live_ask:
+                self._record_early_s2_reject("launch_disabled", _locked=True)
                 return False
             if self._early_live_s2_last_key == dedup_key:
+                self._record_early_s2_reject("launch_dedup_or_epoch", _locked=True)
                 return False
 
         # P0-02: Require non-empty active_code, unblocked state, comparable proprioception, and valid pure-RGB uint8 frames!
         active_code = self._extract_active_action_code(last_msgs)
         if not active_code:
+            self._record_early_s2_reject("launch_obs_invalid")
             return False
         blocked, tcp_xyz, arms_tcp, holding, arms_holding = self._extract_early_obs_state(obs_state)
         if blocked:
+            self._record_early_s2_reject("launch_obs_invalid")
             return False
         has_single_state = (tcp_xyz is not None) and (holding is not None)
         # P1-01: Restore exact arm key-set parity while allowing explicit `None` for idle arms (requiring at least one measured arm when scalar `holding is None`)
@@ -4247,9 +4291,11 @@ class AgenticRtcGateway(Gateway):
             and (any(type(v) is bool for v in arms_holding.values()) or holding is not None)
         )
         if not (has_single_state or has_dual_state):
+            self._record_early_s2_reject("launch_obs_invalid")
             return False
         rgb_urls = self._extract_early_obs_rgb_urls(obs_rgb)
         if not rgb_urls:
+            self._record_early_s2_reject("launch_obs_invalid")
             return False
 
         # Build copy-on-write speculative prompt with fresh pure RGB + verified proprioception (never mutates self._last_messages!)
@@ -4287,6 +4333,7 @@ class AgenticRtcGateway(Gateway):
         try:
             early_body = dict(self.body(early_messages, early_tools, "auto"))
         except Exception:
+            self._record_early_s2_reject("launch_obs_invalid")
             return False
 
         early_k = max(1, min(self._k, self._early_live_s2_k))
@@ -4300,11 +4347,15 @@ class AgenticRtcGateway(Gateway):
         stale_handle: Optional[_EarlyLiveS2Handle] = None
         with self._early_s2_lock:
             if self._early_s2_closed or self._in_live_ask:
+                self._record_early_s2_reject("launch_disabled", _locked=True)
                 return False
             with self._conv_lock:
-                if self._turn_seq != cur_turn_seq:
-                    return False
+                turn_changed = self._turn_seq != cur_turn_seq
+            if turn_changed:
+                self._record_early_s2_reject("launch_dedup_or_epoch", _locked=True)
+                return False
             if self._early_live_s2_last_key == dedup_key:
+                self._record_early_s2_reject("launch_dedup_or_epoch", _locked=True)
                 return False
             stale_handle = self._early_live_s2_handle
             self._early_live_s2_seq += 1
@@ -4336,6 +4387,7 @@ class AgenticRtcGateway(Gateway):
                     history_env,
                 )
             except Exception:
+                self._record_early_s2_reject("launch_obs_invalid", _locked=True)
                 return False
             handle.future = fut
             self._early_live_s2_handle = handle
@@ -4450,7 +4502,7 @@ class AgenticRtcGateway(Gateway):
             # P1-03: Keep handle registered while draining & verifying so cancel_early_live_s2() / shutdown can always cancel it!
             self._early_live_s2_consuming = handle
 
-        def _reject_stale() -> Optional[Reply]:
+        def _reject_stale(reason: str = "") -> Optional[Reply]:
             try:
                 handle.stop_event.set()
             except Exception:
@@ -4462,6 +4514,14 @@ class AgenticRtcGateway(Gateway):
                     pass
             with self._early_s2_lock:
                 self._early_live_s2_rejected_stale += 1
+                if reason:
+                    self._record_early_s2_reject(reason, _locked=True)
+            return None
+
+        last_val_reason: List[str] = [""]
+
+        def _val_fail(reason: str) -> None:
+            last_val_reason[0] = reason
             return None
 
         def _validate_fresh_now() -> Optional[
@@ -4476,23 +4536,24 @@ class AgenticRtcGateway(Gateway):
                 ],
             ]
         ]:
+            last_val_reason[0] = ""
             with self._early_s2_lock:
                 if self._early_s2_closed:
-                    return None
+                    return _val_fail("consume_closed_or_stopped")
             if stop() or handle.stop_event.is_set():
-                return None
+                return _val_fail("consume_closed_or_stopped")
             if handle.turn_seq != self._turn_seq:
-                return None
+                return _val_fail("consume_closed_or_stopped")
             cur_hard_epoch = self._read_cag_hard_epoch()
             if cur_hard_epoch is None or cur_hard_epoch != handle.hard_epoch:
-                return None
+                return _val_fail("consume_closed_or_stopped")
             now_v = time.monotonic()
             if (now_v - handle.launched_ts) > self._early_live_s2_max_age_s:
-                return None
+                return _val_fail("consume_closed_or_stopped")
             if now_v >= (deadline - 0.5):
-                return None
+                return _val_fail("consume_closed_or_stopped")
             if not self._has_positive_post_motion_tool_completion(messages):
-                return None
+                return _val_fail("consume_tool_completion")
 
             # P0-02b: Fetch ONE single authoritative snapshot when CAG enabled; fail closed on None / missing status / mismatch!
             _missing = object()
@@ -4504,19 +4565,19 @@ class AgenticRtcGateway(Gateway):
             if self._cag_engine is not None and getattr(self._cag_engine, "enabled", False):
                 sched_v = getattr(self._cag_engine, "scheduler", None)
                 if sched_v is None:
-                    return None
+                    return _val_fail("consume_outcome_seq")
                 try:
                     sched_snap_v = sched_v.latest_snapshot()
                 except Exception:
-                    return None
+                    return _val_fail("consume_outcome_seq")
                 if sched_snap_v is None:
-                    return None
+                    return _val_fail("consume_outcome_seq")
                 snap_ep = getattr(sched_snap_v, "hard_epoch", _missing)
                 if snap_ep is not _missing and (type(snap_ep) is not int or snap_ep != handle.hard_epoch):
-                    return None
+                    return _val_fail("consume_outcome_seq")
                 active_code_now = str(getattr(sched_snap_v, "active_code", "") or "").strip()
                 if not active_code_now or active_code_now != handle.active_code:
-                    return None
+                    return _val_fail("consume_outcome_seq")
                 # Also cross-check trailing assistant code in messages if present
                 msg_code = ""
                 for m_a in reversed(messages):
@@ -4543,7 +4604,7 @@ class AgenticRtcGateway(Gateway):
                         msg_code = "\n".join(parts_a).strip()
                     break
                 if msg_code and msg_code != handle.active_code:
-                    return None
+                    return _val_fail("consume_outcome_seq")
                 # Wave-7.1 BUG-1: Read authoritative `last_motion_blocked`/`last_motion_reached` (fallback legacy `blocked`/`reached`)
                 # from ONE single atomic `sched_snap_v`; still strictly fail-closed on missing/None/contradictory/stale-seq status!
                 raw_lm_blocked = getattr(sched_snap_v, "last_motion_blocked", _missing)
@@ -4551,15 +4612,15 @@ class AgenticRtcGateway(Gateway):
                 raw_b_legacy = getattr(sched_snap_v, "blocked", _missing)
                 raw_r_legacy = getattr(sched_snap_v, "reached", _missing)
                 if raw_b_legacy is True or raw_r_legacy is False:
-                    return None
+                    return _val_fail("consume_outcome_seq")
                 snap_blocked = raw_lm_blocked if raw_lm_blocked is not _missing else raw_b_legacy
                 snap_reached = raw_lm_reached if raw_lm_reached is not _missing else raw_r_legacy
                 snap_in_motion = getattr(sched_snap_v, "is_in_motion", _missing)
                 snap_pl = getattr(sched_snap_v, "progress_ledger", None)
                 if snap_blocked is not False or snap_reached is not True:
-                    return None
+                    return _val_fail("consume_outcome_seq")
                 if snap_in_motion is not _missing and snap_in_motion is not False:
-                    return None
+                    return _val_fail("consume_outcome_seq")
                 raw_lm_seq = getattr(sched_snap_v, "last_motion_outcome_seq", _missing)
                 if raw_lm_seq is _missing:
                     raw_lm_seq = getattr(sched_snap_v, "last_motion_seq", _missing)
@@ -4578,18 +4639,18 @@ class AgenticRtcGateway(Gateway):
                         or raw_m_seq <= 0
                         or raw_lm_seq != raw_m_seq
                     ):
-                        return None
+                        return _val_fail("consume_outcome_seq")
                 ok_sah_v, sched_ah_v = _parse_strict_arm_holding_map(
                     getattr(sched_snap_v, "arms_holding", None), allow_none_values=True
                 )
                 ok_sat_v, _sched_at_v = _parse_strict_arm_tcp_map(getattr(sched_snap_v, "arms_tcp", None))
                 if not (ok_sah_v and ok_sat_v):
-                    return None
+                    return _val_fail("consume_holding")
             else:
                 sched_ah_v: Dict[str, Optional[bool]] = {}
                 active_code_now = self._extract_active_action_code(messages)
                 if not active_code_now or active_code_now != handle.active_code:
-                    return None
+                    return _val_fail("consume_outcome_seq")
 
             post_info = self._collect_post_state_info(messages)
             with self._conv_lock:
@@ -4607,14 +4668,14 @@ class AgenticRtcGateway(Gateway):
                 isinstance(gw_pl, Mapping) and gw_pl.get("reached") is True
             )
             if post_info.get("blocked") is True or pl_blocked_true:
-                return None
+                return _val_fail("consume_outcome_seq")
             if post_info.get("reached") is False or pl_reached_false:
-                return None
+                return _val_fail("consume_outcome_seq")
             # Fail closed unless authoritative status explicitly confirms NOT blocked and reached!
             if not (snap_blocked is False or post_info.get("blocked") is False or pl_blocked_false):
-                return None
+                return _val_fail("consume_outcome_seq")
             if not (snap_reached is True or post_info.get("reached") is True or pl_reached_true):
-                return None
+                return _val_fail("consume_outcome_seq")
             max_drift = min(0.06, self._early_live_s2_max_tcp_drift_m)
             # P0-02/P0-03/Wave-7.1 BUG-2B: Strict comparable proprioception allowing `Optional[bool]` (None = idle/unmeasured arm),
             # failing closed on any measured-arm holding flip, unexpected `None -> True` grasp, unknown/dup arm keys, or snapshot contradiction!
@@ -4622,63 +4683,65 @@ class AgenticRtcGateway(Gateway):
             post_tcp = _parse_finite_xyz_3(post_info.get("tcp_xyz"))
             ok_pah, post_ah = _parse_strict_arm_holding_map(post_info.get("arms_holding"), allow_none_values=True)
             ok_pat, post_at = _parse_strict_arm_tcp_map(post_info.get("arms_tcp"))
-            if not (ok_pah and ok_pat):
-                return None
+            if not ok_pah:
+                return _val_fail("consume_holding")
+            if not ok_pat:
+                return _val_fail("consume_drift")
 
             # Cross-check snapshot arms_holding against launch & post_info (catch unexpected grasp or contradiction!)
             for ak, sv in sched_ah_v.items():
                 if sv is True and handle.arms_holding.get(ak) is not True:
-                    return None
+                    return _val_fail("consume_holding")
                 if type(sv) is bool and ak in post_ah and type(post_ah[ak]) is bool and post_ah[ak] != sv:
-                    return None
+                    return _val_fail("consume_holding")
 
             if handle.arms_tcp or handle.arms_holding:
                 if not post_ah or not post_at:
-                    return None
+                    return _val_fail("consume_holding")
                 for ak, hv in handle.arms_holding.items():
                     pv = post_ah.get(ak)
                     if hv is True:
                         if pv is not True:
-                            return None
+                            return _val_fail("consume_holding")
                     elif hv is False:
                         if pv is not False:
-                            return None
+                            return _val_fail("consume_holding")
                     else:
                         # hv is None (idle/unmeasured at launch): fail closed on unexpected grasp `None -> True`!
                         if pv is True or sched_ah_v.get(ak) is True:
-                            return None
+                            return _val_fail("consume_holding")
                 for ak, av in post_ah.items():
                     if ak not in handle.arms_holding and av is True:
-                        return None
+                        return _val_fail("consume_holding")
                 for ak, hpt in handle.arms_tcp.items():
                     ppt = _parse_finite_xyz_3(post_at.get(ak))
                     if ppt is None or _xyz_dist_3(hpt, ppt) > max_drift:
-                        return None
+                        return _val_fail("consume_drift")
             # P0-03: Decouple scalar `handle.holding` from `handle.tcp_xyz` so `holding=None -> post_holding=True` NEVER slips past when `tcp_xyz` is set!
             if handle.holding is not None:
                 if post_holding is None or post_holding != handle.holding:
-                    return None
+                    return _val_fail("consume_holding")
                 if handle.holding is False and (
                     any(v is True for v in post_ah.values()) or any(v is True for v in sched_ah_v.values())
                 ):
-                    return None
+                    return _val_fail("consume_holding")
             elif not any(hv is True for hv in handle.arms_holding.values()) and post_holding is True:
-                return None
+                return _val_fail("consume_holding")
             if handle.tcp_xyz is not None:
                 if post_tcp is None or _xyz_dist_3(handle.tcp_xyz, post_tcp) > max_drift:
-                    return None
+                    return _val_fail("consume_drift")
             return post_info, active_code_now, (post_holding, post_tcp, dict(post_ah), dict(post_at))
 
         try:
             # 1) Pre-drain validation
             pre_val = _validate_fresh_now()
             if pre_val is None:
-                return _reject_stale()
+                return _reject_stale(last_val_reason[0] or "consume_closed_or_stopped")
 
             # 2) Collect completed candidates (or bounded cooperative drain)
             fut = handle.future
             if fut is None:
-                return _reject_stale()
+                return _reject_stale("consume_insufficient_cands")
             raw_cands: Optional[List[_ClassifiedReply]] = None
             if fut.done():
                 try:
@@ -4701,18 +4764,18 @@ class AgenticRtcGateway(Gateway):
                         raw_cands = None
                         break
             if not raw_cands:
-                return _reject_stale()
+                return _reject_stale("consume_insufficient_cands")
 
             # 3) Post-drain revalidation (P1-03) BEFORE safety filtering & S1!
             post_drain_val = _validate_fresh_now()
             if post_drain_val is None:
-                return _reject_stale()
+                return _reject_stale(last_val_reason[0] or "consume_closed_or_stopped")
             post_info, active_code, post_norm = post_drain_val
             post_holding, post_tcp, post_ah, post_at = post_norm
 
             actions = [c for c in raw_cands if c.kind == "action"]
             if len(actions) < 2:
-                return _reject_stale()
+                return _reject_stale("consume_insufficient_cands")
 
             # Anti-Replay & Holding Safety Gate
             from robodive_v3.contingency import (
@@ -4761,15 +4824,15 @@ class AgenticRtcGateway(Gateway):
                 safe_actions.append(c)
             actions = safe_actions
             if len(actions) < 2:
-                return _reject_stale()
+                return _reject_stale("consume_insufficient_cands")
 
             actions = self._run_ik_prescreen(actions)
             if len(actions) < 2 or all(isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False for c in actions):
-                return _reject_stale()
+                return _reject_stale("consume_insufficient_cands")
 
             # P0-01: Require affirmative LIVE post-motion RGB S1 verification (NEVER commit blind / NEVER merge unverified!)
             if (self._decision2_client is None and self._bok_fallback_client is None) or self._render_overlay_fn is None:
-                return _reject_stale()
+                return _reject_stale("consume_insufficient_cands")
 
             t_before_s1 = time.monotonic()
             if self._fallback_strategy == "deepest_reas":
@@ -4792,26 +4855,27 @@ class AgenticRtcGateway(Gateway):
             if chosen is None:
                 with self._early_s2_lock:
                     self._early_live_s2_s1_rejected += 1
+                    self._record_early_s2_reject("consume_s1_replan", _locked=True)
                 return None
 
             # 4) Final pre-commit revalidation + P0-04 post-drain vs pre-commit state drift guard + atomic cancel-vs-commit!
             final_val = _validate_fresh_now()
             if final_val is None:
-                return _reject_stale()
+                return _reject_stale(last_val_reason[0] or "consume_precommit_drift")
             _final_info, _final_code, final_norm = final_val
             final_holding, final_tcp, final_ah, final_at = final_norm
             max_drift_final = min(0.06, self._early_live_s2_max_tcp_drift_m)
             if final_holding != post_holding or final_ah != post_ah:
-                return _reject_stale()
+                return _reject_stale("consume_precommit_drift")
             if (final_tcp is None) != (post_tcp is None):
-                return _reject_stale()
+                return _reject_stale("consume_precommit_drift")
             if final_tcp is not None and post_tcp is not None and _xyz_dist_3(post_tcp, final_tcp) > max_drift_final:
-                return _reject_stale()
+                return _reject_stale("consume_precommit_drift")
             if set(final_at.keys()) != set(post_at.keys()):
-                return _reject_stale()
+                return _reject_stale("consume_precommit_drift")
             for ak in post_at:
                 if _xyz_dist_3(post_at[ak], final_at[ak]) > max_drift_final:
-                    return _reject_stale()
+                    return _reject_stale("consume_precommit_drift")
 
             saved_s = min(15.0, max(0.0, t_before_s1 - handle.launched_ts))
             with self._early_s2_lock:
@@ -4821,6 +4885,7 @@ class AgenticRtcGateway(Gateway):
                     or handle.stop_event.is_set()
                 ):
                     self._early_live_s2_rejected_stale += 1
+                    self._record_early_s2_reject("consume_closed_or_stopped", _locked=True)
                     return None
                 self._early_live_s2_consuming = None
                 self._early_live_s2_hits += 1

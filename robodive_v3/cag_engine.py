@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 import ssl
 import threading
@@ -929,6 +930,27 @@ class _PrevMotionContext:
 
 
 
+_RECOVERY_ONLY_BRANCH_TYPES = frozenset({
+    "contingency_blocked_retract",
+    "contingency_grasp_fail",
+    "contingency_recovery",
+})
+
+
+def _parse_streaming_join_cap_s() -> float:
+    """Wave-7.2 Track 7.2B opt-in env `CAG_STREAMING_JOIN_CAP_S` (default 0.0 = OFF, hard-capped at 2.5s)."""
+    raw = os.environ.get("CAG_STREAMING_JOIN_CAP_S", "")
+    if not str(raw).strip():
+        return 0.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return min(2.5, val)
+
+
 @dataclass
 class _InFlightRecord:
     req_id: str
@@ -943,6 +965,7 @@ class _InFlightRecord:
     effort_tier: str = ""
     mid_motion_dispatched: bool = False
     task: Optional[asyncio.Task[Any]] = None
+    first_tok_ts: Optional[float] = None
 
 
 class ContinuousS2Scheduler:
@@ -1903,6 +1926,46 @@ class ContinuousS2Scheduler:
                 l_p75 = min(float(self._cfg.adaptive_join_max_s), max(float(self._cfg.join_wait_s), 1.5))
             return True, oldest_age, l_p75
 
+    def has_streaming_nothink_inflight(
+        self,
+        hard_epoch: int,
+        *,
+        min_obs_epoch: int = 0,
+        turn_seq: int = 0,
+        allowed_branch_prefixes: Optional[Tuple[str, ...]] = None,
+        exclude_recovery_only: bool = True,
+    ) -> bool:
+        """Wave-7.2 Track 7.2B: True iff >=1 healthy same-epoch/turn/obs-floor NoThink in-flight slot matching
+        `allowed_branch_prefixes` has already emitted `first_tok` OR reached elapsed >= 0.5 * median NoThink done dur."""
+        now = time.monotonic()
+        with self._state_lock:
+            med_dur: Optional[float] = None
+            if len(self._nothink_latencies) >= 3:
+                sl = sorted(self._nothink_latencies)
+                med_dur = float(sl[len(sl) // 2])
+            for rec in self._inflight.values():
+                if rec.hard_epoch != hard_epoch:
+                    continue
+                if rec.obs_epoch < min_obs_epoch:
+                    continue
+                if self._soft_epoch > 0 and rec.soft_epoch != self._soft_epoch:
+                    continue
+                if turn_seq > 0 and rec.turn_seq > 0 and rec.turn_seq != turn_seq:
+                    continue
+                if rec.enable_thinking:
+                    continue
+                if exclude_recovery_only and rec.branch_type in _RECOVERY_ONLY_BRANCH_TYPES:
+                    continue
+                if allowed_branch_prefixes and not any(
+                    rec.branch_type.startswith(p) for p in allowed_branch_prefixes
+                ):
+                    continue
+                if rec.first_tok_ts is not None:
+                    return True
+                if med_dur is not None and med_dur > 0.0 and (now - rec.spawn_ts) >= (0.5 * med_dur):
+                    return True
+            return False
+
     def motion_dur_p50_s(self) -> Optional[float]:
         with self._state_lock:
             if not self._motion_durations_s:
@@ -2710,6 +2773,8 @@ class ContinuousS2Scheduler:
                 if "error" in obj and obj["error"]:
                     raise RuntimeError("api_error")
                 t_first_tok = time.monotonic()
+                with self._state_lock:
+                    rec.first_tok_ts = t_first_tok
                 self._timeline.log_s2(
                     event="first_tok",
                     req_id=rec.req_id,
@@ -2792,6 +2857,8 @@ class ContinuousS2Scheduler:
                     if c_txt or r_txt or tcs:
                         if t_first_tok is None:
                             t_first_tok = time.monotonic()
+                            with self._state_lock:
+                                rec.first_tok_ts = t_first_tok
                             self._timeline.log_s2(
                                 event="first_tok",
                                 req_id=rec.req_id,
@@ -3217,6 +3284,8 @@ class ContinuousS1Consumer:
         self._hits_by_effort_tier: Dict[str, int] = {"low": 0, "medium": 0, "high": 0}
         self._hits_mid_motion_fresh = 0
         self._join_wait_extended = 0
+        self._streaming_join_cap_s = _parse_streaming_join_cap_s()
+        self._streaming_join_extended = 0
         self._multi_gather_waits = 0
         self._multi_gather_hits = 0
         self._candidate_ready_rounds = 0
@@ -3580,6 +3649,33 @@ class ContinuousS1Consumer:
                     if eff_join_wait_s > base_join + 1e-6:
                         with self._lock:
                             self._join_wait_extended += 1
+            elif eff_join_wait_s > 0.0:
+                raw_sc = _strict_finite_float(self._streaming_join_cap_s)
+                stream_cap = min(2.5, max(0.0, raw_sc)) if raw_sc is not None else 0.0
+                eff_obs_ep = int(snap.obs_epoch)
+                if isinstance(post_state_info, Mapping) and type(post_state_info.get("obs_epoch")) is int:
+                    eff_obs_ep = max(eff_obs_ep, int(post_state_info["obs_epoch"]))
+                min_obs_floor = max(0, eff_obs_ep) if (not allow_stale) else max(0, eff_obs_ep - 6)
+                if (
+                    stream_cap > eff_join_wait_s + 1e-6
+                    and self._scheduler.has_streaming_nothink_inflight(
+                        selection_hard_epoch,
+                        min_obs_epoch=min_obs_floor,
+                        turn_seq=snap.turn_seq,
+                        allowed_branch_prefixes=allowed_pref,
+                        exclude_recovery_only=(not prefer_recovery),
+                    )
+                ):
+                    est_live_s = _strict_finite_float(estimated_live_s2_s)
+                    if est_live_s is not None and est_live_s > 0.0:
+                        live_bound = max(eff_join_wait_s, 0.35 * est_live_s)
+                        target_join = min(stream_cap, live_bound)
+                    else:
+                        target_join = eff_join_wait_s
+                    if target_join > eff_join_wait_s + 1e-6:
+                        eff_join_wait_s = target_join
+                        with self._lock:
+                            self._streaming_join_extended += 1
 
         if not cands and eff_join_wait_s > 0.0 and not stop():
             join_t0 = time.monotonic()
@@ -4162,6 +4258,8 @@ class ContinuousS1Consumer:
             mid_fresh_hits_snap = int(self._hits_mid_motion_fresh)
             ready_rounds_snap = int(self._candidate_ready_rounds)
             multi_rounds_snap = int(self._multi_candidate_rounds)
+            join_ext_snap = int(self._join_wait_extended)
+            stream_join_ext_snap = int(self._streaming_join_extended)
         tot_hits = self._hits_fresh + self._hits_contingency + self._hits_joined
         p50_ms = (
             round(sorted(self._s1_latencies_ms)[len(self._s1_latencies_ms) // 2], 1)
@@ -4179,7 +4277,9 @@ class ContinuousS1Consumer:
             "cag_hits_recovery": self._hits_recovery,
             "cag_bg_effort_tier_hits": tier_hits_snap,
             "mid_motion_fresh_hits": mid_fresh_hits_snap,
-            "cag_join_wait_extended": self._join_wait_extended,
+            "cag_join_wait_extended": join_ext_snap,
+            "cag_streaming_join_cap_s": round(float(self._streaming_join_cap_s), 3),
+            "cag_streaming_join_extended": stream_join_ext_snap,
             "cag_multi_gather_waits": self._multi_gather_waits,
             "cag_multi_gather_hits": self._multi_gather_hits,
             "cag_candidate_ready_rounds": ready_rounds_snap,

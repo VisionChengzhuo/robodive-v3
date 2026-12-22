@@ -1044,3 +1044,331 @@ def test_w71b_r2_p1_01_02_and_f1_f2_f3_closures() -> None:
         assert "mid_preempt_tail_skip" in cancels
     finally:
         eng.close()
+
+
+def test_w72b_grip_will_change_holding_and_early_s2_unblock() -> None:
+    """Wave-7.2 Track 7.2B Fix 1 (#1273):
+    - No-op hold-state `grip=` ('open'/1.0 while holding=False; 'close'/0.0 while holding=True) unblocks Early Live-S2
+      on BOTH single-arm (LIBERO) AND dual-arm (RoboDojo).
+    - Real grasps ('close' while holding=False), releases ('open' while holding=True), partial numeric (0.5),
+      bool (True/False), unknown strings, NaN/Inf, unmeasured holding, or dual-arm missing/other arm ALL fail CLOSED!"""
+    fn = PreemptibleSessionProxy._grip_will_change_holding
+
+    # Safe no-ops (returns False -> allow Early Live-S2)
+    assert fn(None, pre_holding=None) is False
+    assert fn("open", pre_holding=False) is False
+    assert fn("OPENED", pre_holding=False) is False
+    assert fn(1.0, pre_holding=False) is False
+    assert fn(1, pre_holding=False) is False
+    assert fn("close", pre_holding=True) is False
+    assert fn("shut", pre_holding=True) is False
+    assert fn(0.0, pre_holding=True) is False
+    assert fn(0, pre_holding=True) is False
+
+    # Actual state flips -> MUST fail closed (returns True -> exclude Early Live-S2)
+    assert fn("close", pre_holding=False) is True
+    assert fn(0.0, pre_holding=False) is True
+    assert fn("open", pre_holding=True) is True
+    assert fn(1.0, pre_holding=True) is True
+
+    # Malformed / ambiguous / partial / bool / unmeasured -> MUST fail closed!
+    assert fn("open", pre_holding=None) is True
+    assert fn("close", pre_holding=None) is True
+    assert fn(0.5, pre_holding=False) is True
+    assert fn(0.5, pre_holding=True) is True
+    assert fn(True, pre_holding=False) is True
+    assert fn(False, pre_holding=True) is True
+    assert fn("0.0", pre_holding=True) is True
+    assert fn("unknown", pre_holding=False) is True
+    assert fn(float("nan"), pre_holding=False) is True
+    assert fn(float("inf"), pre_holding=False) is True
+    assert fn(10**400, pre_holding=False) is True
+    assert fn(-(10**400), pre_holding=True) is True
+
+    # Dual-arm isolation (strictly check the moving arm, NEVER fall back to the other arm!)
+    assert fn("open", arm="left", pre_arms_holding={"left": False, "right": True}, is_dual=True) is False
+    assert fn("close", arm="right", pre_arms_holding={"left": False, "right": True}, is_dual=True) is False
+    assert fn("close", arm="left", pre_arms_holding={"left": False, "right": True}, is_dual=True) is True
+    assert fn("open", arm="right", pre_arms_holding={"left": False, "right": True}, is_dual=True) is True
+    assert fn("open", arm="left", pre_arms_holding={"right": False}, pre_holding=False, is_dual=True) is True
+    assert fn("open", arm="both", pre_arms_holding={"left": False, "right": False}, is_dual=True) is True
+    assert fn("open", arm=None, pre_arms_holding={"left": False, "right": False}, is_dual=True) is True
+
+    # End-to-end PreemptibleSessionProxy: short goto(..., grip='open') while holding=False UNBLOCKS Early Live-S2;
+    # short goto(..., grip='close') while holding=False STILL suppresses Early Live-S2!
+    cfg = CAGConfig(enabled=True, unified_inmotion_bridge=True, phase_diverse_slots=True, bg_max_tokens=384)
+    eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:18400/v1"], model="m", api_key="EMPTY", ik_check_fn=lambda *a, **k: {"ok": True})
+    try:
+        # Also verify CAG_PHASE_DIVERSE_SLOTS=1 caps all 5 slots at <=224 tokens even when bg_max_tokens=384!
+        for ph, slots in eng.scheduler._phase_diverse_matrices.items():
+            assert len(slots) == 5, f"phase={ph}"
+            assert all(s.max_tokens == 224 for s in slots), f"phase={ph} toks={[s.max_tokens for s in slots]}"
+
+        gw_log: List[str] = []
+
+        class _Gw:
+            _early_live_s2_enabled = True
+            def maybe_prelaunch_early_live_s2(self, eta: float, **k: Any) -> bool:
+                gw_log.append(f"prelaunch:{round(eta, 2)}")
+                return True
+            def cancel_early_live_s2(self, reason: str = "") -> bool:
+                gw_log.append(f"cancel:{reason}")
+                return True
+
+        class _Sess:
+            def __init__(self) -> None:
+                self._tcp = (0.10, 0.20, 0.30)
+                self._holding = False
+            def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+                if name == "state":
+                    return SimpleNamespace(at=self._tcp, holding=self._holding)
+                if name == "image":
+                    return np.zeros((16, 16, 3), dtype=np.uint8)
+                if name == "goto":
+                    self._tcp = tuple(float(v) for v in args[0])  # type: ignore[assignment]
+                    return SimpleNamespace(reached=True, blocked=False, dropped=False, at=self._tcp, steps=5)
+                return None
+
+        sess = _Sess()
+        eng.scheduler.update_conversation_context(_make_conv(), _make_tools(), turn_seq=2, active_code="robot.goto((0.13,0.2,0.3), grip='open')", committed=True)
+        with eng.scheduler._state_lock:
+            eng.scheduler._armed = True
+        proxy = PreemptibleSessionProxy(
+            sess, streamer_getter=lambda: None, cag_getter=lambda: eng, gateway_getter=lambda: _Gw(),
+            ik_check_fn=lambda *a, **k: {"ok": True}, chunk_m=0.0, max_chunks=1,
+        )
+        # No-op transit: holding=False + grip='open' -> MUST pre-launch Early Live-S2!
+        proxy.dispatch("goto", ([0.13, 0.20, 0.30],), {"grip": "open"})
+        assert any(x.startswith("prelaunch:") for x in gw_log)
+        gw_log.clear()
+
+        # Real grasp: holding=False + grip='close' -> MUST NOT pre-launch Early Live-S2!
+        proxy.dispatch("goto", ([0.14, 0.20, 0.30],), {"grip": "close"})
+        assert not any(x.startswith("prelaunch:") for x in gw_log)
+        gw_log.clear()
+
+        # No-op carry on next turn: holding=True + grip='close' -> MUST pre-launch Early Live-S2!
+        eng.scheduler.update_conversation_context(_make_conv(), _make_tools(), turn_seq=3, active_code="robot.goto((0.16,0.2,0.3), grip='close')", committed=True)
+        sess._holding = True
+        proxy.dispatch("goto", ([0.16, 0.20, 0.30],), {"grip": "close"})
+        assert any(x.startswith("prelaunch:") for x in gw_log)
+        gw_log.clear()
+
+        # Real release on next turn: holding=True + grip='open' -> MUST NOT pre-launch Early Live-S2!
+        eng.scheduler.update_conversation_context(_make_conv(), _make_tools(), turn_seq=4, active_code="robot.goto((0.17,0.2,0.3), grip='open')", committed=True)
+        proxy.dispatch("goto", ([0.17, 0.20, 0.30],), {"grip": "open"})
+        assert not any(x.startswith("prelaunch:") for x in gw_log)
+    finally:
+        eng.close()
+
+
+def test_w72b_streaming_progress_aware_fast_join(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave-7.2 Track 7.2B Fix 2 (#1273):
+    - Default `CAG_STREAMING_JOIN_CAP_S` is 0.0 (zero regression).
+    - When `CAG_STREAMING_JOIN_CAP_S=2.2` (capped at 2.5s) AND >=1 healthy same-epoch/turn NoThink
+      non-recovery slot has emitted `first_tok` (or elapsed >= 0.5 * median done dur), `FastJoin` extends
+      up to cap and joins the candidate cleanly; skips extension for thinking/recovery-only/stale-turn slots!"""
+    import threading
+    from robodive_v3.cag_engine import _InFlightRecord, _parse_streaming_join_cap_s
+
+    monkeypatch.delenv("CAG_STREAMING_JOIN_CAP_S", raising=False)
+    assert _parse_streaming_join_cap_s() == 0.0
+    monkeypatch.setenv("CAG_STREAMING_JOIN_CAP_S", "nan")
+    assert _parse_streaming_join_cap_s() == 0.0
+    monkeypatch.setenv("CAG_STREAMING_JOIN_CAP_S", "9.9")
+    assert _parse_streaming_join_cap_s() == 2.5
+    monkeypatch.setenv("CAG_STREAMING_JOIN_CAP_S", "2.2")
+
+    class _MockS1:
+        config = SimpleNamespace(backend="local_vllm")
+        async def select_contingency(self, task: str, active: str, options: Any, **kwargs: Any) -> SelectionVerdict:
+            opt_id = f"opt_{str(options[0]['option_id']).strip().lower()}"
+            return SelectionVerdict(choice=opt_id, probs={opt_id: 0.95, "none_replan": 0.05}, confidence=0.95, latency_ms=10.0)
+
+    cfg = CAGConfig(enabled=True, adaptive_join_enabled=False, join_wait_s=0.12)
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:18400/v1"],
+        model="m",
+        api_key="EMPTY",
+        decision2_client=_MockS1(),
+        ik_check_fn=lambda *a, **k: {"ok": True},
+    )
+    try:
+        assert eng.consumer.stats()["cag_streaming_join_cap_s"] == 2.2
+        rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+        eng.scheduler.update_conversation_context(_make_conv(), _make_tools(), turn_seq=3, active_code="robot.goto((0.1,0.2,0.3))", committed=True)
+        snap = eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=1, is_in_motion=False)
+        now = time.monotonic()
+
+        # 1) Thinking slot, recovery-only slot, and stale-turn slot MUST NOT trigger streaming extension!
+        with eng.scheduler._state_lock:
+            eng.scheduler._inflight["think-1"] = _InFlightRecord(
+                req_id="think-1", slot_id=1, branch_type="live_fresh_fast", obs_epoch=snap.obs_epoch,
+                hard_epoch=snap.hard_epoch, spawn_ts=now - 2.0, turn_seq=3, enable_thinking=True, first_tok_ts=now - 0.5,
+            )
+            eng.scheduler._inflight["rec-1"] = _InFlightRecord(
+                req_id="rec-1", slot_id=4, branch_type="contingency_blocked_retract", obs_epoch=snap.obs_epoch,
+                hard_epoch=snap.hard_epoch, spawn_ts=now - 2.0, turn_seq=3, enable_thinking=False, first_tok_ts=now - 0.5,
+            )
+            eng.scheduler._inflight["stale-t"] = _InFlightRecord(
+                req_id="stale-t", slot_id=2, branch_type="live_fresh_fast", obs_epoch=snap.obs_epoch,
+                hard_epoch=snap.hard_epoch, spawn_ts=now - 2.0, turn_seq=2, enable_thinking=False, first_tok_ts=now - 0.5,
+            )
+        assert eng.scheduler.has_streaming_nothink_inflight(
+            snap.hard_epoch, turn_seq=3, allowed_branch_prefixes=("live_fresh", "contingency_"), exclude_recovery_only=True
+        ) is False
+        # Recovery-only IS allowed when prefer_recovery=True (`exclude_recovery_only=False`)
+        assert eng.scheduler.has_streaming_nothink_inflight(
+            snap.hard_epoch, turn_seq=3, allowed_branch_prefixes=("live_fresh", "contingency_"), exclude_recovery_only=False
+        ) is True
+
+        # 1b) Elapsed >= 0.5 * median NoThink done duration (without first_tok_ts yet) ALSO qualifies!
+        with eng.scheduler._state_lock:
+            eng.scheduler._inflight.clear()
+            eng.scheduler._nothink_latencies.extend([1.0, 2.0, 3.0])
+            eng.scheduler._inflight["nt-half"] = _InFlightRecord(
+                req_id="nt-half", slot_id=0, branch_type="contingency_nominal", obs_epoch=snap.obs_epoch,
+                hard_epoch=snap.hard_epoch, spawn_ts=now - 1.1, turn_seq=3, enable_thinking=False, first_tok_ts=None,
+            )
+        assert eng.scheduler.has_streaming_nothink_inflight(
+            snap.hard_epoch, turn_seq=3, allowed_branch_prefixes=("live_fresh", "contingency_"), exclude_recovery_only=True
+        ) is True
+
+        # 2) Healthy same-turn NoThink slot with first_tok_ts triggers extension & joins candidate arriving at +0.25s (> join_wait_s=0.12s)!
+        with eng.scheduler._state_lock:
+            eng.scheduler._inflight.clear()
+            eng.scheduler._inflight["nt-1"] = _InFlightRecord(
+                req_id="nt-1", slot_id=0, branch_type="contingency_nominal", obs_epoch=snap.obs_epoch,
+                hard_epoch=snap.hard_epoch, spawn_ts=now - 0.8, turn_seq=3, enable_thinking=False, first_tok_ts=now - 0.2,
+            )
+
+        def _late_admit() -> None:
+            time.sleep(0.24)
+            cand = _make_cand(
+                "nt-1", "robot.goto((0.22, 0.20, 0.30))",
+                hard_epoch=snap.hard_epoch, obs_epoch=snap.obs_epoch, turn_seq=3, tcp_at_spawn=(0.1, 0.2, 0.3),
+                branch_type="contingency_nominal",
+            )
+            eng.pool.admit(cand, allowed_tool_names={"python"})
+            with eng.scheduler._state_lock:
+                eng.scheduler._inflight.pop("nt-1", None)
+                eng.scheduler._arrival_seq += 1
+                eng.scheduler._pool_cond.notify_all()
+
+        t = threading.Thread(target=_late_admit, daemon=True)
+        t.start()
+        res = eng.consumer.select_or_join(
+            turn_seq=3,
+            active_code="robot.goto((0.1,0.2,0.3))",
+            estimated_live_s2_s=12.0,
+        )
+        t.join(timeout=2.0)
+        assert res.hit is True
+        assert res.decision == "joined_inflight"
+        assert eng.consumer.stats()["cag_streaming_join_extended"] == 1
+    finally:
+        eng.close()
+
+
+def test_w72b_r2_p1_closures_rel_arms_est_live_and_obs_epoch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave-7.2 Track 7.2B R2 Astra P1 regressions (#1278):
+    - runner P1-1: unchunked `goto` switch clears `rel_arms_g` atomically when popping `grip`.
+    - cag_engine P1-01: `estimated_live_s2_s` of 0 / -1 / None / NaN MUST NOT extend join wait.
+    - cag_engine P1-02: obsolete `obs_epoch` inflight slots MUST NOT extend join wait (both allow_stale=False & True)."""
+    from robodive_v3.cag_engine import _InFlightRecord
+
+    monkeypatch.setenv("CAG_STREAMING_JOIN_CAP_S", "2.2")
+    cfg = CAGConfig(enabled=True, adaptive_join_enabled=False, join_wait_s=0.05)
+    eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:18400/v1"], model="m", api_key="EMPTY", ik_check_fn=lambda *a, **k: {"ok": True})
+    try:
+        rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+        eng.scheduler.update_conversation_context(_make_conv(), _make_tools(), turn_seq=5, active_code="robot.goto((0.1,0.2,0.3))", committed=True)
+        # Advance obs_epoch to 10
+        snap = None
+        for _ in range(10):
+            snap = eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=1, is_in_motion=False)
+        assert snap is not None and snap.obs_epoch >= 10
+        now = time.monotonic()
+
+        # P1-01: healthy streaming slot present, BUT estimated_live_s2_s in (0.0, -1.0, None, nan) -> MUST NOT extend!
+        with eng.scheduler._state_lock:
+            eng.scheduler._inflight["nt-ok"] = _InFlightRecord(
+                req_id="nt-ok", slot_id=0, branch_type="contingency_nominal", obs_epoch=snap.obs_epoch,
+                hard_epoch=snap.hard_epoch, spawn_ts=now - 0.5, turn_seq=5,
+                enable_thinking=False, first_tok_ts=now - 0.1,
+            )
+        for bad_est in (0.0, -1.0, float("nan"), None):
+            eng.consumer.select_or_join(
+                turn_seq=5,
+                active_code="robot.goto((0.1,0.2,0.3))",
+                estimated_live_s2_s=bad_est,  # type: ignore[arg-type]
+            )
+        assert eng.consumer.stats()["cag_streaming_join_extended"] == 0
+
+        # P1-02 (allow_stale=True): obsolete obs_epoch=1 when snap.obs_epoch>=10 -> MUST NOT extend!
+        with eng.scheduler._state_lock:
+            eng.scheduler._inflight.clear()
+            eng.scheduler._inflight["nt-old-ep"] = _InFlightRecord(
+                req_id="nt-old-ep", slot_id=0, branch_type="contingency_nominal", obs_epoch=1,
+                hard_epoch=snap.hard_epoch, spawn_ts=now - 0.5, turn_seq=5,
+                enable_thinking=False, first_tok_ts=now - 0.1,
+            )
+        eng.consumer.select_or_join(turn_seq=5, active_code="robot.goto((0.1,0.2,0.3))", estimated_live_s2_s=12.0)
+        assert eng.consumer.stats()["cag_streaming_join_extended"] == 0
+
+        # P1-02 (allow_stale=False -> fresh-only): obs_epoch == snap.obs_epoch - 1 MUST NOT extend!
+        with eng.consumer._lock:
+            eng.consumer._stale_consec = eng.config.max_stale_consec
+        with eng.scheduler._state_lock:
+            eng.scheduler._inflight.clear()
+            eng.scheduler._inflight["nt-fresh-prev"] = _InFlightRecord(
+                req_id="nt-fresh-prev", slot_id=1, branch_type="live_fresh_fast", obs_epoch=snap.obs_epoch - 1,
+                hard_epoch=snap.hard_epoch, spawn_ts=now - 0.5, turn_seq=5,
+                enable_thinking=False, first_tok_ts=now - 0.1,
+            )
+        eng.consumer.select_or_join(turn_seq=5, active_code="robot.goto((0.1,0.2,0.3))", estimated_live_s2_s=12.0)
+        assert eng.consumer.stats()["cag_streaming_join_extended"] == 0
+
+        # Runner P1-1: verify unchunked switch resets planned_release_arms (rel_arms_g) to empty set on 2nd hook entry!
+        seen_planned_rel: List[set] = []
+
+        class _HookProbeProxy(PreemptibleSessionProxy):
+            def _mid_motion_step_hook(self, *args: Any, **kwargs: Any) -> Any:
+                seen_planned_rel.append(set(kwargs.get("planned_release_arms") or ()))
+                return super()._mid_motion_step_hook(*args, **kwargs)
+
+        class _SwitchOnceSess:
+            def __init__(self) -> None:
+                self.calls = 0
+            def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+                if name == "state":
+                    return SimpleNamespace(at=(0.10, 0.20, 0.30), holding=True)
+                if name == "image":
+                    return np.zeros((16, 16, 3), dtype=np.uint8)
+                if name == "goto":
+                    self.calls += 1
+                    if self.calls == 1:
+                        from robodive_v3.runner import _InFlightPreempt
+                        raise _InFlightPreempt(
+                            SimpleNamespace(action="switch", target_xyz=(0.18, 0.22, 0.30), angles=None, obs_ts=time.monotonic()),
+                            steps_taken=2,
+                        )
+                    return SimpleNamespace(reached=True, blocked=False, dropped=False, at=(0.18, 0.22, 0.30), steps=5)
+                return None
+
+        proxy = _HookProbeProxy(
+            _SwitchOnceSess(),
+            streamer_getter=lambda: None,
+            cag_getter=lambda: eng,
+            ik_check_fn=lambda *a, **k: {"ok": True},
+            chunk_m=0.0,
+            max_chunks=1,
+            max_switches_per_goto=2,
+        )
+        proxy.dispatch("goto", ([0.15, 0.20, 0.30],), {"grip": "open"})
+        assert len(seen_planned_rel) == 2
+        assert seen_planned_rel[0] == {"_global"}
+        assert seen_planned_rel[1] == set()
+    finally:
+        eng.close()

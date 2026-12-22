@@ -1057,6 +1057,62 @@ class PreemptibleSessionProxy:
                 return True
         return False
 
+    @staticmethod
+    def _grip_will_change_holding(
+        grip_val: Any,
+        *,
+        pre_holding: Optional[bool] = None,
+        arm: Optional[str] = None,
+        pre_arms_holding: Optional[Mapping[str, Optional[bool]]] = None,
+        is_dual: bool = False,
+    ) -> bool:
+        """Wave-7.2 Track 7.2B (Fail-Closed): Return True if `grip_val` may change holding state,
+        False ONLY when `grip_val is None` OR provably a no-op hold-state command on the exact moving arm!
+        HexaShell polarity (`hexashell/motion/driver.py:parse_opening`):
+          - Open: 'open'/'opened' or numeric 1 / 1.0 -> no-op ONLY when effective holding is strictly False.
+          - Close: 'close'/'closed'/'shut' or numeric 0 / 0.0 -> no-op ONLY when effective holding is strictly True.
+          - Any partial opening (0 < v < 1), bool, unknown string/type, NaN/Inf, unmeasured holding,
+            or dual-arm without explicit single arm ('left'/'right') + per-arm holding fails CLOSED (returns True)."""
+        if grip_val is None:
+            return False
+        eff_h: Optional[bool] = None
+        if is_dual:
+            arm_k = str(arm or "").strip().lower()
+            if arm_k not in ("left", "right"):
+                return True
+            if isinstance(pre_arms_holding, Mapping):
+                raw_ah = pre_arms_holding.get(arm_k)
+                if type(raw_ah) is bool:
+                    eff_h = raw_ah
+        else:
+            if type(pre_holding) is bool:
+                eff_h = pre_holding
+        if type(eff_h) is not bool:
+            return True
+
+        target_open: Optional[bool] = None
+        if isinstance(grip_val, str):
+            w = grip_val.strip().lower()
+            if w in ("open", "opened"):
+                target_open = True
+            elif w in ("close", "closed", "shut"):
+                target_open = False
+            else:
+                return True
+        elif type(grip_val) in (int, float):
+            if grip_val == 1:
+                target_open = True
+            elif grip_val == 0:
+                target_open = False
+            else:
+                return True
+        else:
+            return True
+
+        if target_open is True:
+            return eff_h is not False
+        return eff_h is not True
+
     def _released_arms_for_op(self, op: str, args: tuple, kwargs: Mapping[str, Any], arm: Optional[str]) -> Set[str]:
         """P1-B2: Return ONLY the specific arm(s) explicitly commanded to open (never exempt untouched arm on dual-arm!)."""
         norm_op = str(op or "").strip().lower()
@@ -1635,7 +1691,7 @@ class PreemptibleSessionProxy:
                 # Wave-7 P0-3: Near-end speculative Early Live-S2 trigger (gated on RTC_CAG_EARLY_LIVE_S2, fail-safe!)
                 # + Unified CAG -> In-Motion Switch Bridge (gated on CAG_UNIFIED_INMOTION_BRIDGE!)
                 if cag_live is not None and not _is_session_over(self._session):
-                    early_s2_on = (not has_grip_arg) and self._is_early_live_s2_enabled()
+                    early_s2_on = (not has_grip_arg) and (not pending_unexpected_drop) and self._is_early_live_s2_enabled()
                     bridge_on = bool(
                         getattr(getattr(cag_live, "config", None), "unified_inmotion_bridge", False)
                         and (can_switch_fn is None or can_switch_fn())
@@ -2434,6 +2490,7 @@ class PreemptibleSessionProxy:
             rel_arms_g = self._released_arms_for_op("goto", eff_args, eff_kw, arm)
             early_s2_launched_g = False
             has_grip_g = eff_kw.get("grip") is not None
+            will_change_grip_g = has_grip_g
             if cag is not None:
                 cur_cag_tseq = int(getattr(cag, "_current_turn_seq", 0))
                 if self._cag_cell_aborted_turn_seq != cur_cag_tseq:
@@ -2444,8 +2501,15 @@ class PreemptibleSessionProxy:
                 self._cag_motion_start_ts = m_t0
                 self._cag_active_motion_seq = m_seq
                 pre_h_g, pre_ah_g, _ = self._read_holding_and_arms(arm=arm)
+                will_change_grip_g = self._grip_will_change_holding(
+                    eff_kw.get("grip"),
+                    pre_holding=pre_h_g,
+                    arm=arm,
+                    pre_arms_holding=pre_ah_g,
+                    is_dual=self._is_dual,
+                )
                 self._sample_live_slot(None, arm=arm, motion_seq=m_seq, active_summary=act_summary, is_in_motion=True)
-                if (not has_grip_g) and self._is_early_live_s2_enabled():
+                if (not will_change_grip_g) and self._is_early_live_s2_enabled():
                     try:
                         move_dist_m = math.dist(tcp, eff_target)
                         if math.isfinite(move_dist_m) and move_dist_m <= 0.055:
@@ -2510,7 +2574,7 @@ class PreemptibleSessionProxy:
                                 motion_turn_seq=m_turn_seq,
                                 drop_latch_out=drop_latch_g,
                                 active_angles=cur_angles,
-                                has_grip_arg=has_grip_g,
+                                has_grip_arg=will_change_grip_g,
                             ):
                                 res = self._session.dispatch("goto", eff_args, eff_kw)
                         else:
@@ -2537,6 +2601,9 @@ class PreemptibleSessionProxy:
                                     self._confirm_preempt_safe(streamer, pre.decision)
                                     eff_target = new_pt
                                     eff_kw.pop("grip", None)
+                                    has_grip_g = False
+                                    will_change_grip_g = False
+                                    rel_arms_g = set()
                                     eff_kw.pop("xyz", None)
                                     eff_kw.pop("arm", None)
                                     if new_ang is not None:
@@ -2746,6 +2813,13 @@ class PreemptibleSessionProxy:
                     if step_i == n_chunks and final_grip is not None:
                         chunk_kw["grip"] = final_grip
                     chunk_rel_arms = self._released_arms_for_op("goto", (), chunk_kw, arm)
+                    will_change_grip_chunk = self._grip_will_change_holding(
+                        chunk_kw.get("grip"),
+                        pre_holding=chunk_prev_h,
+                        arm=arm,
+                        pre_arms_holding=chunk_prev_ah,
+                        is_dual=self._is_dual,
+                    )
                     chunk_args: tuple = (arm, wp) if (self._is_dual and arm is not None) else (wp,)
                     chunk_drop_latch = [False]
                     try:
@@ -2765,6 +2839,8 @@ class PreemptibleSessionProxy:
                                 motion_start_ts=m_t0,
                                 motion_turn_seq=m_turn_seq,
                                 drop_latch_out=chunk_drop_latch,
+                                active_angles=cur_angles,
+                                has_grip_arg=will_change_grip_chunk,
                             ):
                                 last_move = self._session.dispatch("goto", chunk_args, chunk_kw)
                         else:

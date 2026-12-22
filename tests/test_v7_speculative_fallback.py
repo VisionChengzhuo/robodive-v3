@@ -1593,5 +1593,193 @@ def test_w71_r2_p1_arms_holding_nonempty_with_empty_post_at_rejected() -> None:
         tel = gw.telemetry()
         assert tel["early_live_s2_hits"] == 0
         assert tel["early_live_s2_rejected_stale"] == 1
+        assert tel["early_live_s2_reject_hist"].get("consume_holding", 0) == 1
+    finally:
+        gw.close()
+
+
+# ---------------------------------------------------------------------------
+# Wave-7.2 Track 7.2A Tests: Read-Only Bounded-Key `early_live_s2_reject_hist`
+# ---------------------------------------------------------------------------
+
+
+def test_w72_early_live_s2_reject_hist_launch_reasons_and_isolation() -> None:
+    """Wave-7.2 Track 7.2A: Verify launch-side rejection reasons, bounded allowlist, and snapshot copy isolation."""
+    from robodive_v3.gateway import _EARLY_S2_REJECT_REASONS
+
+    # 1) Disabled gateway -> launch_disabled
+    gw_off = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        k=3,
+        early_live_s2_enabled=False,
+        stream=False,
+    )
+    try:
+        assert gw_off.telemetry()["early_live_s2_reject_hist"] == {}
+        assert gw_off.maybe_prelaunch_early_live_s2(0.4) is False
+        hist_off = gw_off.telemetry()["early_live_s2_reject_hist"]
+        assert hist_off == {"launch_disabled": 1}
+        # Mutating returned snapshot copy MUST NOT corrupt internal histogram!
+        hist_off["launch_disabled"] = 999
+        hist_off["injected_unbounded_key"] = 1
+        assert gw_off.telemetry()["early_live_s2_reject_hist"] == {"launch_disabled": 1}
+        # Unknown key rejected by bounded allowlist
+        gw_off._record_early_s2_reject("arbitrary_unbounded_user_string")
+        assert set(gw_off.telemetry()["early_live_s2_reject_hist"].keys()).issubset(_EARLY_S2_REJECT_REASONS)
+    finally:
+        gw_off.close()
+
+    # 2) Enabled gateway -> eta_too_large, predict_no_miss, dedup_or_epoch, obs_invalid
+    cag = _FakeCAGEngine(likely_miss=False, hit_reply=None, hard_epoch=2)
+    s1 = _FakeS1Client(verdict=SelectionVerdict(choice="cand_0", probs={"cand_0": 0.9}, confidence=0.9))
+    gw = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        k=3,
+        early_live_s2_enabled=True,
+        early_live_s2_lead_s=0.8,
+        cag_engine=cag,
+        decision2_client=s1,
+        render_overlay_fn=_dummy_overlay,
+        stream=False,
+    )
+    gw._native_rtc_turns = 1
+    gw._turn_seq = 1
+    try:
+        assert gw.maybe_prelaunch_early_live_s2(1.5) is False  # launch_eta_too_large
+        assert gw.maybe_prelaunch_early_live_s2(0.4) is False  # launch_predict_no_miss
+        cag._likely_miss = True
+        assert gw.maybe_prelaunch_early_live_s2(0.4) is False  # launch_dedup_or_epoch (empty _last_messages)
+        gw._last_messages = tuple(_turn2_messages())
+        gw._last_tools = tuple(_DUMMY_TOOLS)
+        assert gw.maybe_prelaunch_early_live_s2(0.4, obs_rgb={}, obs_state={"tcp_xyz": (0.5, 0.1, 0.2), "holding": None}) is False  # launch_obs_invalid
+        hist = gw.telemetry()["early_live_s2_reject_hist"]
+        assert hist["launch_eta_too_large"] == 1
+        assert hist["launch_predict_no_miss"] == 1
+        assert hist["launch_dedup_or_epoch"] == 1
+        assert hist["launch_obs_invalid"] == 1
+        assert set(hist.keys()).issubset(_EARLY_S2_REJECT_REASONS)
+    finally:
+        gw.close()
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected_key"),
+    [
+        ("tool_completion", "consume_tool_completion"),
+        ("outcome_seq", "consume_outcome_seq"),
+        ("drift", "consume_drift"),
+        ("holding", "consume_holding"),
+        ("s1_replan", "consume_s1_replan"),
+        ("precommit_drift", "consume_precommit_drift"),
+    ],
+)
+def test_w72_early_live_s2_reject_hist_consume_reasons(trigger: str, expected_key: str) -> None:
+    """Wave-7.2 Track 7.2A: Verify exact consume-side rejection reason classification in `early_live_s2_reject_hist`."""
+    from robodive_v3.gateway import _EARLY_S2_REJECT_REASONS
+
+    snap_holder: Dict[str, Any] = {
+        "snap": _make_live_obs_snap_like(
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=(0.50, 0.10, 0.20),
+            holding=False,
+            is_in_motion=True,
+            last_motion_reached=None,
+            last_motion_blocked=None,
+            last_motion_outcome_seq=0,
+        )
+    }
+    post_state: Dict[str, Any] = {"tcp_xyz": (0.505, 0.100, 0.200), "holding": False}
+
+    def _on_s1() -> None:
+        if trigger == "precommit_drift":
+            # Drift beyond max_drift during S1 while still within launch max_drift? Use 0.08m shift from post_tcp (0.505 -> 0.545 vs launch 0.50 -> 0.045 <= 0.06? No, 0.505->0.445 is 0.06m, use 0.455->0.555 -> 0.10m from post_tcp)
+            post_state["tcp_xyz"] = (0.540, 0.100, 0.200)  # +0.035m from 0.505 -> wait: test >0.06m shift via post_tcp=(0.45,..) and final=(0.52,..)
+
+    if trigger == "precommit_drift":
+        post_state["tcp_xyz"] = (0.455, 0.100, 0.200)  # 0.045m from launch (0.50) -> passes post-drain!
+
+        def _on_s1_drift() -> None:
+            post_state["tcp_xyz"] = (0.545, 0.100, 0.200)  # 0.045m from launch (0.50) so _validate_fresh_now passes, BUT 0.090m from post_tcp (0.455) -> triggers consume_precommit_drift!
+
+        _on_s1 = _on_s1_drift
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "Motion nearing completion" in json.dumps(body):
+            return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.55, 0.10, 0.25))"))
+        return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.89, 0.20, 0.30))"))
+
+    verdict = (
+        SelectionVerdict(choice="NONE_REPLAN", probs={"NONE_REPLAN": 0.95}, confidence=0.95)
+        if trigger == "s1_replan"
+        else SelectionVerdict(choice="cand_0", probs={"cand_0": 0.90, "cand_1": 0.10}, confidence=0.90)
+    )
+    s1 = _FakeS1Client(verdict=verdict, on_call=_on_s1)
+    gw = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        k=3,
+        action_m=2,
+        early_live_s2_enabled=True,
+        early_live_s2_k=2,
+        cag_engine=_SnapBackedCAG(snap_holder),
+        decision2_client=s1,
+        render_overlay_fn=_dummy_overlay,
+        state_reader_fn=lambda: dict(post_state),
+        async_transport=httpx.MockTransport(handler),
+        early_s2_transport_factory=lambda: httpx.MockTransport(handler),
+        stream=False,
+        smart_k1_enabled=False,
+        turn1_deep_anchor=False,
+    )
+    gw._native_rtc_turns = 1
+    gw._turn_seq = 1
+    gw._last_messages = tuple(_turn2_messages())
+    gw._last_tools = tuple(_DUMMY_TOOLS)
+    try:
+        assert (
+            gw.maybe_prelaunch_early_live_s2(
+                0.4,
+                obs_rgb={"primary_rgb": np.full((32, 32, 3), 120, dtype=np.uint8)},
+                obs_state={"tcp_xyz": (0.50, 0.10, 0.20), "holding": False},
+            )
+            is True
+        )
+        time.sleep(0.08)
+
+        tool_out = (
+            "Move: at (0.505, 0.100, 0.200) pitch 90 yaw 0 roll 0  ±2 mm 0°  14 steps  [506 steps left]\n"
+            "— step 14 of 520 · reply 4 of 40"
+        )
+        m_seq, lm_seq = 3, 3
+        if trigger == "tool_completion":
+            tool_out = "Move: queued"
+        elif trigger == "outcome_seq":
+            m_seq, lm_seq = 4, 3
+        elif trigger == "drift":
+            post_state["tcp_xyz"] = (0.70, 0.10, 0.20)
+        elif trigger == "holding":
+            post_state["holding"] = True
+
+        snap_holder["snap"] = _make_live_obs_snap_like(
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=post_state["tcp_xyz"],
+            holding=post_state["holding"],
+            is_in_motion=False,
+            last_motion_reached=True,
+            last_motion_blocked=False,
+            motion_seq=m_seq,
+            last_motion_outcome_seq=lm_seq,
+        )
+        rep = gw.ask(_turn2_messages(tool_output=tool_out), tools=_DUMMY_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.89" in json.dumps(rep.calls)
+        hist = gw.telemetry()["early_live_s2_reject_hist"]
+        assert hist.get(expected_key, 0) == 1
+        assert set(hist.keys()).issubset(_EARLY_S2_REJECT_REASONS)
     finally:
         gw.close()
