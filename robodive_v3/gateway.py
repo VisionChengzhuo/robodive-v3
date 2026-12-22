@@ -1528,7 +1528,7 @@ class _EarlyLiveS2Handle:
     tcp_xyz: Optional[Tuple[float, float, float]]
     arms_tcp: Dict[str, Tuple[float, float, float]]
     holding: Optional[bool]
-    arms_holding: Dict[str, bool]
+    arms_holding: Dict[str, Optional[bool]]
     has_fresh_rgb: bool
     stop_event: threading.Event
     future: Optional[concurrent.futures.Future[List["_ClassifiedReply"]]] = None
@@ -1607,15 +1607,21 @@ def _parse_strict_arm_tcp_map(raw: Any) -> Tuple[bool, Dict[str, Tuple[float, fl
     return True, out
 
 
-def _parse_strict_arm_holding_map(raw: Any) -> Tuple[bool, Dict[str, bool]]:
-    """P0-03: Strictly parse `{'left'|'right': bool}` rejecting non-str/unknown/duplicate normalized keys or non-bool values."""
+def _parse_strict_arm_holding_map(
+    raw: Any,
+    *,
+    allow_none_values: bool = False,
+) -> Tuple[bool, Dict[str, Optional[bool]]]:
+    """P0-03 / Wave-7.1 BUG-2B: Strictly parse `{'left'|'right': bool | None}` rejecting non-str/unknown/duplicate keys or invalid values."""
     if raw is None:
         return True, {}
     if not isinstance(raw, Mapping):
         return False, {}
-    out: Dict[str, bool] = {}
+    out: Dict[str, Optional[bool]] = {}
     for ak, av in raw.items():
-        if type(ak) is not str or type(av) is not bool:
+        if type(ak) is not str:
+            return False, {}
+        if type(av) is not bool and not (allow_none_values and av is None):
             return False, {}
         aks = ak.strip().lower()
         if aks not in ("left", "right") or aks in out:
@@ -3334,7 +3340,7 @@ class AgenticRtcGateway(Gateway):
             mg_lines = [
                 ln.strip()
                 for ln in combined.splitlines()
-                if ln.strip().startswith(("Move:", "Grip:", "note:"))
+                if ln.strip().startswith(("Move:", "Move left:", "Move right:", "Grip:", "Grip left:", "Grip right:", "note:"))
             ]
             tool_sum = " | ".join(mg_lines[-3:])[:160]
             if tool_sum:
@@ -3808,21 +3814,51 @@ class AgenticRtcGateway(Gateway):
             r'(?:"reached"|\breached\b)\s*[:=]\s*false\b|'
             r'(?:"ok"|\bok\b)\s*[:=]\s*false\b|'
             r"\bshort\s+of\s+target\b|\bunreached\b|\bqueued\b|\bpending\b|\bcancel(?:led|ed)?\b|"
-            r"\bin[\s_]progress\b|\bunknown\b|\bremove\s*\(|\berror\b|\babort|\bfail|\btimeout\b|\btimed_out\b"
+            r"\bin[\s_]progress\b|\bunknown\b|\bremove\s*\(|\berror\b|\babort|\bfail|\btimeout\b|\btimed_out\b|"
+            r"\bdry[\s_-]?run\b|\bnot\s+(?:executed|closed|opened|reached)\b|\bdid\s+not\s+close\b|"
+            r"\bdropped\b|\bslipped\s+out\b|\brefused\b"
             r")",
             re.IGNORECASE,
         )
-        bare_blocked_re = re.compile(r"\bblocked\b(?!\s*[:=]\s*false\b)", re.IGNORECASE)
+        bare_blocked_re = re.compile(r'\bblocked\b(?!"?\s*[:=]\s*false\b)', re.IGNORECASE)
         _num = r"[-+]?\d+(?:\.\d+)?"
+        _int_s = r"[-+]?\d+"
+        _nonneg_i = r"\d+"
+        _nonneg_f = r"\d+(?:\.\d+)?"
         _vec3 = rf"\(\s*{_num}\s*,\s*{_num}\s*,\s*{_num}\s*\)"
-        pos_move_at_hdr_re = re.compile(rf"^\s*Move:\s+at\s+{_vec3}(?P<tail>.*)$")
+        _arm_opt = r"(?:\s+(?:left|right))?"
+        _steps_left_opt = rf"(?:\s+\[{_nonneg_i}\s+steps?\s+left\])?"
+        pos_move_at_hdr_re = re.compile(rf"^\s*Move{_arm_opt}:\s+at\s+{_vec3}(?P<tail>.*)$")
         pos_move_at_sep_re = re.compile(r"^(?:\s*,\s*|\s+)([A-Za-z_]+=[^,\s]+)(.*)$")
         pos_move_at_kv_re = re.compile(r"^(?:reached=True|blocked=False|holding=(?:True|False))$")
         pos_move_reached_re = re.compile(
-            rf"^\s*Move:\s+reached(?:\s+target|\s+at\s+{_vec3})?\s*$"
+            rf"^\s*Move{_arm_opt}:\s+reached(?:\s+target|\s+at\s+{_vec3})?\s*$"
+        )
+        # Wave-7.1 BUG-4 / P0-01: Exact anchored HexaShell `Move.__repr__` (`self.ok == True`) with closed positive annotation allowlist
+        pos_hex_move_re = re.compile(
+            rf"^\s*Move{_arm_opt}:\s+at\s+{_vec3}\s+pitch\s+{_int_s}\s+yaw\s+{_int_s}\s+roll\s+{_int_s}"
+            rf"\s+±{_nonneg_f}\s*mm\s+{_nonneg_f}°\s+{_nonneg_i}\s+steps?"
+            rf"(?:\s+\((?:line|swing|arc|straight|direct|joint|auto|holding|open|opened|closed|reached)\))?{_steps_left_opt}\s*$"
         )
         pos_grip_re = re.compile(
-            r"^\s*Grip:\s+(?:opened|closed(?:\s+\(holding\))?|holding=(?:True|False))\s*$"
+            rf"^\s*Grip{_arm_opt}:\s+(?:opened|closed(?:\s+\(holding\))?|holding=(?:True|False))\s*$"
+        )
+        # Wave-7.1 BUG-4: Exact anchored HexaShell `Grip.__repr__` (positive completed open/close; rejects NOT closed / did not close / closing)
+        pos_hex_grip_re = re.compile(
+            rf"^\s*Grip{_arm_opt}:\s+(?:"
+            rf"open\s+{_nonneg_f}\s+\(gap\s+~{_nonneg_f}\s*cm\)|"
+            rf"closed\s+on\s+something\s+~{_nonneg_f}\s*cm\s+wide\s+\(holding\)|"
+            rf"closed\s+fully\s+\(empty\s*-\s*unless\s+it\s+is\s+something\s+thin\s+like\s+cloth\s+or\s+paper:\s+check\s+a\s+picture\)"
+            rf")\s+{_nonneg_i}\s+steps?{_steps_left_opt}\s*$"
+        )
+        # Neutral HexaShell metadata lines (never satisfy `found_positive` alone; strictly closed camera-label allowlist!)
+        _cam_tok = r"(?:primary|head|agentview|wrist|left_wrist|right_wrist|front|side|top|overhead|eye_in_hand|camera(?:_[0-9]{1,2}|[0-9]{1,2})?|side\s+by\s+side)"
+        neutral_hex_both_re = re.compile(rf"^\s*Both:\s+{_nonneg_i}\s+steps?\s+together{_steps_left_opt}\s*$")
+        neutral_hex_pic_re = re.compile(
+            rf"^\s*\[picture\s+attached:\s+{_cam_tok}(?:\s*,\s*{_cam_tok})*(?:\s+\(\d+x\d+\))?\]\s*$"
+        )
+        neutral_hex_footer_re = re.compile(
+            rf"^\s*[—-]\s+step\s+{_nonneg_i}\s+of\s+{_nonneg_i}\s*·\s*reply\s+{_nonneg_i}\s+of\s+{_nonneg_i}\s*$"
         )
 
         def _no_dup_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -3982,6 +4018,9 @@ class AgenticRtcGateway(Gateway):
                 stripped = txt.strip()
                 if not stripped:
                     return False
+                # P0-01: Whole-message negative guard BEFORE any JSON/positive/neutral matching!
+                if neg_text_re.search(stripped) is not None or bare_blocked_re.search(stripped) is not None:
+                    return False
                 if stripped.startswith("{") and stripped.endswith("}"):
                     try:
                         parsed_full = json.loads(stripped, object_pairs_hook=_no_dup_pairs)
@@ -4007,12 +4046,20 @@ class AgenticRtcGateway(Gateway):
                     if neg_text_re.search(ls) is not None or bare_blocked_re.search(ls) is not None:
                         return False
                     if (
-                        _match_move_at_line(ls)
+                        pos_hex_move_re.fullmatch(ls) is not None
+                        or pos_hex_grip_re.fullmatch(ls) is not None
+                        or _match_move_at_line(ls)
                         or pos_move_reached_re.fullmatch(ls) is not None
                         or pos_grip_re.fullmatch(ls) is not None
                         or _parse_moveresult_line(ls)
                     ):
                         found_positive = True
+                    elif (
+                        neutral_hex_both_re.fullmatch(ls) is not None
+                        or neutral_hex_pic_re.fullmatch(ls) is not None
+                        or neutral_hex_footer_re.fullmatch(ls) is not None
+                    ):
+                        continue
                     else:
                         # Fail closed on ANY unrecognized/malformed non-empty line!
                         return False
@@ -4048,13 +4095,13 @@ class AgenticRtcGateway(Gateway):
     def _extract_early_obs_state(
         self,
         obs_state: Optional[Mapping[str, Any]],
-    ) -> Tuple[bool, Optional[Tuple[float, float, float]], Dict[str, Tuple[float, float, float]], Optional[bool], Dict[str, bool]]:
-        """P0-02/P0-03: Extract strictly validated `(blocked_or_invalid, tcp_xyz, arms_tcp, holding, arms_holding)`."""
+    ) -> Tuple[bool, Optional[Tuple[float, float, float]], Dict[str, Tuple[float, float, float]], Optional[bool], Dict[str, Optional[bool]]]:
+        """P0-02/P0-03/Wave-7.1 BUG-2B: Extract strictly validated `(blocked_or_invalid, tcp_xyz, arms_tcp, holding, arms_holding)`."""
         blocked = False
         tcp_xyz: Optional[Tuple[float, float, float]] = None
         arms_tcp: Dict[str, Tuple[float, float, float]] = {}
         holding: Optional[bool] = None
-        arms_holding: Dict[str, bool] = {}
+        arms_holding: Dict[str, Optional[bool]] = {}
 
         # Always check scheduler snapshot for blocked/unreached/corrupt arm maps even when obs_state is provided!
         sched_snap: Any = None
@@ -4064,10 +4111,17 @@ class AgenticRtcGateway(Gateway):
             except Exception:
                 return True, None, {}, None, {}
         if sched_snap is not None:
-            if getattr(sched_snap, "blocked", None) is True or getattr(sched_snap, "reached", None) is False:
+            if (
+                getattr(sched_snap, "last_motion_blocked", None) is True
+                or getattr(sched_snap, "blocked", None) is True
+                or getattr(sched_snap, "last_motion_reached", None) is False
+                or getattr(sched_snap, "reached", None) is False
+            ):
                 blocked = True
             ok_stcp, sched_atcp = _parse_strict_arm_tcp_map(getattr(sched_snap, "arms_tcp", None))
-            ok_shold, sched_ahold = _parse_strict_arm_holding_map(getattr(sched_snap, "arms_holding", None))
+            ok_shold, sched_ahold = _parse_strict_arm_holding_map(
+                getattr(sched_snap, "arms_holding", None), allow_none_values=True
+            )
             if not (ok_stcp and ok_shold):
                 return True, None, {}, None, {}
         else:
@@ -4075,11 +4129,18 @@ class AgenticRtcGateway(Gateway):
             sched_ahold = {}
 
         if isinstance(obs_state, Mapping):
-            if obs_state.get("blocked") is True or obs_state.get("reached") is False:
+            if (
+                obs_state.get("last_motion_blocked") is True
+                or obs_state.get("blocked") is True
+                or obs_state.get("last_motion_reached") is False
+                or obs_state.get("reached") is False
+            ):
                 blocked = True
             tcp_xyz = _parse_finite_xyz_3(obs_state.get("tcp_xyz"))
             ok_atcp, arms_tcp = _parse_strict_arm_tcp_map(obs_state.get("arms_tcp"))
-            ok_ahold, arms_holding = _parse_strict_arm_holding_map(obs_state.get("arms_holding"))
+            ok_ahold, arms_holding = _parse_strict_arm_holding_map(
+                obs_state.get("arms_holding"), allow_none_values=True
+            )
             if not (ok_atcp and ok_ahold):
                 return True, None, {}, None, {}
             raw_h = obs_state.get("holding")
@@ -4178,7 +4239,13 @@ class AgenticRtcGateway(Gateway):
         if blocked:
             return False
         has_single_state = (tcp_xyz is not None) and (holding is not None)
-        has_dual_state = bool(arms_tcp) and bool(arms_holding) and (set(arms_tcp.keys()) == set(arms_holding.keys()))
+        # P1-01: Restore exact arm key-set parity while allowing explicit `None` for idle arms (requiring at least one measured arm when scalar `holding is None`)
+        has_dual_state = (
+            bool(arms_tcp)
+            and bool(arms_holding)
+            and set(arms_holding.keys()) == set(arms_tcp.keys())
+            and (any(type(v) is bool for v in arms_holding.values()) or holding is not None)
+        )
         if not (has_single_state or has_dual_state):
             return False
         rgb_urls = self._extract_early_obs_rgb_urls(obs_rgb)
@@ -4192,7 +4259,9 @@ class AgenticRtcGateway(Gateway):
         if holding is not None:
             state_bits.append(f"holding={holding}")
         if arms_holding:
-            ah_s = ",".join(f"{k}:{v}" for k, v in sorted(arms_holding.items()))
+            ah_s = ",".join(
+                f"{k}:{'unmeasured' if v is None else v}" for k, v in sorted(arms_holding.items())
+            )
             state_bits.append(f"arms_holding={{{ah_s}}}")
         note_text = (
             f"Motion nearing completion ({', '.join(state_bits)}). "
@@ -4402,7 +4471,7 @@ class AgenticRtcGateway(Gateway):
                 Tuple[
                     Optional[bool],
                     Optional[Tuple[float, float, float]],
-                    Dict[str, bool],
+                    Dict[str, Optional[bool]],
                     Dict[str, Tuple[float, float, float]],
                 ],
             ]
@@ -4475,16 +4544,49 @@ class AgenticRtcGateway(Gateway):
                     break
                 if msg_code and msg_code != handle.active_code:
                     return None
-                snap_blocked = getattr(sched_snap_v, "blocked", _missing)
-                snap_reached = getattr(sched_snap_v, "reached", _missing)
+                # Wave-7.1 BUG-1: Read authoritative `last_motion_blocked`/`last_motion_reached` (fallback legacy `blocked`/`reached`)
+                # from ONE single atomic `sched_snap_v`; still strictly fail-closed on missing/None/contradictory/stale-seq status!
+                raw_lm_blocked = getattr(sched_snap_v, "last_motion_blocked", _missing)
+                raw_lm_reached = getattr(sched_snap_v, "last_motion_reached", _missing)
+                raw_b_legacy = getattr(sched_snap_v, "blocked", _missing)
+                raw_r_legacy = getattr(sched_snap_v, "reached", _missing)
+                if raw_b_legacy is True or raw_r_legacy is False:
+                    return None
+                snap_blocked = raw_lm_blocked if raw_lm_blocked is not _missing else raw_b_legacy
+                snap_reached = raw_lm_reached if raw_lm_reached is not _missing else raw_r_legacy
                 snap_in_motion = getattr(sched_snap_v, "is_in_motion", _missing)
                 snap_pl = getattr(sched_snap_v, "progress_ledger", None)
-                # P0-02b: Strict fail-closed snapshot status (no _missing bypass, no snap_in_motion substitution!)
                 if snap_blocked is not False or snap_reached is not True:
                     return None
                 if snap_in_motion is not _missing and snap_in_motion is not False:
                     return None
+                raw_lm_seq = getattr(sched_snap_v, "last_motion_outcome_seq", _missing)
+                if raw_lm_seq is _missing:
+                    raw_lm_seq = getattr(sched_snap_v, "last_motion_seq", _missing)
+                raw_m_seq = getattr(sched_snap_v, "motion_seq", _missing)
+                # P0-02: Unconditionally enforce strict positive int sequence parity whenever `last_motion_*` OR `motion_seq` is present!
+                if (
+                    raw_lm_blocked is not _missing
+                    or raw_lm_reached is not _missing
+                    or raw_lm_seq is not _missing
+                    or raw_m_seq is not _missing
+                ):
+                    if (
+                        type(raw_lm_seq) is not int
+                        or raw_lm_seq <= 0
+                        or type(raw_m_seq) is not int
+                        or raw_m_seq <= 0
+                        or raw_lm_seq != raw_m_seq
+                    ):
+                        return None
+                ok_sah_v, sched_ah_v = _parse_strict_arm_holding_map(
+                    getattr(sched_snap_v, "arms_holding", None), allow_none_values=True
+                )
+                ok_sat_v, _sched_at_v = _parse_strict_arm_tcp_map(getattr(sched_snap_v, "arms_tcp", None))
+                if not (ok_sah_v and ok_sat_v):
+                    return None
             else:
+                sched_ah_v: Dict[str, Optional[bool]] = {}
                 active_code_now = self._extract_active_action_code(messages)
                 if not active_code_now or active_code_now != handle.active_code:
                     return None
@@ -4514,20 +4616,37 @@ class AgenticRtcGateway(Gateway):
             if not (snap_reached is True or post_info.get("reached") is True or pl_reached_true):
                 return None
             max_drift = min(0.06, self._early_live_s2_max_tcp_drift_m)
-            # P0-02/P0-03: Strict non-missing comparable proprioception (single-arm and/or dual-arm; reject duplicate arm keys)!
+            # P0-02/P0-03/Wave-7.1 BUG-2B: Strict comparable proprioception allowing `Optional[bool]` (None = idle/unmeasured arm),
+            # failing closed on any measured-arm holding flip, unexpected `None -> True` grasp, unknown/dup arm keys, or snapshot contradiction!
             post_holding = post_info.get("holding") if type(post_info.get("holding")) is bool else None
             post_tcp = _parse_finite_xyz_3(post_info.get("tcp_xyz"))
-            ok_pah, post_ah = _parse_strict_arm_holding_map(post_info.get("arms_holding"))
+            ok_pah, post_ah = _parse_strict_arm_holding_map(post_info.get("arms_holding"), allow_none_values=True)
             ok_pat, post_at = _parse_strict_arm_tcp_map(post_info.get("arms_tcp"))
             if not (ok_pah and ok_pat):
                 return None
+
+            # Cross-check snapshot arms_holding against launch & post_info (catch unexpected grasp or contradiction!)
+            for ak, sv in sched_ah_v.items():
+                if sv is True and handle.arms_holding.get(ak) is not True:
+                    return None
+                if type(sv) is bool and ak in post_ah and type(post_ah[ak]) is bool and post_ah[ak] != sv:
+                    return None
 
             if handle.arms_tcp or handle.arms_holding:
                 if not post_ah or not post_at:
                     return None
                 for ak, hv in handle.arms_holding.items():
-                    if ak not in post_ah or type(post_ah[ak]) is not bool or post_ah[ak] != hv:
-                        return None
+                    pv = post_ah.get(ak)
+                    if hv is True:
+                        if pv is not True:
+                            return None
+                    elif hv is False:
+                        if pv is not False:
+                            return None
+                    else:
+                        # hv is None (idle/unmeasured at launch): fail closed on unexpected grasp `None -> True`!
+                        if pv is True or sched_ah_v.get(ak) is True:
+                            return None
                 for ak, av in post_ah.items():
                     if ak not in handle.arms_holding and av is True:
                         return None
@@ -4535,15 +4654,19 @@ class AgenticRtcGateway(Gateway):
                     ppt = _parse_finite_xyz_3(post_at.get(ak))
                     if ppt is None or _xyz_dist_3(hpt, ppt) > max_drift:
                         return None
-            if handle.holding is not None or handle.tcp_xyz is not None:
-                if handle.holding is not None:
-                    if post_holding is None or post_holding != handle.holding:
-                        return None
-                    if handle.holding is False and any(v is True for v in post_ah.values()):
-                        return None
-                if handle.tcp_xyz is not None:
-                    if post_tcp is None or _xyz_dist_3(handle.tcp_xyz, post_tcp) > max_drift:
-                        return None
+            # P0-03: Decouple scalar `handle.holding` from `handle.tcp_xyz` so `holding=None -> post_holding=True` NEVER slips past when `tcp_xyz` is set!
+            if handle.holding is not None:
+                if post_holding is None or post_holding != handle.holding:
+                    return None
+                if handle.holding is False and (
+                    any(v is True for v in post_ah.values()) or any(v is True for v in sched_ah_v.values())
+                ):
+                    return None
+            elif not any(hv is True for hv in handle.arms_holding.values()) and post_holding is True:
+                return None
+            if handle.tcp_xyz is not None:
+                if post_tcp is None or _xyz_dist_3(handle.tcp_xyz, post_tcp) > max_drift:
+                    return None
             return post_info, active_code_now, (post_holding, post_tcp, dict(post_ah), dict(post_at))
 
         try:
@@ -4602,6 +4725,7 @@ class AgenticRtcGateway(Gateway):
             hist_env = _extract_history_bindings(messages)
             act_actions = extract_structured_actions(active_code, history_env=hist_env)
             clean_at = dict(post_at)
+            clean_ah: Dict[str, bool] = {k: v for k, v in post_ah.items() if type(v) is bool}
             safe_actions: List[_ClassifiedReply] = []
             for c in actions:
                 tmp_opt = ContingencyOption(
@@ -4630,7 +4754,7 @@ class AgenticRtcGateway(Gateway):
                     tmp_opt,
                     holding=post_holding,
                     post_tcp_xyz=post_tcp,
-                    arms_holding=post_ah or None,
+                    arms_holding=clean_ah or None,
                     arms_tcp=clean_at or None,
                 ):
                     continue

@@ -770,21 +770,20 @@ def _build_bg_effort_mix_slots(cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
 
 
 def _build_phase_diverse_slots(phase: str, cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
-    """Wave-7 P0-4 (`CAG_PHASE_DIVERSE_SLOTS=1`, default OFF): Replace redundant `live_fresh_fast` clones
-    with 4-5 genuinely distinct semantic roles (nominal continuation, fine local visual adjustment,
-    phase-conditioned failure-recovery retract, next-subgoal lookahead, and approach-clearance offset)
-    using ONLY verified `SenseNova-RoboRSI-27B` controls (never invalid `'high'`)."""
-    fast_tok = max(64, min(1024, int(cfg.bg_max_tokens)))
-    look_tok = max(128, min(640, int(cfg.deep_max_tokens)))
+    """Wave-7.1 P0-4 (`CAG_PHASE_DIVERSE_SLOTS=1`, default OFF): 4 fast NoThink (`max_tokens<=224`, `~1.0-1.5s`)
+    100%-eligible semantically-diverse action slots + 5th phase-conditioned recovery slot.
+    Eliminates slow 10.7s thinking decode drag, normal-turn-dead `blocked_retract` starvation in slots 0-3,
+    and perception-triggering phrasing (`Inspect...`) so `supply_p50`, `multi_candidate_rate`, and `cag_hits` surge."""
+    fast_tok = max(64, min(224, int(cfg.bg_max_tokens)))
 
     if phase == "grasp_close":
         s0_prompt = (
-            "NOMINAL CONTINUATION (GRASP SUCCEEDED): Assume the active gripper-close/grasp succeeds cleanly "
-            "and holds the object securely. Emit ONLY the next-stage lift-and-transport executable motion "
-            "`python` tool call (1-3 lines) using already-computed REPL coordinates. " + _API_HYGIENE_CONTRACT
+            "NOMINAL CONTINUATION (GRASP SUCCEEDED): Assume the active grasp closes securely on the object. "
+            "Emit ONLY the 1-3 line next-stage lift-and-transport executable motion `python` tool call using "
+            "existing REPL 3D coordinates. " + _API_HYGIENE_CONTRACT
         )
-        s2 = SlotSpec(
-            slot_id=2,
+        s4 = SlotSpec(
+            slot_id=4,
             branch_type="contingency_grasp_fail",
             enable_thinking=False,
             reasoning_effort=None,
@@ -802,11 +801,11 @@ def _build_phase_diverse_slots(phase: str, cfg: CAGConfig) -> Tuple[SlotSpec, ..
     elif phase == "goto":
         s0_prompt = (
             "NOMINAL CONTINUATION (APPROACH REACHED): Assume the active `goto` reaches its target cleanly. "
-            "Emit ONLY the next physical phase (e.g., descend/grasp/release/transport) as a 1-3 line executable "
-            "`python` tool call reusing verified REPL coordinates. " + _API_HYGIENE_CONTRACT
+            "Emit ONLY the 1-3 line next physical phase (descend/grasp/release/transport) as an executable "
+            "`python` tool call reusing existing REPL 3D coordinates. " + _API_HYGIENE_CONTRACT
         )
-        s2 = SlotSpec(
-            slot_id=2,
+        s4 = SlotSpec(
+            slot_id=4,
             branch_type="contingency_blocked_retract",
             enable_thinking=False,
             reasoning_effort=None,
@@ -815,7 +814,7 @@ def _build_phase_diverse_slots(phase: str, cfg: CAGConfig) -> Tuple[SlotSpec, ..
             scenario_label="blocked_retract",
             scenario_prompt=(
                 "FAILURE-RECOVERY RETRACT (BLOCKED / SHORT): Assume the active `goto` is blocked or stops short. "
-                "Emit ONLY a safe upward/clearance retract (`+Z` clearance) and obstacle-avoiding retry `python` call. "
+                "Emit ONLY a safe upward `+Z` clearance retract and obstacle-avoiding retry `python` tool call. "
                 + _API_HYGIENE_CONTRACT
             ),
             temperature=0.25,
@@ -823,12 +822,12 @@ def _build_phase_diverse_slots(phase: str, cfg: CAGConfig) -> Tuple[SlotSpec, ..
         )
     else:
         s0_prompt = (
-            "NOMINAL CONTINUATION: Assume the currently executing motion block succeeds cleanly. Reuse "
-            "already-computed 3D coordinates/variables from REPL history and emit ONLY the next-stage executable "
-            "physical motion `python` tool call (1-3 lines). " + _API_HYGIENE_CONTRACT
+            "NOMINAL CONTINUATION: Assume the currently executing motion succeeds cleanly. Reuse existing "
+            "REPL 3D coordinates and emit ONLY the 1-3 line next-stage executable motion `python` tool call. "
+            + _API_HYGIENE_CONTRACT
         )
-        s2 = SlotSpec(
-            slot_id=2,
+        s4 = SlotSpec(
+            slot_id=4,
             branch_type="contingency_recovery",
             enable_thinking=False,
             reasoning_effort=None,
@@ -865,42 +864,43 @@ def _build_phase_diverse_slots(phase: str, cfg: CAGConfig) -> Tuple[SlotSpec, ..
         allow_fast_nominal_override=False,
         scenario_label="fine_local_adjust",
         scenario_prompt=(
-            "FINE LOCAL VISUAL ADJUSTMENT: Inspect the latest live RGB frames closely for small 1.5-4cm XY/Z "
-            "alignment offsets, gripper centering errors, or clearance tight spots relative to the target. "
-            "Emit ONLY a precise local corrective physical motion `python` tool call strictly distinct from the "
-            "nominal next stage. " + _API_HYGIENE_CONTRACT
+            "DIRECT MOTION ONLY (FINE LOCAL ALIGNMENT): Using the latest live RGB frames and existing REPL 3D "
+            "coordinates (ZERO perception calls), emit ONLY a 1-3 line precise 1.5-4cm local corrective "
+            "`robot.goto(...)` or gripper alignment `python` tool call strictly distinct from the active cell. "
+            + _API_HYGIENE_CONTRACT
         ),
         temperature=0.25,
         effort_tier="low",
     )
-    s3 = SlotSpec(
-        slot_id=3,
-        branch_type="live_fresh_deep",
-        enable_thinking=True,
-        reasoning_effort="low",
-        max_tokens=look_tok,
-        allow_fast_nominal_override=False,
-        scenario_label="next_subgoal_lookahead",
-        scenario_prompt=(
-            "NEXT-SUBGOAL LOOKAHEAD: Reason briefly over the latest live RGB frames, task progress, and verified "
-            "REPL 3D coordinates to plan the next multi-step physical subgoal continuation (1-3 chained primitives) "
-            "strictly distinct from both the active cell and small local tweaks. " + _API_HYGIENE_CONTRACT
-        ),
-        temperature=0.35,
-        effort_tier="medium",
-    )
-    s4 = SlotSpec(
-        slot_id=4,
-        branch_type="contingency_misalign",
+    s2 = SlotSpec(
+        slot_id=2,
+        branch_type="live_fresh_fast",
         enable_thinking=False,
         reasoning_effort=None,
         max_tokens=fast_tok,
         allow_fast_nominal_override=False,
+        scenario_label="next_subgoal_fast",
+        scenario_prompt=(
+            "DIRECT MOTION ONLY (NEXT-SUBGOAL CONTINUATION): Using the latest live RGB frames and existing REPL "
+            "3D coordinates (ZERO perception calls), emit ONLY the 1-3 line next physical subgoal motion "
+            "`python` tool call strictly distinct from both the active cell and minor tweaks. "
+            + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.45,
+        effort_tier="low",
+    )
+    s3 = SlotSpec(
+        slot_id=3,
+        branch_type="contingency_nominal",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=fast_tok,
+        allow_fast_nominal_override=True,
         scenario_label="approach_clearance",
         scenario_prompt=(
-            "APPROACH CLEARANCE / OFFSET CORRECTION: Assume the gripper needs an explicit higher clearance "
-            "approach or subtle lateral re-centering before contact. Emit ONLY a distinct safe clearance/alignment "
-            "executable physical motion `python` tool call. " + _API_HYGIENE_CONTRACT
+            "ALTERNATE NOMINAL CLEARANCE APPROACH: Assume the active motion succeeds and propose a clean "
+            "higher-clearance or re-centered 1-3 line next-stage executable motion `python` tool call reusing "
+            "existing REPL 3D coordinates (ZERO perception calls). " + _API_HYGIENE_CONTRACT
         ),
         temperature=0.35,
         effort_tier="low",
@@ -1298,6 +1298,39 @@ class ContinuousS2Scheduler:
                     blocked=new_blocked,
                 )
                 self._prev_motion_outcome_tuple = (new_blocked, new_reached, cur_he, m_seq_i)
+                cur_snap = self._live_snap
+                if cur_snap.hard_epoch == cur_he:
+                    self._live_snap = LiveObsSnapshot(
+                        obs_epoch=cur_snap.obs_epoch,
+                        hard_epoch=cur_snap.hard_epoch,
+                        turn_seq=cur_snap.turn_seq,
+                        motion_seq=cur_snap.motion_seq,
+                        committed_seq=cur_snap.committed_seq,
+                        obs_ts=cur_snap.obs_ts,
+                        rgb_ts=cur_snap.rgb_ts,
+                        primary_rgb_ts=cur_snap.primary_rgb_ts,
+                        wrist_rgb_ts=cur_snap.wrist_rgb_ts,
+                        left_wrist_rgb_ts=cur_snap.left_wrist_rgb_ts,
+                        primary_rgb=cur_snap.primary_rgb,
+                        wrist_rgb=cur_snap.wrist_rgb,
+                        left_wrist_rgb=cur_snap.left_wrist_rgb,
+                        projectors=cur_snap.projectors,
+                        tcp_xyz=cur_snap.tcp_xyz,
+                        arms_tcp=cur_snap.arms_tcp,
+                        holding=cur_snap.holding,
+                        arms_holding=cur_snap.arms_holding,
+                        active_summary=cur_snap.active_summary,
+                        active_code=cur_snap.active_code,
+                        active_actions=cur_snap.active_actions,
+                        conv_wire=cur_snap.conv_wire,
+                        tools=cur_snap.tools,
+                        task_description=cur_snap.task_description,
+                        is_in_motion=cur_snap.is_in_motion,
+                        progress_ledger=cur_snap.progress_ledger,
+                        last_motion_reached=new_reached,
+                        last_motion_blocked=new_blocked,
+                        last_motion_outcome_seq=m_seq_i,
+                    )
                 if math.isfinite(dur) and 0.0 < dur <= 120.0:
                     self._motion_durations_s.append(dur)
                     if len(self._motion_durations_s) > 64:
@@ -1425,6 +1458,9 @@ class ContinuousS2Scheduler:
                 task_description=prev.task_description,
                 is_in_motion=prev.is_in_motion,
                 progress_ledger=san,
+                last_motion_reached=prev.last_motion_reached,
+                last_motion_blocked=prev.last_motion_blocked,
+                last_motion_outcome_seq=prev.last_motion_outcome_seq,
             )
             self._live_snap = snap
             return snap
@@ -1451,6 +1487,7 @@ class ContinuousS2Scheduler:
         with self._state_lock:
             prev = self._live_snap
             new_committed = prev.committed_seq + (1 if committed else 0)
+            clear_outcome_ucc = bool(committed or int(turn_seq) != prev.turn_seq)
             snap = LiveObsSnapshot(
                 obs_epoch=prev.obs_epoch,
                 hard_epoch=prev.hard_epoch,
@@ -1478,6 +1515,9 @@ class ContinuousS2Scheduler:
                 task_description=str(task_description or prev.task_description),
                 is_in_motion=prev.is_in_motion,
                 progress_ledger=prev.progress_ledger,
+                last_motion_reached=(None if clear_outcome_ucc else prev.last_motion_reached),
+                last_motion_blocked=(None if clear_outcome_ucc else prev.last_motion_blocked),
+                last_motion_outcome_seq=(0 if clear_outcome_ucc else prev.last_motion_outcome_seq),
             )
             self._live_snap = snap
             if is_committed_action:
@@ -1589,11 +1629,18 @@ class ContinuousS2Scheduler:
                 if img is not None and t > 0.0 and (now - t) <= self._cfg.max_obs_age_s
             ]
             eff_rgb_ts = min(present_cam_ts) if present_cam_ts else 0.0
+            eff_mseq = int(motion_seq) if motion_seq is not None else prev.motion_seq
+            eff_in_motion = bool(is_in_motion) if is_in_motion is not None else prev.is_in_motion
+            starting_new_motion = bool(
+                eff_in_motion
+                and eff_mseq > 0
+                and (eff_mseq != self._prev_motion.motion_seq or prev.hard_epoch != self._prev_motion.hard_epoch)
+            )
             snap = LiveObsSnapshot(
                 obs_epoch=prev.obs_epoch + 1,
                 hard_epoch=prev.hard_epoch,
                 turn_seq=prev.turn_seq,
-                motion_seq=int(motion_seq) if motion_seq is not None else prev.motion_seq,
+                motion_seq=eff_mseq,
                 committed_seq=prev.committed_seq,
                 obs_ts=now,
                 rgb_ts=eff_rgb_ts,
@@ -1614,8 +1661,11 @@ class ContinuousS2Scheduler:
                 conv_wire=prev.conv_wire,
                 tools=prev.tools,
                 task_description=prev.task_description,
-                is_in_motion=bool(is_in_motion) if is_in_motion is not None else prev.is_in_motion,
+                is_in_motion=eff_in_motion,
                 progress_ledger=prev.progress_ledger,
+                last_motion_reached=(None if starting_new_motion else prev.last_motion_reached),
+                last_motion_blocked=(None if starting_new_motion else prev.last_motion_blocked),
+                last_motion_outcome_seq=(0 if starting_new_motion else prev.last_motion_outcome_seq),
             )
             self._live_snap = snap
             # Wave-6.1: Key macro-cell mid-motion window by `(hard_epoch, turn_seq)` (initialized on Primitive #1 of the turn

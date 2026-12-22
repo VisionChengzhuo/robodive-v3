@@ -209,17 +209,19 @@ def test_w7b_p04_phase_diverse_slots_zero_clones_and_valid_effort_tiers() -> Non
         assert len(slots) == 5
         branches = [s.branch_type for s in slots]
         labels = [s.scenario_label for s in slots]
-        # Zero redundant live_fresh_fast clones: all 5 slots have distinct branch_types & distinct semantic roles!
-        assert len(set(branches)) == 5, f"Duplicate branches in {phase}: {branches}"
+        # Wave-7.1 BUG-3: 4 fast NoThink (<=224 tok) 100%-eligible semantically-diverse action slots + s4 phase recovery!
         assert len(set(labels)) == 5, f"Duplicate labels in {phase}: {labels}"
-        assert branches[0] == "contingency_nominal"
+        assert branches[0] == "contingency_nominal" and labels[0] == "nominal_continuation"
         assert branches[1] == "live_fresh_fast" and labels[1] == "fine_local_adjust"
-        assert branches[2] == expected_recovery_branch
-        assert branches[3] == "live_fresh_deep" and labels[3] == "next_subgoal_lookahead"
-        assert branches[4] == "contingency_misalign" and labels[4] == "approach_clearance"
-        # NEVER emit invalid reasoning_effort='high' on SenseNova-RoboRSI-27B!
+        assert branches[2] == "live_fresh_fast" and labels[2] == "next_subgoal_fast"
+        assert branches[3] == "contingency_nominal" and labels[3] == "approach_clearance"
+        assert branches[4] == expected_recovery_branch
         for s in slots:
-            assert s.reasoning_effort in (None, "low", "medium", "xhigh")
+            assert s.enable_thinking is False
+            assert s.reasoning_effort is None
+            assert s.max_tokens <= 224
+            # Zero "Inspect ..." perception-triggering phrasing!
+            assert "inspect " not in s.scenario_prompt.lower()
 
     # Verify ContinuousS2Scheduler dynamically selects phase-diverse matrix when enabled!
     tl = CAGTimelineLogger()
@@ -453,28 +455,28 @@ def test_w7b_p03_runner_proxy_unified_between_call_switch_and_early_s2_prelaunch
         with eng.scheduler._state_lock:
             eng.scheduler._armed = True
 
-        # Primitive 1: runs directly to (0.12, 0.2, 0.3) without triggering early S2 on P1
-        proxy.dispatch("goto", ([0.12, 0.2, 0.3],), {})
-        assert dispatched_gotos[0][0] == ([0.12, 0.2, 0.3],)
+        # Primitive 1 (long 10cm move > 5.5cm drift cap): runs directly to (0.20, 0.2, 0.3) WITHOUT wasting early S2!
+        proxy.dispatch("goto", ([0.20, 0.2, 0.3],), {})
+        assert dispatched_gotos[0][0] == ([0.20, 0.2, 0.3],)
         assert len(gw_events["prelaunches"]) == 0
 
-        # Admit fresh CAG candidate before Primitive 2 -> unified between-call bridge switches (0.15,0.2,0.3) -> (0.19,0.24,0.3)!
+        # Admit fresh CAG candidate before Primitive 2 -> unified between-call bridge switches (0.25,0.2,0.3) -> (0.22,0.23,0.3)!
         snap = eng.scheduler.latest_snapshot()
         c_sw = _make_cand(
-            "sw-p2", "# TRIGGER: recenter\nrobot.goto((0.19, 0.24, 0.30))",
-            hard_epoch=snap.hard_epoch, obs_epoch=snap.obs_epoch, turn_seq=snap.turn_seq, tcp_at_spawn=(0.12, 0.2, 0.3),
+            "sw-p2", "# TRIGGER: recenter\nrobot.goto((0.22, 0.23, 0.30))",
+            hard_epoch=snap.hard_epoch, obs_epoch=snap.obs_epoch, turn_seq=snap.turn_seq, tcp_at_spawn=(0.20, 0.2, 0.3),
         )
         assert eng.pool.admit(c_sw, allowed_tool_names={"python"})[0]
 
-        # Primitive 2 (is_between_call=True): switches target via unified bridge, cancels stale early S2,
-        # AND since pool is now empty on short trailing move (~0.08m / 0.15 = 0.53s <= 0.8s), prelaunches early Live-S2!
-        proxy.dispatch("goto", ([0.15, 0.2, 0.3],), {})
-        assert dispatched_gotos[1][0] == ([0.19, 0.24, 0.3],)
+        # Primitive 2 (is_between_call=True): switches target via unified bridge to (0.22, 0.23, 0.3) [dist=0.036m <= 5.5cm],
+        # cancels stale early S2, AND since pool is now empty on short <=5.5cm move, prelaunches early Live-S2!
+        proxy.dispatch("goto", ([0.25, 0.2, 0.3],), {})
+        assert dispatched_gotos[1][0] == ([0.22, 0.23, 0.3],)
         assert "in_motion_switch" in gw_events["cancels"]
         assert eng.telemetry()["in_motion_switch_count"] == 1
         assert len(gw_events["prelaunches"]) == 1
         eta_val, has_rgb, st_dict = gw_events["prelaunches"][0]
-        assert eta_val <= 0.8 and has_rgb is True and st_dict["turn_seq"] == 1
+        assert 0.0 <= eta_val <= 0.8 and has_rgb is True and st_dict["turn_seq"] == 1
     finally:
         eng.close()
 
@@ -793,3 +795,252 @@ def test_w7b_astra_r4_overflow_and_between_call_early_stop_cancel() -> None:
     p_chunk._cell_motion_idx = 1
     p_chunk.dispatch("goto", ([0.30, 0.2, 0.3],), {})
     assert events[2:4] == ["cancel:slow_thinking", "stop_motion"]
+
+
+def test_w71b_bug1_snapshot_outcome_and_bug2_short_goto_gripper_bridge_priority() -> None:
+    """Wave-7.1 Track 7.1B regressions (#1246):
+    - BUG-1: LiveObsSnapshot exposes authoritative last_motion_reached/blocked/outcome_seq, synced by record_motion_outcome
+      and strictly cleared on new motion start, new committed turn, invalidate_hard, and invalidate_perception_soft.
+    - BUG-2A: Short <=5.5cm single-primitive goto AND gripper trigger Early Live-S2 safely; >5.5cm moves do not.
+    - BUG-2C: Unified CAG bridge takes priority over a non-None legacy streamer in PreemptibleSessionProxy."""
+    cfg = CAGConfig(enabled=True, unified_inmotion_bridge=True, dual_speed_enabled=True, deep_max_turn_age=2)
+
+    class _MockS1:
+        config = SimpleNamespace(backend="local_vllm")
+
+        async def select_contingency(self, task: str, active: str, options: Any, **kwargs: Any) -> SelectionVerdict:
+            opt_id = f"opt_{str(options[0]['option_id']).strip().lower()}"
+            return SelectionVerdict(choice=opt_id, probs={opt_id: 0.94, "none_replan": 0.06}, confidence=0.94, latency_ms=20.0)
+
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:18400/v1"],
+        model="sensenova-roborosi-27b",
+        api_key="EMPTY",
+        decision2_client=_MockS1(),
+        ik_check_fn=lambda *a, **k: {"ok": True},
+    )
+    try:
+        _wait_loop_ready(eng)
+        rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+        eng.scheduler.update_conversation_context(
+            _make_conv(), _make_tools(), turn_seq=1, active_code="robot.goto((0.12, 0.2, 0.3))", committed=True
+        )
+        # Start motion 1 -> outcome fields MUST be None/0
+        s1 = eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=1, is_in_motion=True)
+        assert s1.last_motion_reached is None and s1.last_motion_blocked is None and s1.last_motion_outcome_seq == 0
+
+        # Finish motion 1 -> record_motion_outcome atomically populates LiveObsSnapshot!
+        eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.12, 0.2, 0.3), holding=False, motion_seq=1, is_in_motion=False)
+        eng.scheduler.record_motion_outcome(motion_seq=1, duration_s=0.4, exec_status="ok", reached=True, blocked=False, origin_hard_epoch=s1.hard_epoch)
+        s_done = eng.scheduler.latest_snapshot()
+        assert s_done.last_motion_reached is True
+        assert s_done.last_motion_blocked is False
+        assert s_done.last_motion_outcome_seq == 1
+
+        # New motion 2 start MUST clear prior outcome (never inherit stale reached=True!)
+        s2 = eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.12, 0.2, 0.3), holding=False, motion_seq=2, is_in_motion=True)
+        assert s2.last_motion_reached is None and s2.last_motion_blocked is None and s2.last_motion_outcome_seq == 0
+
+        # Record outcome on motion 2, then verify soft perception invalidation & committed turn & hard invalidation ALL clear!
+        eng.scheduler.record_motion_outcome(motion_seq=2, duration_s=0.3, exec_status="ok", reached=True, blocked=False, origin_hard_epoch=s2.hard_epoch)
+        assert eng.scheduler.latest_snapshot().last_motion_reached is True
+        eng.scheduler.invalidate_perception_soft("perception_op:look")
+        assert eng.scheduler.latest_snapshot().last_motion_reached is None
+
+        # BUG-2A + BUG-2C: short <=5.5cm single-prim goto + gripper trigger Early Live-S2, AND unified bridge beats legacy streamer!
+        gw_log: List[str] = []
+        streamer_evals: List[str] = []
+
+        class _Gw:
+            _early_live_s2_enabled = True
+            def maybe_prelaunch_early_live_s2(self, eta: float, *, obs_rgb: Any = None, obs_state: Any = None) -> bool:
+                gw_log.append(f"prelaunch:{round(eta, 2)}")
+                return True
+            def cancel_early_live_s2(self, reason: str = "") -> bool:
+                gw_log.append(f"cancel:{reason}")
+                return True
+
+        class _LegacyStreamer:
+            _current_turn_seq = 2
+            enabled = True
+            def latest_obs(self) -> Any:
+                return None
+            def publish_obs(self, slot: Any) -> None:
+                pass
+            def start_motion(self, *a: Any, **k: Any) -> None:
+                pass
+            def stop_motion(self, **k: Any) -> None:
+                pass
+            def record_micro_chunk(self) -> None:
+                pass
+            def poll_preemption(self, **k: Any) -> Any:
+                return None
+            def reset_early_stop_streak(self) -> None:
+                pass
+            def evaluate_in_motion(self, *a: Any, **k: Any) -> Any:
+                streamer_evals.append("legacy_called")
+                return SimpleNamespace(action="continue_active")
+
+        dispatched: List[Any] = []
+
+        class _Sess:
+            def __init__(self) -> None:
+                self._tcp = (0.10, 0.20, 0.30)
+            def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+                if name == "state":
+                    return SimpleNamespace(at=self._tcp, holding=False)
+                if name == "image":
+                    return np.zeros((32, 32, 3), dtype=np.uint8)
+                if name == "goto":
+                    dispatched.append(("goto", args[0]))
+                    self._tcp = tuple(float(v) for v in args[0])  # type: ignore[assignment]
+                    return SimpleNamespace(reached=True, blocked=False, dropped=False, at=self._tcp, steps=5)
+                if name == "gripper":
+                    dispatched.append(("gripper", args))
+                    return SimpleNamespace(reached=True, blocked=False, holding=False, steps=2)
+                return None
+
+        eng.scheduler.update_conversation_context(
+            _make_conv(), _make_tools(), turn_seq=2, active_code="robot.goto((0.13, 0.20, 0.30))", committed=True
+        )
+        with eng.scheduler._state_lock:
+            eng.scheduler._armed = True
+        proxy = PreemptibleSessionProxy(
+            _Sess(),
+            streamer_getter=lambda: _LegacyStreamer(),  # Non-None legacy streamer present!
+            cag_getter=lambda: eng,
+            gateway_getter=lambda: _Gw(),
+            ik_check_fn=lambda *a, **k: {"ok": True},
+            chunk_m=0.0,
+            max_chunks=1,
+            max_switches_per_goto=2,
+        )
+        # Single-primitive short 3cm goto -> MUST trigger Early Live-S2!
+        proxy.dispatch("goto", ([0.13, 0.20, 0.30],), {})
+        assert any(x.startswith("prelaunch:") for x in gw_log)
+        gw_log.clear()
+
+        # New turn 3 (F1): holding-changing ops (`gripper` and `goto(grip=...)`) MUST NOT pre-launch Early Live-S2!
+        eng.scheduler.update_conversation_context(
+            _make_conv(), _make_tools(), turn_seq=3, active_code="robot.gripper('open')", committed=True
+        )
+        proxy.dispatch("gripper", ("open",), {})
+        assert not any(x.startswith("prelaunch:") for x in gw_log)
+        proxy.dispatch("goto", ([0.14, 0.20, 0.30],), {"grip": "close"})
+        assert not any(x.startswith("prelaunch:") for x in gw_log)
+
+        # Turn 4: 2nd goto (is_between_call=True) with non-None legacy streamer -> unified bridge MUST take priority!
+        eng.scheduler.update_conversation_context(
+            _make_conv(), _make_tools(), turn_seq=4, active_code="robot.goto((0.15, 0.20, 0.30))", committed=True
+        )
+        proxy._cell_turn_seq = 4
+        proxy._cell_motion_idx = 1  # simulate 2nd primitive in cell
+        snap4 = eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.13, 0.20, 0.30), holding=False, motion_seq=5, is_in_motion=False)
+        c_sw4 = _make_cand(
+            "sw-prio", "# TRIGGER: bridge\nrobot.goto((0.18, 0.24, 0.30))",
+            hard_epoch=snap4.hard_epoch, obs_epoch=snap4.obs_epoch, turn_seq=4, tcp_at_spawn=(0.13, 0.20, 0.30),
+        )
+        assert eng.pool.admit(c_sw4, allowed_tool_names={"python"})[0]
+        streamer_evals.clear()
+        proxy.dispatch("goto", ([0.15, 0.20, 0.30],), {})
+        # Unified bridge switched target (F3: legacy streamer was still evaluated for safety stop, NOT for switch!)
+        assert dispatched[-1] == ("goto", [0.18, 0.24, 0.3])
+        assert len(streamer_evals) == 1
+    finally:
+        eng.close()
+
+
+def test_w71b_r2_p1_01_02_and_f1_f2_f3_closures() -> None:
+    """Explicit regression coverage for W7.1 R2 Astra closures (#1248):
+    - P1-01: committed=True with empty active_code clears stale motion outcome; uncommitted same-turn preserves it.
+    - P1-02: publish_live_obs with is_in_motion=None while already in motion + incremented motion_seq clears prior outcome.
+    - F2: post-launch exception in _start_motion_safe cancels early S2; aborted-cell tail skip cancels early S2.
+    - F3: legacy streamer early_stop still halts motion even when CAG_UNIFIED_INMOTION_BRIDGE=1."""
+    cfg = CAGConfig(enabled=True, unified_inmotion_bridge=True, mid_preempt_enabled=True)
+    eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:18400/v1"], model="m", api_key="EMPTY", ik_check_fn=lambda *a, **k: {"ok": True})
+    try:
+        rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+        eng.scheduler.update_conversation_context(_make_conv(), _make_tools(), turn_seq=1, active_code="robot.goto((0.1,0.2,0.3))", committed=True)
+        s1 = eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=1, is_in_motion=True)
+        eng.scheduler.record_motion_outcome(motion_seq=1, duration_s=0.3, exec_status="ok", reached=True, blocked=False, origin_hard_epoch=s1.hard_epoch)
+        assert eng.scheduler.latest_snapshot().last_motion_reached is True
+
+        # P1-01: uncommitted same-turn refresh preserves outcome; committed=True with empty active_code clears it!
+        eng.scheduler.update_conversation_context(_make_conv(), _make_tools(), turn_seq=1, active_code="", committed=False)
+        assert eng.scheduler.latest_snapshot().last_motion_reached is True
+        eng.scheduler.update_conversation_context(_make_conv(), _make_tools(), turn_seq=1, active_code="", committed=True)
+        assert eng.scheduler.latest_snapshot().last_motion_reached is None
+
+        # P1-02: is_in_motion=None while prev.is_in_motion=True + incremented motion_seq=2 clears prior outcome!
+        eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=1, is_in_motion=True)
+        eng.scheduler.record_motion_outcome(motion_seq=1, duration_s=0.3, exec_status="ok", reached=True, blocked=False, origin_hard_epoch=s1.hard_epoch)
+        assert eng.scheduler.latest_snapshot().last_motion_reached is True
+        s2_none = eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=2, is_in_motion=None)
+        assert s2_none.last_motion_reached is None and s2_none.last_motion_outcome_seq == 0
+
+        # F2 + F3 on PreemptibleSessionProxy
+        cancels: List[str] = []
+
+        class _Gw:
+            _early_live_s2_enabled = True
+            def maybe_prelaunch_early_live_s2(self, *a: Any, **k: Any) -> bool:
+                return True
+            def cancel_early_live_s2(self, reason: str = "") -> bool:
+                cancels.append(reason)
+                return True
+
+        class _Sess:
+            def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+                if name == "state":
+                    return SimpleNamespace(at=(0.1, 0.2, 0.3), holding=False)
+                if name == "image":
+                    return np.zeros((16, 16, 3), dtype=np.uint8)
+                return SimpleNamespace(reached=True, blocked=False, dropped=False, at=(0.12, 0.2, 0.3), steps=5)
+
+        class _BoomStreamer:
+            _current_turn_seq = 2
+            enabled = True
+            mode = "early_stop"
+            def latest_obs(self) -> Any:
+                return None
+            def publish_obs(self, slot: Any) -> None:
+                pass
+            def stop_motion(self, **k: Any) -> None:
+                pass
+            def start_motion(self, *a: Any, **k: Any) -> None:
+                raise RuntimeError("boom_start")
+            def evaluate_in_motion(self, *a: Any, **k: Any) -> Any:
+                return SimpleNamespace(action=self.mode)
+
+        eng.scheduler.update_conversation_context(_make_conv(), _make_tools(), turn_seq=2, active_code="robot.goto((0.12,0.2,0.3))", committed=True)
+        with eng.scheduler._state_lock:
+            eng.scheduler._armed = True
+        st_obj = _BoomStreamer()
+        proxy = PreemptibleSessionProxy(
+            _Sess(), streamer_getter=lambda: st_obj, cag_getter=lambda: eng, gateway_getter=lambda: _Gw(),
+            ik_check_fn=lambda *a, **k: {"ok": True}, chunk_m=0.0, max_chunks=1,
+        )
+        # F3: legacy early_stop MUST still fire even with unified_inmotion_bridge=True!
+        proxy._cell_turn_seq = 2
+        proxy._cell_motion_idx = 1
+        res_es = proxy.dispatch("goto", ([0.12, 0.2, 0.3],), {})
+        assert getattr(res_es, "blocked", False) is True
+        assert "early_stop" in cancels
+
+        # F2: post-launch exception in start_motion MUST cancel early S2!
+        cancels.clear()
+        st_obj.mode = "continue_active"
+        proxy._cell_motion_idx = 0
+        with pytest.raises(RuntimeError, match="boom_start"):
+            proxy.dispatch("goto", ([0.12, 0.2, 0.3],), {})
+        assert "post_launch_exc" in cancels
+
+        # F2: aborted-cell tail skip MUST cancel early S2!
+        cancels.clear()
+        proxy._cag_cell_aborted_turn_seq = 2
+        proxy._cag_cell_abort_reason = "unexpected_holding_drop"
+        proxy.dispatch("goto", ([0.12, 0.2, 0.3],), {})
+        assert "mid_preempt_tail_skip" in cancels
+    finally:
+        eng.close()

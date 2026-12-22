@@ -2229,10 +2229,28 @@ class LiveObsSnapshot:
     task_description: str = ""
     is_in_motion: bool = False
     progress_ledger: Optional[Mapping[str, Any]] = None
+    # Wave-7.1 BUG-1: Authoritative post-motion outcome fields synchronized atomically by `record_motion_outcome()`
+    # and strictly cleared on new motion start / committed turn / hard or soft invalidation.
+    last_motion_reached: Optional[bool] = None
+    last_motion_blocked: Optional[bool] = None
+    last_motion_outcome_seq: int = 0
 
     def __post_init__(self) -> None:
         # P1-03: Always sanitize & freeze `progress_ledger` on direct LiveObsSnapshot construction!
         object.__setattr__(self, "progress_ledger", _sanitize_progress_ledger(self.progress_ledger))
+        object.__setattr__(
+            self,
+            "last_motion_reached",
+            self.last_motion_reached if type(self.last_motion_reached) is bool else None,
+        )
+        object.__setattr__(
+            self,
+            "last_motion_blocked",
+            self.last_motion_blocked if type(self.last_motion_blocked) is bool else None,
+        )
+        raw_seq = self.last_motion_outcome_seq
+        norm_seq = int(raw_seq) if (isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0) else 0
+        object.__setattr__(self, "last_motion_outcome_seq", norm_seq)
 
 
 @dataclass
