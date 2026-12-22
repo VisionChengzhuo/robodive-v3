@@ -110,6 +110,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 | **RoboDive v3 (Cloud S1, Lossless BF16 + Async MC)** | **20.6% (7/34)** | **+3.0pp** | 878.3s `[552.2s]` | 1.27× / 2.02× | `123` hits (`34.7%` hit rate, `1,143.0s` saved); 7/7 wins used hits |
 | **RoboDive v3 (CAG Baseline, Cloud S1 + Lossless BF16)** | **17.6% (6/34)** | +0.0pp | 852.6s `[418.6s]` | 1.31× / 2.67× | `coverage_ratio = 1.16×`; `48.1% <2.0s`; `78` hits (`118` motions); `0` anomalies |
 | **RoboDive v3 (Hyper-Fluid CAG, Local 27B S1 + N-Gram, `$0` Cloud)** | 14.7% (5/34) | -2.9pp | **798.5s `[357.6s]`** | **1.40× / 3.12×** | **All-time fastest success wall (`357.6s`, `3.12×`!)**; **`gap_p50 = 0.681s` (`4.8×` smoother)**; **`51.6% <2.0s`**; `0` anomalies |
+| **RoboDive v3 (Unstarved-BoK CAG, Local 27B S1, Single-Node `$0` Cloud)** | **20.6% (7/34)** | **+3.0pp** | **816.1s `[413.1s]`** | **1.37× / 2.70×** | **All-time CAG RoboDojo SR record (`$0` cloud, half GPUs!)**; **`gap_p50 = 0.866s` (`3.8×` tighter)**; `51.0% <2.0s`; `coverage_ratio 2.52×`; `HITS>0: 21.1%`; `0` anomalies |
 | **RoboDive v3 (Cloud S1, Fast-Profile)** | **20.6% (7/34)** | **+3.0pp** | **740.9s `[535.5s]`** | **1.51× / 2.09×** | `187` hits (`806.0s` saved) |
 
 ### 4. Serving Latency Profile & Empirical Design Findings
