@@ -53,6 +53,10 @@ Standard turn-based robot coding agents freeze the robot for `6–16s` on every 
   <img src="assets/robodive_v3_timeline.svg" alt="Measured Execution Timelines: Native HexaShell vs RoboDive v3 CAG" width="100%">
 </p>
 
+<p align="center">
+  <img src="assets/robodive_v3_multieffort_cag_timeline.svg" alt="Multi-Effort Thinking BoK + Streaming-Join CAG Multi-Lane Real-Trace Timelines (LIBERO-10 & Dual-Arm RoboDojo)" width="100%">
+</p>
+
 > **Interactive 7-Swimlane Real-Trace Inspector**: Open [`assets/robodive_v3_visual_switch_timeline.html`](assets/robodive_v3_visual_switch_timeline.html) locally in any browser to inspect zoomed real-run `S0` motion blocks, 5 concurrent `S2` async slots (`nominal` / `fresh RGB` / `misalign`), `S1` visual switching diamonds, and `Best-of-K` visual overrule events directly from raw run logs.
 
 - **Real-Trace Continuous Pipeline (Matched LIBERO-10 Episode)**: On `LIBERO-10 Task 5 BASE` (*"pick up the book and place it in the back compartment of the caddy"*), Native HexaShell times out at `618.5s`, whereas **Hyper-Fluid CAG** chains **`7` live CAG hits** with `182 ms` local `27B` Delta-S1 to win in **`106.3s` (`5.82×` faster)**.
@@ -140,6 +144,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 ├── assets/
 │   ├── robodive_v3_architecture.svg            # Decoupled S2 / CAG / S1 / System-0 architecture diagram
 │   ├── robodive_v3_timeline.svg                # Real-trace Native HexaShell vs. RoboDive v3 CAG execution timeline
+│   ├── robodive_v3_multieffort_cag_timeline.svg # Multi-effort BoK + streaming-join CAG real-trace timelines (LIBERO-10 & RoboDojo)
 │   └── robodive_v3_visual_switch_timeline.html # Interactive 7-swimlane visual-switching & BoK overrule inspector
 ├── robodive_v3/                                # RoboDive v3 Agentic RTC harness (zero edits to upstream)
 │   ├── cag_pool.py                             # Rolling CandidatePool, safety admission, IK/AST checks & telemetry

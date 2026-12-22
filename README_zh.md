@@ -51,6 +51,10 @@
   <img src="assets/robodive_v3_timeline.svg" alt="原生 HexaShell 与 RoboDive v3 CAG 真实执行时间轴对比" width="100%">
 </p>
 
+<p align="center">
+  <img src="assets/robodive_v3_multieffort_cag_timeline.svg" alt="多推理强度 Thinking BoK + 流式拼接 CAG 真实多泳道执行时间轴（LIBERO-10 与双臂 RoboDojo）" width="100%">
+</p>
+
 > **交互式 7 泳道真实日志时间轴浏览器**：在本地浏览器打开 [`assets/robodive_v3_visual_switch_timeline.html`](assets/robodive_v3_visual_switch_timeline.html)，可自由缩放查看真实运行日志重建的 `S0` 物理动作块、5 路并发 `S2` 异步流（`nominal` / `fresh RGB` / `misalign`）、`S1` 视觉切换菱形与 `Best-of-K` 视觉推翻节点，并点击查看对应结构化日志字段。
 
 - **真实配对轨迹对比（LIBERO-10 长程任务）**：在 `LIBERO-10 Task 5 BASE`（*"pick up the book and place it in the back compartment of the caddy"*）上，原生 HexaShell 超时失败（`618.5s`），而 **Hyper-Fluid CAG** 借助 **`7` 次 CAG 异步命中** 与 `182 ms` 本地 `27B` Delta-S1，仅用 **`106.3s` 获胜（提速 `5.82×`）**。
@@ -138,6 +142,7 @@
 ├── assets/
 │   ├── robodive_v3_architecture.svg            # S2 / CAG / S1 / System-0 解耦架构图
 │   ├── robodive_v3_timeline.svg                # 原生 HexaShell 与 RoboDive v3 CAG 真实执行时间轴对比图
+│   ├── robodive_v3_multieffort_cag_timeline.svg # 多推理强度 BoK + 流式拼接 CAG 真实多泳道时间轴（LIBERO-10 与 RoboDojo）
 │   └── robodive_v3_visual_switch_timeline.html # 交互式 7 泳道实时视觉切换与 BoK 推翻日志浏览器
 ├── robodive_v3/                                # RoboDive v3 Agentic RTC 主体（上游零改动）
 │   ├── cag_pool.py                             # 滚动 CandidatePool、安全准入、IK/AST 检验与遥测
