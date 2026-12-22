@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_Upstream-0_Lines_Diff-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/Observation-Pure_RGB_(No_Depth)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/Tests-298_Passing-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-304_Passing-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -86,6 +86,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 | **RoboDive v3 (Pure Embodied 27B BF16 + Gated Async MC)** | **22.7% (77/339)** | **23.3% (77/330)** | **+2.7pp (+9 wins)** | **29.3% (+8.6pp)** | **33.3% (+4.7pp)** | 24.1% (+0.0pp) | 6.2% (-2.4pp) | 195.0s `[135.3s]` | 1.50× / 1.56× |
 | **RoboDive v3 (CAG Baseline, 4-Slot Async + FastJoin, `$0` Cloud)** | **23.0% (78/339)** | **23.6% (78/330)** | **+3.0pp (+10 wins)** | **28.0% (+7.3pp)** | **34.5% (+5.9pp)** | **26.5% (+2.4pp)** | 4.9% (-3.7pp) | **183.1s `[121.9s]`** | **1.60× / 1.73×** |
 | **RoboDive v3 (Hyper-Fluid CAG: 5-Slot + Lossless N-Gram + Local Delta-S1, `$0` Cloud)** | **22.4% (76/339)** | **23.0% (76/330)** | **+2.4pp (+8 wins)** | **24.4% (+3.7pp)** | **32.1% (+3.5pp)** | **25.3% (+1.2pp)** | **9.9% (+1.3pp · 2× CAG)** | **158.5s `[103.7s]`** | **1.85× / 2.03×** *(2.01× / 3.07× vs. L20X ref)* |
+| **RoboDive v3 (Multi-Effort Thinking BoK CAG, Local 27B S1, `$0` Cloud)** | **21.5% (73/339)** | **22.1% (73/330)** | **+1.5pp (+5 wins)** | **28.0% (+7.3pp)** | **34.5% (+5.9pp)** | 18.1% (-6.0pp) | 7.4% (-1.2pp) | 193.8s `[133.4s]` | 1.51× / 1.58× |
 
 - **Hyper-Fluid CAG Breaks Both Speed & Long-Horizon Records**: Beats Native HexaShell on **ALL 4 suites simultaneously**, **doubles `LIBERO-10` long-horizon SR** (`4.9% → 9.9%`, beating Native `8.6%`), cuts full-benchmark mean wall clock to **`158.5s`** (**`103.7s`** success mean, **`2.03×`** vs. 5000P Native and **`3.07×`** vs. L20X Native), cuts `gap_p50` more than in half (`8.10s → 3.81s`), and triples live CAG hits (`191 → 552`, `41.7%` non-nominal live visual switches) with `0` anomalies and `$0` cloud cost.
 - **2,034-Episode Official BoK Law**: Across 6 full Official `339/339` runs (`2,034` episodes), parallel `Best-of-K` selection with local `27B` S1 (`55–133 ms`) monotonically improves **both** SR (`+3.2 to +4.8pp`, including `+9.0pp` on `libero_goal` and `+10.8pp` on `libero_object`) **and** speed (`-11.1 to -13.5s`).
@@ -113,8 +114,9 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 | **RoboDive v3 (Cloud S1, Lossless BF16 + Async MC)** | **20.6% (7/34)** | **+3.0pp** | 878.3s `[552.2s]` | 1.27× / 2.02× | `123` hits (`34.7%` hit rate, `1,143.0s` saved); 7/7 wins used hits |
 | **RoboDive v3 (CAG Baseline, Cloud S1 + Lossless BF16)** | **17.6% (6/34)** | +0.0pp | 852.6s `[418.6s]` | 1.31× / 2.67× | `coverage_ratio = 1.16×`; `48.1% <2.0s`; `78` hits (`118` motions); `0` anomalies |
 | **RoboDive v3 (Hyper-Fluid CAG, Local 27B S1 + N-Gram, `$0` Cloud)** | 14.7% (5/34) | -2.9pp | **798.5s `[357.6s]`** | **1.40× / 3.12×** | **All-time fastest success wall (`357.6s`, `3.12×`!)**; **`gap_p50 = 0.681s` (`4.8×` smoother)**; **`51.6% <2.0s`**; `0` anomalies |
-| **RoboDive v3 (Unstarved-BoK CAG, Local 27B S1, Single-Node `$0` Cloud)** | **20.6% (7/34)** | **+3.0pp** | **816.1s `[413.1s]`** | **1.37× / 2.70×** | **All-time CAG RoboDojo SR record (`$0` cloud, half GPUs!)**; **`gap_p50 = 0.866s` (`3.8×` tighter)**; `51.0% <2.0s`; `coverage_ratio 2.52×`; `HITS>0: 21.1%`; `0` anomalies |
+| **RoboDive v3 (Unstarved-BoK CAG, Local 27B S1, Single-Node `$0` Cloud)** | **20.6% (7/34)** | **+3.0pp** | **816.1s `[413.1s]`** | **1.37× / 2.70×** | **Best `$0`-cloud single-node CAG RoboDojo SR (half GPUs!)**; **`gap_p50 = 0.866s` (`3.8×` tighter)**; `51.0% <2.0s`; `coverage_ratio 2.52×`; `HITS>0: 21.1%`; `0` anomalies |
 | **RoboDive v3 (Cloud S1, Fast-Profile)** | **20.6% (7/34)** | **+3.0pp** | **740.9s `[535.5s]`** | **1.51× / 2.09×** | `187` hits (`806.0s` saved) |
+| **RoboDive v3 (Multi-Effort Thinking BoK + Hybrid Dual-Backend S1 + Dedicated Fallback Budget)** | **26.5% (9/34)** | **+8.9pp (+3 wins)** | 1,044.8s `[707.7s]` | 1.07× / 1.58× | **All-time official RoboDojo SR record (`+8.9pp` vs. Native, `+5.9pp` vs. all prior records; 4 first-time solved tasks!)**; `852/853` (99.9%) BoK OK (`58` reserved local fallback rescues); `HITS>0: 33.3%` vs. `HITS==0: 24.0%` (`+9.3pp` causal CAG lift); `intra_p50 = 2.2 ms` (`gap_p50 = 4 ms`, `53.9% <2.0s`, honest `cross_turn_p50 = 22.04s`); `0` anomalies |
 
 ### 4. Serving Latency Profile & Empirical Design Findings
 

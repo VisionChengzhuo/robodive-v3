@@ -3765,7 +3765,7 @@ class AgenticRtcGateway(Gateway):
         return True
 
     def _read_cag_hard_epoch(self) -> Optional[int]:
-        """P0-02: Fail-closed read of CAG scheduler hard_epoch (returns None on error/missing when CAG enabled)."""
+        """P0-02 / Wave-7.2.1: Fail-closed read of CAG scheduler hard_epoch via `latest_snapshot()` (fallback legacy `sched.hard_epoch`)."""
         cag = self._cag_engine
         if cag is None or not getattr(cag, "enabled", False):
             return 0
@@ -3773,12 +3773,17 @@ class AgenticRtcGateway(Gateway):
         if sched is None:
             return None
         try:
+            latest_fn = getattr(sched, "latest_snapshot", None)
+            if callable(latest_fn):
+                snap = latest_fn()
+                if snap is None:
+                    return None
+                raw_snap = getattr(snap, "hard_epoch", None)
+                return raw_snap if (type(raw_snap) is int and raw_snap >= 0) else None
             raw = getattr(sched, "hard_epoch")
         except Exception:
             return None
-        if type(raw) is not int:
-            return None
-        return raw
+        return raw if (type(raw) is int and raw >= 0) else None
 
     def _extract_active_action_code(self, messages: Sequence[Mapping[str, Any]]) -> str:
         """P0-02: Extract non-empty active action code from CAG snapshot (when enabled) or last assistant python call."""

@@ -1783,3 +1783,212 @@ def test_w72_early_live_s2_reject_hist_consume_reasons(trigger: str, expected_ke
         assert set(hist.keys()).issubset(_EARLY_S2_REJECT_REASONS)
     finally:
         gw.close()
+
+
+# ---------------------------------------------------------------------------
+# Wave-7.2.1 Tests: Real `ContinuousS2Scheduler` (`_read_cag_hard_epoch` fix)
+# ---------------------------------------------------------------------------
+
+
+def test_w721_real_continuous_s2_scheduler_e2e_launch_and_commit_hit() -> None:
+    """Wave-7.2.1: Real `ContinuousS2Scheduler` (no direct `.hard_epoch` attr!) MUST launch AND commit `early_live_s2_hits == 1`."""
+    from robodive_v3.cag_engine import CAGConfig, ContinuousS2Scheduler
+    from robodive_v3.cag_pool import CAGTimelineLogger, CandidatePool
+
+    cfg = CAGConfig(enabled=True)
+    tl = CAGTimelineLogger(ep_t0=time.monotonic())
+    pool = CandidatePool(cfg, timeline=tl)
+    sched = ContinuousS2Scheduler(
+        cfg,
+        pool,
+        tl,
+        endpoints=("http://127.0.0.1:18400/v1/chat/completions",),
+        model="SenseNova-RoboRSI-27B",
+        api_key="EMPTY",
+    )
+    # Critical regression assertion: real ContinuousS2Scheduler has NO direct `.hard_epoch` attribute!
+    assert not hasattr(sched, "hard_epoch")
+
+    class _RealSchedCAGEngine:
+        enabled = True
+
+        def __init__(self) -> None:
+            self.scheduler = sched
+            self.timeline = tl
+            self.consumer = SimpleNamespace(
+                select_or_join=lambda **kw: SimpleNamespace(
+                    hit=False, chosen=None, source="", decision="empty", head_start=[], reusable_candidates=[]
+                ),
+                reset_consec=lambda: None,
+            )
+
+        def predict_likely_miss(self, eta_rem_s: float = 0.0) -> bool:
+            return True
+
+        def consume_mid_preempt_flag(self):
+            return False, ""
+
+        def note_cell_committed(self, *, turn_seq: int, source: str) -> int:
+            return turn_seq
+
+        def telemetry(self) -> Dict[str, Any]:
+            return {}
+
+    call_n = {"n": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        call_n["n"] += 1
+        idx = call_n["n"]
+        body = json.loads(request.content.decode("utf-8"))
+        assert "Motion nearing completion" in json.dumps(body)
+        return httpx.Response(200, json=_make_tool_response_json(f"robot.goto((0.55, 0.{10 + idx}, 0.25))"))
+
+    s1 = _FakeS1Client(verdict=SelectionVerdict(choice="cand_0", probs={"cand_0": 0.93, "cand_1": 0.07}, confidence=0.93))
+    post_state: Dict[str, Any] = {"tcp_xyz": (0.505, 0.100, 0.200), "holding": False}
+    rgb = np.full((32, 32, 3), 140, dtype=np.uint8)
+    active_code = "robot.goto((0.50, 0.10, 0.20))"
+
+    sched.update_conversation_context(
+        _turn2_messages(),
+        _DUMMY_TOOLS,
+        task_description="Complete the manipulation task.",
+        turn_seq=1,
+        active_code=active_code,
+        committed=True,
+    )
+    sched.publish_live_obs(
+        primary_rgb=rgb,
+        tcp_xyz=(0.50, 0.10, 0.20),
+        holding=False,
+        motion_seq=1,
+        is_in_motion=True,
+    )
+    cur_he = sched.latest_snapshot().hard_epoch
+    assert type(cur_he) is int and cur_he >= 0
+
+    gw = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        k=3,
+        action_m=2,
+        early_live_s2_enabled=True,
+        early_live_s2_k=2,
+        cag_engine=_RealSchedCAGEngine(),
+        decision2_client=s1,
+        render_overlay_fn=_dummy_overlay,
+        state_reader_fn=lambda: dict(post_state),
+        async_transport=httpx.MockTransport(handler),
+        early_s2_transport_factory=lambda: httpx.MockTransport(handler),
+        stream=False,
+        smart_k1_enabled=False,
+        turn1_deep_anchor=False,
+    )
+    gw._native_rtc_turns = 1
+    gw._turn_seq = 1
+    gw._last_messages = tuple(_turn2_messages())
+    gw._last_tools = tuple(_DUMMY_TOOLS)
+    try:
+        # 1) Pre-launch against REAL ContinuousS2Scheduler MUST succeed (zero launch_dedup_or_epoch!)
+        assert (
+            gw.maybe_prelaunch_early_live_s2(
+                0.40,
+                obs_rgb={"primary_rgb": rgb},
+                obs_state={"tcp_xyz": (0.50, 0.10, 0.20), "holding": False},
+            )
+            is True
+        )
+        time.sleep(0.08)
+
+        # 2) Motion completes on REAL ContinuousS2Scheduler via record_motion_outcome + publish_live_obs(is_in_motion=False)
+        sched.publish_live_obs(
+            primary_rgb=rgb,
+            tcp_xyz=(0.505, 0.100, 0.200),
+            holding=False,
+            motion_seq=1,
+            is_in_motion=False,
+        )
+        sched.record_motion_outcome(
+            motion_seq=1,
+            duration_s=0.85,
+            exec_status="ok",
+            reached=True,
+            blocked=False,
+            origin_hard_epoch=cur_he,
+        )
+        real_tool_out = (
+            "Move: at (0.505, 0.100, 0.200) pitch 90 yaw 0 roll 0  ±2 mm 0°  14 steps  [506 steps left]\n"
+            "[picture attached: agentview, wrist, side by side]\n"
+            "— step 14 of 520 · reply 4 of 40"
+        )
+        rep = gw.ask(_turn2_messages(tool_output=real_tool_out), tools=_DUMMY_TOOLS, deadline=time.monotonic() + 10.0)
+        assert "0.55" in json.dumps(rep.calls)
+        tel = gw.telemetry()
+        assert tel["early_live_s2_launches"] == 1
+        assert tel["early_live_s2_hits"] == 1
+        assert tel["early_live_s2_rejected_stale"] == 0
+        assert tel["early_live_s2_reject_hist"] == {}
+    finally:
+        gw.close()
+
+
+@pytest.mark.parametrize("bad_snap_ep", [None, "1", True, -1])
+def test_w721_read_cag_hard_epoch_fail_closed_on_invalid_snapshot_epoch(bad_snap_ep: Any) -> None:
+    """Wave-7.2.1: `_read_cag_hard_epoch()` MUST fail closed (`None`) on invalid/non-int/negative snapshot `hard_epoch`."""
+    bad_cag = SimpleNamespace(
+        enabled=True,
+        scheduler=SimpleNamespace(
+            latest_snapshot=lambda: SimpleNamespace(hard_epoch=bad_snap_ep),
+            hard_epoch=99,  # Must NOT fall back to legacy attr when snapshot explicitly exposes invalid hard_epoch!
+        ),
+    )
+    gw = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        k=3,
+        early_live_s2_enabled=True,
+        cag_engine=bad_cag,
+        stream=False,
+    )
+    try:
+        assert gw._read_cag_hard_epoch() is None
+    finally:
+        gw.close()
+
+
+def test_w721_read_cag_hard_epoch_fail_closed_on_missing_attr_and_raising_properties() -> None:
+    """Wave-7.2.1 R1 P0-01/P1-01: Missing `snap.hard_epoch` MUST NOT fall through to `sched.hard_epoch`; raising attrs fail closed."""
+
+    class _RaisingSnap:
+        @property
+        def hard_epoch(self) -> int:
+            raise RuntimeError("boom_snap_prop")
+
+    class _RaisingSched:
+        @property
+        def latest_snapshot(self) -> Any:
+            raise RuntimeError("boom_sched_prop")
+
+    cases = [
+        # Missing hard_epoch on snapshot MUST NOT fall through to stale sched.hard_epoch=99!
+        SimpleNamespace(enabled=True, scheduler=SimpleNamespace(latest_snapshot=lambda: SimpleNamespace(), hard_epoch=99)),
+        # Raising property on snap.hard_epoch
+        SimpleNamespace(enabled=True, scheduler=SimpleNamespace(latest_snapshot=lambda: _RaisingSnap(), hard_epoch=99)),
+        # Raising property on sched.latest_snapshot
+        SimpleNamespace(enabled=True, scheduler=_RaisingSched()),
+    ]
+    for bad_cag in cases:
+        gw = AgenticRtcGateway(
+            "http://127.0.0.1:18400/v1",
+            "EMPTY",
+            "SenseNova-RoboRSI-27B",
+            k=3,
+            early_live_s2_enabled=True,
+            cag_engine=bad_cag,
+            stream=False,
+        )
+        try:
+            assert gw._read_cag_hard_epoch() is None
+        finally:
+            gw.close()
