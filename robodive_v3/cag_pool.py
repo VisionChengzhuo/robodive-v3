@@ -63,6 +63,25 @@ MACRO_CHUNK_GUIDANCE = (
     "or lift + transit + align) when targets are already localized, avoiding isolated tiny micro-moves."
 )
 
+MACRO_CHUNK_LIBERO_GUIDANCE = (
+    "\n## Efficient Preemptible Macro-Motion Chaining\n"
+    "- Once target 3D coordinates are already localized in REPL variables, chain natural safe, reversible "
+    "2-4 primitive physical macro-blocks in a single Python cell (for example: approach -> descend -> "
+    "`robot.gripper('close')` -> lift, or lift -> transit -> align -> `robot.gripper('open')`) instead of "
+    "splitting each tiny move into separate single-primitive turns.\n"
+    "- Keep every primitive collision-safe with clear vertical approach/lift margins, and stop at a clean "
+    "boundary whenever new visual localization (`find`/`measure`) or post-contact verification is needed.\n"
+)
+
+_ALLOWED_EFFORT_TIERS = frozenset({"low", "medium", "high"})
+
+
+def _sanitize_effort_tier(raw: Any) -> str:
+    if type(raw) is not str:
+        return ""
+    norm = raw.strip().lower()
+    return norm if norm in _ALLOWED_EFFORT_TIERS else ""
+
 _HARD_INVALID_PERC_OPS: Set[str] = {
     "find",
     "measure",
@@ -1813,6 +1832,13 @@ class CAGConfig:
     deep_max_turn_age: int = 3
     deep_max_obs_age_s: float = 12.0
     deep_max_tcp_drift_m: float = 0.18
+    # Wave-6 Track B (#1128, all default-OFF for strict backward compatibility):
+    macro_chunk_libero: bool = False
+    bg_effort_mix_enabled: bool = False
+    bg_effort_low_max_tokens: int = 256
+    bg_effort_med_max_tokens: int = 768
+    mid_motion_dispatch_s: float = 0.0
+    mid_motion_dispatch_frac: float = 0.45
 
     def __post_init__(self) -> None:
         # P1-07: Immutable NomGate floor for non-nominal contingencies
@@ -1868,6 +1894,41 @@ class CAGConfig:
             else 0.18
         )
         object.__setattr__(self, "deep_max_tcp_drift_m", max(0.02, min(0.50, raw_dtd)))
+        # Wave-6 Track B strict validation (reject bool/NaN/inf, clamp safe domains)
+        object.__setattr__(self, "macro_chunk_libero", bool(self.macro_chunk_libero))
+        object.__setattr__(self, "bg_effort_mix_enabled", bool(self.bg_effort_mix_enabled))
+        raw_low_tok = self.bg_effort_low_max_tokens
+        low_tok = (
+            int(raw_low_tok)
+            if isinstance(raw_low_tok, (int, np.integer)) and not isinstance(raw_low_tok, bool)
+            else 256
+        )
+        object.__setattr__(self, "bg_effort_low_max_tokens", max(64, min(512, low_tok)))
+        raw_med_tok = self.bg_effort_med_max_tokens
+        med_tok = (
+            int(raw_med_tok)
+            if isinstance(raw_med_tok, (int, np.integer)) and not isinstance(raw_med_tok, bool)
+            else 768
+        )
+        object.__setattr__(self, "bg_effort_med_max_tokens", max(128, min(2048, med_tok)))
+        raw_mmd = self.mid_motion_dispatch_s
+        mmd = (
+            float(raw_mmd)
+            if isinstance(raw_mmd, (int, float, np.integer, np.floating))
+            and not isinstance(raw_mmd, bool)
+            and math.isfinite(float(raw_mmd))
+            else 0.0
+        )
+        object.__setattr__(self, "mid_motion_dispatch_s", max(0.0, min(10.0, mmd)))
+        raw_mmf = self.mid_motion_dispatch_frac
+        mmf = (
+            float(raw_mmf)
+            if isinstance(raw_mmf, (int, float, np.integer, np.floating))
+            and not isinstance(raw_mmf, bool)
+            and math.isfinite(float(raw_mmf))
+            else 0.45
+        )
+        object.__setattr__(self, "mid_motion_dispatch_frac", max(0.15, min(0.85, mmf)))
 
     @classmethod
     def from_env(cls) -> "CAGConfig":
@@ -1934,6 +1995,12 @@ class CAGConfig:
             deep_max_turn_age=_env_int("CAG_DEEP_MAX_TURN_AGE", 3 if dual_speed else 0, 0, 8),
             deep_max_obs_age_s=_env_float("CAG_DEEP_MAX_OBS_AGE_S", 12.0, 1.0, 30.0),
             deep_max_tcp_drift_m=_env_float("CAG_DEEP_MAX_TCP_DRIFT_M", 0.18, 0.02, 0.50),
+            macro_chunk_libero=_env_bool("CAG_MACRO_CHUNK_LIBERO", False),
+            bg_effort_mix_enabled=_env_bool("CAG_BG_EFFORT_MIX", False),
+            bg_effort_low_max_tokens=_env_int("CAG_BG_EFFORT_LOW_MAX_TOKENS", 256, 64, 512),
+            bg_effort_med_max_tokens=_env_int("CAG_BG_EFFORT_MED_MAX_TOKENS", 768, 128, 2048),
+            mid_motion_dispatch_s=_env_float("CAG_MID_MOTION_DISPATCH_S", 0.0, 0.0, 10.0),
+            mid_motion_dispatch_frac=_env_float("CAG_MID_MOTION_DISPATCH_FRAC", 0.45, 0.15, 0.85),
         )
 
 
@@ -2188,6 +2255,8 @@ class CAGCandidate:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     reasoning_tokens: int = 0
+    effort_tier: str = ""
+    mid_motion_dispatched: bool = False
     has_relative_goto: bool = field(default=False, init=False)
     relative_goto_arms: Tuple[str, ...] = field(default=(), init=False)
     _rel_meta_locked: bool = field(default=False, init=False, repr=False, compare=False)
@@ -2535,6 +2604,8 @@ class _PoolEntry:
     active_arms_target_tcp: Optional[Dict[str, Tuple[float, float, float]]]
     tcp_invalid: bool
     kind: str = "action"
+    effort_tier: str = ""
+    mid_motion_dispatched: bool = False
 
 
 CandidateEntry = _PoolEntry
@@ -2577,6 +2648,8 @@ def _materialize_candidate(entry: _PoolEntry, *, ik_verified: bool = False) -> C
         prompt_tokens=entry.prompt_tokens,
         completion_tokens=entry.completion_tokens,
         reasoning_tokens=entry.reasoning_tokens,
+        effort_tier=entry.effort_tier,
+        mid_motion_dispatched=entry.mid_motion_dispatched,
     )
     object.__setattr__(cand, "_payload_locked", True)
     return cand
@@ -2857,6 +2930,8 @@ class CandidatePool:
                 "active_arms_target_tcp": act_arms_tgt,
                 "tcp_invalid": (bad_tcp or bad_atcp or bad_tgt or bad_atgt),
                 "kind": canon_kind,
+                "effort_tier": _sanitize_effort_tier(cand.effort_tier),
+                "mid_motion_dispatched": bool(cand.mid_motion_dispatched is True),
             }
         except Exception:
             return False, "invalid_candidate_metadata"

@@ -13,7 +13,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import contextvars
 import inspect
+import itertools
 import json
 import logging
 import math
@@ -131,53 +133,99 @@ def _sanitize_messages_tool_calls(messages: Sequence[Mapping[str, Any]]) -> List
     return out
 
 
+_PARITY_PATCH_LOCK = threading.Lock()
+_PARITY_PATCH_REFCOUNT = 0
+_PARITY_ORIG_BODY: Any = None
+_PARITY_ORIG_SYS_PROMPT: Any = None
+_PARITY_SCOPE_SEQ = itertools.count(1)
+_MACRO_CHUNK_SCOPES_VAR: contextvars.ContextVar[Tuple[Tuple[int, str], ...]] = contextvars.ContextVar(
+    "robodive_v3_macro_chunk_scopes", default=()
+)
+
+
 @contextlib.contextmanager
-def local_vllm_parity_context(settings: Any) -> Iterator[None]:
-    """Ensure identical official SenseNova-RoboRSI-27B sampling & API cheatsheet for both baseline and v3."""
+def local_vllm_parity_context(settings: Any, *, macro_chunk_prompt: bool = False) -> Iterator[None]:
+    """Ensure identical official SenseNova-RoboRSI-27B sampling & API cheatsheet for both baseline and v3.
+    RUN-P1-01: Uses identity-tagged `ContextVar` scope stack (even on non-local early return!) + lock-protected
+    refcounted global patch install/restore so nested, concurrent, and out-of-order exits never leak or corrupt."""
+    global _PARITY_PATCH_REFCOUNT, _PARITY_ORIG_BODY, _PARITY_ORIG_SYS_PROMPT
     model = str(getattr(settings, "model", "") or "")
     api_base = str(getattr(settings, "api_base", "") or "")
-    if not is_local_vllm_model(model=model, api_base=api_base):
-        yield
+    is_local = is_local_vllm_model(model=model, api_base=api_base)
+
+    scope_id = next(_PARITY_SCOPE_SEQ)
+    macro_guidance = ""
+    if is_local and macro_chunk_prompt:
+        from .cag_pool import MACRO_CHUNK_LIBERO_GUIDANCE
+
+        macro_guidance = MACRO_CHUNK_LIBERO_GUIDANCE
+
+    _MACRO_CHUNK_SCOPES_VAR.set(_MACRO_CHUNK_SCOPES_VAR.get() + ((scope_id, macro_guidance),))
+    if not is_local:
+        try:
+            yield
+        finally:
+            _MACRO_CHUNK_SCOPES_VAR.set(tuple(item for item in _MACRO_CHUNK_SCOPES_VAR.get() if item[0] != scope_id))
         return
 
     import hexashell.runtime.episode as _ep_mod  # type: ignore[import]
     _cards = _ep_mod.cards
     import hexashell.runtime.llm as _llm  # type: ignore[import]
 
-    orig_body = _llm.Gateway.body
-    orig_sys_prompt = _cards.system_prompt
+    with _PARITY_PATCH_LOCK:
+        if _PARITY_PATCH_REFCOUNT == 0:
+            orig_body = _llm.Gateway.body
+            orig_sys_prompt = _cards.system_prompt
+            _PARITY_ORIG_BODY = orig_body
+            _PARITY_ORIG_SYS_PROMPT = orig_sys_prompt
 
-    def _wrapped_body(gw_self: Any, messages: Any, *args: Any, **kwargs: Any) -> Dict[str, Any]:
-        clean_msgs = _sanitize_messages_tool_calls(messages) if isinstance(messages, list) else messages
-        body = orig_body(gw_self, clean_msgs, *args, **kwargs)
-        body.setdefault("temperature", OFFICIAL_ROBORSI_TEMPERATURE)
-        body.setdefault("top_p", OFFICIAL_ROBORSI_TOP_P)
-        body.setdefault("top_k", OFFICIAL_ROBORSI_TOP_K)
-        if not body.get("max_tokens"):
-            body["max_tokens"] = OFFICIAL_ROBORSI_MAX_TOKENS
-        eff = str(getattr(gw_self, "reasoning_effort", None) or body.get("reasoning_effort") or "medium").strip().lower()
-        if eff == "high":
-            eff = "medium"
-        if eff in ("low", "medium", "xhigh"):
-            body["reasoning_effort"] = eff
-            ctk = dict(body.get("chat_template_kwargs") or {})
-            ctk.setdefault("reasoning_effort", eff)
-            body["chat_template_kwargs"] = ctk
-        return body
+            def _wrapped_body(gw_self: Any, messages: Any, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+                clean_msgs = _sanitize_messages_tool_calls(messages) if isinstance(messages, list) else messages
+                body = orig_body(gw_self, clean_msgs, *args, **kwargs)
+                body.setdefault("temperature", OFFICIAL_ROBORSI_TEMPERATURE)
+                body.setdefault("top_p", OFFICIAL_ROBORSI_TOP_P)
+                body.setdefault("top_k", OFFICIAL_ROBORSI_TOP_K)
+                if not body.get("max_tokens"):
+                    body["max_tokens"] = OFFICIAL_ROBORSI_MAX_TOKENS
+                eff = str(
+                    getattr(gw_self, "reasoning_effort", None) or body.get("reasoning_effort") or "medium"
+                ).strip().lower()
+                if eff == "high":
+                    eff = "medium"
+                if eff in ("low", "medium", "xhigh"):
+                    body["reasoning_effort"] = eff
+                    ctk = dict(body.get("chat_template_kwargs") or {})
+                    ctk.setdefault("reasoning_effort", eff)
+                    body["chat_template_kwargs"] = ctk
+                return body
 
-    def _wrapped_sys_prompt(*a: Any, **kw: Any) -> str:
-        base = orig_sys_prompt(*a, **kw)
-        if HEXASHELL_API_CHEATSHEET.strip() not in base:
-            return base.rstrip() + "\n" + HEXASHELL_API_CHEATSHEET
-        return base
+            def _wrapped_sys_prompt(*a: Any, **kw: Any) -> str:
+                base = orig_sys_prompt(*a, **kw)
+                out_p = base
+                if HEXASHELL_API_CHEATSHEET.strip() not in out_p:
+                    out_p = out_p.rstrip() + "\n" + HEXASHELL_API_CHEATSHEET
+                scopes = _MACRO_CHUNK_SCOPES_VAR.get()
+                ctx_macro = scopes[-1][1] if scopes else ""
+                if ctx_macro and ctx_macro.strip() not in out_p:
+                    out_p = out_p.rstrip() + "\n" + ctx_macro
+                return out_p
 
-    _llm.Gateway.body = _wrapped_body  # type: ignore[method-assign]
-    _cards.system_prompt = _wrapped_sys_prompt  # type: ignore[assignment]
+            _llm.Gateway.body = _wrapped_body  # type: ignore[method-assign]
+            _cards.system_prompt = _wrapped_sys_prompt  # type: ignore[assignment]
+        _PARITY_PATCH_REFCOUNT += 1
     try:
         yield
     finally:
-        _llm.Gateway.body = orig_body  # type: ignore[method-assign]
-        _cards.system_prompt = orig_sys_prompt  # type: ignore[assignment]
+        _MACRO_CHUNK_SCOPES_VAR.set(tuple(item for item in _MACRO_CHUNK_SCOPES_VAR.get() if item[0] != scope_id))
+        with _PARITY_PATCH_LOCK:
+            _PARITY_PATCH_REFCOUNT = max(0, _PARITY_PATCH_REFCOUNT - 1)
+            if _PARITY_PATCH_REFCOUNT == 0:
+                if _PARITY_ORIG_BODY is not None:
+                    _llm.Gateway.body = _PARITY_ORIG_BODY  # type: ignore[method-assign]
+                if _PARITY_ORIG_SYS_PROMPT is not None:
+                    _cards.system_prompt = _PARITY_ORIG_SYS_PROMPT  # type: ignore[assignment]
+                _PARITY_ORIG_BODY = None
+                _PARITY_ORIG_SYS_PROMPT = None
 
 
 @contextlib.contextmanager
@@ -3171,7 +3219,8 @@ def run_episode(
             created_gateways.append(gw)
             return gw
 
-        with local_vllm_parity_context(settings):
+        use_macro_libero_prompt = (eff_mode != "baseline") and _env_bool("CAG_MACRO_CHUNK_LIBERO", False)
+        with local_vllm_parity_context(settings, macro_chunk_prompt=use_macro_libero_prompt):
             with patch_episode_gateway(_gateway_factory):
                 ep = Episode(ep_session, settings, Path(result_dir))
                 ep.run()

@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_Upstream-0_Lines_Diff-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/Observation-Pure_RGB_(No_Depth)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/Tests-190_Passing-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-210_Passing-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -29,11 +29,11 @@ Standard turn-based robot coding agents freeze the robot for `6–16s` on every 
 
 - **Continuous Asynchronous Generation (CAG) — Modular Three-Clock Engine (`robodive_v3/cag_engine.py`, `robodive_v3/cag_pool.py`)**
   - Cleanly separates **rolling candidate storage, safety admission & telemetry (`cag_pool.py`)** from **3-clock staggered scheduling & execution wiring (`cag_engine.py`)** (streamlined `-54%` with obsolete speculative branches removed).
-  - Runs `4–5` staggered concurrent `S2` slots (`Δt_stagger = 0.35s`) spanning `contingency_nominal`, rolling fresh-RGB `live_fresh_fast`, and `contingency_misalign` branches, continuously refreshing the rolling `CandidatePool` from live pure-RGB observations and dual-arm/single-arm robot state (`active_arms_target_tcp`).
+  - Runs `4–5` staggered concurrent `S2` slots (`Δt_stagger = 0.35s`) spanning `contingency_nominal`, rolling fresh-RGB `live_fresh_fast`, and `contingency_misalign` branches, with optional **Multi-Effort Background Slots (`CAG_BG_EFFORT_MIX`)**, **Mid-Motion Fresh-RGB Dispatch (`CAG_MID_MOTION_DISPATCH_S`)**, and **Preemptible Macro-Action Chunking (`CAG_MACRO_CHUNK`, `CAG_MACRO_CHUNK_LIBERO`)** to close the `T_gen > T_motion` gap while keeping full dual-arm/single-arm state tracking (`active_arms_target_tcp`).
   - Supports **Unstarved Live-BoK Coordination** (`CAG_CANCEL_INFLIGHT_ON_LIVE_S2` + `CAG_BOK_SOLO_GRACE_S`) so background generation never starves live multi-candidate planning, achieving effective supply intervals **`Δt_supply = 0.42–0.71s < T_action_cover (1.16s)`** with atomic commit-time holding-drop, TCP-drift, and kinematic-IK guards (`0` anomalies across `>15,000` live slots).
 - **System 2 — Parallel DeepBoK Planner & Lossless N-Gram Serving (`robodive_v3/gateway.py`)**
   - **Turn-1 Deep-CoT Anchor**: Prevents shallow reasoning (`<50` tokens) in-context lock-in on the initial planning turn (`92.7–95.8%` deep Turn-1 rate vs. `65.6%` baseline).
-  - **Parallel DeepBoK (`K=5`, `M=3` harvest)**: Races parallel action candidates on manipulation turns and delegates visual trajectory selection to `S1`, while fast-pathing read-only perception turns (`look`/`find`/`measure`).
+  - **Multi-Effort & Diverse-Strategy Parallel DeepBoK (`K=5`, `M=3` harvest)**: Races parallel action candidates stratified across **variable reasoning intensities** (`RTC_BOK_MULTI_EFFORT`: fast low-effort reflex, balanced medium-effort spatial strategies, and deep geometric deliberation with effort-aware harvest grace `RTC_BOK_DEEP_GRACE_S` & spatial-consensus fast exit) and delegates visual trajectory selection to `S1`, while fast-pathing read-only perception turns (`look`/`find`/`measure`).
   - **100% Lossless BF16 + N-Gram Speculative Decoding**: Combines prefix-friendly multimodal LRU caching (`--mm-processor-cache-gb 4`), NVLink custom all-reduce, chunked prefill, and **100% mathematically lossless N-Gram speculative decoding** (`--speculative-config '{"method":"ngram",...}'`) on `SenseNova-RoboRSI-27B`, accelerating Python action code generation by `~1.4–1.6×` with zero accuracy loss.
 - **System 1 — Hybrid Dual-Backend & Local Delta-S1 Visual Discriminator (`robodive_v3/decision2.py`, `robodive_v3/vision_ik.py`)**
   - **Hybrid Dual-Backend S1 Routing**: Routes latency-critical in-flight **CAG continuation selection (`RTC_CAG_S1_BACKEND=local_vllm`)** to an isolated local `27B` VLM (`55–182 ms`, `$0` cloud) while optionally routing high-leverage **idle Best-of-K trajectory selection (`RTC_BOK_S1_BACKEND=decision2`)** to a stronger heterogeneous cloud visual discriminator (with automatic clean fallback to local `27B`).
@@ -144,7 +144,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 │   ├── async_rtc.py                            # Async RTC runtime & candidate lifecycle management
 │   ├── vision_ik.py                            # Multi-view pure-RGB 3D trajectory overlay projection & IK checks
 │   └── admission.py                            # Request admission & budget controls
-├── tests/                                      # Unit & regression test suite (190 RoboDive v3 tests passing)
+├── tests/                                      # Unit & regression test suite (210 RoboDive v3 tests passing)
 ├── hexashell/                                  # Unmodified upstream HexaShell (Apache-2.0, 0 diff)
 ├── robodive_v2/                                # Preserved RoboDive v2 baseline modules
 ├── README.md                                   # English README (this file)
@@ -187,7 +187,9 @@ vllm serve /path/to/SenseNova-RoboRSI-27B \
 | `CAG_BOK_SOLO_GRACE_S` | `0.0` | Grace window (e.g., `1.5s`) to harvest a second BoK candidate before falling back to solo execution |
 | `RTC_BOK_S1_BACKEND` / `RTC_CAG_S1_BACKEND` | inherit | Hybrid Dual-Backend S1 routing: e.g., `decision2` for idle BoK + `local_vllm` for `55–182 ms` in-flight CAG |
 | `RTC_BOK_PROMPT_MODE` | `lean` | BoK prompt format (`lean` concise AST summaries by default; `xray` structured state+AST) |
-| `CAG_MACRO_CHUNK` | `0` | Set `1` to allow multi-primitive macro-blocks on long-horizon dual-arm tasks |
+| `RTC_BOK_MULTI_EFFORT` / `RTC_BOK_DEEP_GRACE_S` | `0` / `3.0` | Set `1` for variable reasoning-intensity parallel BoK (`low`/`medium`/`xhigh`) with bounded deep-slot grace |
+| `CAG_MACRO_CHUNK` / `CAG_MACRO_CHUNK_LIBERO` | `0` / `0` | Set `1` to enable preemptible multi-primitive macro-action blocks on dual-arm / single-arm tasks |
+| `CAG_BG_EFFORT_MIX` / `CAG_MID_MOTION_DISPATCH_S` | `0` / `0.0` | Multi-effort background CAG slots & mid-motion fresh-RGB dispatch delay (seconds) |
 | `RTC_V373_TURN1_DEEP_ANCHOR` | `1` | Keeps Turn-1 reasoning deep (`>=50` tokens) to prevent shallow lock-in |
 | `DECISION2_LOCAL_API_BASES` / `DECISION2_LOCAL_MODEL` | Live S2 | Endpoint & model for open-source local VLM `S1` visual discrimination |
 

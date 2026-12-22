@@ -46,6 +46,8 @@ from .cag_pool import (  # noqa: F401 — re-exported for backwards-compatible i
     CandidatePool,
     LiveObsSnapshot,
     MACRO_CHUNK_GUIDANCE,
+    MACRO_CHUNK_LIBERO_GUIDANCE,
+    _sanitize_effort_tier,
     _ALLOWED_ERROR_NAMES,
     _BLOCKED_RETRACT_BRANCH_TYPES,
     _DEEP_SUBGOAL_BRANCH_TYPES,
@@ -142,6 +144,8 @@ class SlotSpec:
     scenario_label: str = ""
     scenario_prompt: str = ""
     temperature: Optional[float] = None
+    effort_tier: str = ""
+    mid_motion_only: bool = False
 
 
 _MOTION_ONLY_CONTINUATION_DIRECTIVE = (
@@ -659,6 +663,112 @@ def _build_dual_speed_slots(phase: str, cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
     return (s0, s1, s2, s3)
 
 
+def _derive_slot_effort_tier(slot: SlotSpec) -> str:
+    """Resolve canonical effort tier (`low` | `medium` | `high`) for a CAG background slot."""
+    explicit = _sanitize_effort_tier(slot.effort_tier)
+    if explicit:
+        return explicit
+    if not slot.enable_thinking:
+        return "low"
+    eff = str(slot.reasoning_effort or "").strip().lower()
+    if eff in ("high", "xhigh"):
+        return "high"
+    return "medium"
+
+
+def _build_bg_effort_mix_slots(cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
+    """Wave-6 Track B (`CAG_BG_EFFORT_MIX=1`): Variable-reasoning-intensity + complementary-role CAG slots.
+    Eliminates homogeneous clones by pairing ultra-fast low-effort reflex continuation, mid-motion compact-CoT
+    fresh-RGB adaptation, directional fine-alignment clearance, and contact-failure recovery."""
+    low_tok = max(64, min(512, int(cfg.bg_effort_low_max_tokens)))
+    med_tok = max(128, min(2048, int(cfg.bg_effort_med_max_tokens)))
+    use_mid_gate = bool(cfg.mid_motion_dispatch_s > 0.0)
+    s0 = SlotSpec(
+        slot_id=0,
+        branch_type="contingency_nominal",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=low_tok,
+        allow_fast_nominal_override=True,
+        scenario_label="nominal_success",
+        scenario_prompt=(
+            "Assume the currently executing motion block succeeds cleanly. Reuse already-computed 3D coordinates "
+            "and variables from the REPL history (never call perception functions) and emit ONLY the next-stage "
+            "executable physical motion `python` tool call (concise macro-block). " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.20,
+        effort_tier="low",
+        mid_motion_only=False,
+    )
+    s1 = SlotSpec(
+        slot_id=1,
+        branch_type="live_fresh_fast",
+        enable_thinking=True,
+        reasoning_effort="low",
+        max_tokens=med_tok,
+        scenario_label="live_fresh_mid_motion_med",
+        scenario_prompt=(
+            "Using the latest mid-motion live RGB frames and already-computed REPL coordinates/variables (no perception "
+            "calls), briefly verify spatial alignment, clearance, and gripper state, then emit ONLY the NEXT distinct "
+            "executable physical motion `python` tool call after the active cell completes. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.35,
+        effort_tier="medium",
+        mid_motion_only=use_mid_gate,
+    )
+    s2 = SlotSpec(
+        slot_id=2,
+        branch_type="contingency_misalign",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=low_tok,
+        allow_fast_nominal_override=False,
+        scenario_label="minor_misalignment",
+        scenario_prompt=(
+            "Assume the current motion finishes with a small 1-3cm lateral/vertical offset or stops slightly short of "
+            "target. Emit ONLY a corrective clearance-first fine-alignment executable physical motion `python` tool "
+            "call distinct from nominal continuation. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.35,
+        effort_tier="low",
+        mid_motion_only=False,
+    )
+    s3 = SlotSpec(
+        slot_id=3,
+        branch_type="live_fresh_fast",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=low_tok,
+        scenario_label="live_fresh_mid_motion_fast",
+        scenario_prompt=(
+            "Using the latest live RGB frames and already-computed REPL coordinates/variables (no perception calls), "
+            "emit ONLY the concise NEXT distinct executable physical motion `python` tool call (1-3 lines) after "
+            "the active cell finishes. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.45,
+        effort_tier="low",
+        mid_motion_only=use_mid_gate,
+    )
+    s4 = SlotSpec(
+        slot_id=4,
+        branch_type="contingency_recovery",
+        enable_thinking=True,
+        reasoning_effort="low",
+        max_tokens=med_tok,
+        allow_fast_nominal_override=False,
+        scenario_label="contact_failure_retry",
+        scenario_prompt=(
+            "Assume the current motion encounters slip, blocked contact, or an empty grasp. Briefly reason about safe "
+            "vertical clearance and emit ONLY a safe retract-and-retry executable physical motion `python` tool call. "
+            + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.45,
+        effort_tier="medium",
+        mid_motion_only=False,
+    )
+    return (s0, s1, s2, s3, s4)
+
+
 @dataclass(frozen=True)
 class _PrevMotionContext:
     hard_epoch: int = 0
@@ -691,6 +801,8 @@ class _InFlightRecord:
     turn_seq: int = 0
     soft_epoch: int = 0
     enable_thinking: bool = False
+    effort_tier: str = ""
+    mid_motion_dispatched: bool = False
     task: Optional[asyncio.Task[Any]] = None
 
 
@@ -740,10 +852,13 @@ class ContinuousS2Scheduler:
             "goto": _build_dual_speed_slots("goto", cfg),
             "other": _build_dual_speed_slots("other", cfg),
         }
+        self._bg_effort_mix_slots: Tuple[SlotSpec, ...] = _build_bg_effort_mix_slots(cfg)
         if cfg.dual_speed_enabled:
             slot_matrix = self._dual_speed_matrices["other"]
         elif cfg.phase_matrix_enabled:
             slot_matrix = PHASE_OTHER_MATRIX
+        elif cfg.bg_effort_mix_enabled:
+            slot_matrix = self._bg_effort_mix_slots
         elif cfg.rolling_live_fresh:
             slot_matrix = HYPERFLUID_SLOT_MATRIX
         else:
@@ -766,6 +881,15 @@ class ContinuousS2Scheduler:
             "CAG_CANCEL_INFLIGHT_ON_LIVE_S2", not bool(cfg.dual_speed_enabled)
         )
         self._cancelled_on_live_s2: int = 0
+        # Wave-6 Track B telemetry & mid-motion fresh-RGB dispatch state (guarded by _state_lock)
+        self._motion_durations_s: List[float] = []
+        self._macro_primitives_counts: List[int] = []
+        self._active_motion_start_ts: float = 0.0
+        self._motion_start_rgb_ts: float = 0.0
+        self._mid_motion_dispatched_key: Tuple[int, int] = (0, 0)
+        self._mid_motion_dispatched_slots: Set[int] = set()
+        self._mid_motion_fresh_spawned: int = 0
+        self._mid_motion_fresh_admitted: int = 0
         self._closed = False
         self._disabled_due_to_error = False
         self._init_error = ""
@@ -1028,6 +1152,10 @@ class ContinuousS2Scheduler:
                     blocked=new_blocked,
                 )
                 self._prev_motion_outcome_tuple = (new_blocked, new_reached, cur_he, m_seq_i)
+                if math.isfinite(dur) and 0.0 < dur <= 120.0:
+                    self._motion_durations_s.append(dur)
+                    if len(self._motion_durations_s) > 64:
+                        self._motion_durations_s = self._motion_durations_s[-64:]
 
     def build_delta_s1_context(
         self,
@@ -1206,6 +1334,17 @@ class ContinuousS2Scheduler:
                 progress_ledger=prev.progress_ledger,
             )
             self._live_snap = snap
+            if is_committed_action:
+                n_prims = len(snap.active_actions)
+                if n_prims == 0 and raw_act:
+                    try:
+                        n_prims = len(extract_structured_actions(raw_act))
+                    except Exception:
+                        n_prims = 0
+                if n_prims > 0:
+                    self._macro_primitives_counts.append(n_prims)
+                    if len(self._macro_primitives_counts) > 256:
+                        self._macro_primitives_counts = self._macro_primitives_counts[-256:]
             deep_age = self._cfg.deep_max_turn_age if self._cfg.dual_speed_enabled else 0
             deep_inflight_survived = 0
             # Wave-3.2: Under dual-speed cross-turn survival, pause NEW spawns during pure perception cells
@@ -1328,6 +1467,18 @@ class ContinuousS2Scheduler:
                 progress_ledger=prev.progress_ledger,
             )
             self._live_snap = snap
+            # Wave-6 (ENG-P1-02): Bind mid-motion freshness strictly to frame capture ts (`snap.obs_ts` / per-cam ts)
+            mono_now = time.monotonic()
+            if bool(snap.is_in_motion):
+                cur_mkey = (snap.hard_epoch, snap.motion_seq)
+                if cur_mkey != self._mid_motion_dispatched_key or self._active_motion_start_ts <= 0.0:
+                    self._active_motion_start_ts = mono_now
+                    self._motion_start_rgb_ts = float(snap.obs_ts) if math.isfinite(float(snap.obs_ts)) else mono_now
+                    self._mid_motion_dispatched_key = cur_mkey
+                    self._mid_motion_dispatched_slots.clear()
+            elif is_in_motion is False:
+                self._active_motion_start_ts = 0.0
+                self._motion_start_rgb_ts = 0.0
             # P1-11: Capture deep-copied pre-motion RGB & epoch-bound state snapshot on new motion start!
             if bool(is_in_motion) and snap.motion_seq > 0 and (
                 snap.motion_seq != self._prev_motion.motion_seq or snap.hard_epoch != self._prev_motion.hard_epoch
@@ -1390,6 +1541,10 @@ class ContinuousS2Scheduler:
             self._soft_epoch += 1
             self._prev_motion = _PrevMotionContext()
             self._prev_motion_outcome_tuple = None
+            self._active_motion_start_ts = 0.0
+            self._motion_start_rgb_ts = 0.0
+            self._mid_motion_dispatched_key = (new_hard, 0)
+            self._mid_motion_dispatched_slots.clear()
             # Lock order: _state_lock -> _pool._lock (strict DAG, zero cycle)
             removed = self._pool.drain_below_hard_epoch(new_hard)
             stale_tasks = [
@@ -1719,7 +1874,80 @@ class ContinuousS2Scheduler:
             mat = PHASE_OTHER_MATRIX
         return mat[: max(1, min(len(mat), self._effective_concurrency))]
 
-    def _pick_next_slot(self, snap: Optional[LiveObsSnapshot] = None) -> Optional[SlotSpec]:
+    def _compute_mid_motion_delay_s_locked(self) -> float:
+        """Compute adaptive mid-motion dispatch delay from rolling motion_dur_p50 (caller holds `_state_lock`)."""
+        base_s = float(self._cfg.mid_motion_dispatch_s)
+        if base_s <= 0.0:
+            return 0.0
+        if len(self._motion_durations_s) >= 3:
+            ordered = sorted(self._motion_durations_s)
+            p50 = ordered[len(ordered) // 2]
+            return min(base_s, max(0.35, float(self._cfg.mid_motion_dispatch_frac) * p50))
+        return base_s
+
+    def _slot_mid_motion_status_locked(
+        self,
+        sl: SlotSpec,
+        snap: LiveObsSnapshot,
+        now_mono: float,
+    ) -> Tuple[bool, bool]:
+        """Return `(allowed_now, is_mid_motion_dispatched)` under `_state_lock`.
+        ENG-P1-01: `mid_motion_only` slots NEVER dispatch outside motion.
+        ENG-P1-02: Require >=1 valid attachable RGB frame captured >= `_active_motion_start_ts` within `max_obs_age_s`.
+        ENG-P1-03: Deduplicate per `(hard_epoch, motion_seq)` unconditionally (even when `rolling_live_fresh=True`)."""
+        mmd_s = float(self._cfg.mid_motion_dispatch_s)
+        is_fresh_slot = bool(sl.mid_motion_only or sl.branch_type.startswith("live_fresh"))
+        if mmd_s <= 0.0 or not is_fresh_slot:
+            return True, False
+        if not snap.is_in_motion:
+            return (not sl.mid_motion_only), False
+        if self._active_motion_start_ts <= 0.0:
+            return False, False
+        target_delay = self._compute_mid_motion_delay_s_locked()
+        elapsed = max(0.0, float(now_mono) - self._active_motion_start_ts)
+        if elapsed < target_delay:
+            return False, False
+        # ENG-P1-02: Require >=1 valid attachable RGB image captured STRICTLY AFTER motion start (`cam_ts > _motion_start_rgb_ts`)
+        # and within `[0, max_obs_age_s]` of `now_mono` (never consume dedup on pre-motion or stale/empty frames!).
+        max_age = float(self._cfg.max_obs_age_s)
+        fresh_cam_found = False
+        for img, cam_ts in (
+            (snap.primary_rgb, snap.primary_rgb_ts),
+            (snap.wrist_rgb, snap.wrist_rgb_ts),
+            (snap.left_wrist_rgb, snap.left_wrist_rgb_ts),
+        ):
+            if not _has_valid_rgb_image(img):
+                continue
+            if not isinstance(cam_ts, (int, float)) or isinstance(cam_ts, bool):
+                continue
+            cts = float(cam_ts)
+            if not math.isfinite(cts) or cts <= 0.0:
+                continue
+            if cts > self._motion_start_rgb_ts and 0.0 <= (float(now_mono) - cts) <= max_age:
+                fresh_cam_found = True
+                break
+        if not fresh_cam_found:
+            return False, False
+        cur_mkey = (snap.hard_epoch, snap.motion_seq)
+        if cur_mkey == self._mid_motion_dispatched_key and sl.slot_id in self._mid_motion_dispatched_slots:
+            return False, False
+        return True, True
+
+    def _pick_next_slot(
+        self,
+        snap: Optional[LiveObsSnapshot] = None,
+        *,
+        now_mono: Optional[float] = None,
+    ) -> Optional[SlotSpec]:
+        if (
+            now_mono is not None
+            and not isinstance(now_mono, bool)
+            and isinstance(now_mono, (int, float))
+            and math.isfinite(float(now_mono))
+        ):
+            eff_now = float(now_mono)
+        else:
+            eff_now = time.monotonic()
         with self._state_lock:
             eff_snap = snap if snap is not None else self._live_snap
             slots = self._active_phase_slots(eff_snap)
@@ -1734,6 +1962,9 @@ class ContinuousS2Scheduler:
                         and self._cfg.deep_max_turn_age > 0
                         and self._pool.has_fresh_deep_subgoal(eff_snap, max_turn_age=1)
                     ):
+                        continue
+                    mm_ok, _mm_tag = self._slot_mid_motion_status_locked(sl, eff_snap, eff_now)
+                    if not mm_ok:
                         continue
                     self._rr_slot_cursor = (idx + 1) % n
                     return sl
@@ -1806,7 +2037,7 @@ class ContinuousS2Scheduler:
             if self._last_spawn_ts > 0.0 and elapsed < min_gap:
                 return
 
-        slot = self._pick_next_slot(snap)
+        slot = self._pick_next_slot(snap, now_mono=now)
         if slot is None:
             return
         ep_url, model_name, api_key = self._pick_endpoint(slot)
@@ -1835,12 +2066,23 @@ class ContinuousS2Scheduler:
                 or _ends_with_unresolved_tool_call(snap.conv_wire)
             ):
                 return
-            # P1-01: Revalidate that `slot` still belongs to `_active_phase_slots(snap)` (prevents phase-switch TOCTOU!)
+            # P1-01 & ENG-P1-02: Re-sample monotonic clock under lock & revalidate phase + mid-motion gate (zero TOCTOU!)
+            now_final = time.monotonic()
             if slot not in self._active_phase_slots(snap):
                 return
+            mm_ok, is_mid_dispatched = self._slot_mid_motion_status_locked(slot, snap, now_final)
+            if not mm_ok:
+                return
+            if is_mid_dispatched:
+                cur_mkey = (snap.hard_epoch, snap.motion_seq)
+                if cur_mkey != self._mid_motion_dispatched_key:
+                    self._mid_motion_dispatched_key = cur_mkey
+                    self._mid_motion_dispatched_slots.clear()
+                self._mid_motion_dispatched_slots.add(slot.slot_id)
+                self._mid_motion_fresh_spawned += 1
             self._req_seq += 1
             req_id = f"cag-{self._req_seq:04d}-s{slot.slot_id}"
-            self._last_spawn_ts = now
+            self._last_spawn_ts = now_final
             self._last_spawn_obs_epoch = snap.obs_epoch
             self._spawned_total += 1
             rec = _InFlightRecord(
@@ -1849,10 +2091,12 @@ class ContinuousS2Scheduler:
                 branch_type=slot.branch_type,
                 obs_epoch=snap.obs_epoch,
                 hard_epoch=snap.hard_epoch,
-                spawn_ts=now,
+                spawn_ts=now_final,
                 turn_seq=snap.turn_seq,
                 soft_epoch=self._soft_epoch,
                 enable_thinking=bool(slot.enable_thinking),
+                effort_tier=_derive_slot_effort_tier(slot),
+                mid_motion_dispatched=is_mid_dispatched,
             )
             self._inflight[req_id] = rec
             self._inflight_slots.add(slot.slot_id)
@@ -2012,7 +2256,9 @@ class ContinuousS2Scheduler:
             if ledger_txt:
                 state_lines.append(ledger_txt)
         state_lines.append(slot.scenario_prompt)
-        if self._cfg.macro_chunk:
+        if self._cfg.macro_chunk_libero:
+            state_lines.append(MACRO_CHUNK_LIBERO_GUIDANCE.strip())
+        elif self._cfg.macro_chunk:
             state_lines.append(MACRO_CHUNK_GUIDANCE)
 
         parts: List[Dict[str, Any]] = [{"type": "text", "text": "\n".join(state_lines)}]
@@ -2096,9 +2342,9 @@ class ContinuousS2Scheduler:
             else (0.4 if slot.branch_type.startswith("live_fresh") else 0.2)
         )
         eff_max_tokens = (
-            max(64, min(int(slot.max_tokens), int(self._cfg.bg_max_tokens)))
-            if (not slot.enable_thinking)
-            else int(slot.max_tokens)
+            max(64, int(slot.max_tokens))
+            if (slot.enable_thinking or self._cfg.bg_effort_mix_enabled)
+            else max(64, min(int(slot.max_tokens), int(self._cfg.bg_max_tokens)))
         )
         payload: Dict[str, Any] = {
             "model": model_name,
@@ -2498,6 +2744,8 @@ class ContinuousS2Scheduler:
                 prompt_tokens=prompt_tok,
                 completion_tokens=comp_tok,
                 reasoning_tokens=reas_tok,
+                effort_tier=rec.effort_tier or _derive_slot_effort_tier(slot),
+                mid_motion_dispatched=bool(rec.mid_motion_dispatched),
             )
 
             # P1-03 + v3.9.1 + Wave-3.2: Atomic hard_epoch + turn_seq check (with bounded cross-turn window for deep_subgoal_next)
@@ -2554,6 +2802,8 @@ class ContinuousS2Scheduler:
                 self._completion_tokens_total += comp_tok
                 if admitted_cand is not None:
                     self._supply_done_ts.append(done_ts)
+                    if admitted_cand.mid_motion_dispatched:
+                        self._mid_motion_fresh_admitted += 1
                     if not slot.enable_thinking:
                         lat_s = done_ts - rec.spawn_ts
                         if math.isfinite(lat_s) and 0.0 < lat_s <= 30.0:
@@ -2617,6 +2867,21 @@ class ContinuousS2Scheduler:
                 if self._supply_done_ts[i] >= self._supply_done_ts[i - 1]
             ]
             supply_p50 = round(sorted(dts)[len(dts) // 2], 3) if dts else 0.0
+            motion_dur_p50 = (
+                round(sorted(self._motion_durations_s)[len(self._motion_durations_s) // 2], 3)
+                if self._motion_durations_s
+                else 0.0
+            )
+            macro_prims = (
+                round(sum(self._macro_primitives_counts) / len(self._macro_primitives_counts), 3)
+                if self._macro_primitives_counts
+                else 0.0
+            )
+            bg_cancel_waste = (
+                round(min(1.0, max(0.0, self._cancelled_total / self._spawned_total)), 4)
+                if self._spawned_total > 0
+                else 0.0
+            )
             return {
                 "cag_spawned": self._spawned_total,
                 "cag_completed": self._completed_total,
@@ -2628,6 +2893,11 @@ class ContinuousS2Scheduler:
                 "cag_prompt_tokens": self._prompt_tokens_total,
                 "cag_completion_tokens": self._completion_tokens_total,
                 "cag_init_error": self._init_error,
+                "macro_primitives_per_turn": macro_prims,
+                "motion_dur_p50": motion_dur_p50,
+                "bg_cancel_waste_rate": bg_cancel_waste,
+                "mid_motion_fresh_spawned": self._mid_motion_fresh_spawned,
+                "mid_motion_fresh_admitted": self._mid_motion_fresh_admitted,
             }
 
 
@@ -2670,6 +2940,8 @@ class ContinuousS1Consumer:
         self._hits_deep_subgoal = 0
         self._deep_presented_to_s1 = 0
         self._hits_recovery = 0
+        self._hits_by_effort_tier: Dict[str, int] = {"low": 0, "medium": 0, "high": 0}
+        self._hits_mid_motion_fresh = 0
         self._join_wait_extended = 0
         self._multi_gather_waits = 0
         self._multi_gather_hits = 0
@@ -3413,8 +3685,13 @@ class ContinuousS1Consumer:
                 if outcome_matched and consumed.branch_type in _OUTCOME_GATED_RECOVERY_BRANCHES:
                     self._hits_recovery += 1
 
-                # P1-18: Update _last_commit_tcp, _last_holding, and zero_progress_consec ONLY on committed hits!
+                # P1-18: Update _last_commit_tcp, _last_holding, zero_progress_consec, and Wave-6 hit tiers ONLY on committed hits!
                 with self._lock:
+                    tier_tok = _sanitize_effort_tier(getattr(consumed, "effort_tier", ""))
+                    if tier_tok in self._hits_by_effort_tier:
+                        self._hits_by_effort_tier[tier_tok] += 1
+                    if bool(getattr(consumed, "mid_motion_dispatched", False)):
+                        self._hits_mid_motion_fresh += 1
                     if consumed.is_fresh:
                         self._fresh_consec += 1
                         self._stale_consec = 0
@@ -3590,6 +3867,9 @@ class ContinuousS1Consumer:
         )
 
     def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            tier_hits_snap = dict(self._hits_by_effort_tier)
+            mid_fresh_hits_snap = int(self._hits_mid_motion_fresh)
         tot_hits = self._hits_fresh + self._hits_contingency + self._hits_joined
         p50_ms = (
             round(sorted(self._s1_latencies_ms)[len(self._s1_latencies_ms) // 2], 1)
@@ -3605,6 +3885,8 @@ class ContinuousS1Consumer:
             "cag_hits_deep_subgoal": self._hits_deep_subgoal,
             "cag_deep_presented_to_s1": self._deep_presented_to_s1,
             "cag_hits_recovery": self._hits_recovery,
+            "cag_bg_effort_tier_hits": tier_hits_snap,
+            "mid_motion_fresh_hits": mid_fresh_hits_snap,
             "cag_join_wait_extended": self._join_wait_extended,
             "cag_multi_gather_waits": self._multi_gather_waits,
             "cag_multi_gather_hits": self._multi_gather_hits,
@@ -3770,6 +4052,9 @@ class CAGEngine:
             "cag_concurrency": int(self.config.concurrency),
             "cag_stagger_s": float(self.config.stagger_s),
             "cag_macro_chunk": bool(self.config.macro_chunk),
+            "cag_macro_chunk_libero": bool(self.config.macro_chunk_libero),
+            "cag_bg_effort_mix_enabled": bool(self.config.bg_effort_mix_enabled),
+            "cag_mid_motion_dispatch_s": float(self.config.mid_motion_dispatch_s),
             "cag_rolling_live_fresh": bool(self.config.rolling_live_fresh),
             "cag_dual_speed_enabled": bool(self.config.dual_speed_enabled),
             "cag_deep_reasoning_effort": str(self.config.deep_reasoning_effort),

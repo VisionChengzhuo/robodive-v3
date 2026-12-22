@@ -19,9 +19,10 @@ import re
 import ssl
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import httpx
 
@@ -580,6 +581,514 @@ def classify_reply(
     return _ClassifiedReply(racer_idx, endpoint_url, reply, "no_tool", arrived_at=arrived_at, event=ev)
 
 
+_MULTI_EFFORT_TIERS: Tuple[str, ...] = ("low", "medium", "high")
+_CONTACT_CALL_NAMES = frozenset({"gripper", "grasp", "release", "open_gripper", "close_gripper", "set_gripper"})
+_STRATEGY_HINT_CLEARANCE = (
+    "Strategy note: prioritize safe vertical and lateral clearance with clean end-effector alignment before contact."
+)
+_STRATEGY_HINT_DEEP_GEOM = (
+    "Strategy note: verify 3D target geometry, approach clearance, grasp/contact feasibility, and recovery from any prior offset before committing."
+)
+_STRATEGY_HINT_DEEP_ALT = (
+    "Strategy note: consider an alternative feasible approach direction or clearance recovery path if the direct trajectory risks collision or misalignment."
+)
+
+
+@dataclass(frozen=True)
+class _EffortSlotSpec:
+    """Stratified per-racer reasoning intensity & task-agnostic strategy spec (aligned with 27B chat_template.jinja)."""
+
+    tier: str  # "low" | "medium" | "high"
+    wire_effort: str  # "none" (enable_thinking=False) | "low" | "medium" | "xhigh"
+    enable_thinking: bool
+    max_tokens: int
+    temperature: float
+    strategy_label: str
+    strategy_hint: str = ""
+
+
+def _resolve_multi_effort_slot(
+    racer_idx: int,
+    live_k: int,
+    *,
+    low_enable_thinking: bool,
+    low_max_tokens: int,
+    med_max_tokens: int,
+    high_max_tokens: int,
+    strategy_diversity: bool,
+) -> _EffortSlotSpec:
+    """Stratify K parallel BoK racers across distinct reasoning intensities and task-agnostic strategies.
+
+    Strictly emits only `SenseNova-RoboRSI-27B/chat_template.jinja`-valid effort controls:
+    `enable_thinking=False` (NoThink), `"low"`, `"medium"`, or `"xhigh"` (NEVER invalid `"high"`).
+    """
+    low_spec = _EffortSlotSpec(
+        tier="low",
+        wire_effort=("low" if low_enable_thinking else "none"),
+        enable_thinking=bool(low_enable_thinking),
+        max_tokens=int(low_max_tokens),
+        temperature=0.30,
+        strategy_label="fast_reflex",
+        strategy_hint="",
+    )
+    med_direct = _EffortSlotSpec(
+        tier="medium",
+        wire_effort="medium",
+        enable_thinking=True,
+        max_tokens=int(med_max_tokens),
+        temperature=0.55,
+        strategy_label="direct_nominal",
+        strategy_hint="",
+    )
+    med_clearance = _EffortSlotSpec(
+        tier="medium",
+        wire_effort="medium",
+        enable_thinking=True,
+        max_tokens=int(med_max_tokens),
+        temperature=0.70,
+        strategy_label="clearance_align",
+        strategy_hint=_STRATEGY_HINT_CLEARANCE if strategy_diversity else "",
+    )
+    high_geom = _EffortSlotSpec(
+        tier="high",
+        wire_effort="xhigh",
+        enable_thinking=True,
+        max_tokens=int(high_max_tokens),
+        temperature=0.60,
+        strategy_label="deep_geometry",
+        strategy_hint=_STRATEGY_HINT_DEEP_GEOM if strategy_diversity else "",
+    )
+    high_alt = _EffortSlotSpec(
+        tier="high",
+        wire_effort="xhigh",
+        enable_thinking=True,
+        max_tokens=int(high_max_tokens),
+        temperature=0.80,
+        strategy_label="deep_alternative",
+        strategy_hint=_STRATEGY_HINT_DEEP_ALT if strategy_diversity else "",
+    )
+
+    if live_k <= 1:
+        return med_direct
+    if live_k == 2:
+        return med_direct if racer_idx == 0 else high_geom
+    if live_k == 3:
+        if racer_idx == 0:
+            return low_spec
+        if racer_idx == 1:
+            return med_direct
+        return high_geom
+    if live_k == 4:
+        if racer_idx == 0:
+            return low_spec
+        if racer_idx == 1:
+            return med_direct
+        if racer_idx == 2:
+            return med_clearance
+        return high_geom
+    # live_k >= 5: 1 low + 2 diverse medium + 2 diverse high (xhigh)
+    if racer_idx == 0:
+        return low_spec
+    if racer_idx == 1:
+        return med_direct
+    if racer_idx == 2:
+        return med_clearance
+    if racer_idx == 3:
+        return high_geom
+    return high_alt
+
+
+def _append_trailing_strategy_hint(messages: Any, hint: str) -> Any:
+    """Copy-on-write append a short task-agnostic hint at the tail (preserves vLLM KV prefix & role order)."""
+    if not hint or not isinstance(messages, list) or not messages:
+        return messages
+    last = messages[-1]
+    if not isinstance(last, Mapping):
+        return messages
+    role = str(last.get("role") or "").strip().lower()
+    if role == "user":
+        new_msgs = list(messages)
+        new_last = dict(last)
+        content = new_last.get("content")
+        if isinstance(content, str):
+            new_last["content"] = f"{content}\n\n{hint}" if content.strip() else hint
+        elif isinstance(content, list):
+            new_content = list(content)
+            new_content.append({"type": "text", "text": hint})
+            new_last["content"] = new_content
+        else:
+            return messages
+        new_msgs[-1] = new_last
+        return new_msgs
+    if role == "tool":
+        new_msgs = list(messages)
+        new_msgs.append({"role": "user", "content": hint})
+        return new_msgs
+    return messages
+
+
+_SIMPLE_GOTO_KWARGS = frozenset({"pos", "xyz", "target", "angles", "angles_deg", "rpy", "arm", "speed", "grip"})
+_SIMPLE_ROBOT_ROOTS = frozenset({"robot", "session"})
+_ARM_NAMES = frozenset({"left", "right"})
+_RESERVED_GOTO_NAMES = frozenset({"robot", "session", "left", "right", "goto", "print"})
+
+
+def _eval_simple_value(node: ast.AST, local_vars: Mapping[str, Any], depth: int = 0) -> Tuple[bool, Any]:
+    """Strictly evaluate a pure constant / 3-tuple / local literal variable (depth <= 12; zero calls/attrs/control flow)."""
+    if depth > 12:
+        return False, None
+    if isinstance(node, ast.Constant):
+        v = node.value
+        if v is None or type(v) is str or type(v) is bool:
+            return True, v
+        fv = _as_finite_float(v)
+        if fv is not None:
+            return True, fv
+        return False, None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        ok, inner = _eval_simple_value(node.operand, local_vars, depth + 1)
+        if not ok or type(inner) is bool:
+            return False, None
+        fv = _as_finite_float(inner)
+        if fv is None:
+            return False, None
+        return True, (-fv if isinstance(node.op, ast.USub) else fv)
+    if isinstance(node, ast.Name):
+        if node.id in local_vars:
+            return True, local_vars[node.id]
+        return False, None
+    if isinstance(node, (ast.Tuple, ast.List)):
+        if len(node.elts) > 6:
+            return False, None
+        items: List[Any] = []
+        for elt in node.elts:
+            ok, val = _eval_simple_value(elt, local_vars, depth + 1)
+            if not ok:
+                return False, None
+            items.append(val)
+        return True, tuple(items)
+    return False, None
+
+
+def _as_xyz_tuple(val: Any) -> Optional[Tuple[float, float, float]]:
+    if not isinstance(val, (tuple, list)) or len(val) != 3:
+        return None
+    out: List[float] = []
+    for c in val:
+        fv = _as_finite_float(c)
+        if fv is None:
+            return None
+        out.append(fv)
+    return (out[0], out[1], out[2])
+
+
+def _parse_direct_goto_receiver(func: ast.AST) -> Optional[str]:
+    """Return canonical receiver arm (`'left'`, `'right'`, or `'default'`) ONLY for direct allowlisted `goto` calls."""
+    if isinstance(func, ast.Name):
+        return "default" if func.id == "goto" else None
+    if isinstance(func, ast.Attribute) and func.attr == "goto":
+        recv = func.value
+        if isinstance(recv, ast.Name):
+            if recv.id in _SIMPLE_ROBOT_ROOTS:
+                return "default"
+            if recv.id in _ARM_NAMES:
+                return recv.id
+            return None
+        if isinstance(recv, ast.Attribute) and isinstance(recv.value, ast.Name):
+            if recv.value.id in _SIMPLE_ROBOT_ROOTS and recv.attr in _ARM_NAMES:
+                return recv.attr
+            return None
+    return None
+
+
+def _is_direct_readonly_state_call(call: ast.Call) -> bool:
+    if call.args or call.keywords:
+        return False
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "state":
+        if isinstance(call.func.value, ast.Name) and call.func.value.id in _SIMPLE_ROBOT_ROOTS:
+            return True
+    return False
+
+
+def _parse_simple_non_contact_goto(
+    code: str,
+) -> Optional[Tuple[str, Tuple[float, float, float], bool, Optional[Tuple[float, float, float]]]]:
+    """Strict positive-allowlist AST verifier (P1-02 / P1-03).
+
+    Returns `(canonical_arm, ast_xyz, has_orient_arg, ast_angles)` ONLY when the ENTIRE cell is provably
+    straight-line `Expr`/`Assign` code (no `AnnAssign`, no reserved-name shadowing, no unresolved `Name`)
+    containing **EXACTLY ONE** direct single-arm non-contact `goto` call whose target `(x,y,z)` and any
+    orientation resolve strictly from literals or literal-bound local variables in the cell.
+    Returns `None` (fail-closed) on any ambiguity, syntax/parse/recursion error, or unsupported construct.
+    """
+    if type(code) is not str or not code.strip() or len(code) > 4096:
+        return None
+    try:
+        tree = ast.parse(code, mode="exec")
+        if not tree.body or len(tree.body) > 12:
+            return None
+
+        local_vars: Dict[str, Any] = {}
+        goto_matches: List[Tuple[str, Tuple[float, float, float], bool, Optional[Tuple[float, float, float]]]] = []
+
+        def _validate_goto_call(
+            call: ast.Call,
+        ) -> Optional[Tuple[str, Tuple[float, float, float], bool, Optional[Tuple[float, float, float]]]]:
+            recv_arm = _parse_direct_goto_receiver(call.func)
+            if recv_arm is None:
+                return None
+            if any(isinstance(a, ast.Starred) for a in call.args):
+                return None
+            if len(call.args) > 2:
+                return None
+            for kw in call.keywords:
+                if kw.arg is None or kw.arg not in _SIMPLE_GOTO_KWARGS:
+                    return None
+
+            kw_map: Dict[str, ast.AST] = {}
+            for kw in call.keywords:
+                assert kw.arg is not None
+                if kw.arg in kw_map:
+                    return None
+                kw_map[kw.arg] = kw.value
+
+            if "grip" in kw_map:
+                g_node = kw_map["grip"]
+                if not (
+                    isinstance(g_node, ast.Constant)
+                    and (g_node.value is None or (type(g_node.value) is str and not g_node.value.strip()))
+                ):
+                    return None
+
+            canonical_arm = recv_arm
+            if "arm" in kw_map:
+                a_node = kw_map["arm"]
+                if not (isinstance(a_node, ast.Constant) and type(a_node.value) is str):
+                    return None
+                kw_arm = a_node.value.strip().lower()
+                if kw_arm not in _ARM_NAMES:
+                    return None
+                if recv_arm in _ARM_NAMES and recv_arm != kw_arm:
+                    return None
+                canonical_arm = kw_arm
+
+            # Strictly resolve EVERY argument from literals or literal-bound local variables (reject unresolved Names!)
+            for a in call.args:
+                ok_v, _ = _eval_simple_value(a, local_vars)
+                if not ok_v:
+                    return None
+            for k_name, k_val in kw_map.items():
+                if k_name in ("grip", "arm"):
+                    continue
+                ok_v, _ = _eval_simple_value(k_val, local_vars)
+                if not ok_v:
+                    return None
+
+            target_node: Optional[ast.AST] = None
+            if call.args:
+                target_node = call.args[0]
+            for tk in ("pos", "xyz", "target"):
+                if tk in kw_map:
+                    if target_node is not None:
+                        return None
+                    target_node = kw_map[tk]
+            if target_node is None:
+                return None
+
+            ok_t, t_val = _eval_simple_value(target_node, local_vars)
+            if not ok_t:
+                return None
+            ast_xyz = _as_xyz_tuple(t_val)
+            if ast_xyz is None:
+                return None
+
+            orient_node: Optional[ast.AST] = None
+            if len(call.args) >= 2:
+                orient_node = call.args[1]
+            for ok_k in ("angles", "angles_deg", "rpy"):
+                if ok_k in kw_map:
+                    if orient_node is not None:
+                        return None
+                    orient_node = kw_map[ok_k]
+            has_orient_arg = orient_node is not None
+            ast_angles: Optional[Tuple[float, float, float]] = None
+            if orient_node is not None:
+                ok_o, o_val = _eval_simple_value(orient_node, local_vars)
+                if not ok_o:
+                    return None
+                if o_val is None:
+                    has_orient_arg = False
+                else:
+                    ast_angles = _as_xyz_tuple(o_val)
+                    if ast_angles is None:
+                        return None
+            return (canonical_arm, ast_xyz, has_orient_arg, ast_angles)
+
+        def _validate_call_expr(call: ast.Call) -> bool:
+            if _is_direct_readonly_state_call(call):
+                return True
+            if isinstance(call.func, ast.Name) and call.func.id == "print":
+                if call.keywords or any(isinstance(a, ast.Starred) for a in call.args):
+                    return False
+                for a in call.args:
+                    if isinstance(a, ast.Call):
+                        if _is_direct_readonly_state_call(a):
+                            continue
+                        gm = _validate_goto_call(a)
+                        if gm is None:
+                            return False
+                        goto_matches.append(gm)
+                        continue
+                    ok_v, _ = _eval_simple_value(a, local_vars)
+                    if not ok_v:
+                        return False
+                return True
+            gm = _validate_goto_call(call)
+            if gm is not None:
+                goto_matches.append(gm)
+                return True
+            return False
+
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Expr):
+                if not isinstance(stmt.value, ast.Call):
+                    return None
+                if not _validate_call_expr(stmt.value):
+                    return None
+            elif isinstance(stmt, ast.Assign):
+                if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+                    return None
+                var_name = stmt.targets[0].id
+                if var_name in _RESERVED_GOTO_NAMES:
+                    return None
+                if isinstance(stmt.value, ast.Call):
+                    if not _validate_call_expr(stmt.value):
+                        return None
+                    local_vars.pop(var_name, None)
+                else:
+                    ok_v, val = _eval_simple_value(stmt.value, local_vars)
+                    if not ok_v:
+                        return None
+                    local_vars[var_name] = val
+            else:
+                # Reject AnnAssign (executable annotations) and all control-flow/other statements fail-closed
+                return None
+
+        if len(goto_matches) != 1:
+            return None
+        return goto_matches[0]
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+
+def _candidate_has_contact_transition(cand: _ClassifiedReply) -> bool:
+    """Fail-closed positive-allowlist check (P1-02): True unless code is provably a single straight-line non-contact goto."""
+    return _parse_simple_non_contact_goto(cand.code or "") is None
+
+
+def _extract_candidate_consensus_sig(
+    cand: _ClassifiedReply,
+) -> Optional[Tuple[str, str, Tuple[float, float, float], Optional[Tuple[float, float, float]]]]:
+    """Strict single-goto consensus signature (P1-03): returns `('goto', canonical_arm, xyz, angles_deg)` or `None`."""
+    parsed = _parse_simple_non_contact_goto(cand.code or "")
+    if parsed is None:
+        return None
+    ast_arm, ast_xyz, has_orient_arg, ast_angles = parsed
+    if len(cand.targets_xyz) != 1:
+        return None
+    pt = _as_xyz_tuple(cand.targets_xyz[0])
+    if pt is None:
+        return None
+    dx, dy, dz = ast_xyz[0] - pt[0], ast_xyz[1] - pt[1], ast_xyz[2] - pt[2]
+    if (dx * dx + dy * dy + dz * dz) > 1e-8:
+        return None
+    pt = ast_xyz
+
+    # Verify unambiguous arm identity between AST call and classifier metadata
+    cls_arm = str(cand.arm or "").strip().lower()
+    if ast_arm in _ARM_NAMES:
+        if cls_arm and cls_arm != ast_arm:
+            return None
+        canonical_arm = ast_arm
+    else:
+        if cls_arm:
+            return None
+        canonical_arm = "default"
+
+    ang_norm: Optional[Tuple[float, float, float]] = None
+    if has_orient_arg:
+        ang_norm = _as_xyz_tuple(cand.angles_deg)
+        if ang_norm is None or ast_angles is None:
+            return None
+        if not _angles_within_deg(ast_angles, ang_norm, max_deg=1e-2):
+            return None
+        ang_norm = ast_angles
+    elif cand.angles_deg is not None:
+        return None
+
+    return ("goto", canonical_arm, pt, ang_norm)
+
+
+def _angles_within_deg(
+    a: Optional[Tuple[float, float, float]],
+    b: Optional[Tuple[float, float, float]],
+    max_deg: float = 15.0,
+) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    for va, vb in zip(a, b):
+        diff = abs((va - vb + 180.0) % 360.0 - 180.0)
+        if diff > max_deg:
+            return False
+    return True
+
+
+def _has_tight_spatial_consensus(cands: Sequence[_ClassifiedReply], radius_m: float) -> bool:
+    """True ONLY when >=2 single-target non-contact action candidates share arm/op, orientation (<=15 deg), and lie within `radius_m` 3D."""
+    rad = _as_finite_float(radius_m)
+    if rad is None or rad <= 0.0 or len(cands) < 2:
+        return False
+    sigs: List[Tuple[str, str, Tuple[float, float, float], Optional[Tuple[float, float, float]]]] = []
+    for c in cands:
+        sig = _extract_candidate_consensus_sig(c)
+        if sig is None:
+            return False
+        sigs.append(sig)
+    base_op, base_arm, _, _ = sigs[0]
+    for op, arm, _, _ in sigs[1:]:
+        if op != base_op or arm != base_arm:
+            return False
+    rad_sq = rad * rad
+    for i in range(len(sigs)):
+        x1, y1, z1 = sigs[i][2]
+        ang1 = sigs[i][3]
+        for j in range(i + 1, len(sigs)):
+            x2, y2, z2 = sigs[j][2]
+            dx, dy, dz = x1 - x2, y1 - y2, z1 - z2
+            if (dx * dx + dy * dy + dz * dz) > rad_sq:
+                return False
+            if not _angles_within_deg(ang1, sigs[j][3], max_deg=15.0):
+                return False
+    return True
+
+
+def _summarize_tier_latencies(samples: Mapping[str, Sequence[float]]) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for tier in _MULTI_EFFORT_TIERS:
+        vals = sorted(v for v in samples.get(tier, ()) if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0.0)
+        if not vals:
+            out[tier] = {"count": 0, "mean_s": 0.0, "p50_s": 0.0}
+        else:
+            out[tier] = {
+                "count": len(vals),
+                "mean_s": round(sum(vals) / len(vals), 3),
+                "p50_s": round(vals[len(vals) // 2], 3),
+            }
+    return out
+
+
 def _select_action_unbiased(
     verdict: Any,
     n_cands: int,
@@ -1032,6 +1541,14 @@ class AgenticRtcGateway(Gateway):
         idle_min_prob: Optional[float] = None,
         bok_timeout_s: Optional[float] = None,
         bok_solo_grace_s: Optional[float] = None,
+        multi_effort_enabled: Optional[bool] = None,
+        bok_low_enable_thinking: Optional[bool] = None,
+        bok_low_max_tokens: Optional[int] = None,
+        bok_med_max_tokens: Optional[int] = None,
+        bok_high_max_tokens: Optional[int] = None,
+        bok_deep_grace_s: Optional[float] = None,
+        bok_consensus_m: Optional[float] = None,
+        bok_strategy_diversity: Optional[bool] = None,
         admission: Optional[LoadAdmissionController] = None,
         decision2_client: Any = None,
         cag_decision2_client: Any = None,
@@ -1190,6 +1707,48 @@ class AgenticRtcGateway(Gateway):
             raw_grace = _env_float("CAG_BOK_SOLO_GRACE_S", 1.5, minimum=0.0)
             self._bok_solo_grace_s = max(0.0, min(5.0, raw_grace)) if math.isfinite(raw_grace) else 1.5
 
+        # Wave-6 Track A: Multi-Effort + Diverse-Strategy Parallel BoK (default OFF -> 0 drift to Wave-5 dd2b07a!)
+        self._multi_effort_enabled = (
+            bool(multi_effort_enabled)
+            if multi_effort_enabled is not None
+            else _env_bool("RTC_BOK_MULTI_EFFORT", False)
+        )
+        self._bok_low_enable_thinking = (
+            bool(bok_low_enable_thinking)
+            if bok_low_enable_thinking is not None
+            else _env_bool("RTC_BOK_LOW_ENABLE_THINKING", False)
+        )
+        default_low_mt = 1024 if self._bok_low_enable_thinking else 384
+        if bok_low_max_tokens is not None and not isinstance(bok_low_max_tokens, bool) and isinstance(bok_low_max_tokens, int):
+            self._bok_low_max_tokens = max(128, min(8192, bok_low_max_tokens))
+        else:
+            self._bok_low_max_tokens = max(128, min(8192, _env_int("RTC_BOK_LOW_MAX_TOKENS", default_low_mt, minimum=128)))
+        if bok_med_max_tokens is not None and not isinstance(bok_med_max_tokens, bool) and isinstance(bok_med_max_tokens, int):
+            self._bok_med_max_tokens = max(256, min(8192, bok_med_max_tokens))
+        else:
+            self._bok_med_max_tokens = max(256, min(8192, _env_int("RTC_BOK_MED_MAX_TOKENS", 1024, minimum=256)))
+        if bok_high_max_tokens is not None and not isinstance(bok_high_max_tokens, bool) and isinstance(bok_high_max_tokens, int):
+            self._bok_high_max_tokens = max(512, min(8192, bok_high_max_tokens))
+        else:
+            self._bok_high_max_tokens = max(512, min(8192, _env_int("RTC_BOK_HIGH_MAX_TOKENS", 2560, minimum=512)))
+        if bok_deep_grace_s is not None and not isinstance(bok_deep_grace_s, bool):
+            raw_dg = _as_finite_float(bok_deep_grace_s)
+            self._bok_deep_grace_s = max(0.0, min(10.0, raw_dg)) if raw_dg is not None else 3.0
+        else:
+            raw_dg = _env_float("RTC_BOK_DEEP_GRACE_S", 3.0, minimum=0.0)
+            self._bok_deep_grace_s = max(0.0, min(10.0, raw_dg)) if math.isfinite(raw_dg) else 3.0
+        if bok_consensus_m is not None and not isinstance(bok_consensus_m, bool):
+            raw_cm = _as_finite_float(bok_consensus_m)
+            self._bok_consensus_m = max(0.005, min(0.15, raw_cm)) if raw_cm is not None else 0.025
+        else:
+            raw_cm = _env_float("RTC_BOK_CONSENSUS_M", 0.025, minimum=0.005)
+            self._bok_consensus_m = max(0.005, min(0.15, raw_cm)) if math.isfinite(raw_cm) else 0.025
+        self._bok_strategy_diversity = (
+            bool(bok_strategy_diversity)
+            if bok_strategy_diversity is not None
+            else _env_bool("RTC_BOK_STRATEGY_DIVERSITY", True)
+        )
+
         self._admission = admission
         self._decision2_client = decision2_client
         self._cag_decision2_client = cag_decision2_client if cag_decision2_client is not None else decision2_client
@@ -1252,6 +1811,14 @@ class AgenticRtcGateway(Gateway):
         self._bok_skipped_no_client = 0
         self._bok_solo_grace_waits = 0
         self._bok_solo_grace_rescued = 0
+        self._tier_stats_lock = threading.Lock()
+        self._bok_effort_tier_selected: Dict[str, int] = {t: 0 for t in _MULTI_EFFORT_TIERS}
+        self._bok_effort_tier_arrived: Dict[str, int] = {t: 0 for t in _MULTI_EFFORT_TIERS}
+        self._bok_effort_tier_lat_samples: Dict[str, Deque[float]] = {t: deque(maxlen=256) for t in _MULTI_EFFORT_TIERS}
+        self._bok_high_overruled_low = 0
+        self._bok_consensus_early_exit = 0
+        self._bok_deep_grace_waits = 0
+        self._bok_deep_grace_rescued = 0
         self._ik_check_calls = 0
         self._ik_check_error = ""
         self._ik_rejected_unreachable = 0
@@ -1376,6 +1943,15 @@ class AgenticRtcGateway(Gateway):
             self._streamer = None
 
     def telemetry(self) -> Dict[str, Any]:
+        with self._tier_stats_lock:
+            tier_selected_snap = dict(self._bok_effort_tier_selected)
+            tier_arrived_snap = dict(self._bok_effort_tier_arrived)
+            tier_lat_snap = {t: list(dq) for t, dq in self._bok_effort_tier_lat_samples.items()}
+            high_overruled_low_snap = self._bok_high_overruled_low
+            consensus_early_exit_snap = self._bok_consensus_early_exit
+            deep_grace_waits_snap = self._bok_deep_grace_waits
+            deep_grace_rescued_snap = self._bok_deep_grace_rescued
+        tier_lat_summary = _summarize_tier_latencies(tier_lat_snap)
         mc_tel = (
             self._contingency_preparer.telemetry()
             if self._contingency_preparer is not None
@@ -1462,6 +2038,16 @@ class AgenticRtcGateway(Gateway):
             "bok_skipped_no_client": self._bok_skipped_no_client,
             "bok_solo_grace_waits": self._bok_solo_grace_waits,
             "bok_solo_grace_rescued": self._bok_solo_grace_rescued,
+            "bok_multi_effort_enabled": self._multi_effort_enabled,
+            "bok_deep_grace_s": round(self._bok_deep_grace_s, 3),
+            "bok_consensus_m": round(self._bok_consensus_m, 4),
+            "bok_effort_tier_selected": tier_selected_snap,
+            "bok_effort_tier_arrived": tier_arrived_snap,
+            "bok_effort_tier_latencies": tier_lat_summary,
+            "bok_high_overruled_low": high_overruled_low_snap,
+            "bok_consensus_early_exit": consensus_early_exit_snap,
+            "bok_deep_grace_waits": deep_grace_waits_snap,
+            "bok_deep_grace_rescued": deep_grace_rescued_snap,
             "ik_check_calls": self._ik_check_calls,
             "ik_check_error": self._ik_check_error,
             "ik_rejected_unreachable": self._ik_rejected_unreachable,
@@ -3249,21 +3835,82 @@ class AgenticRtcGateway(Gateway):
         finally:
             self._llm_race_wall_s += max(0.0, time.monotonic() - t0)
 
-    def _build_racer_payload(
+    def _is_post_failure_turn(self) -> bool:
+        """True if verified progress ledger indicates a recent failure/block/drop/unreached motion."""
+        with self._conv_lock:
+            pl = self._progress_ledger_snap
+            lo = self._progress_ledger_last_outcome
+        if lo in ("grasp_missed", "holding_dropped", "blocked", "unreached", "mid_preempt"):
+            return True
+        if isinstance(pl, Mapping):
+            if pl.get("blocked") is True or pl.get("reached") is False:
+                return True
+        return False
+
+    def _build_racer_payload_with_meta(
         self,
         base_body: Mapping[str, Any],
         racer_idx: int,
         live_k: int,
-    ) -> Tuple[bytes, str]:
-        """Build per-racer JSON payload; when hetero_race is enabled and live_k >= 2, racer_0 uses `low` effort
-        (with >= 2048 max_tokens anti-truncation floor) while remaining racers use base effort (`medium`)."""
+    ) -> Tuple[bytes, str, str, str]:
+        """Build per-racer JSON payload with `(payload_bytes, wire_effort, effort_tier, strategy_label)`.
+
+        - When `RTC_BOK_MULTI_EFFORT=1` and `live_k >= 2`: stratifies racers across `low` (NoThink or `low`),
+          `medium` (`direct_nominal` / `clearance_align`), and `high` (native 27B `xhigh` `deep_geometry` / `deep_alternative`)
+          with copy-on-write trailing strategy cues and strict `chat_template.jinja` validity.
+        - When `RTC_BOK_MULTI_EFFORT=0` (default): 100% identical to legacy Wave-5 behavior (incl. `hetero_race`).
+        """
         body_i = dict(base_body)
         base_eff = str(body_i.get("reasoning_effort") or getattr(self, "reasoning_effort", None) or "").strip().lower()
+        if self._multi_effort_enabled and live_k >= 2:
+            spec = _resolve_multi_effort_slot(
+                racer_idx,
+                live_k,
+                low_enable_thinking=self._bok_low_enable_thinking,
+                low_max_tokens=self._bok_low_max_tokens,
+                med_max_tokens=self._bok_med_max_tokens,
+                high_max_tokens=self._bok_high_max_tokens,
+                strategy_diversity=self._bok_strategy_diversity,
+            )
+            raw_ctk = body_i.get("chat_template_kwargs")
+            ctk = dict(raw_ctk) if isinstance(raw_ctk, Mapping) else {}
+            if not spec.enable_thinking:
+                body_i.pop("reasoning_effort", None)
+                ctk.pop("reasoning_effort", None)
+                ctk["enable_thinking"] = False
+            else:
+                ctk["enable_thinking"] = True
+                body_i["reasoning_effort"] = spec.wire_effort
+                ctk["reasoning_effort"] = spec.wire_effort
+            body_i["chat_template_kwargs"] = ctk
+            # Never inflate max_tokens above caller's context-safe base_body["max_tokens"]
+            cur_mt_raw = body_i.get("max_tokens")
+            base_mt = 0
+            if cur_mt_raw is not None and not isinstance(cur_mt_raw, bool):
+                try:
+                    base_mt = int(cur_mt_raw)
+                except (TypeError, ValueError):
+                    base_mt = 0
+            if base_mt > 0:
+                body_i["max_tokens"] = min(base_mt, spec.max_tokens)
+            else:
+                body_i["max_tokens"] = spec.max_tokens
+            body_i["temperature"] = float(spec.temperature)
+            if spec.strategy_hint:
+                body_i["messages"] = _append_trailing_strategy_hint(body_i.get("messages"), spec.strategy_hint)
+            return (
+                json.dumps(body_i, ensure_ascii=False).encode("utf-8", "replace"),
+                spec.wire_effort,
+                spec.tier,
+                spec.strategy_label,
+            )
+
         racer_eff = base_eff
         if self._hetero_race_enabled and live_k >= 2 and racer_idx == 0 and base_eff != "low":
             racer_eff = "low"
             body_i["reasoning_effort"] = "low"
-            ctk = dict(body_i.get("chat_template_kwargs") or {})
+            raw_ctk = body_i.get("chat_template_kwargs")
+            ctk = dict(raw_ctk) if isinstance(raw_ctk, Mapping) else {}
             ctk["reasoning_effort"] = "low"
             body_i["chat_template_kwargs"] = ctk
         if racer_eff == "low":
@@ -3274,7 +3921,18 @@ class AgenticRtcGateway(Gateway):
                         body_i["max_tokens"] = max(2048, int(cur_mt))
                 except (TypeError, ValueError):
                     pass
-        return json.dumps(body_i, ensure_ascii=False).encode("utf-8", "replace"), racer_eff
+        tier_fb = "low" if racer_eff == "low" else ("high" if racer_eff in ("high", "xhigh") else "medium")
+        return json.dumps(body_i, ensure_ascii=False).encode("utf-8", "replace"), racer_eff, tier_fb, ""
+
+    def _build_racer_payload(
+        self,
+        base_body: Mapping[str, Any],
+        racer_idx: int,
+        live_k: int,
+    ) -> Tuple[bytes, str]:
+        """Backward-compatible 2-tuple wrapper returning `(payload_bytes, wire_effort)`."""
+        payload, wire_eff, _tier, _strat = self._build_racer_payload_with_meta(base_body, racer_idx, live_k)
+        return payload, wire_eff
 
     async def _stream_one(
         self,
@@ -3286,6 +3944,8 @@ class AgenticRtcGateway(Gateway):
         stop: Callable[[], bool],
         history_env: Mapping[str, Any],
         racer_effort: str = "",
+        effort_tier: str = "",
+        strategy_label: str = "",
         _allow_ctx_shrink_retry: bool = True,
     ) -> Tuple[int, Optional[_ClassifiedReply], Optional[str]]:
         t0 = time.monotonic()
@@ -3360,6 +4020,8 @@ class AgenticRtcGateway(Gateway):
                     stop,
                     history_env,
                     racer_effort=racer_effort,
+                    effort_tier=effort_tier,
+                    strategy_label=strategy_label,
                     _allow_ctx_shrink_retry=False,
                 )
         if status == 200 and isinstance(data, dict) and data.get("choices"):
@@ -3386,6 +4048,8 @@ class AgenticRtcGateway(Gateway):
                 "finish_reason": choice.get("finish_reason"),
                 "racer_idx": racer_idx,
                 "reasoning_effort": racer_effort,
+                "effort_tier": effort_tier,
+                "strategy_label": strategy_label,
                 "native_rtc": True,
             }
             if data.get("first_s") is not None:
@@ -3775,6 +4439,7 @@ class AgenticRtcGateway(Gateway):
                 self._action_bok_samples.append(
                     {
                         "chosen_idx": sel_idx,
+                        "chosen_effort_tier": str(chosen.event.get("effort_tier") or "") if chosen is not None else "",
                         "raw_choice": choice_str[:16],
                         "p_c0": round(p_c0, 4) if p_c0 is not None else None,
                         "p_choice": round(p_ch, 4) if p_ch is not None else None,
@@ -3914,13 +4579,26 @@ class AgenticRtcGateway(Gateway):
         async with httpx.AsyncClient(**client_kwargs) as client:
             tasks: set[asyncio.Task[Tuple[int, Optional[_ClassifiedReply], Optional[str]]]] = set()
             task_eps: Dict[asyncio.Task[Any], str] = {}
+            task_tiers: Dict[asyncio.Task[Any], str] = {}
             for i, ep_url in enumerate(race_eps):
-                racer_payload, racer_eff = self._build_racer_payload(base_body, i, live_k)
+                racer_payload, racer_eff, racer_tier, racer_strat = self._build_racer_payload_with_meta(base_body, i, live_k)
                 t = asyncio.create_task(
-                    self._stream_one(client, i, ep_url, racer_payload, timeout_s, stop, history_env, racer_effort=racer_eff)
+                    self._stream_one(
+                        client,
+                        i,
+                        ep_url,
+                        racer_payload,
+                        timeout_s,
+                        stop,
+                        history_env,
+                        racer_effort=racer_eff,
+                        effort_tier=racer_tier,
+                        strategy_label=racer_strat,
+                    )
                 )
                 tasks.add(t)
                 task_eps[t] = ep_url
+                task_tiers[t] = racer_tier
 
             perception_cands: List[_ClassifiedReply] = []
             live_action_cands: List[_ClassifiedReply] = []
@@ -3935,6 +4613,42 @@ class AgenticRtcGateway(Gateway):
             winner: Optional[_ClassifiedReply] = None
             action_priority_counted = False
             solo_grace_counted = False
+            deep_grace_start_ts: Optional[float] = None
+            deep_grace_counted = False
+            consensus_exit_recorded = False
+            post_failure_turn = self._is_post_failure_turn()
+
+            def _should_wait_for_deep_grace(now_ts: float) -> Tuple[bool, float]:
+                nonlocal deep_grace_start_ts, deep_grace_counted, consensus_exit_recorded
+                if (not self._multi_effort_enabled) or self._bok_deep_grace_s <= 0.0 or not live_action_cands:
+                    return False, 0.0
+                if any(c.event.get("effort_tier") == "high" for c in live_action_cands):
+                    return False, 0.0
+                if not any(task_tiers.get(t) == "high" for t in tasks):
+                    return False, 0.0
+                if deep_grace_start_ts is None:
+                    is_critical = bool(
+                        is_turn1_anchor
+                        or post_failure_turn
+                        or any(_candidate_has_contact_transition(c) for c in live_action_cands)
+                    )
+                    if (not is_critical) and _has_tight_spatial_consensus(live_action_cands, self._bok_consensus_m):
+                        if not consensus_exit_recorded:
+                            consensus_exit_recorded = True
+                            with self._tier_stats_lock:
+                                self._bok_consensus_early_exit += 1
+                        return False, 0.0
+                    if (deadline - now_ts) <= 0.5:
+                        return False, 0.0
+                    deep_grace_start_ts = now_ts
+                    deep_grace_counted = True
+                    with self._tier_stats_lock:
+                        self._bok_deep_grace_waits += 1
+                deep_dl = min(deep_grace_start_ts + self._bok_deep_grace_s, deadline - 0.5)
+                rem_d = deep_dl - now_ts
+                if rem_d <= 0.0:
+                    return False, 0.0
+                return True, rem_d
             # Fast-perc speeds up read-only turns (find/measure), but auto-disables after 2 consec perc turns to prevent starvation
             # and on Turn 1 when Turn-1 Deep-CoT Anchor is enabled (wait for all `live_k` Turn-1 racers up to `perc_wait_s`).
             if is_turn1_anchor:
@@ -3962,8 +4676,14 @@ class AgenticRtcGateway(Gateway):
                         raise GatewayError("stopped while waiting for the model", "stopped")
                     if deadline - now <= 0.5:
                         break
-                    wait_to = max(0.05, deadline - now - 0.5)
-                    if action_priority_active and first_valid_ts is not None:
+                    wait_to = max(0.0, deadline - now - 0.5)
+                    # P1-01: Armed deep grace takes strict precedence over ordinary harvest/solo-grace timeouts (no floor > rem_d).
+                    if deep_grace_start_ts is not None:
+                        wait_d_armed, rem_d_armed = _should_wait_for_deep_grace(now)
+                        if not wait_d_armed:
+                            break
+                        wait_to = min(wait_to, rem_d_armed)
+                    elif action_priority_active and first_valid_ts is not None:
                         cur_total_act = len(hs_actions) + len(live_action_cands)
                         eff_harv = self._action_harvest_s
                         if (
@@ -3980,8 +4700,13 @@ class AgenticRtcGateway(Gateway):
                                 self._bok_solo_grace_waits += 1
                         rem = eff_harv - (now - first_valid_ts)
                         if rem <= 0.0:
-                            break
-                        wait_to = min(wait_to, max(0.01, rem))
+                            wait_d, rem_d = _should_wait_for_deep_grace(now)
+                            if wait_d:
+                                wait_to = min(wait_to, rem_d)
+                            else:
+                                break
+                        else:
+                            wait_to = min(wait_to, max(0.01, rem))
                     elif act_first_ts is not None:
                         cur_total_act = len(hs_actions) + len(live_action_cands)
                         eff_harv = self._action_harvest_s
@@ -4001,8 +4726,13 @@ class AgenticRtcGateway(Gateway):
                         if (not self._no_shallow_cancel) and cur_total_act >= 3 and self._action_m > 3:
                             rem = min(rem, 2.0 - (now - act_first_ts))
                         if rem <= 0.0:
-                            break
-                        wait_to = min(wait_to, max(0.01, rem))
+                            wait_d, rem_d = _should_wait_for_deep_grace(now)
+                            if wait_d:
+                                wait_to = min(wait_to, rem_d)
+                            else:
+                                break
+                        else:
+                            wait_to = min(wait_to, max(0.01, rem))
                     elif perc_first_ts is not None and not live_action_cands:
                         rem = eff_perc_wait_s - (now - perc_first_ts)
                         if rem <= 0.0:
@@ -4016,6 +4746,11 @@ class AgenticRtcGateway(Gateway):
 
                     done_set, tasks = await asyncio.wait(tasks, timeout=wait_to, return_when=asyncio.FIRST_COMPLETED)
                     if not done_set:
+                        if deep_grace_start_ts is not None:
+                            wait_d_to, _rem_d_to = _should_wait_for_deep_grace(time.monotonic())
+                            if wait_d_to:
+                                continue
+                            break
                         cur_total_act_to = len(hs_actions) + len(live_action_cands)
                         if (
                             (not solo_grace_counted)
@@ -4029,6 +4764,9 @@ class AgenticRtcGateway(Gateway):
                         ):
                             solo_grace_counted = True
                             self._bok_solo_grace_waits += 1
+                            continue
+                        wait_d_to, _rem_d_to = _should_wait_for_deep_grace(time.monotonic())
+                        if wait_d_to:
                             continue
                         break
 
@@ -4071,6 +4809,14 @@ class AgenticRtcGateway(Gateway):
                             perc_first_ts = perception_cands[0].arrived_at
                     if b_act:
                         live_action_cands.extend(b_act)
+                        with self._tier_stats_lock:
+                            for c_act in b_act:
+                                c_tier = str(c_act.event.get("effort_tier") or "")
+                                if c_tier in self._bok_effort_tier_arrived:
+                                    self._bok_effort_tier_arrived[c_tier] += 1
+                                    c_sec = _as_finite_float(c_act.event.get("seconds"))
+                                    if c_sec is not None and c_sec >= 0.0:
+                                        self._bok_effort_tier_lat_samples[c_tier].append(c_sec)
                         if act_first_ts is None:
                             act_first_ts = live_action_cands[0].arrived_at
                     if first_valid_ts is None and (b_perc or b_act):
@@ -4089,20 +4835,43 @@ class AgenticRtcGateway(Gateway):
                             self._action_priority_triggered += 1
                             action_priority_counted = True
                         # Never let fast perception cells prematurely cancel slower in-flight action cells!
-                        if not tasks or total_actions >= self._action_m:
+                        if not tasks:
+                            break
+                        if deep_grace_start_ts is not None:
+                            wait_d_ap_dg, _rem_d_ap_dg = _should_wait_for_deep_grace(time.monotonic())
+                            if not wait_d_ap_dg:
+                                break
+                            continue
+                        if total_actions >= self._action_m:
+                            wait_d_ap, _rem_d_ap = _should_wait_for_deep_grace(time.monotonic())
+                            if wait_d_ap:
+                                continue
                             break
                         if self._action_harvest_s <= 0.0 and (len(perception_cands) + total_actions) >= self._action_m:
+                            wait_d_ap0, _rem_d_ap0 = _should_wait_for_deep_grace(time.monotonic())
+                            if wait_d_ap0:
+                                continue
                             break
                         continue
 
                     if live_action_cands and (b_act or act_first_ts is not None):
+                        if not tasks:
+                            break
+                        if deep_grace_start_ts is not None:
+                            # Deep grace already armed: exit immediately once a high-tier action lands or grace expires
+                            wait_d_dg, _rem_d_dg = _should_wait_for_deep_grace(time.monotonic())
+                            if not wait_d_dg:
+                                break
+                            continue
                         if (
                             self._action_m <= 1
                             or self._action_harvest_s <= 0.0
                             or total_actions >= self._action_m
                             or ((not self._no_shallow_cancel) and total_actions >= 3 and act_first_ts is not None and (time.monotonic() - act_first_ts) >= 2.0)
-                            or not tasks
                         ):
+                            wait_d_act, _rem_d_act = _should_wait_for_deep_grace(time.monotonic())
+                            if wait_d_act:
+                                continue
                             break
                         continue
 
@@ -4132,6 +4901,9 @@ class AgenticRtcGateway(Gateway):
 
             if solo_grace_counted and (len(hs_actions) + len(live_action_cands)) >= 2:
                 self._bok_solo_grace_rescued += 1
+            if deep_grace_counted and any(c.event.get("effort_tier") == "high" for c in live_action_cands):
+                with self._tier_stats_lock:
+                    self._bok_deep_grace_rescued += 1
 
             # Unified Mixed-Pool Arbitration (v3.3/v3.5/v3.6/#79 P1-2/#238):
             # 1) Pre-screen IK on `live_action_cands`: ONLY merge `hs_actions` if >=1 fresh live action survives IK
@@ -4140,6 +4912,10 @@ class AgenticRtcGateway(Gateway):
             #    (IK-ok, reasoning_tokens, reasoning_chars, completion_tokens) descending BEFORE BoK so `cand_0` is ALWAYS
             #    the deepest-reasoned anchor (>= Baseline depth), and Decision2 only overrules it on high visual conviction!
             live_surv = self._run_ik_prescreen(list(live_action_cands)) if live_action_cands else []
+            fastest_live_tier = ""
+            if live_surv:
+                fastest_cand = min(live_surv, key=lambda c: (c.arrived_at, c.racer_idx))
+                fastest_live_tier = str(fastest_cand.event.get("effort_tier") or "")
             if (self._fallback_strategy == "deepest_reas" or is_turn1_anchor) and len(live_surv) > 1:
                 live_surv.sort(
                     key=lambda c: (
@@ -4176,6 +4952,14 @@ class AgenticRtcGateway(Gateway):
                     winner = fallback_no_tool[0]
                 elif fallback_syntax:
                     winner = fallback_syntax[0]
+
+            if winner is not None and winner.kind == "action":
+                w_tier = str(winner.event.get("effort_tier") or "")
+                with self._tier_stats_lock:
+                    if w_tier in self._bok_effort_tier_selected:
+                        self._bok_effort_tier_selected[w_tier] += 1
+                    if self._multi_effort_enabled and w_tier == "high" and fastest_live_tier == "low" and len(merged_actions) >= 2:
+                        self._bok_high_overruled_low += 1
 
         if winner is None:
             reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)

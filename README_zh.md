@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_上游-0_行改动-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/视觉输入-纯_RGB_(无深度)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/单元测试-190_项全通过-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/单元测试-210_项全通过-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -29,11 +29,11 @@
 
 - **持续异步生成（CAG）— 模块化三时钟引擎（`robodive_v3/cag_engine.py`、`robodive_v3/cag_pool.py`）**
   - 彻底拆分 **滚动候选池、安全准入与遥测（`cag_pool.py`）** 与 **三时钟错峰调度与执行编排（`cag_engine.py`）**（精简 `-54%` 代码并清除已证伪的旧分支）。
-  - 持续并发运行 `4–5` 路错峰 `S2` 槽位（`Δt_stagger = 0.35s`），同时覆盖 `contingency_nominal`、基于最新 RGB 的 `live_fresh_fast` 与 `contingency_misalign` 偏差分支，支持单臂与双臂目标坐标追踪（`active_arms_target_tcp`）。
+  - 持续并发运行 `4–5` 路错峰 `S2` 槽位（`Δt_stagger = 0.35s`），覆盖 `contingency_nominal`、最新 RGB `live_fresh_fast` 与 `contingency_misalign` 偏差分支，支持 **CAG 后台多推理强度分层（`CAG_BG_EFFORT_MIX`）**、**行程中段最新 RGB 发车（`CAG_MID_MOTION_DISPATCH_S`）** 与 **可抢占宏动作块（`CAG_MACRO_CHUNK`、`CAG_MACRO_CHUNK_LIBERO`）** 消除 `T_gen > T_motion` 剪刀差，同时保留单/双臂目标坐标追踪（`active_arms_target_tcp`）。
   - 内置 **无饥饿 Live-BoK 协同机制**（`CAG_CANCEL_INFLIGHT_ON_LIVE_S2` + `CAG_BOK_SOLO_GRACE_S`），确保后台异步槽位不挤占实时多路 BoK 规划；实测有效供给间隔 **`Δt_supply = 0.42–0.71s < 物理动作覆盖时间 (1.16s)`**，配合提交时刻原子级防掉落、TCP 漂移与逆运动学 IK 守卫（超过 `15,000` 路实测槽 **`0` 异常**）。
 - **System 2 — 并发 DeepBoK 规划与无损 N-Gram 推理加速（`robodive_v3/gateway.py`）**
   - **首轮深思考锚定（Turn-1 Deep Anchor）**：防止首轮浅思考（`<50` tokens）引发的整局上下文锁死（首轮深思考率从基线 `65.6%` 提至 **`92.7–95.8%`**）。
-  - **动作轮并发 DeepBoK（`K=5`，`M=3` 收割）+ 纯感知快路径**：动作轮并发生成多路候选并交由 S1 择优，非首轮纯感知（`look`/`find`/`measure`）走低延迟快通道。
+  - **多推理强度分层并发 DeepBoK（`K=5`，`M=3` 收割）+ 纯感知快路径**：动作轮支持按**不同推理强度与互补策略分层并行**（`RTC_BOK_MULTI_EFFORT`：极速 Low 档 + 空间均衡 Medium 档 + 深度几何精算档，搭配强度感知收割宽限 `RTC_BOK_DEEP_GRACE_S` 与空间一致快速放行）交由 S1 择优，非首轮纯感知（`look`/`find`/`measure`）走低延迟快通道。
   - **100% 无损 BF16 + N-Gram 投机解码**：在多模态前缀 LRU 缓存（`--mm-processor-cache-gb 4`）、NVLink Custom All-Reduce 与 Chunked Prefill 基础上叠加 **100% 数学无损 N-Gram 投机解码**，对机器人 Python 动作代码提速 `~1.4–1.6×` 且零精度损失。
 - **System 1 — 混合双后端与极速本地 Delta-S1 视觉判别器（`robodive_v3/decision2.py`、`robodive_v3/vision_ik.py`）**
   - **混合双后端 S1 路由**：将延迟敏感的 **运动中 CAG 衔接判别（`RTC_CAG_S1_BACKEND=local_vllm`）** 留在本地隔离 `27B` VLM（`55–182 ms`，`$0` 云端），同时按需将高杠杆的 **空闲 Best-of-K 轨迹择优（`RTC_BOK_S1_BACKEND=decision2`）** 路由至异源更强云端视觉判别器（异常时自动平滑回退本地 `27B`）。
@@ -144,7 +144,7 @@
 │   ├── async_rtc.py                            # 异步 RTC 运行时与候选生命周期管理
 │   ├── vision_ik.py                            # 多视角纯 RGB 3D 轨迹投影叠加与 IK 预检
 │   └── admission.py                            # 请求准入与预算控制
-├── tests/                                      # 单元与回归测试集（190 项 RoboDive v3 测试全通过）
+├── tests/                                      # 单元与回归测试集（210 项 RoboDive v3 测试全通过）
 ├── hexashell/                                  # 未修改的上游 HexaShell（Apache-2.0，0 diff）
 ├── robodive_v2/                                # 保留的 RoboDive v2 基线模块
 ├── README.md                                   # 英文 README
@@ -187,7 +187,9 @@ vllm serve /path/to/SenseNova-RoboRSI-27B \
 | `CAG_BOK_SOLO_GRACE_S` | `0.0` | 收割第 2 路 BoK 候选的宽限窗口（如 `1.5s`），避免过早单路回退 |
 | `RTC_BOK_S1_BACKEND` / `RTC_CAG_S1_BACKEND` | 继承默认 | 混合双后端 S1 路由：例如空闲 BoK 走 `decision2`、运动中 CAG 走 `local_vllm`（`55–182 ms`） |
 | `RTC_BOK_PROMPT_MODE` | `lean` | BoK 提示词模式（默认 `lean` 精简 AST 摘要；可选 `xray` 结构化状态+AST） |
-| `CAG_MACRO_CHUNK` | `0` | 设为 `1` 允许在双臂长视野任务中输出连续多原语宏动作块 |
+| `RTC_BOK_MULTI_EFFORT` / `RTC_BOK_DEEP_GRACE_S` | `0` / `3.0` | 设为 `1` 开启多推理强度分层并行 BoK（`low`/`medium`/`xhigh`）与深度槽宽限收割 |
+| `CAG_MACRO_CHUNK` / `CAG_MACRO_CHUNK_LIBERO` | `0` / `0` | 设为 `1` 开启双臂 / 单臂可抢占多原语连续宏动作块 |
+| `CAG_BG_EFFORT_MIX` / `CAG_MID_MOTION_DISPATCH_S` | `0` / `0.0` | 开启 CAG 后台多推理强度分层与行程中段最新 RGB 发车延迟（秒） |
 | `RTC_V373_TURN1_DEEP_ANCHOR` | `1` | 保持首轮深度推理（`>=50` tokens），防止浅思考锁死 |
 | `DECISION2_LOCAL_API_BASES` / `DECISION2_LOCAL_MODEL` | Live S2 | 纯开源本地 VLM `S1` 服务地址与模型名 |
 
