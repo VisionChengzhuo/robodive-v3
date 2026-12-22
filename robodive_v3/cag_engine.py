@@ -1358,6 +1358,11 @@ class ContinuousS2Scheduler:
             else:
                 self._context_invalidated = False
                 self._spawn_paused_for_non_action = False
+            if is_committed_action or is_non_action_cell or int(turn_seq) != prev.turn_seq:
+                self._active_motion_start_ts = 0.0
+                self._motion_start_rgb_ts = 0.0
+                self._mid_motion_dispatched_key = (snap.hard_epoch, snap.turn_seq)
+                self._mid_motion_dispatched_slots.clear()
             if is_committed_action:
                 # v3.9.1 (#698/#701) + Wave-3.2: Cancel obsolete earlier-turn slots & flush earlier-turn pool
                 # while allowing `deep_subgoal_next` to survive across up to `deep_max_turn_age` fast turns!
@@ -1467,18 +1472,27 @@ class ContinuousS2Scheduler:
                 progress_ledger=prev.progress_ledger,
             )
             self._live_snap = snap
-            # Wave-6 (ENG-P1-02): Bind mid-motion freshness strictly to frame capture ts (`snap.obs_ts` / per-cam ts)
+            # Wave-6.1: Key macro-cell mid-motion window by `(hard_epoch, turn_seq)` (initialized on Primitive #1 of the turn
+            # and preserved across inter-primitive `is_in_motion=False` boundaries and `motion_seq` increments within the same
+            # macro-cell; reset ONLY on new turn / perception cell / invalidation).
+            # ENG-P1-02: Anchor `_motion_start_rgb_ts` at max capture ts already present at Primitive #1 start so no pre-motion
+            # RGB frame can ever satisfy `cam_ts > _motion_start_rgb_ts`.
             mono_now = time.monotonic()
             if bool(snap.is_in_motion):
-                cur_mkey = (snap.hard_epoch, snap.motion_seq)
-                if cur_mkey != self._mid_motion_dispatched_key or self._active_motion_start_ts <= 0.0:
+                cur_tkey = (snap.hard_epoch, snap.turn_seq)
+                if cur_tkey != self._mid_motion_dispatched_key or self._active_motion_start_ts <= 0.0:
                     self._active_motion_start_ts = mono_now
-                    self._motion_start_rgb_ts = float(snap.obs_ts) if math.isfinite(float(snap.obs_ts)) else mono_now
-                    self._mid_motion_dispatched_key = cur_mkey
+                    baseline_ts = [
+                        float(t)
+                        for t in (snap.obs_ts, snap.primary_rgb_ts, snap.wrist_rgb_ts, snap.left_wrist_rgb_ts)
+                        if isinstance(t, (int, float))
+                        and not isinstance(t, bool)
+                        and math.isfinite(float(t))
+                        and float(t) > 0.0
+                    ]
+                    self._motion_start_rgb_ts = max([mono_now, *baseline_ts])
+                    self._mid_motion_dispatched_key = cur_tkey
                     self._mid_motion_dispatched_slots.clear()
-            elif is_in_motion is False:
-                self._active_motion_start_ts = 0.0
-                self._motion_start_rgb_ts = 0.0
             # P1-11: Capture deep-copied pre-motion RGB & epoch-bound state snapshot on new motion start!
             if bool(is_in_motion) and snap.motion_seq > 0 and (
                 snap.motion_seq != self._prev_motion.motion_seq or snap.hard_epoch != self._prev_motion.hard_epoch
@@ -1543,7 +1557,7 @@ class ContinuousS2Scheduler:
             self._prev_motion_outcome_tuple = None
             self._active_motion_start_ts = 0.0
             self._motion_start_rgb_ts = 0.0
-            self._mid_motion_dispatched_key = (new_hard, 0)
+            self._mid_motion_dispatched_key = (new_hard, prev.turn_seq)
             self._mid_motion_dispatched_slots.clear()
             # Lock order: _state_lock -> _pool._lock (strict DAG, zero cycle)
             removed = self._pool.drain_below_hard_epoch(new_hard)
@@ -1606,6 +1620,10 @@ class ContinuousS2Scheduler:
             self._soft_epoch += 1
             self._prev_motion = _PrevMotionContext()
             self._prev_motion_outcome_tuple = None
+            self._active_motion_start_ts = 0.0
+            self._motion_start_rgb_ts = 0.0
+            self._mid_motion_dispatched_key = (cur_hard, prev.turn_seq)
+            self._mid_motion_dispatched_slots.clear()
             # Lock order: _state_lock -> _pool._lock (strict DAG, zero cycle)
             deep_age = self._cfg.deep_max_turn_age
             removed, _kept_deep_pool = self._pool.drain_non_deep(
@@ -1892,22 +1910,25 @@ class ContinuousS2Scheduler:
         now_mono: float,
     ) -> Tuple[bool, bool]:
         """Return `(allowed_now, is_mid_motion_dispatched)` under `_state_lock`.
-        ENG-P1-01: `mid_motion_only` slots NEVER dispatch outside motion.
-        ENG-P1-02: Require >=1 valid attachable RGB frame captured >= `_active_motion_start_ts` within `max_obs_age_s`.
-        ENG-P1-03: Deduplicate per `(hard_epoch, motion_seq)` unconditionally (even when `rolling_live_fresh=True`)."""
+        ENG-P1-01: `mid_motion_only` slots NEVER dispatch outside motion (`snap.is_in_motion=False`).
+        ENG-P1-02: Require >=1 valid attachable RGB frame captured strictly after Primitive #1 start (`cam_ts > _motion_start_rgb_ts`) within `max_obs_age_s`.
+        ENG-P1-03: Deduplicate per `(hard_epoch, turn_seq)` unconditionally (even when `rolling_live_fresh=True`)."""
         mmd_s = float(self._cfg.mid_motion_dispatch_s)
         is_fresh_slot = bool(sl.mid_motion_only or sl.branch_type.startswith("live_fresh"))
         if mmd_s <= 0.0 or not is_fresh_slot:
             return True, False
         if not snap.is_in_motion:
             return (not sl.mid_motion_only), False
-        if self._active_motion_start_ts <= 0.0:
+        cur_tkey = (snap.hard_epoch, snap.turn_seq)
+        if self._active_motion_start_ts <= 0.0 or cur_tkey != self._mid_motion_dispatched_key:
+            return False, False
+        if sl.slot_id in self._mid_motion_dispatched_slots:
             return False, False
         target_delay = self._compute_mid_motion_delay_s_locked()
         elapsed = max(0.0, float(now_mono) - self._active_motion_start_ts)
         if elapsed < target_delay:
             return False, False
-        # ENG-P1-02: Require >=1 valid attachable RGB image captured STRICTLY AFTER motion start (`cam_ts > _motion_start_rgb_ts`)
+        # ENG-P1-02: Require >=1 valid attachable RGB image captured STRICTLY AFTER Primitive #1 start (`cam_ts > _motion_start_rgb_ts`)
         # and within `[0, max_obs_age_s]` of `now_mono` (never consume dedup on pre-motion or stale/empty frames!).
         max_age = float(self._cfg.max_obs_age_s)
         fresh_cam_found = False
@@ -1927,9 +1948,6 @@ class ContinuousS2Scheduler:
                 fresh_cam_found = True
                 break
         if not fresh_cam_found:
-            return False, False
-        cur_mkey = (snap.hard_epoch, snap.motion_seq)
-        if cur_mkey == self._mid_motion_dispatched_key and sl.slot_id in self._mid_motion_dispatched_slots:
             return False, False
         return True, True
 
@@ -2074,9 +2092,9 @@ class ContinuousS2Scheduler:
             if not mm_ok:
                 return
             if is_mid_dispatched:
-                cur_mkey = (snap.hard_epoch, snap.motion_seq)
-                if cur_mkey != self._mid_motion_dispatched_key:
-                    self._mid_motion_dispatched_key = cur_mkey
+                cur_tkey = (snap.hard_epoch, snap.turn_seq)
+                if cur_tkey != self._mid_motion_dispatched_key:
+                    self._mid_motion_dispatched_key = cur_tkey
                     self._mid_motion_dispatched_slots.clear()
                 self._mid_motion_dispatched_slots.add(slot.slot_id)
                 self._mid_motion_fresh_spawned += 1

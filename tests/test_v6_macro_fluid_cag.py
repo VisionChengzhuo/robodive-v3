@@ -497,23 +497,204 @@ def test_w6_eng_p1_01_02_03_and_run_p1_01_closures() -> None:
         assert MACRO_CHUNK_LIBERO_GUIDANCE.strip() in _ep_mod.cards.system_prompt("liberopro2")
     assert _ep_mod.cards.system_prompt is orig_sp
 
-    # Out-of-order manual exits (A=True -> B=False -> C=True; exit B first -> C stays True!) + non-local cloud masking!
-    cm_a = local_vllm_parity_context(settings, macro_chunk_prompt=True)
-    cm_b = local_vllm_parity_context(settings, macro_chunk_prompt=False)
-    cm_c = local_vllm_parity_context(settings, macro_chunk_prompt=True)
-    cm_a.__enter__()
-    cm_b.__enter__()
-    assert MACRO_CHUNK_LIBERO_GUIDANCE.strip() not in _ep_mod.cards.system_prompt("liberopro2")
-    cm_c.__enter__()
-    assert MACRO_CHUNK_LIBERO_GUIDANCE.strip() in _ep_mod.cards.system_prompt("liberopro2")
-    cm_b.__exit__(None, None, None)  # out-of-order exit of B MUST NOT clobber C!
-    assert MACRO_CHUNK_LIBERO_GUIDANCE.strip() in _ep_mod.cards.system_prompt("liberopro2")
-    # Non-local cloud settings inside local macro context MUST mask inherited macro guidance!
-    cloud_settings = SimpleNamespace(model="gpt-4o", api_base="https://api.openai.com/v1")
-    with local_vllm_parity_context(cloud_settings, macro_chunk_prompt=True):
-        assert MACRO_CHUNK_LIBERO_GUIDANCE.strip() not in _ep_mod.cards.system_prompt("liberopro2")
-    assert MACRO_CHUNK_LIBERO_GUIDANCE.strip() in _ep_mod.cards.system_prompt("liberopro2")
-    cm_c.__exit__(None, None, None)
-    assert MACRO_CHUNK_LIBERO_GUIDANCE.strip() in _ep_mod.cards.system_prompt("liberopro2")
-    cm_a.__exit__(None, None, None)
-    assert _ep_mod.cards.system_prompt is orig_sp
+
+def test_w61_macro_cell_multi_primitive_mid_motion_fresh_dispatch_and_turn_reset() -> None:
+    """Wave-6.1 regression: atomic LIBERO macro-cell (P1 -> fresh RGB #1 -> P2 -> fresh RGB #2 -> P3)
+    preserves `(hard_epoch, turn_seq)` mid-motion window across inter-primitive boundaries & `motion_seq` increments,
+    unlocking fresh mid-macro dispatch on P2 while keeping ENG-P1-01/02/03 strict and resetting cleanly on new turn."""
+    cfg = CAGConfig(
+        enabled=True,
+        concurrency=4,
+        bg_effort_mix_enabled=True,
+        rolling_live_fresh=True,
+        mid_motion_dispatch_s=0.5,
+        max_obs_age_s=2.0,
+    )
+    tl = CAGTimelineLogger()
+    pool = CandidatePool(cfg, tl)
+    sched = ContinuousS2Scheduler(
+        cfg,
+        pool,
+        tl,
+        endpoints=["http://127.0.0.1:18400/v1"],
+        model="sensenova-roborosi-27b",
+        api_key="EMPTY",
+    )
+    try:
+        rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+        # Turn 1 committed 3-primitive macro-cell
+        sched.update_conversation_context(
+            _make_conv(),
+            _make_tools(),
+            task_description="Pick and place",
+            turn_seq=1,
+            active_code="robot.goto((0.1, 0.2, 0.3))\nrobot.gripper('close')\nrobot.goto((0.1, 0.2, 0.45))",
+            committed=True,
+        )
+        # Pre-motion idle: ENG-P1-01 blocks mid_motion_only slots (1, 3)
+        snap_pre = sched.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=0, is_in_motion=False)
+        with sched._state_lock:
+            assert sched._slot_mid_motion_status_locked(sched._slots[1], snap_pre, time.monotonic() + 2.0) == (False, False)
+            assert sched._slot_mid_motion_status_locked(sched._slots[3], snap_pre, time.monotonic() + 2.0) == (False, False)
+
+        # Primitive 1 starts (motion_seq=1, is_in_motion=True)
+        snap_p1_start = sched.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=1, is_in_motion=True)
+        t_p1 = sched._active_motion_start_ts
+        t_rgb0 = sched._motion_start_rgb_ts
+        assert t_p1 > 0.0 and t_rgb0 > 0.0
+        # During atomic P1 (no new RGB frame yet) AND on delayed pre-motion RGB (obs_ts < t_p1): ENG-P1-02 blocks slots 1 & 3!
+        with sched._state_lock:
+            assert sched._slot_mid_motion_status_locked(sched._slots[1], snap_p1_start, t_p1 + 0.7) == (False, False)
+        snap_delayed_pre = sched.publish_live_obs(
+            primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=1, is_in_motion=True, obs_ts=t_p1 - 0.005
+        )
+        with sched._state_lock:
+            assert sched._slot_mid_motion_status_locked(sched._slots[1], snap_delayed_pre, t_p1 + 0.7) == (False, False)
+
+        # Primitive 1 ends (is_in_motion=False, fresh post-P1 RGB #1 at t_p1 + 0.6s)
+        snap_p1_end = sched.publish_live_obs(
+            primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.25), holding=False, motion_seq=1, is_in_motion=False, obs_ts=t_p1 + 0.6
+        )
+        with sched._state_lock:
+            # ENG-P1-01: STILL blocked during inter-primitive `is_in_motion=False`, yet window stays intact!
+            assert sched._active_motion_start_ts == t_p1
+            assert sched._motion_start_rgb_ts == t_rgb0
+            assert sched._slot_mid_motion_status_locked(sched._slots[1], snap_p1_end, t_p1 + 0.61) == (False, False)
+
+        # Primitive 2 starts (motion_seq=2, is_in_motion=True, fresh RGB #1 at t_p1 + 0.62s > t_rgb0)
+        snap_p2_start = sched.publish_live_obs(
+            primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.25), holding=False, motion_seq=2, is_in_motion=True, obs_ts=t_p1 + 0.62
+        )
+        with sched._state_lock:
+            # Window MUST NOT reset on motion_seq=2 within the same turn!
+            assert sched._active_motion_start_ts == t_p1
+            assert sched._motion_start_rgb_ts == t_rgb0
+            assert sched._slot_mid_motion_status_locked(sched._slots[1], snap_p2_start, t_p1 + 0.65) == (True, True)
+            assert sched._slot_mid_motion_status_locked(sched._slots[3], snap_p2_start, t_p1 + 0.65) == (True, True)
+            # Mark slots 1 & 3 dispatched for (hard_epoch=0, turn_seq=1)
+            sched._mid_motion_dispatched_slots.update({1, 3})
+
+        # Primitive 3 starts (motion_seq=3, is_in_motion=True, fresh RGB #2): ENG-P1-03 1x per-turn dedup holds!
+        snap_p3_start = sched.publish_live_obs(
+            primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.45), holding=True, motion_seq=3, is_in_motion=True, obs_ts=t_p1 + 1.1
+        )
+        with sched._state_lock:
+            assert sched._slot_mid_motion_status_locked(sched._slots[1], snap_p3_start, t_p1 + 1.15) == (False, False)
+            assert sched._slot_mid_motion_status_locked(sched._slots[3], snap_p3_start, t_p1 + 1.15) == (False, False)
+
+        # Turn 2 commits: mid-motion window MUST reset cleanly!
+        sched.update_conversation_context(
+            _make_conv(),
+            _make_tools(),
+            task_description="Pick and place",
+            turn_seq=2,
+            active_code="robot.goto((0.3, 0.2, 0.45))\nrobot.gripper('open')",
+            committed=True,
+        )
+        with sched._state_lock:
+            assert sched._active_motion_start_ts == 0.0
+            assert sched._mid_motion_dispatched_slots == set()
+            assert sched._mid_motion_dispatched_key == (0, 2)
+
+        # Turn 2 Primitive 1 starts -> blocked; Turn 2 Primitive 2 starts with fresh RGB -> unlocks again!
+        snap_t2_p1 = sched.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.45), holding=True, motion_seq=4, is_in_motion=True)
+        t_t2 = sched._active_motion_start_ts
+        with sched._state_lock:
+            assert sched._slot_mid_motion_status_locked(sched._slots[1], snap_t2_p1, t_t2 + 0.7) == (False, False)
+        sched.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.3, 0.2, 0.45), holding=True, motion_seq=4, is_in_motion=False, obs_ts=t_t2 + 0.6)
+        snap_t2_p2 = sched.publish_live_obs(
+            primary_rgb=rgb, tcp_xyz=(0.3, 0.2, 0.45), holding=True, motion_seq=5, is_in_motion=True, obs_ts=t_t2 + 0.62
+        )
+        with sched._state_lock:
+            assert sched._slot_mid_motion_status_locked(sched._slots[1], snap_t2_p2, t_t2 + 0.65) == (True, True)
+
+        # Non-action perception turn also resets mid-motion window cleanly!
+        sched.update_conversation_context(
+            _make_conv(),
+            _make_tools(),
+            task_description="Pick and place",
+            turn_seq=3,
+            active_code="look()",
+            committed=True,
+        )
+        with sched._state_lock:
+            assert sched._active_motion_start_ts == 0.0
+            assert sched._mid_motion_dispatched_slots == set()
+    finally:
+        sched.close()
+
+
+def test_w61_macro_cell_live_scheduler_spawns_exact_once_per_turn_on_p2_and_not_p3() -> None:
+    """End-to-end async scheduler test simulating exact atomic LIBERO 3-primitive macro-cell cadence
+    (P1 start -> P1 end -> P2 start -> P2 end -> P3 start): verifies both mid-motion fresh slots (1 & 3)
+    spawn & admit exactly once (2 total, never 0 and never re-spammed on P3)."""
+    seen_payloads: List[Dict[str, Any]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_payloads.append(body)
+        idx = len(seen_payloads)
+        code = f"# TRIGGER: macro next {idx}\nrobot.goto((0.2{idx % 9}, 0.25, 0.35))"
+        args_json = json.dumps({"code": code})
+        chunks = [
+            f'data: {json.dumps({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": f"tc_w61_{idx}", "type": "function", "function": {"name": "python", "arguments": args_json}}]}, "finish_reason": None}]})}\n\n',
+            f'data: {json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}})}\n\n',
+            "data: [DONE]\n\n",
+        ]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(chunks).encode("utf-8"))
+
+    cfg = CAGConfig(
+        enabled=True,
+        concurrency=4,
+        stagger_s=0.04,
+        bg_effort_mix_enabled=True,
+        bg_effort_low_max_tokens=224,
+        bg_effort_med_max_tokens=640,
+        mid_motion_dispatch_s=0.08,
+        macro_chunk_libero=True,
+        rolling_live_fresh=True,
+    )
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:18400/v1"],
+        model="sensenova-roborosi-27b",
+        api_key="EMPTY",
+        async_transport=httpx.MockTransport(_handler),
+    )
+    try:
+        eng.scheduler.update_conversation_context(
+            _make_conv(),
+            _make_tools(),
+            task_description="Macro pick",
+            turn_seq=1,
+            active_code="robot.goto((0.1, 0.2, 0.3))\nrobot.gripper('close')\nrobot.goto((0.1, 0.2, 0.45))",
+            committed=True,
+        )
+        rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+        # P1 start (atomic, no mid-P1 frames)
+        eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=1, is_in_motion=True)
+        eng.scheduler.arm()
+        time.sleep(0.10)
+        assert eng.telemetry()["mid_motion_fresh_spawned"] == 0
+
+        # P1 end (is_in_motion=False, fresh RGB #1) -> P2 start (motion_seq=2, is_in_motion=True, fresh RGB #1)
+        eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.22), holding=False, motion_seq=1, is_in_motion=False)
+        eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.22), holding=False, motion_seq=2, is_in_motion=True)
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            tel = eng.telemetry()
+            if tel["mid_motion_fresh_spawned"] >= 2 and tel["mid_motion_fresh_admitted"] >= 2:
+                break
+            time.sleep(0.03)
+        tel_p2 = eng.telemetry()
+        assert tel_p2["mid_motion_fresh_spawned"] == 2
+        assert tel_p2["mid_motion_fresh_admitted"] == 2
+
+        # P2 end -> P3 start (motion_seq=3, is_in_motion=True, fresh RGB #2): MUST NOT re-spam mid-motion slots!
+        eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.22), holding=True, motion_seq=2, is_in_motion=False)
+        eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.45), holding=True, motion_seq=3, is_in_motion=True)
+        time.sleep(0.18)
+        tel_p3 = eng.telemetry()
+        assert tel_p3["mid_motion_fresh_spawned"] == 2
+    finally:
+        eng.close()

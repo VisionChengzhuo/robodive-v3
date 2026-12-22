@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_上游-0_行改动-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/视觉输入-纯_RGB_(无深度)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/单元测试-210_项全通过-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/单元测试-212_项全通过-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -144,7 +144,7 @@
 │   ├── async_rtc.py                            # 异步 RTC 运行时与候选生命周期管理
 │   ├── vision_ik.py                            # 多视角纯 RGB 3D 轨迹投影叠加与 IK 预检
 │   └── admission.py                            # 请求准入与预算控制
-├── tests/                                      # 单元与回归测试集（210 项 RoboDive v3 测试全通过）
+├── tests/                                      # 单元与回归测试集（212 项 RoboDive v3 测试全通过）
 ├── hexashell/                                  # 未修改的上游 HexaShell（Apache-2.0，0 diff）
 ├── robodive_v2/                                # 保留的 RoboDive v2 基线模块
 ├── README.md                                   # 英文 README
