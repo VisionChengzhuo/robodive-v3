@@ -1528,7 +1528,7 @@ def test_w73b_r3_hardened_ast_look_parity_passive_exc_and_concurrency(caplog: py
     fn = PreemptibleSessionProxy._is_final_early_s2_motion_in_cell
 
     # B-01: no motion or look inside print(...)
-    assert fn("print(robot.goto((0.1, 0.2, 0.3)))", 0) is False
+    assert fn("print(robot.goto((0.1, 0.2, 0.3)))", 0) is True
     assert fn("robot.goto((0.1, 0.2, 0.3))\nprint(robot.look('head'))", 0) is False
     assert fn("robot.goto((0.1, 0.2, 0.3))\nprint(robot.state())", 0) is True
 
@@ -1637,5 +1637,74 @@ def test_w73b_r3_hardened_ast_look_parity_passive_exc_and_concurrency(caplog: py
         with caplog.at_level(logging.WARNING):
             proxy._cancel_early_s2(reason="test_warn")
         assert any("cancel_early_live_s2(test_warn) failed" in rec.message for rec in caplog.records)
+    finally:
+        eng.close()
+
+
+def test_w731_ast_print_goto_r_var_and_look_tile_parity() -> None:
+    """Wave-7.3.1 (#1357) regressions:
+    - `r = robot.goto(...); print(r)` allowed (while `r.goto(...)` still rejected!).
+    - Single robot call inside `print(...)` allowed (`print(robot.goto(...))`, `print('lbl', robot.goto(...))`),
+      while 2 robot calls inside `print(...)`, `print(robot.look(...))`, trailing `print(robot.gripper(...))`,
+      or `print(robot.goto(...))` after `look()` remain strictly REJECTED.
+    - Plain `look('all', tile=True/False)` allowed in BOTH AST & runtime; non-bool `tile=1`, dynamic `tile=flag`,
+      or `crop=...` remain strictly REJECTED/cancelled."""
+    fn = PreemptibleSessionProxy._is_final_early_s2_motion_in_cell
+
+    # Positive idioms unlocked by W7.3.1
+    assert fn("r = robot.goto((0.1, 0.2, 0.3))\nprint(r)", 0) is True
+    assert fn("print('over caddy', robot.goto((0.1, 0.2, 0.3), pitch=90, yaw=0, grip='open'))", 0) is True
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look('all', tile=True)", 0) is True
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look('all', tile=False)", 0) is True
+    assert fn("print(robot.goto((0.1, 0.2, 0.3)))\nprint(robot.goto((0.12, 0.2, 0.3)))", 0) is False
+    assert fn("print(robot.goto((0.1, 0.2, 0.3)))\nprint(robot.goto((0.12, 0.2, 0.3)))", 1) is True
+
+    # Negative fail-closed guards
+    assert fn("r.goto((0.1, 0.2, 0.3))", 0) is False
+    assert fn("print(robot.goto((0.1, 0.2, 0.3)), robot.goto((0.12, 0.2, 0.3)))", 0) is False
+    assert fn("print(robot.goto((0.1, 0.2, 0.3)), robot.goto((0.12, 0.2, 0.3)))", 1) is False
+    assert fn("print(robot.goto((0.1, 0.2, 0.3)), robot.state())", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nprint(robot.look('all', tile=True))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nprint(robot.gripper('close'))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look('head')\nprint(robot.goto((0.12, 0.2, 0.3)))", 1) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look('all', tile=1)", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look('all', tile=flag)", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look('all', crop=(0, 0, 10, 10))", 0) is False
+
+    # Runtime parity for `look('all', tile=True)` vs `look('all', tile=1)`
+    cfg = CAGConfig(enabled=True, unified_inmotion_bridge=True)
+    eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:18400/v1"], model="m", api_key="EMPTY", ik_check_fn=lambda *a, **k: {"ok": True})
+    try:
+        cancels: List[str] = []
+
+        class _Gw:
+            _early_live_s2_enabled = True
+            def cancel_early_live_s2(self, reason: str = "") -> bool:
+                cancels.append(reason)
+                return True
+
+        class _Sess:
+            def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+                if name == "state":
+                    return SimpleNamespace(at=(0.1, 0.2, 0.3), holding=False)
+                if name == "image":
+                    return np.zeros((16, 16, 3), dtype=np.uint8)
+                return {"ok": True}
+
+        proxy = PreemptibleSessionProxy(
+            _Sess(), streamer_getter=lambda: None, cag_getter=lambda: eng, gateway_getter=lambda: _Gw(),
+            ik_check_fn=lambda *a, **k: {"ok": True}, chunk_m=0.0, max_chunks=1,
+        )
+        eng.scheduler.update_conversation_context(_make_conv(), _make_tools(), turn_seq=1, active_code="robot.goto((0.12,0.2,0.3))", committed=True)
+        proxy._cell_turn_seq = 1
+        proxy._cell_motion_idx = 1
+
+        # Plain `look('all', tile=True)` preserves Early S2 (0 cancels!)
+        proxy.dispatch("look", ("all",), {"tile": True})
+        assert cancels == []
+
+        # Non-bool `tile=1` cancels Early S2 with `non_plain_look`!
+        proxy.dispatch("look", ("all",), {"tile": 1})
+        assert cancels == ["non_plain_look"]
     finally:
         eng.close()

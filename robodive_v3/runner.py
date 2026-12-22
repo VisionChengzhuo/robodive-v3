@@ -365,7 +365,7 @@ _MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "arc", "push_arc"})
 _PASSIVE_READONLY_OPS = frozenset({"state", "image", "task", "camera"})
 _PERCEPTION_OPS = frozenset({"find", "measure", "look_crop", "to_world", "to_pixel", "things", "look"})
 _EARLY_S2_AST_MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "arc", "push_arc", "hand"})
-_EARLY_S2_AST_ROBOT_RECEIVERS = frozenset({"robot", "session", "env", "r"})
+_EARLY_S2_AST_ROBOT_RECEIVERS = frozenset({"robot", "session", "env"})
 _EARLY_S2_AST_MATH_UNARY = frozenset({"sqrt", "sin", "cos", "tan", "radians", "degrees", "fabs", "floor", "ceil"})
 _EARLY_S2_AST_MATH_BINARY = frozenset({"hypot", "atan2"})
 _EARLY_S2_AST_MATH_CONSTS = frozenset({"pi", "e"})
@@ -983,13 +983,20 @@ class PreemptibleSessionProxy:
             else:
                 return None
             if cname == "look":
-                # B-04: Reject ALL kwargs, *args, >1 args, and non-(str literal) args (including bare Name)!
-                if call.keywords or len(call.args) > 1:
+                # B-04 + W7.3.1: Allow 0–1 str literal positional arg and optional literal bool `tile=True/False` kwarg ONLY!
+                if len(call.args) > 1:
                     return None
                 if len(call.args) == 1:
                     a0 = call.args[0]
                     if not (isinstance(a0, ast.Constant) and isinstance(a0.value, str)):
                         return None
+                seen_tile = False
+                for kw in call.keywords:
+                    if kw.arg != "tile" or seen_tile:
+                        return None
+                    if not (isinstance(kw.value, ast.Constant) and type(kw.value.value) is bool):
+                        return None
+                    seen_tile = True
                 return ("look", False)
             if cname not in _EARLY_S2_AST_MOTION_OPS and cname not in _PASSIVE_READONLY_OPS:
                 return None
@@ -1059,11 +1066,18 @@ class PreemptibleSessionProxy:
                     for kw in val.keywords:
                         if kw.arg not in ("sep", "end", "flush") or not isinstance(kw.value, ast.Constant):
                             return False
-                    # B-01: Inside `print(...)`, allow ONLY pure value exprs or passive read-only ops (NO motions, NO look!)
+                    # B-01 + W7.3.1: Inside `print(...)`, allow AT MOST ONE top-level robot call (motion or passive, NEVER `look`)
+                    # when all other `print` args are pure value exprs and no `seen_look` preceded a motion!
+                    robot_calls_in_print = 0
                     for arg in val.args:
                         rc_a = _parse_robot_call(arg)
                         if rc_a is not None:
-                            if rc_a[0] not in _PASSIVE_READONLY_OPS:
+                            if rc_a[0] == "look":
+                                return False
+                            robot_calls_in_print += 1
+                            if robot_calls_in_print > 1:
+                                return False
+                            if not _record_robot_call(rc_a):
                                 return False
                         elif not _is_pure_value_expr(arg, 0):
                             return False
@@ -2563,8 +2577,13 @@ class PreemptibleSessionProxy:
                 )
                 # #582 P1-1: Never preserve a partial-move wave across ANY post-motion `look()`!
                 if (not partial_active) and self._cell_turn_seq == cur_tseq and self._cell_motion_idx > 0:
-                    # Wave-7.3 B-04 runtime parity: preserve Early Live-S2 ONLY for strictly plain `look()` / `look('cam')`!
-                    is_plain_look_early_s2 = (not kwargs) and (len(args) <= 1) and ((not args) or isinstance(args[0], str))
+                    # Wave-7.3.1 B-04 runtime parity: preserve Early Live-S2 ONLY for plain `look()` / `look('cam', tile=<bool>)`!
+                    is_plain_look_early_s2 = (
+                        set(kwargs.keys()) <= {"tile"}
+                        and all(type(v) is bool for v in kwargs.values())
+                        and (len(args) <= 1)
+                        and ((not args) or isinstance(args[0], str))
+                    )
                     if not is_plain_look_early_s2:
                         self._cancel_early_s2(reason="non_plain_look")
                     try:
