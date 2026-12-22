@@ -771,7 +771,7 @@ def test_w7b_astra_r4_overflow_and_between_call_early_stop_cancel() -> None:
         def stop_motion(self, **k: Any) -> None:
             events.append("stop_motion")
         def evaluate_in_motion(self, *a: Any, **k: Any) -> Any:
-            return SimpleNamespace(action="early_stop" if k.get("between_call") and len(events) == 0 else "slow_thinking")
+            return SimpleNamespace(action="early_stop" if k.get("between_call") and ("stop_motion" not in events) else "slow_thinking")
 
     class _Sess:
         def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
@@ -787,14 +787,14 @@ def test_w7b_astra_r4_overflow_and_between_call_early_stop_cancel() -> None:
     p_atomic._cell_turn_seq = 1
     p_atomic._cell_motion_idx = 1  # forces is_between_call=True
     p_atomic.dispatch("goto", ([0.15, 0.2, 0.3],), {})
-    assert events[:2] == ["cancel:early_stop", "stop_motion"]
+    assert events[:3] == ["cancel:subsequent_goto", "cancel:early_stop", "stop_motion"]
 
     # Chunked between-call slow_thinking (dist > chunk_m & max_chunks=2)
     p_chunk = PreemptibleSessionProxy(_Sess(), streamer_getter=lambda: st1, gateway_getter=lambda: _GwCancel(), chunk_m=0.05, max_chunks=2)
     p_chunk._cell_turn_seq = 1
     p_chunk._cell_motion_idx = 1
     p_chunk.dispatch("goto", ([0.30, 0.2, 0.3],), {})
-    assert events[2:4] == ["cancel:slow_thinking", "stop_motion"]
+    assert events[3:6] == ["cancel:subsequent_goto", "cancel:slow_thinking", "stop_motion"]
 
 
 def test_w71b_bug1_snapshot_outcome_and_bug2_short_goto_gripper_bridge_priority() -> None:
@@ -1370,5 +1370,272 @@ def test_w72b_r2_p1_closures_rel_arms_est_live_and_obs_epoch(monkeypatch: pytest
         assert len(seen_planned_rel) == 2
         assert seen_planned_rel[0] == {"_global"}
         assert seen_planned_rel[1] == set()
+    finally:
+        eng.close()
+
+
+def test_w73b_ast_final_motion_gate_and_in_cell_cancel() -> None:
+    """Wave-7.3 Track 7.3B (#1316):
+    - Read-only AST gate `_is_final_early_s2_motion_in_cell` allows Early Live-S2 ONLY on the final `goto`
+      in a clean perception-free straight-line cell (plain `look()` and `dry_run=True` handled accurately).
+    - Rejects non-final motion, trailing `gripper`/`goto`, ANY perception op (`find`/`measure`/`to_world`/
+      `to_pixel`/`look_crop`/annotated `look(crop=...)`/`wait`/`finish`), loops/branches/try/helper-defs/boolops
+      wrapping non-safe calls, dynamic indirection (`getattr`/`dispatch`/`**kwargs`), and unknown bare helpers.
+    - Belt-and-suspenders: subsequent `goto`, `gripper`, or perception op cancels any prior in-cell Early Live-S2 handle!"""
+    fn = PreemptibleSessionProxy._is_final_early_s2_motion_in_cell
+
+    # Clean allowed cases
+    assert fn("robot.goto((0.1, 0.2, 0.3))", 0) is True
+    assert fn("m = robot.goto((0.1, 0.2, 0.3), grip='open')\nrobot.look('right_wrist')", 0) is True
+    assert fn("robot.goto((0.1, 0.2, 0.3), dry_run=True)\nrobot.goto((0.1, 0.2, 0.3))", 0) is True
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.goto((0.12, 0.2, 0.3))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.goto((0.12, 0.2, 0.3))", 1) is True
+    # Strict straight-line allowlist (B-01/B-02/B-03): ALL branches/loops/defs/annassign/walrus/unknown-receivers/callbacks REJECTED!
+    assert fn("p = (0.1, 0.2, 0.3)\nm = robot.goto((p[0], p[1], p[2] + 0.02))\nprint('moved', round(p[2], 3))", 0) is True
+    assert fn("state = robot.state()\nrobot.goto(state['p'])\nprint(robot.state())", 0) is True
+    assert fn("robot.goto((0.1, 0.2, math.sqrt(0.09) + math.hypot(0.0, 0.0) + 0.0 * math.pi))", 0) is True
+    assert fn("m = robot.goto((0.1, 0.2, 0.3))\nif m.blocked:\n    print('blocked')", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nhelper.perform_motion()", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.controller.execute_action()", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nhandlers[0].discover()", 0) is False
+    assert fn("alias = robot\nrobot.goto((0.1, 0.2, 0.3))\nalias.unknown_method()", 0) is False
+    assert fn("print = robot.goto\nrobot.goto((0.1, 0.2, 0.3))\nprint((0.2, 0.2, 0.3))", 0) is False
+    assert fn("print: object = robot.goto\nrobot.goto((0.1, 0.2, 0.3))", 0) is False
+    assert fn("(print := robot.goto)\nrobot.goto((0.1, 0.2, 0.3))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nsorted(items, key=robot.find)", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nmin(items, key=robot.find)", 0) is False
+    assert fn("0 > 1 > robot.goto((0.2, 0.2, 0.3))\nrobot.goto((0.1, 0.2, 0.3))", 0) is False
+    assert fn("robot.goto(robot.gripper('open'))", 0) is False
+    # B-04: Pre-motion `look()`, `look(*args)`, and any `look` kwarg REJECTED!
+    assert fn("robot.look('head')\nrobot.goto((0.1, 0.2, 0.3))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look(*args)", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look('head', 'wrist')", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look(cam='head')", 0) is False
+
+    # Condition (a): trailing motion/gripper op -> MUST skip
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.gripper('close')", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.gripper('close')", 1) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.home()", 0) is False
+
+    # Condition (b): perception / discovery / annotated look -> MUST skip
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.find('cup')", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.measure('Mask#1')", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.to_world(10, 20)", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.to_pixel((0.1, 0.2, 0.3))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look_crop('head', (0,0,10,10))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look('head', crop=(0,0,10,10))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look(**opts)", 0) is False
+    assert fn("robot.find('cup')\nrobot.goto((0.1, 0.2, 0.3))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.wait(5)", 0) is False
+
+    # Condition (c): loops, branches, try, helper defs, boolops, dynamic indirection, bad code -> FAIL CLOSED
+    assert fn("for p in pts:\n    robot.goto(p)", 0) is False
+    assert fn("m = robot.goto((0.1, 0.2, 0.3))\nif m.reached:\n    robot.gripper('close')", 0) is False
+    assert fn("try:\n    robot.goto((0.1, 0.2, 0.3))\nexcept Exception:\n    pass", 0) is False
+    assert fn("def step():\n    robot.goto((0.1, 0.2, 0.3))\nstep()", 0) is False
+    assert fn("m = robot.goto((0.1, 0.2, 0.3))\nm.reached and robot.gripper('close')", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3), dry_run=flag)", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3), **kw)", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nmy_repl_helper()", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\ngetattr(robot, 'gripper')('close')", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.unknown_method()", 0) is False
+    assert fn("", 0) is False
+    assert fn("def broken(:", 0) is False
+
+    # End-to-end PreemptibleSessionProxy:
+    # 1) 2-goto cell: Motion #1 skips prelaunch; Motion #2 cancels prior + prelaunches!
+    # 2) Trailing gripper or perception op cancels any prior in-cell handle unconditionally!
+    cfg = CAGConfig(enabled=True, unified_inmotion_bridge=True)
+    eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:18400/v1"], model="m", api_key="EMPTY", ik_check_fn=lambda *a, **k: {"ok": True})
+    try:
+        gw_events: List[str] = []
+
+        class _Gw:
+            _early_live_s2_enabled = True
+            def maybe_prelaunch_early_live_s2(self, eta: float, **k: Any) -> bool:
+                gw_events.append(f"prelaunch:{k.get('obs_state', {}).get('motion_seq')}")
+                return True
+            def cancel_early_live_s2(self, reason: str = "") -> bool:
+                gw_events.append(f"cancel:{reason}")
+                return True
+
+        class _Sess:
+            def __init__(self) -> None:
+                self._tcp = (0.10, 0.20, 0.30)
+            def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+                if name == "state":
+                    return SimpleNamespace(at=self._tcp, holding=False)
+                if name == "image":
+                    return np.zeros((16, 16, 3), dtype=np.uint8)
+                if name == "goto":
+                    self._tcp = tuple(float(v) for v in args[0])  # type: ignore[assignment]
+                    return SimpleNamespace(reached=True, blocked=False, dropped=False, at=self._tcp, steps=5)
+                if name == "gripper":
+                    return SimpleNamespace(reached=True, blocked=False, holding=True, steps=2)
+                return {"ok": True}
+
+        proxy = PreemptibleSessionProxy(
+            _Sess(), streamer_getter=lambda: None, cag_getter=lambda: eng, gateway_getter=lambda: _Gw(),
+            ik_check_fn=lambda *a, **k: {"ok": True}, chunk_m=0.0, max_chunks=1,
+        )
+        with eng.scheduler._state_lock:
+            eng.scheduler._armed = True
+
+        # Turn 1: 2-goto cell -> goto #1 MUST NOT prelaunch; goto #2 cancels + MUST prelaunch!
+        eng.scheduler.update_conversation_context(
+            _make_conv(), _make_tools(), turn_seq=1,
+            active_code="robot.goto((0.12,0.2,0.3))\nrobot.goto((0.14,0.2,0.3))", committed=True,
+        )
+        proxy.dispatch("goto", ([0.12, 0.20, 0.30],), {})
+        assert not any(e.startswith("prelaunch:") for e in gw_events)
+        proxy.dispatch("goto", ([0.14, 0.20, 0.30],), {})
+        assert "cancel:subsequent_goto" in gw_events
+        assert sum(1 for e in gw_events if e.startswith("prelaunch:")) == 1
+
+        # Subsequent gripper in same cell -> MUST cancel!
+        gw_events.clear()
+        proxy.dispatch("gripper", ("close",), {})
+        assert "cancel:subsequent_op:gripper" in gw_events
+
+        # Subsequent perception op (`find`) -> MUST cancel!
+        gw_events.clear()
+        proxy.dispatch("find", ("cup",), {})
+        assert "cancel:in_cell_op:find" in gw_events
+
+        # Turn 2: `goto(); find()` cell -> goto MUST NOT prelaunch at all!
+        gw_events.clear()
+        eng.scheduler.update_conversation_context(
+            _make_conv(), _make_tools(), turn_seq=2,
+            active_code="robot.goto((0.15,0.2,0.3))\nrobot.find('cup')", committed=True,
+        )
+        proxy.dispatch("goto", ([0.15, 0.20, 0.30],), {})
+        assert not any(e.startswith("prelaunch:") for e in gw_events)
+    finally:
+        eng.close()
+
+
+def test_w73b_r3_hardened_ast_look_parity_passive_exc_and_concurrency(caplog: pytest.LogCaptureFixture) -> None:
+    """Wave-7.3 Track 7.3B R3 regressions (#1333):
+    - B-01: Reject motion & `look` inside `print(...)`; allow passive `robot.state()` inside `print(...)`.
+    - B-04: Reject motion after `look()`, bare `Name` arg to `look(cam)`, and runtime non-plain `look(123)` cancels Early S2.
+    - B-02/N-01/N-02/N-03: Reject arbitrary `ast.Attribute`, `np`/`numpy` ufuncs, wrong-arity `math.*`, >256 AST nodes,
+      deep >16 nesting, and shadowed bare call `state = robot.state(); state()`.
+    - N-04: Passive-op exception cancels Early Live-S2 before raising.
+    - N-05/N-06: Concurrent cancel during prelaunch immediately cancels the late launch via generation token; cancel error logs warning."""
+    import logging
+    import threading
+
+    fn = PreemptibleSessionProxy._is_final_early_s2_motion_in_cell
+
+    # B-01: no motion or look inside print(...)
+    assert fn("print(robot.goto((0.1, 0.2, 0.3)))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nprint(robot.look('head'))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nprint(robot.state())", 0) is True
+
+    # B-04: trailing-only look + str literal only
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look()\nrobot.goto((0.12, 0.2, 0.3))", 1) is False
+    assert fn("cam = 'head'\nrobot.goto((0.1, 0.2, 0.3))\nrobot.look(cam)", 0) is False
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look('head')", 0) is True
+
+    # B-02 / N-01 / N-02 / N-03
+    assert fn("robot.goto((0.1, 0.2, 0.3))\nx = helper.trigger", 0) is False
+    assert fn("robot.goto((0.1, 0.2, np.clip(0.3, 0, 1, out_buf)))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, math.sqrt(0.09, 2)))", 0) is False
+    assert fn("robot.goto((0.1, 0.2, math.hypot(0.1)))", 0) is False
+    assert fn("state = robot.state()\nrobot.goto((0.1, 0.2, 0.3))\nstate()", 0) is False
+    # >256 AST nodes rejected
+    big_code = "\n".join([f"x{i} = {i}" for i in range(90)]) + "\nrobot.goto((0.1, 0.2, 0.3))"
+    assert fn(big_code, 0) is False
+    # depth > 16 rejected
+    deep_expr = "(" * 20 + "0.1" + ")" * 20
+    deep_add = "+".join(["0.0"] * 20)
+    assert fn(f"x = {deep_add}\nrobot.goto((0.1, 0.2, 0.3))", 0) is False
+    assert deep_expr  # keep lint clean
+
+    # Runtime B-04 non-plain look, N-04 passive-op exception, and N-05/N-06 concurrent cancel + logged cancel error
+    cfg = CAGConfig(enabled=True, unified_inmotion_bridge=True)
+    eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:18400/v1"], model="m", api_key="EMPTY", ik_check_fn=lambda *a, **k: {"ok": True})
+    try:
+        cancels: List[str] = []
+        entered_launch = threading.Event()
+        release_launch = threading.Event()
+        raise_on_cancel = [False]
+
+        class _GwRace:
+            _early_live_s2_enabled = True
+            def maybe_prelaunch_early_live_s2(self, eta: float, **k: Any) -> bool:
+                entered_launch.set()
+                release_launch.wait(timeout=2.0)
+                return True
+            def cancel_early_live_s2(self, reason: str = "") -> bool:
+                cancels.append(reason)
+                if raise_on_cancel[0]:
+                    raise RuntimeError("gw_cancel_boom")
+                return True
+
+        class _Sess:
+            def __init__(self) -> None:
+                self.fail_state = False
+            def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+                if name == "state":
+                    if self.fail_state:
+                        raise RuntimeError("state_read_boom")
+                    return SimpleNamespace(at=(0.10, 0.20, 0.30), holding=False)
+                if name == "image":
+                    return np.zeros((16, 16, 3), dtype=np.uint8)
+                return SimpleNamespace(reached=True, blocked=False, dropped=False, at=(0.12, 0.20, 0.30), steps=5)
+
+        sess = _Sess()
+        proxy = PreemptibleSessionProxy(
+            sess, streamer_getter=lambda: None, cag_getter=lambda: eng, gateway_getter=lambda: _GwRace(),
+            ik_check_fn=lambda *a, **k: {"ok": True}, chunk_m=0.0, max_chunks=1,
+        )
+        eng.scheduler.update_conversation_context(
+            _make_conv(), _make_tools(), turn_seq=1, active_code="robot.goto((0.12,0.2,0.3))", committed=True,
+        )
+        eng.scheduler.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=1, is_in_motion=True)
+        with eng.scheduler._state_lock:
+            eng.scheduler._armed = True
+
+        # B-04 runtime: non-plain post-motion look (kwargs or non-str arg) MUST cancel Early S2!
+        proxy._cell_turn_seq = 1
+        proxy._cell_motion_idx = 1
+        proxy.dispatch("look", (123,), {})
+        assert "non_plain_look" in cancels
+
+        # N-04: passive-op exception (`state` raises) MUST cancel Early S2 before re-raising!
+        cancels.clear()
+        sess.fail_state = True
+        with pytest.raises(RuntimeError, match="state_read_boom"):
+            proxy.dispatch("state", (), {})
+        assert "passive_op_exc" in cancels
+        sess.fail_state = False
+
+        # N-05: Concurrent `_cancel_early_s2` while `_maybe_prelaunch_early_s2` is inside `prelaunch_fn` MUST cancel late launch!
+        eng.scheduler.update_conversation_context(
+            _make_conv(), _make_tools(), turn_seq=2, active_code="robot.goto((0.12,0.2,0.3))", committed=True,
+        )
+        eng.scheduler.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=2, is_in_motion=True)
+        cancels.clear()
+        res_holder: List[bool] = []
+        t = threading.Thread(
+            target=lambda: res_holder.append(
+                proxy._maybe_prelaunch_early_s2(eng, eta_rem_s=0.3, obs_now=time.monotonic(), arm=None, tcp=(0.1, 0.2, 0.3), call_idx=0)
+            ),
+            daemon=True,
+        )
+        t.start()
+        assert entered_launch.wait(timeout=2.0)
+        proxy._cancel_early_s2(reason="mid_launch_interrupt")
+        release_launch.set()
+        t.join(timeout=2.0)
+        assert res_holder == [False]
+        assert "mid_launch_interrupt" in cancels and "concurrent_cancel_race" in cancels
+
+        # N-06: Cancel exception logs warning instead of silent pass!
+        raise_on_cancel[0] = True
+        with caplog.at_level(logging.WARNING):
+            proxy._cancel_early_s2(reason="test_warn")
+        assert any("cancel_early_live_s2(test_warn) failed" in rec.message for rec in caplog.records)
     finally:
         eng.close()

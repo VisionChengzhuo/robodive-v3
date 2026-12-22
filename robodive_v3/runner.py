@@ -11,6 +11,7 @@ with ZERO legacy `robodive_v2/duplex` or `StreamingGateway` interception:
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import contextlib
 import contextvars
@@ -363,6 +364,22 @@ _MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "arc", "push_arc"})
 # so they preserve warm in-flight S2/contingency waves during a motion cell (`goto(); print(robot.state())`).
 _PASSIVE_READONLY_OPS = frozenset({"state", "image", "task", "camera"})
 _PERCEPTION_OPS = frozenset({"find", "measure", "look_crop", "to_world", "to_pixel", "things", "look"})
+_EARLY_S2_AST_MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "arc", "push_arc", "hand"})
+_EARLY_S2_AST_ROBOT_RECEIVERS = frozenset({"robot", "session", "env", "r"})
+_EARLY_S2_AST_MATH_UNARY = frozenset({"sqrt", "sin", "cos", "tan", "radians", "degrees", "fabs", "floor", "ceil"})
+_EARLY_S2_AST_MATH_BINARY = frozenset({"hypot", "atan2"})
+_EARLY_S2_AST_MATH_CONSTS = frozenset({"pi", "e"})
+_EARLY_S2_AST_PURE_BUILTINS = frozenset({
+    "len", "round", "abs", "min", "max", "str", "int", "float", "bool", "list", "tuple", "dict", "set", "repr", "sum",
+})
+_EARLY_S2_AST_RESERVED_ASSIGN_NAMES = (
+    _EARLY_S2_AST_ROBOT_RECEIVERS
+    | _EARLY_S2_AST_PURE_BUILTINS
+    | _EARLY_S2_AST_MOTION_OPS
+    | frozenset({"math", "print", "look", "find", "measure", "to_world", "to_pixel", "look_crop", "things", "wait", "finish"})
+)
+_EARLY_S2_AST_MAX_NODES = 256
+_EARLY_S2_AST_MAX_DEPTH = 16
 _LEDGER_ALLOWED_OPS = frozenset(
     {"goto", "gripper", "both", "home", "arc", "push_arc", "look", "find", "measure", "look_crop", "to_world", "to_pixel", "things", "wait", "none"}
 )
@@ -694,7 +711,9 @@ class PreemptibleSessionProxy:
         self._mid_preempt_stall_min_s: float = max(1.5, _env_float("CAG_MID_PREEMPT_STALL_MIN_S", 1.5))
         self._progress_ledger = RoboticProgressLedger(step_limit=step_limit)
         self._early_live_s2_enabled: bool = _env_bool("RTC_CAG_EARLY_LIVE_S2", False)
-        self._early_s2_triggered_key: Tuple[int, int] = (-1, -1)
+        self._early_s2_lock = threading.Lock()
+        self._early_s2_gen: int = 0
+        self._early_s2_triggered_key: Tuple[int, int, int] = (-1, -1, -1)
 
     def _is_at_terminal_target(
         self,
@@ -857,6 +876,209 @@ class PreemptibleSessionProxy:
         )
         return new_pt, new_ang, obs_ts
 
+    @staticmethod
+    def _is_final_early_s2_motion_in_cell(active_code: Any, call_idx: int) -> bool:
+        """Wave-7.3 Track 7.3B R3 (Strict Bounded Straight-Line Statement & Expression Allowlist — Fail-Closed):
+        Returns True ONLY when `active_code` consists strictly of top-level `ast.Expr` / `ast.Assign` statements
+        (<=256 AST nodes, expr depth <=16) with zero control flow, zero callable/receiver rebinding, zero arbitrary
+        `ast.Attribute` reads, zero `np`/`numpy` ufuncs (only exact-arity scalar `math.*`), zero motion/`look` inside
+        `print(...)`, trailing-only plain `look()` (0 args or 1 `str` literal, zero kwargs, no motion after `look`),
+        and `call_idx == len(motion_ops) - 1` with `motion_ops[call_idx] == 'goto'`."""
+        if not isinstance(active_code, str) or not active_code.strip():
+            return False
+        if type(call_idx) is not int or call_idx < 0:
+            return False
+        try:
+            tree = ast.parse(active_code)
+        except Exception:
+            return False
+        if not tree.body:
+            return False
+        # N-02: Bound total AST size to prevent pathological/DoS inputs
+        node_count = 0
+        for _ in ast.walk(tree):
+            node_count += 1
+            if node_count > _EARLY_S2_AST_MAX_NODES:
+                return False
+
+        assigned_names: Set[str] = set()
+
+        def _is_pure_value_expr(expr: ast.AST, depth: int = 0) -> bool:
+            if depth > _EARLY_S2_AST_MAX_DEPTH:
+                return False
+            nd = depth + 1
+            if isinstance(expr, ast.Constant):
+                return True
+            if isinstance(expr, ast.Name):
+                return expr.id not in _EARLY_S2_AST_ROBOT_RECEIVERS
+            if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+                return all(_is_pure_value_expr(e, nd) for e in expr.elts)
+            if isinstance(expr, ast.Dict):
+                return all(
+                    (k is not None and _is_pure_value_expr(k, nd) and _is_pure_value_expr(v, nd))
+                    for k, v in zip(expr.keys, expr.values)
+                )
+            if isinstance(expr, ast.UnaryOp):
+                return _is_pure_value_expr(expr.operand, nd)
+            if isinstance(expr, ast.BinOp):
+                return _is_pure_value_expr(expr.left, nd) and _is_pure_value_expr(expr.right, nd)
+            if isinstance(expr, ast.Subscript):
+                return _is_pure_value_expr(expr.value, nd) and _is_pure_value_expr(expr.slice, nd)
+            if isinstance(expr, ast.Slice):
+                return (
+                    (expr.lower is None or _is_pure_value_expr(expr.lower, nd))
+                    and (expr.upper is None or _is_pure_value_expr(expr.upper, nd))
+                    and (expr.step is None or _is_pure_value_expr(expr.step, nd))
+                )
+            if isinstance(expr, ast.Attribute):
+                # B-02: Forbid arbitrary `@property` side-effects; allow ONLY `math.pi` / `math.e`!
+                return (
+                    isinstance(expr.value, ast.Name)
+                    and expr.value.id == "math"
+                    and expr.attr in _EARLY_S2_AST_MATH_CONSTS
+                )
+            if isinstance(expr, ast.JoinedStr):
+                for val in expr.values:
+                    if isinstance(val, ast.Constant):
+                        continue
+                    if isinstance(val, ast.FormattedValue):
+                        if not _is_pure_value_expr(val.value, nd):
+                            return False
+                        if val.format_spec is not None and not _is_pure_value_expr(val.format_spec, nd):
+                            return False
+                    else:
+                        return False
+                return True
+            if isinstance(expr, ast.Call):
+                # N-01: Pure side-effect-free builtins or exact-arity scalar `math.*` ONLY (zero kwargs, zero *args, zero np ufuncs!)
+                if expr.keywords:
+                    return False
+                if not all(_is_pure_value_expr(a, nd) for a in expr.args):
+                    return False
+                if isinstance(expr.func, ast.Name):
+                    return expr.func.id in _EARLY_S2_AST_PURE_BUILTINS
+                if isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name) and expr.func.value.id == "math":
+                    if expr.func.attr in _EARLY_S2_AST_MATH_UNARY:
+                        return len(expr.args) == 1
+                    if expr.func.attr in _EARLY_S2_AST_MATH_BINARY:
+                        return len(expr.args) == 2
+                return False
+            return False
+
+        def _parse_robot_call(call: ast.AST) -> Optional[Tuple[str, bool]]:
+            if not isinstance(call, ast.Call):
+                return None
+            cname: Optional[str] = None
+            if (
+                isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id in _EARLY_S2_AST_ROBOT_RECEIVERS
+            ):
+                cname = call.func.attr
+            elif isinstance(call.func, ast.Name):
+                # N-03: Reject bare calls to any locally assigned/shadowed variable name!
+                if call.func.id in assigned_names:
+                    return None
+                cname = call.func.id
+            else:
+                return None
+            if cname == "look":
+                # B-04: Reject ALL kwargs, *args, >1 args, and non-(str literal) args (including bare Name)!
+                if call.keywords or len(call.args) > 1:
+                    return None
+                if len(call.args) == 1:
+                    a0 = call.args[0]
+                    if not (isinstance(a0, ast.Constant) and isinstance(a0.value, str)):
+                        return None
+                return ("look", False)
+            if cname not in _EARLY_S2_AST_MOTION_OPS and cname not in _PASSIVE_READONLY_OPS:
+                return None
+            if not all(_is_pure_value_expr(a, 0) for a in call.args):
+                return None
+            is_dry = False
+            for kw in call.keywords:
+                if kw.arg is None or not _is_pure_value_expr(kw.value, 0):
+                    return None
+                if cname in _EARLY_S2_AST_MOTION_OPS and kw.arg == "dry_run":
+                    if isinstance(kw.value, ast.Constant):
+                        dv = kw.value.value
+                        if dv is True or (type(dv) is int and dv == 1):
+                            is_dry = True
+                        elif dv is False or dv is None or (type(dv) is int and dv == 0):
+                            is_dry = False
+                        else:
+                            return None
+                    else:
+                        return None
+            return (cname, is_dry)
+
+        def _extract_assign_names(tgt: ast.AST, out: List[str]) -> bool:
+            if isinstance(tgt, ast.Name):
+                if tgt.id in _EARLY_S2_AST_RESERVED_ASSIGN_NAMES:
+                    return False
+                out.append(tgt.id)
+                return True
+            if isinstance(tgt, (ast.Tuple, ast.List)):
+                return bool(tgt.elts) and all(_extract_assign_names(e, out) for e in tgt.elts)
+            return False
+
+        motion_ops: List[str] = []
+        seen_look = False
+
+        def _record_robot_call(rc: Tuple[str, bool]) -> bool:
+            nonlocal seen_look
+            cname, is_dry = rc
+            if cname == "look":
+                # B-04: Plain `look()` allowed ONLY AFTER >=1 real motion primitive!
+                if len(motion_ops) < 1:
+                    return False
+                seen_look = True
+                return True
+            if cname in _EARLY_S2_AST_MOTION_OPS and not is_dry:
+                # B-04: Reject ANY motion primitive after a `look()`!
+                if seen_look:
+                    return False
+                motion_ops.append(cname)
+            return True
+
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                lhs_names: List[str] = []
+                if not stmt.targets or not all(_extract_assign_names(t, lhs_names) for t in stmt.targets):
+                    return False
+                rc = _parse_robot_call(stmt.value)
+                if rc is not None:
+                    if not _record_robot_call(rc):
+                        return False
+                elif not _is_pure_value_expr(stmt.value, 0):
+                    return False
+                assigned_names.update(lhs_names)
+            elif isinstance(stmt, ast.Expr):
+                val = stmt.value
+                if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id == "print":
+                    for kw in val.keywords:
+                        if kw.arg not in ("sep", "end", "flush") or not isinstance(kw.value, ast.Constant):
+                            return False
+                    # B-01: Inside `print(...)`, allow ONLY pure value exprs or passive read-only ops (NO motions, NO look!)
+                    for arg in val.args:
+                        rc_a = _parse_robot_call(arg)
+                        if rc_a is not None:
+                            if rc_a[0] not in _PASSIVE_READONLY_OPS:
+                                return False
+                        elif not _is_pure_value_expr(arg, 0):
+                            return False
+                else:
+                    rc = _parse_robot_call(val)
+                    if rc is not None:
+                        if not _record_robot_call(rc):
+                            return False
+                    elif not _is_pure_value_expr(val, 0):
+                        return False
+            else:
+                return False
+
+        return bool(motion_ops) and call_idx == (len(motion_ops) - 1) and motion_ops[call_idx] == "goto"
+
     def _maybe_prelaunch_early_s2(
         self,
         cag_live: Any,
@@ -865,9 +1087,11 @@ class PreemptibleSessionProxy:
         obs_now: float,
         arm: Optional[str],
         tcp: Optional[Tuple[float, float, float]],
+        call_idx: Optional[int] = None,
     ) -> bool:
-        """Wave-7 P0-3 <-> P0-2 hook: When `RTC_CAG_EARLY_LIVE_S2=1`, `0.0 <= eta_rem_s <= 0.8s`, and CAG predicts
-        a likely miss, notify Track 7A gateway to speculatively pre-launch Live-S2 once per `(hard_epoch, turn_seq)`."""
+        """Wave-7 P0-3 <-> P0-2 + Wave-7.3 Track 7.3B hook: When `RTC_CAG_EARLY_LIVE_S2=1`, `0.0 <= eta_rem_s <= 0.8s`,
+        this is the final static `goto` in a clean perception-free cell, and CAG predicts a likely miss,
+        notify Track 7A gateway to speculatively pre-launch Live-S2 once per `(hard_epoch, turn_seq, motion_seq)`."""
         if cag_live is None or not self._is_early_live_s2_enabled():
             return False
         # RUN-P1-04: Reject bool, non-finite, or negative ETA sentinels before clamping!
@@ -880,6 +1104,10 @@ class PreemptibleSessionProxy:
         eff_eta = float(eta_rem_s)
         if eff_eta < 0.0 or eff_eta > 0.8:
             return False
+        reserved = False
+        tkey: Tuple[int, int, int] = (-1, -1, -1)
+        prev_tkey: Tuple[int, int, int] = (-1, -1, -1)
+        gen = -1
         try:
             gw = self._gateway_getter() if self._gateway_getter is not None else None
             prelaunch_fn = getattr(gw, "maybe_prelaunch_early_live_s2", None)
@@ -889,10 +1117,22 @@ class PreemptibleSessionProxy:
             if not callable(pred_fn):
                 return False
             snap = cag_live.scheduler.latest_snapshot()
-            tkey = (int(snap.hard_epoch), int(snap.turn_seq))
-            if tkey == self._early_s2_triggered_key:
+            eff_call_idx = call_idx if type(call_idx) is int else max(0, int(self._cell_motion_idx) - 1)
+            if not self._is_final_early_s2_motion_in_cell(getattr(snap, "active_code", ""), eff_call_idx):
                 return False
+            tkey = (int(snap.hard_epoch), int(snap.turn_seq), int(snap.motion_seq))
+            # N-05: Atomically check + reserve `tkey` and capture cancellation generation token under lock
+            with self._early_s2_lock:
+                if tkey == self._early_s2_triggered_key:
+                    return False
+                prev_tkey = self._early_s2_triggered_key
+                self._early_s2_triggered_key = tkey
+                gen = self._early_s2_gen
+                reserved = True
             if not bool(pred_fn(eta_rem_s=eff_eta)):
+                with self._early_s2_lock:
+                    if self._early_s2_triggered_key == tkey and self._early_s2_gen == gen:
+                        self._early_s2_triggered_key = prev_tkey
                 return False
             obs_rgb: Dict[str, Any] = {
                 "primary_rgb": snap.primary_rgb,
@@ -913,14 +1153,29 @@ class PreemptibleSessionProxy:
                 "obs_ts": float(obs_now),
             }
             launched = bool(prelaunch_fn(eff_eta, obs_rgb=obs_rgb, obs_state=obs_state))
-            if launched:
-                self._early_s2_triggered_key = tkey
-            return launched
+            if not launched:
+                with self._early_s2_lock:
+                    if self._early_s2_triggered_key == tkey and self._early_s2_gen == gen:
+                        self._early_s2_triggered_key = prev_tkey
+                return False
+            with self._early_s2_lock:
+                cancelled_mid_launch = self._early_s2_gen != gen
+            if cancelled_mid_launch:
+                self._cancel_early_s2(reason="concurrent_cancel_race")
+                return False
+            return True
         except Exception:
+            if reserved:
+                with self._early_s2_lock:
+                    if self._early_s2_triggered_key == tkey and self._early_s2_gen == gen:
+                        self._early_s2_triggered_key = prev_tkey
             self._cancel_early_s2(reason="early_s2_error")
             return False
 
     def _cancel_early_s2(self, reason: str = "") -> None:
+        with self._early_s2_lock:
+            self._early_s2_gen += 1
+            self._early_s2_triggered_key = (-1, -1, -1)
         if self._gateway_getter is None:
             return
         try:
@@ -928,8 +1183,8 @@ class PreemptibleSessionProxy:
             cancel_fn = getattr(gw, "cancel_early_live_s2", None)
             if callable(cancel_fn):
                 cancel_fn(reason=str(reason or ""))
-        except Exception:
-            pass
+        except Exception as exc:
+            _RUNNER_LOG.warning("cancel_early_live_s2(%s) failed (%s)", str(reason or ""), type(exc).__name__)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._session, name)
@@ -1561,6 +1816,7 @@ class PreemptibleSessionProxy:
         drop_latch_out: Optional[List[bool]] = None,
         active_angles: Optional[Tuple[float, float, float]] = None,
         has_grip_arg: bool = False,
+        call_idx: Optional[int] = None,
     ) -> Iterator[None]:
         """Hook `RoboDojoSession.host.driver.transmit` (0-line `hexashell/` diff) for mid-motion RGB sampling, S1 preemption & Mid-Preempt v2."""
         host = getattr(self._session, "host", None)
@@ -1726,6 +1982,7 @@ class PreemptibleSessionProxy:
                                                 obs_now=obs_now_w7,
                                                 arm=eff_arm,
                                                 tcp=cur_tcp_w7,
+                                                call_idx=call_idx,
                                             )
                             except Exception:
                                 self._cancel_early_s2(reason="early_s2_error")
@@ -2173,6 +2430,7 @@ class PreemptibleSessionProxy:
     ) -> Any:
         """Execute a non-chunked physical motion tool (`gripper`/`home`/`both`/unparsed `goto`) with async + contingency + CAG overlap."""
         op = str(name or "").strip().lower()
+        self._cancel_early_s2(reason=f"subsequent_op:{op}")
         arm = self._extract_op_arm(op, args, kwargs)
         call_idx = self._advance_cell_motion_idx(cag if (cag is not None and getattr(getattr(cag, 'config', None), 'unified_inmotion_bridge', False)) else (streamer if streamer is not None else (prep if prep is not None else cag)))
         tcp = self._read_tcp_xyz(arm=arm)
@@ -2305,9 +2563,14 @@ class PreemptibleSessionProxy:
                 )
                 # #582 P1-1: Never preserve a partial-move wave across ANY post-motion `look()`!
                 if (not partial_active) and self._cell_turn_seq == cur_tseq and self._cell_motion_idx > 0:
+                    # Wave-7.3 B-04 runtime parity: preserve Early Live-S2 ONLY for strictly plain `look()` / `look('cam')`!
+                    is_plain_look_early_s2 = (not kwargs) and (len(args) <= 1) and ((not args) or isinstance(args[0], str))
+                    if not is_plain_look_early_s2:
+                        self._cancel_early_s2(reason="non_plain_look")
                     try:
                         res_look = self._session.dispatch(name, args, kwargs)
                     except BaseException:
+                        self._cancel_early_s2(reason="look_exception")
                         self._cell_motion_idx = 0
                         self._partial_move_turn_seq = -1
                         if streamer is not None:
@@ -2321,6 +2584,7 @@ class PreemptibleSessionProxy:
                         self._publish_live_obs(streamer, arm=None)
                     return res_look
             if op not in _PASSIVE_READONLY_OPS:
+                self._cancel_early_s2(reason=f"in_cell_op:{op}")
                 self._cell_motion_idx = 0
                 self._partial_move_turn_seq = -1
                 # P1-B1: NEVER clear same-cell abort latch on intervening non-motion ops in the SAME committed turn!
@@ -2337,6 +2601,7 @@ class PreemptibleSessionProxy:
             try:
                 res_non_motion = self._session.dispatch(name, args, kwargs)
             except BaseException:
+                self._cancel_early_s2(reason="passive_op_exc")
                 if cag is not None:
                     cag.on_motion_exception("passive_op_exc")
                 raise
@@ -2377,6 +2642,8 @@ class PreemptibleSessionProxy:
 
         call_idx = self._advance_cell_motion_idx(cag if (cag is not None and getattr(getattr(cag, 'config', None), 'unified_inmotion_bridge', False)) else (streamer if streamer is not None else (prep if prep is not None else cag)))
         is_between_call = call_idx >= 1
+        if is_between_call:
+            self._cancel_early_s2(reason="subsequent_goto")
         switches_done = 0
         dist = math.dist(tcp, target_xyz)
         dz = target_xyz[2] - tcp[2]
@@ -2524,7 +2791,7 @@ class PreemptibleSessionProxy:
                                 ):
                                     early_s2_launched_g = bool(
                                         self._maybe_prelaunch_early_s2(
-                                            cag, eta_rem_s=float(raw_eta), obs_now=m_t0, arm=arm, tcp=tcp
+                                            cag, eta_rem_s=float(raw_eta), obs_now=m_t0, arm=arm, tcp=tcp, call_idx=call_idx
                                         )
                                     )
                     except Exception:
@@ -2575,6 +2842,7 @@ class PreemptibleSessionProxy:
                                 drop_latch_out=drop_latch_g,
                                 active_angles=cur_angles,
                                 has_grip_arg=will_change_grip_g,
+                                call_idx=call_idx,
                             ):
                                 res = self._session.dispatch("goto", eff_args, eff_kw)
                         else:
@@ -2840,7 +3108,8 @@ class PreemptibleSessionProxy:
                                 motion_turn_seq=m_turn_seq,
                                 drop_latch_out=chunk_drop_latch,
                                 active_angles=cur_angles,
-                                has_grip_arg=will_change_grip_chunk,
+                                has_grip_arg=(will_change_grip_chunk or (step_i < n_chunks)),
+                                call_idx=call_idx,
                             ):
                                 last_move = self._session.dispatch("goto", chunk_args, chunk_kw)
                         else:

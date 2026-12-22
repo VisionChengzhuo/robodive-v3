@@ -1522,6 +1522,7 @@ class _EarlyLiveS2Handle:
     launch_id: int
     turn_seq: int
     hard_epoch: int
+    motion_seq: int
     launched_ts: float
     eta_rem_s: float
     active_code: str
@@ -1546,7 +1547,7 @@ _EARLY_RGB_KEYS: Tuple[str, ...] = (
     "left_wrist_rgb",
 )
 
-# Wave-7.2 Track 7.2A: Strictly closed key set for Early Live-S2 rejection telemetry (bounded cardinality <= 13).
+# Wave-7.2/7.3 Track 7.3A: Strictly closed key set for Early Live-S2 rejection telemetry (bounded cardinality <= 15).
 _EARLY_S2_REJECT_REASONS: frozenset[str] = frozenset(
     {
         "launch_disabled",
@@ -1555,6 +1556,8 @@ _EARLY_S2_REJECT_REASONS: frozenset[str] = frozenset(
         "launch_dedup_or_epoch",
         "launch_obs_invalid",
         "consume_closed_or_stopped",
+        "consume_max_age",
+        "consume_epoch_or_turn_mismatch",
         "consume_tool_completion",
         "consume_outcome_seq",
         "consume_holding",
@@ -1873,10 +1876,10 @@ class AgenticRtcGateway(Gateway):
             self._early_live_s2_lead_s = max(0.1, min(3.0, raw_lead)) if math.isfinite(raw_lead) else 0.8
         if early_live_s2_max_age_s is not None and not isinstance(early_live_s2_max_age_s, bool):
             raw_age = _as_finite_float(early_live_s2_max_age_s)
-            self._early_live_s2_max_age_s = max(0.5, min(15.0, raw_age)) if raw_age is not None else 4.0
+            self._early_live_s2_max_age_s = max(0.5, min(15.0, raw_age)) if raw_age is not None else 6.0
         else:
-            raw_age = _env_float("RTC_CAG_EARLY_LIVE_S2_MAX_AGE_S", 4.0, minimum=0.5)
-            self._early_live_s2_max_age_s = max(0.5, min(15.0, raw_age)) if math.isfinite(raw_age) else 4.0
+            raw_age = _env_float("RTC_CAG_EARLY_LIVE_S2_MAX_AGE_S", 6.0, minimum=0.5)
+            self._early_live_s2_max_age_s = max(0.5, min(15.0, raw_age)) if math.isfinite(raw_age) else 6.0
         if early_live_s2_k is not None and not isinstance(early_live_s2_k, bool) and isinstance(early_live_s2_k, int):
             self._early_live_s2_k = max(1, min(4, early_live_s2_k))
         else:
@@ -1989,7 +1992,7 @@ class AgenticRtcGateway(Gateway):
         self._early_live_s2_handle: Optional[_EarlyLiveS2Handle] = None
         self._early_live_s2_consuming: Optional[_EarlyLiveS2Handle] = None
         self._early_live_s2_seq = 0
-        self._early_live_s2_last_key: Optional[Tuple[int, int]] = None
+        self._early_live_s2_last_key: Optional[Tuple[int, int, int]] = None
         self._early_live_s2_launches = 0
         self._early_live_s2_hits = 0
         self._early_live_s2_headstart_merges = 0
@@ -3785,6 +3788,29 @@ class AgenticRtcGateway(Gateway):
             return None
         return raw if (type(raw) is int and raw >= 0) else None
 
+    def _read_cag_epoch_and_motion_seq(self) -> Optional[Tuple[int, int]]:
+        """Wave-7.3 Track 7.3A / P1-02: Atomic fail-closed read of `(hard_epoch, motion_seq)` strictly from `latest_snapshot()`."""
+        cag = self._cag_engine
+        if cag is None or not getattr(cag, "enabled", False):
+            return (0, 0)
+        sched = getattr(cag, "scheduler", None)
+        if sched is None:
+            return None
+        try:
+            latest_fn = getattr(sched, "latest_snapshot", None)
+            if not callable(latest_fn):
+                return None
+            snap = latest_fn()
+            if snap is None:
+                return None
+            raw_he = getattr(snap, "hard_epoch", None)
+            raw_ms = getattr(snap, "motion_seq", None)
+        except Exception:
+            return None
+        if type(raw_he) is int and raw_he >= 0 and type(raw_ms) is int and raw_ms > 0:
+            return (raw_he, raw_ms)
+        return None
+
     def _extract_active_action_code(self, messages: Sequence[Mapping[str, Any]]) -> str:
         """P0-02: Extract non-empty active action code from CAG snapshot (when enabled) or last assistant python call."""
         cag = self._cag_engine
@@ -3822,8 +3848,13 @@ class AgenticRtcGateway(Gateway):
             return "\n".join(parts).strip()
         return ""
 
-    def _has_positive_post_motion_tool_completion(self, messages: Sequence[Mapping[str, Any]]) -> bool:
-        """P0-02a: Strict positive-allowlist JSON + AST MoveResult + full-line anchored completion check (fail-closed)."""
+    def _has_positive_post_motion_tool_completion(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        allow_host_verified_neutral_only: bool = False,
+    ) -> bool:
+        """P0-02a / Wave-7.3: Strict positive-allowlist JSON + AST MoveResult + full-line anchored completion check (fail-closed)."""
         if self._classify_trailing_tool_status(messages, allow_partial_move=True, allow_mid_preempt=False) != "":
             return False
 
@@ -3886,6 +3917,10 @@ class AgenticRtcGateway(Gateway):
         )
         neutral_hex_footer_re = re.compile(
             rf"^\s*[—-]\s+step\s+{_nonneg_i}\s+of\s+{_nonneg_i}\s*·\s*reply\s+{_nonneg_i}\s+of\s+{_nonneg_i}\s*$"
+        )
+        # Wave-7.3: For host-verified silent `goto(); look()` completion, require at least 1 executed physics step (`step >= 1`).
+        pos_step_hex_footer_re = re.compile(
+            r"^\s*[—-]\s+step\s+[1-9]\d*\s+of\s+[1-9]\d*\s*·\s*reply\s+[1-9]\d*\s+of\s+[1-9]\d*\s*$"
         )
 
         def _no_dup_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -4027,12 +4062,18 @@ class AgenticRtcGateway(Gateway):
 
         found_tool = False
         found_positive = False
+        found_host_verified_neutral = False
+        saw_disallowed_neutral = False
         for m in reversed(messages):
             if not isinstance(m, Mapping):
                 continue
             role = str(m.get("role") or "").strip().lower()
             if role == "tool":
                 found_tool = True
+                msg_has_positive = False
+                msg_has_pic = False
+                msg_has_pos_step_footer = False
+                msg_has_other_neutral = False
                 content = m.get("content")
                 if isinstance(content, str):
                     txt = content
@@ -4068,7 +4109,7 @@ class AgenticRtcGateway(Gateway):
                             return False
                         if not _validate_completion_fields(parsed_ln, require_blocked_false=True):
                             return False
-                        found_positive = True
+                        msg_has_positive = True
                         continue
                     if neg_text_re.search(ls) is not None or bare_blocked_re.search(ls) is not None:
                         return False
@@ -4080,19 +4121,29 @@ class AgenticRtcGateway(Gateway):
                         or pos_grip_re.fullmatch(ls) is not None
                         or _parse_moveresult_line(ls)
                     ):
-                        found_positive = True
-                    elif (
-                        neutral_hex_both_re.fullmatch(ls) is not None
-                        or neutral_hex_pic_re.fullmatch(ls) is not None
-                        or neutral_hex_footer_re.fullmatch(ls) is not None
-                    ):
-                        continue
+                        msg_has_positive = True
+                    elif neutral_hex_pic_re.fullmatch(ls) is not None:
+                        msg_has_pic = True
+                    elif neutral_hex_footer_re.fullmatch(ls) is not None:
+                        if pos_step_hex_footer_re.fullmatch(ls) is not None:
+                            msg_has_pos_step_footer = True
+                        else:
+                            msg_has_other_neutral = True
+                    elif neutral_hex_both_re.fullmatch(ls) is not None:
+                        msg_has_other_neutral = True
                     else:
                         # Fail closed on ANY unrecognized/malformed non-empty line!
                         return False
+                if msg_has_positive:
+                    found_positive = True
+                else:
+                    if msg_has_other_neutral:
+                        saw_disallowed_neutral = True
+                    elif allow_host_verified_neutral_only and msg_has_pic and msg_has_pos_step_footer:
+                        found_host_verified_neutral = True
             elif role == "assistant":
                 break
-        return found_tool and found_positive
+        return found_tool and (found_positive or (found_host_verified_neutral and not saw_disallowed_neutral))
 
     def _extract_early_obs_rgb_urls(self, obs_rgb: Optional[Mapping[str, Any]]) -> List[str]:
         """P0-02: Extract up to 3 strictly uint8 pure-RGB JPEG data URLs using a closed RGB key allowlist."""
@@ -4263,13 +4314,14 @@ class AgenticRtcGateway(Gateway):
             self._record_early_s2_reject("launch_dedup_or_epoch")
             return False
 
-        # P0-02: Fail closed if CAG hard_epoch cannot be authoritatively read!
-        hard_epoch = self._read_cag_hard_epoch()
-        if hard_epoch is None:
+        # P0-02 / Wave-7.3: Fail closed if CAG `(hard_epoch, motion_seq)` cannot be authoritatively read!
+        ep_mseq = self._read_cag_epoch_and_motion_seq()
+        if ep_mseq is None:
             self._record_early_s2_reject("launch_dedup_or_epoch")
             return False
+        hard_epoch, cur_motion_seq = ep_mseq
 
-        dedup_key = (cur_turn_seq, hard_epoch)
+        dedup_key = (cur_turn_seq, hard_epoch, cur_motion_seq)
         with self._early_s2_lock:
             if self._early_s2_closed or self._in_live_ask:
                 self._record_early_s2_reject("launch_disabled", _locked=True)
@@ -4369,6 +4421,7 @@ class AgenticRtcGateway(Gateway):
                 launch_id=launch_id,
                 turn_seq=cur_turn_seq,
                 hard_epoch=hard_epoch,
+                motion_seq=cur_motion_seq,
                 launched_ts=time.monotonic(),
                 eta_rem_s=eta_f,
                 active_code=active_code,
@@ -4523,6 +4576,7 @@ class AgenticRtcGateway(Gateway):
                     self._record_early_s2_reject(reason, _locked=True)
             return None
 
+        consume_entry_ts = time.monotonic()
         last_val_reason: List[str] = [""]
 
         def _val_fail(reason: str) -> None:
@@ -4548,17 +4602,19 @@ class AgenticRtcGateway(Gateway):
             if stop() or handle.stop_event.is_set():
                 return _val_fail("consume_closed_or_stopped")
             if handle.turn_seq != self._turn_seq:
-                return _val_fail("consume_closed_or_stopped")
+                return _val_fail("consume_epoch_or_turn_mismatch")
             cur_hard_epoch = self._read_cag_hard_epoch()
             if cur_hard_epoch is None or cur_hard_epoch != handle.hard_epoch:
-                return _val_fail("consume_closed_or_stopped")
+                return _val_fail("consume_epoch_or_turn_mismatch")
             now_v = time.monotonic()
-            if (now_v - handle.launched_ts) > self._early_live_s2_max_age_s:
-                return _val_fail("consume_closed_or_stopped")
+            # Wave-7.3: Pin `max_age_s` to consume-entry so stationary drain/S1 time does not spuriously expire fresh handles
+            # (with a hard outer ceiling + post-drain/pre-commit state parity guards!).
+            if (consume_entry_ts - handle.launched_ts) > self._early_live_s2_max_age_s:
+                return _val_fail("consume_max_age")
+            if (now_v - handle.launched_ts) > max(15.0, self._early_live_s2_max_age_s + 10.0):
+                return _val_fail("consume_max_age")
             if now_v >= (deadline - 0.5):
                 return _val_fail("consume_closed_or_stopped")
-            if not self._has_positive_post_motion_tool_completion(messages):
-                return _val_fail("consume_tool_completion")
 
             # P0-02b: Fetch ONE single authoritative snapshot when CAG enabled; fail closed on None / missing status / mismatch!
             _missing = object()
@@ -4567,6 +4623,7 @@ class AgenticRtcGateway(Gateway):
             snap_in_motion: Any = _missing
             snap_pl: Any = None
             active_code_now = ""
+            host_verified_motion_ok = False
             if self._cag_engine is not None and getattr(self._cag_engine, "enabled", False):
                 sched_v = getattr(self._cag_engine, "scheduler", None)
                 if sched_v is None:
@@ -4578,8 +4635,9 @@ class AgenticRtcGateway(Gateway):
                 if sched_snap_v is None:
                     return _val_fail("consume_outcome_seq")
                 snap_ep = getattr(sched_snap_v, "hard_epoch", _missing)
-                if snap_ep is not _missing and (type(snap_ep) is not int or snap_ep != handle.hard_epoch):
-                    return _val_fail("consume_outcome_seq")
+                # P1-02: Require `hard_epoch` unconditionally on `sched_snap_v` itself (never skip when missing!)
+                if type(snap_ep) is not int or snap_ep != handle.hard_epoch:
+                    return _val_fail("consume_epoch_or_turn_mismatch")
                 active_code_now = str(getattr(sched_snap_v, "active_code", "") or "").strip()
                 if not active_code_now or active_code_now != handle.active_code:
                     return _val_fail("consume_outcome_seq")
@@ -4610,8 +4668,8 @@ class AgenticRtcGateway(Gateway):
                     break
                 if msg_code and msg_code != handle.active_code:
                     return _val_fail("consume_outcome_seq")
-                # Wave-7.1 BUG-1: Read authoritative `last_motion_blocked`/`last_motion_reached` (fallback legacy `blocked`/`reached`)
-                # from ONE single atomic `sched_snap_v`; still strictly fail-closed on missing/None/contradictory/stale-seq status!
+                # Wave-7.1 BUG-1 / Wave-7.3: Read authoritative `last_motion_blocked`/`last_motion_reached` (fallback legacy `blocked`/`reached`)
+                # from ONE single atomic `sched_snap_v`; enforce strict causal binding to `handle.motion_seq`!
                 raw_lm_blocked = getattr(sched_snap_v, "last_motion_blocked", _missing)
                 raw_lm_reached = getattr(sched_snap_v, "last_motion_reached", _missing)
                 raw_b_legacy = getattr(sched_snap_v, "blocked", _missing)
@@ -4626,13 +4684,18 @@ class AgenticRtcGateway(Gateway):
                     return _val_fail("consume_outcome_seq")
                 if snap_in_motion is not _missing and snap_in_motion is not False:
                     return _val_fail("consume_outcome_seq")
-                raw_lm_seq = getattr(sched_snap_v, "last_motion_outcome_seq", _missing)
-                if raw_lm_seq is _missing:
-                    raw_lm_seq = getattr(sched_snap_v, "last_motion_seq", _missing)
+                raw_exact_outcome_seq = getattr(sched_snap_v, "last_motion_outcome_seq", _missing)
+                raw_lm_seq = (
+                    raw_exact_outcome_seq
+                    if raw_exact_outcome_seq is not _missing
+                    else getattr(sched_snap_v, "last_motion_seq", _missing)
+                )
                 raw_m_seq = getattr(sched_snap_v, "motion_seq", _missing)
-                # P0-02: Unconditionally enforce strict positive int sequence parity whenever `last_motion_*` OR `motion_seq` is present!
+                # P0-02 / P1-01 / Wave-7.3: Unconditionally enforce strict positive int sequence parity whenever
+                # `handle.motion_seq > 0` (every CAG-backed handle!) OR any sequence/outcome attr is present!
                 if (
-                    raw_lm_blocked is not _missing
+                    handle.motion_seq > 0
+                    or raw_lm_blocked is not _missing
                     or raw_lm_reached is not _missing
                     or raw_lm_seq is not _missing
                     or raw_m_seq is not _missing
@@ -4643,6 +4706,7 @@ class AgenticRtcGateway(Gateway):
                         or type(raw_m_seq) is not int
                         or raw_m_seq <= 0
                         or raw_lm_seq != raw_m_seq
+                        or (handle.motion_seq > 0 and raw_lm_seq != handle.motion_seq)
                     ):
                         return _val_fail("consume_outcome_seq")
                 ok_sah_v, sched_ah_v = _parse_strict_arm_holding_map(
@@ -4651,11 +4715,31 @@ class AgenticRtcGateway(Gateway):
                 ok_sat_v, _sched_at_v = _parse_strict_arm_tcp_map(getattr(sched_snap_v, "arms_tcp", None))
                 if not (ok_sah_v and ok_sat_v):
                     return _val_fail("consume_holding")
+                # P0-02: Strictly require exact `last_motion_outcome_seq` (NEVER legacy `last_motion_seq` alias!) for neutral-only completion!
+                host_verified_motion_ok = (
+                    raw_lm_reached is True
+                    and raw_lm_blocked is False
+                    and snap_in_motion is False
+                    and type(raw_exact_outcome_seq) is int
+                    and raw_exact_outcome_seq > 0
+                    and raw_exact_outcome_seq == raw_m_seq
+                    and handle.motion_seq > 0
+                    and raw_exact_outcome_seq == handle.motion_seq
+                )
             else:
+                # Wave-7.3 R2 P1-01: A CAG-launched handle (`handle.motion_seq > 0`) MUST fail closed if CAG becomes disabled/unavailable before consume!
+                if handle.motion_seq > 0:
+                    return _val_fail("consume_outcome_seq")
                 sched_ah_v: Dict[str, Optional[bool]] = {}
                 active_code_now = self._extract_active_action_code(messages)
                 if not active_code_now or active_code_now != handle.active_code:
                     return _val_fail("consume_outcome_seq")
+
+            if not self._has_positive_post_motion_tool_completion(
+                messages,
+                allow_host_verified_neutral_only=host_verified_motion_ok,
+            ):
+                return _val_fail("consume_tool_completion")
 
             post_info = self._collect_post_state_info(messages)
             with self._conv_lock:
