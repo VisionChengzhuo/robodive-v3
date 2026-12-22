@@ -186,13 +186,14 @@ def test_v3_run_episode_e2e_real_episode_and_decision2(tmp_path: Path, monkeypat
     ev_txt = (ep_dir / "events.jsonl").read_text(encoding="utf-8")
     assert '"direct_stream": true' not in ev_txt
 
-    # Verify ops/v3/summarize.py aggregates cleanly
-    summ = Path("/ytech_m2v8_hdd/tcz/agentic-rtc/ops/v3/summarize.py")
-    out_json = tmp_path / "summary.json"
-    subprocess.run([sys.executable, str(summ), "--run", f"V3={tmp_path}", "--out-json", str(out_json)], check=True)
-    sdata = json.loads(out_json.read_text(encoding="utf-8"))
-    assert sdata["runs"][0]["bok_ok"] >= 1
-    assert sdata["runs"][0]["overlay_projected_primary"] >= 1
+    # Verify ops/v3/summarize.py aggregates cleanly (when ops/v3 is present)
+    summ = Path("ops/v3/summarize.py")
+    if summ.is_file():
+        out_json = tmp_path / "summary.json"
+        subprocess.run([sys.executable, str(summ), "--run", f"V3={tmp_path}", "--out-json", str(out_json)], check=True)
+        sdata = json.loads(out_json.read_text(encoding="utf-8"))
+        assert sdata["runs"][0]["bok_ok"] >= 1
+        assert sdata["runs"][0]["overlay_projected_primary"] >= 1
 
 
 def test_v3_bug4_strict_bool_ik_and_dual_arm_left_tcp_start() -> None:
@@ -235,7 +236,7 @@ def test_v3_ops_defaults_and_zero_legacy_references(monkeypatch) -> None:
     assert args.history_reasoning is True
     assert args.sam3_url == "http://127.0.0.1:18300"
 
-    ops_v3 = Path("/ytech_m2v8_hdd/tcz/agentic-rtc/ops/v3")
+    ops_v3 = Path("ops/v3")
     if ops_v3.is_dir():
         for f in ops_v3.glob("*.py"):
             txt = f.read_text(encoding="utf-8")
@@ -255,7 +256,7 @@ def test_v3_make_robodojo_policy_host_imports_real_adapter(tmp_path: Path) -> No
 
 
 def test_v3_launch_xpl_registers_model_template_contract() -> None:
-    lx_path = Path("/ytech_m2v8_hdd/tcz/agentic-rtc/ops/v3/launch_xpl_v3.py")
+    lx_path = Path("ops/v3/launch_xpl_v3.py")
     if lx_path.is_file():
         src = lx_path.read_text(encoding="utf-8")
         assert "class Model(ModelTemplate):" in src

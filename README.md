@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_Upstream-0_Lines_Diff-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/Observation-Pure_RGB_(No_Depth)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/Tests-212_Passing-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-251_Passing-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -30,10 +30,12 @@ Standard turn-based robot coding agents freeze the robot for `6–16s` on every 
 - **Continuous Asynchronous Generation (CAG) — Modular Three-Clock Engine (`robodive_v3/cag_engine.py`, `robodive_v3/cag_pool.py`)**
   - Cleanly separates **rolling candidate storage, safety admission & telemetry (`cag_pool.py`)** from **3-clock staggered scheduling & execution wiring (`cag_engine.py`)** (streamlined `-54%` with obsolete speculative branches removed).
   - Runs `4–5` staggered concurrent `S2` slots (`Δt_stagger = 0.35s`) spanning `contingency_nominal`, rolling fresh-RGB `live_fresh_fast`, and `contingency_misalign` branches, with optional **Multi-Effort Background Slots (`CAG_BG_EFFORT_MIX`)**, **Mid-Motion Fresh-RGB Dispatch (`CAG_MID_MOTION_DISPATCH_S`)**, and **Preemptible Macro-Action Chunking (`CAG_MACRO_CHUNK`, `CAG_MACRO_CHUNK_LIBERO`)** to close the `T_gen > T_motion` gap while keeping full dual-arm/single-arm state tracking (`active_arms_target_tcp`).
+  - Supports **Phase-Diverse Multi-Stage Slots (`CAG_PHASE_DIVERSE_SLOTS`)**, **Unified In-Motion Switching Bridge (`CAG_UNIFIED_INMOTION_BRIDGE`)** with bounded monotonic S1 deadlines & fail-closed IK/holding verification, and **Honest Cross-Turn Continuity Telemetry** separating true cross-turn handoff latency (`cross_turn_gap_p50/p95/<2s`, `candidate_ready_rate`, `multi_candidate_rate`, `cag_handoff_rate`) from intra-turn multi-primitive gaps.
   - Supports **Unstarved Live-BoK Coordination** (`CAG_CANCEL_INFLIGHT_ON_LIVE_S2` + `CAG_BOK_SOLO_GRACE_S`) so background generation never starves live multi-candidate planning, achieving effective supply intervals **`Δt_supply = 0.42–0.71s < T_action_cover (1.16s)`** with atomic commit-time holding-drop, TCP-drift, and kinematic-IK guards (`0` anomalies across `>15,000` live slots).
 - **System 2 — Parallel DeepBoK Planner & Lossless N-Gram Serving (`robodive_v3/gateway.py`)**
   - **Turn-1 Deep-CoT Anchor**: Prevents shallow reasoning (`<50` tokens) in-context lock-in on the initial planning turn (`92.7–95.8%` deep Turn-1 rate vs. `65.6%` baseline).
   - **Multi-Effort & Diverse-Strategy Parallel DeepBoK (`K=5`, `M=3` harvest)**: Races parallel action candidates stratified across **variable reasoning intensities** (`RTC_BOK_MULTI_EFFORT`: fast low-effort reflex, balanced medium-effort spatial strategies, and deep geometric deliberation with effort-aware harvest grace `RTC_BOK_DEEP_GRACE_S` & spatial-consensus fast exit) and delegates visual trajectory selection to `S1`, while fast-pathing read-only perception turns (`look`/`find`/`measure`).
+  - **Speculative Early Live-S2 Pre-Launch (`RTC_CAG_EARLY_LIVE_S2`) & Dedicated Local S1 Fallback Budget (`RTC_BOK_FALLBACK_BUDGET_S`)**: Pre-launches fresh-RGB live `S2` shortly before motion finishes (`<=0.8s`) whenever CAG predicts a pool miss—guarded by strict post-motion completion checks, state-drift parity, and atomic cancel-vs-commit locking—while carving a dedicated fallback budget for local `27B` S1 if cloud S1 nears timeout.
   - **100% Lossless BF16 + N-Gram Speculative Decoding**: Combines prefix-friendly multimodal LRU caching (`--mm-processor-cache-gb 4`), NVLink custom all-reduce, chunked prefill, and **100% mathematically lossless N-Gram speculative decoding** (`--speculative-config '{"method":"ngram",...}'`) on `SenseNova-RoboRSI-27B`, accelerating Python action code generation by `~1.4–1.6×` with zero accuracy loss.
 - **System 1 — Hybrid Dual-Backend & Local Delta-S1 Visual Discriminator (`robodive_v3/decision2.py`, `robodive_v3/vision_ik.py`)**
   - **Hybrid Dual-Backend S1 Routing**: Routes latency-critical in-flight **CAG continuation selection (`RTC_CAG_S1_BACKEND=local_vllm`)** to an isolated local `27B` VLM (`55–182 ms`, `$0` cloud) while optionally routing high-leverage **idle Best-of-K trajectory selection (`RTC_BOK_S1_BACKEND=decision2`)** to a stronger heterogeneous cloud visual discriminator (with automatic clean fallback to local `27B`).
@@ -95,6 +97,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 | **Official 96-Ep Stratified** | HexaShell (Native Serial Baseline) | 27.1% (26/96) | — | 291.0s `[218.6s]` | 1.00× / 1.00× | `object 37.5%`, `Static 20.4%` |
 | **Official 96-Ep Stratified** (A800, 8 GPUs) | **RoboDive v3 (Pure Embodied 27B S2+MC+S1)** | **25.0% (24/96)** | -2.1pp (`Dynamic 28.2%`) | 206.3s `[145.9s]` | 1.41× / 1.50× | `869/869` S1; `65` hits (`433.5s`); BoK `+12.9pp` |
 | **Official 96-Ep Stratified** (A800, 8 GPUs) | **RoboDive v3 (CAG Baseline, 4-Slot + FastJoin, `$0` Cloud)** | **25.0% (24/96)** | -2.1pp (`object 50.0%`, `BASE 50.0%`) | **183.3s `[124.3s]`** | **1.59× / 1.76×** | `coverage_ratio 1.63×` (`0.73s < 1.20s`); `60` hits; `39.4% <2.0s`; `0` anomalies (`3,945` slots) |
+| **Official 96-Ep Stratified** (A800, 8 GPUs) | RoboDive v3 (Hybrid Dual-Backend S1: Cloud BoK + Local 27B CAG) | 22.9% (22/96) | -4.2pp (`goal 33.3%`, `object 33.3%`) | 198.6s `[137.2s]` | 1.47× / 1.59× | `557/558` (99.8%) Cloud S1 OK; `78` local CAG hits (`HITS>0: 24.0% > HITS==0: 21.7%`); `0` anomalies |
 | **Paired 24-Ep** (A800) | HexaShell (Native Serial Baseline) | 20.8% (5/24) | — | 217.9s `[165.3s]` | 1.00× / 1.00× | Same-hardware paired baseline |
 | **Paired 24-Ep** (A800) | **RoboDive v3 (Hybrid Fast-MC + Local 27B S1)** | **33.3% (8/24)** | **+12.5pp** | 187.4s `[127.2s]` | 1.16× / 1.30× | `227/227` S1; `10` hits (`74.7s`); `$0` cloud |
 | **Paired 24-Ep** (A800) | **RoboDive v3 (Unstarved BoK CAG, Local 27B S1)** | **25.0% (6/24)** | **+4.2pp** (`BASE 50.0%`) | **179.9s `[133.9s]`** | **1.21× / 1.23×** | `bok_skip` halved to `11.5%`; `supply_p50 = 0.416s`; `0` anomalies |
@@ -145,7 +148,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 │   ├── async_rtc.py                            # Async RTC runtime & candidate lifecycle management
 │   ├── vision_ik.py                            # Multi-view pure-RGB 3D trajectory overlay projection & IK checks
 │   └── admission.py                            # Request admission & budget controls
-├── tests/                                      # Unit & regression test suite (212 RoboDive v3 tests passing)
+├── tests/                                      # Unit & regression test suite (251 RoboDive v3 tests passing, 100% offline)
 ├── hexashell/                                  # Unmodified upstream HexaShell (Apache-2.0, 0 diff)
 ├── robodive_v2/                                # Preserved RoboDive v2 baseline modules
 ├── README.md                                   # English README (this file)
@@ -189,6 +192,10 @@ vllm serve /path/to/SenseNova-RoboRSI-27B \
 | `RTC_BOK_S1_BACKEND` / `RTC_CAG_S1_BACKEND` | inherit | Hybrid Dual-Backend S1 routing: e.g., `decision2` for idle BoK + `local_vllm` for `55–182 ms` in-flight CAG |
 | `RTC_BOK_PROMPT_MODE` | `lean` | BoK prompt format (`lean` concise AST summaries by default; `xray` structured state+AST) |
 | `RTC_BOK_MULTI_EFFORT` / `RTC_BOK_DEEP_GRACE_S` | `0` / `3.0` | Set `1` for variable reasoning-intensity parallel BoK (`low`/`medium`/`xhigh`) with bounded deep-slot grace |
+| `RTC_BOK_LOW_ENABLE_THINKING` | `0` | Set `1` to keep low-effort BoK slots in concise thinking mode (prevents shallow solo skips) |
+| `RTC_CAG_EARLY_LIVE_S2` | `0` | Set `1` to speculatively pre-launch live `S2` when CAG predicts an imminent miss (`<=0.8s` ETA) |
+| `RTC_BOK_FALLBACK_BUDGET_S` | `0.0` | Optional dedicated budget (e.g., `2.0s`) reserved for local `27B` S1 fallback if cloud S1 nears timeout |
+| `CAG_UNIFIED_INMOTION_BRIDGE` / `CAG_PHASE_DIVERSE_SLOTS` | `0` / `0` | Enable unified in-motion CAG visual switching bridge & phase-diverse multi-stage slots |
 | `CAG_MACRO_CHUNK` / `CAG_MACRO_CHUNK_LIBERO` | `0` / `0` | Set `1` to enable preemptible multi-primitive macro-action blocks on dual-arm / single-arm tasks |
 | `CAG_BG_EFFORT_MIX` / `CAG_MID_MOTION_DISPATCH_S` | `0` / `0.0` | Multi-effort background CAG slots & mid-motion fresh-RGB dispatch delay (seconds) |
 | `RTC_V373_TURN1_DEEP_ANCHOR` | `1` | Keeps Turn-1 reasoning deep (`>=50` tokens) to prevent shallow lock-in |

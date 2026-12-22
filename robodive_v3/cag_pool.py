@@ -134,6 +134,7 @@ _SAFE_STATUS_TOKENS: Set[str] = {
     "not_executed",
     "unexpected_holding_drop",
     "outcome_mismatch",
+    "in_motion_switch",
 }
 
 _ALLOWED_ERROR_NAMES: Set[str] = {
@@ -1839,6 +1840,9 @@ class CAGConfig:
     bg_effort_med_max_tokens: int = 768
     mid_motion_dispatch_s: float = 0.0
     mid_motion_dispatch_frac: float = 0.45
+    # Wave-7 Track 7B (#1185, all default-OFF for strict backward compatibility):
+    unified_inmotion_bridge: bool = False
+    phase_diverse_slots: bool = False
 
     def __post_init__(self) -> None:
         # P1-07: Immutable NomGate floor for non-nominal contingencies
@@ -1929,6 +1933,16 @@ class CAGConfig:
             else 0.45
         )
         object.__setattr__(self, "mid_motion_dispatch_frac", max(0.15, min(0.85, mmf)))
+        object.__setattr__(
+            self,
+            "unified_inmotion_bridge",
+            self.unified_inmotion_bridge if type(self.unified_inmotion_bridge) is bool else False,
+        )
+        object.__setattr__(
+            self,
+            "phase_diverse_slots",
+            self.phase_diverse_slots if type(self.phase_diverse_slots) is bool else False,
+        )
 
     @classmethod
     def from_env(cls) -> "CAGConfig":
@@ -2001,6 +2015,8 @@ class CAGConfig:
             bg_effort_med_max_tokens=_env_int("CAG_BG_EFFORT_MED_MAX_TOKENS", 768, 128, 2048),
             mid_motion_dispatch_s=_env_float("CAG_MID_MOTION_DISPATCH_S", 0.0, 0.0, 10.0),
             mid_motion_dispatch_frac=_env_float("CAG_MID_MOTION_DISPATCH_FRAC", 0.45, 0.15, 0.85),
+            unified_inmotion_bridge=_env_bool("CAG_UNIFIED_INMOTION_BRIDGE", False),
+            phase_diverse_slots=_env_bool("CAG_PHASE_DIVERSE_SLOTS", False),
         )
 
 
@@ -2332,13 +2348,22 @@ class CAGTimelineLogger:
         self._lock = threading.RLock()
         self._records: List[Dict[str, Any]] = []
         self._last_motion_end_ts: Optional[float] = None
+        self._last_motion_turn_seq: Optional[int] = None
 
     @property
     def ep_t0(self) -> float:
         return self._ep_t0
 
     def rel_t(self, mono_ts: Optional[float] = None) -> float:
-        ts = time.monotonic() if mono_ts is None else float(mono_ts)
+        if mono_ts is None:
+            ts = time.monotonic()
+        else:
+            try:
+                ts = float(mono_ts)
+            except (TypeError, ValueError, OverflowError):
+                return 0.0
+        if not math.isfinite(ts):
+            return 0.0
         return round(max(0.0, ts - self._ep_t0), 4)
 
     def append(self, rec: Dict[str, Any]) -> None:
@@ -2450,13 +2475,29 @@ class CAGTimelineLogger:
         holding_after: Optional[bool] = None,
     ) -> None:
         with self._lock:
-            gap = (
-                round(max(0.0, t_start - self._last_motion_end_ts), 4)
-                if (event == "motion" and self._last_motion_end_ts is not None)
-                else None
-            )
+            gap: Optional[float] = None
+            if event == "motion" and self._last_motion_end_ts is not None:
+                try:
+                    raw_delta = float(t_start) - float(self._last_motion_end_ts)
+                    if math.isfinite(raw_delta) and raw_delta >= 0.0:
+                        gap = round(raw_delta, 4)
+                except (TypeError, ValueError, OverflowError):
+                    gap = None
+            is_cross_turn: Optional[bool] = None
             if event == "motion":
-                self._last_motion_end_ts = float(t_end)
+                if self._last_motion_turn_seq is not None:
+                    is_cross_turn = int(turn_seq) != self._last_motion_turn_seq
+                self._last_motion_turn_seq = int(turn_seq)
+                try:
+                    t_end_f = float(t_end)
+                    self._last_motion_end_ts = t_end_f if math.isfinite(t_end_f) else None
+                except (TypeError, ValueError, OverflowError):
+                    self._last_motion_end_ts = None
+            try:
+                raw_dur = float(t_end) - float(t_start)
+                dur_s = round(max(0.0, raw_dur), 4) if math.isfinite(raw_dur) else 0.0
+            except (TypeError, ValueError, OverflowError):
+                dur_s = 0.0
             now_m = time.monotonic()
             self._records.append(
                 {
@@ -2468,8 +2509,9 @@ class CAGTimelineLogger:
                     "op": str(op),
                     "t_start": self.rel_t(t_start),
                     "t_end": self.rel_t(t_end),
-                    "dur_s": round(max(0.0, t_end - t_start), 4),
+                    "dur_s": dur_s,
                     "gap_from_prev_s": gap,
+                    "is_cross_turn": is_cross_turn,
                     "steps": int(steps),
                     "source": str(source),
                     "reached": reached,
@@ -2483,6 +2525,75 @@ class CAGTimelineLogger:
     def records(self) -> List[Dict[str, Any]]:
         with self._lock:
             return list(self._records)
+
+    def continuity_metrics(self) -> Dict[str, Any]:
+        """Wave-7 P0-1: Honest cross-turn vs intra-turn fluidity, CAG handoff rate, and in-motion switch count."""
+        with self._lock:
+            recs = list(self._records)
+        cross_gaps: List[float] = []
+        intra_gaps: List[float] = []
+        cross_transitions = 0
+        cag_handoffs = 0
+        in_motion_switches = 0
+        prev_motion: Optional[Dict[str, Any]] = None
+        for r in recs:
+            if r.get("lane") != "s0":
+                continue
+            ev = str(r.get("event") or "")
+            if ev == "in_motion_switch":
+                in_motion_switches += 1
+                continue
+            if ev != "motion":
+                continue
+            if prev_motion is not None:
+                cur_t = r.get("turn_seq")
+                prev_t = prev_motion.get("turn_seq")
+                is_ct = (
+                    isinstance(cur_t, int)
+                    and not isinstance(cur_t, bool)
+                    and isinstance(prev_t, int)
+                    and not isinstance(prev_t, bool)
+                    and cur_t != prev_t
+                )
+                raw_gap = r.get("gap_from_prev_s")
+                gap_val: Optional[float] = None
+                if isinstance(raw_gap, (int, float)) and not isinstance(raw_gap, bool):
+                    gv = float(raw_gap)
+                    if math.isfinite(gv) and gv >= 0.0:
+                        gap_val = gv
+                if is_ct:
+                    cross_transitions += 1
+                    src_s = str(r.get("source") or "").strip().lower()
+                    if src_s.startswith("cag_"):
+                        cag_handoffs += 1
+                    if gap_val is not None:
+                        cross_gaps.append(gap_val)
+                else:
+                    if gap_val is not None:
+                        intra_gaps.append(gap_val)
+            prev_motion = r
+
+        cross_gaps.sort()
+        intra_gaps.sort()
+        n_ct = len(cross_gaps)
+        n_it = len(intra_gaps)
+        ct_p50 = round(cross_gaps[n_ct // 2], 4) if n_ct > 0 else 0.0
+        ct_p95 = round(cross_gaps[min(n_ct - 1, max(0, math.ceil(0.95 * n_ct) - 1))], 4) if n_ct > 0 else 0.0
+        ct_lt_2s = round(sum(1 for g in cross_gaps if g < 2.0) / n_ct, 4) if n_ct > 0 else 0.0
+        it_p50 = round(intra_gaps[n_it // 2], 4) if n_it > 0 else 0.0
+        handoff_rate = round(cag_handoffs / cross_transitions, 4) if cross_transitions > 0 else 0.0
+        return {
+            "cross_turn_gap_p50": ct_p50,
+            "cross_turn_gap_p95": ct_p95,
+            "cross_turn_gap_lt_2s": ct_lt_2s,
+            "cross_turn_gap_count": n_ct,
+            "intra_turn_gap_p50": it_p50,
+            "intra_turn_gap_count": n_it,
+            "cag_handoff_rate": handoff_rate,
+            "cag_handoff_count": cag_handoffs,
+            "cross_turn_transition_count": cross_transitions,
+            "in_motion_switch_count": in_motion_switches,
+        }
 
     def write_jsonl(self, ep_dir: Path) -> Path:
         """Atomically write `cag_timeline.jsonl` via step-by-step POSIX `dir_fd` (`O_DIRECTORY|O_NOFOLLOW`) traversal + `O_EXCL` temp."""
@@ -3853,6 +3964,144 @@ class CandidatePool:
                 ):
                     return True
         return False
+
+    def count_healthy_ready(
+        self,
+        live_snap: LiveObsSnapshot,
+        *,
+        motion_outcome: Optional[Tuple[Optional[bool], Optional[bool], int, int]] = None,
+        now_mono: Optional[float] = None,
+    ) -> Dict[str, int]:
+        """Wave-7 P0-3: Strictly read-only, non-destructive count of healthy pool candidates eligible
+        for `live_snap` (zero mutations, zero evictions, zero external callbacks)."""
+        now = (
+            float(now_mono)
+            if (
+                now_mono is not None
+                and isinstance(now_mono, (int, float))
+                and not isinstance(now_mono, bool)
+                and math.isfinite(float(now_mono))
+            )
+            else time.monotonic()
+        )
+        with self._lock:
+            entries = list(self._entries.values())
+        m_blk, m_rch, orig_he, orig_ms = _unpack_authenticated_motion_outcome(motion_outcome)
+        live_tcp = live_snap.tcp_xyz
+        live_arms_tcp = live_snap.arms_tcp
+        deep_age = self._cfg.deep_max_turn_age if self._cfg.dual_speed_enabled else 0
+        ready_total = 0
+        ready_fresh = 0
+        ready_nominal = 0
+        ready_recovery = 0
+        branches: Set[str] = set()
+        for ent in entries:
+            if ent.hard_epoch != live_snap.hard_epoch:
+                continue
+            is_deep_ent = ent.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES
+            is_deep_dual = is_deep_ent and deep_age > 0
+            if is_deep_dual:
+                if live_snap.turn_seq > 0 and (ent.turn_seq <= 0 or ent.turn_seq > live_snap.turn_seq or (live_snap.turn_seq - ent.turn_seq) > deep_age):
+                    continue
+                eff_ttl = max(float(self._cfg.ttl_s), float(self._cfg.deep_max_obs_age_s))
+                eff_obs_age = max(float(self._cfg.max_obs_age_s), float(self._cfg.deep_max_obs_age_s))
+            else:
+                if live_snap.turn_seq > 0 and ent.turn_seq != live_snap.turn_seq:
+                    continue
+                eff_ttl = float(self._cfg.ttl_s)
+                eff_obs_age = float(self._cfg.max_obs_age_s)
+            if (not math.isfinite(ent.done_ts)) or ent.done_ts <= 0.0 or ent.done_ts > now or (now - ent.done_ts) > eff_ttl:
+                continue
+            if (not math.isfinite(ent.rgb_ts)) or ent.rgb_ts < 0.0 or ent.rgb_ts > now:
+                continue
+            if (not math.isfinite(ent.obs_ts)) or ent.obs_ts < 0.0 or ent.obs_ts > now:
+                continue
+            active_turn_cont = (
+                (ent.used_synthetic_no_rgb is True)
+                and (not ent.is_fresh)
+                and ent.turn_seq > 0
+                and ent.turn_seq == live_snap.turn_seq
+            )
+            if not active_turn_cont:
+                if (not ent.used_synthetic_no_rgb) and (ent.rgb_ts <= 0.0 or ent.obs_ts <= 0.0):
+                    continue
+                if ent.rgb_ts > 0.0 and (now - ent.rgb_ts) > eff_obs_age:
+                    continue
+                if ent.obs_ts > 0.0 and (now - ent.obs_ts) > eff_obs_age:
+                    continue
+            if is_deep_ent and (live_snap.holding is None and live_snap.arms_holding is None):
+                continue
+            if self._holding_flipped(ent, live_snap.holding, live_snap.arms_holding):  # type: ignore[arg-type]
+                continue
+            deep_cross_turn = (
+                is_deep_dual
+                and ent.kind != "perception"
+                and live_snap.turn_seq > 0
+                and ent.turn_seq < live_snap.turn_seq
+            )
+            eff_drift = (
+                float(self._cfg.deep_max_tcp_drift_m)
+                if (deep_cross_turn and not ent.is_fresh and not ent.has_relative_goto)
+                else float(self._cfg.max_tcp_drift_m)
+            )
+            if ent.has_relative_goto or ent.is_fresh or deep_cross_turn:
+                if ent.tcp_invalid:
+                    continue
+                if deep_cross_turn and not (
+                    (_is_finite_xyz(live_tcp) and _is_finite_xyz(ent.tcp_at_spawn))
+                    or (bool(live_arms_tcp) and bool(ent.arms_tcp_at_spawn))
+                ):
+                    continue
+                if self._tcp_drifted(
+                    ent,
+                    live_tcp,
+                    live_arms_tcp,
+                    eff_drift,
+                    has_relative_goto=ent.has_relative_goto,
+                    relative_goto_arms=ent.relative_goto_arms,
+                ):
+                    continue
+            if ent.branch_type in _GRASP_FAIL_BRANCH_TYPES:
+                gf_term = (not live_snap.is_in_motion) or (
+                    orig_he is not None
+                    and orig_he == live_snap.hard_epoch
+                    and orig_ms is not None
+                    and orig_ms == live_snap.motion_seq
+                    and (m_blk is not None or m_rch is not None)
+                )
+                if not (
+                    live_snap.motion_seq > 0
+                    and ent.motion_seq == live_snap.motion_seq
+                    and gf_term
+                    and _grasp_fail_outcome_matched(ent, live_snap.holding, live_snap.arms_holding)
+                ):
+                    continue
+            elif ent.branch_type in _BLOCKED_RETRACT_BRANCH_TYPES:
+                if not (
+                    live_snap.motion_seq > 0
+                    and ent.motion_seq == live_snap.motion_seq
+                    and orig_he is not None
+                    and orig_he == live_snap.hard_epoch
+                    and orig_ms is not None
+                    and orig_ms == live_snap.motion_seq
+                    and _blocked_retract_outcome_matched(m_blk, m_rch)
+                ):
+                    continue
+            ready_total += 1
+            branches.add(ent.branch_type)
+            if ent.is_fresh:
+                ready_fresh += 1
+            if ent.branch_type in ("contingency_nominal", "fast_nominal"):
+                ready_nominal += 1
+            if ent.branch_type in _OUTCOME_GATED_RECOVERY_BRANCHES or ent.branch_type == "contingency_recovery":
+                ready_recovery += 1
+        return {
+            "ready_total": ready_total,
+            "ready_fresh": ready_fresh,
+            "ready_nominal": ready_nominal,
+            "ready_recovery": ready_recovery,
+            "distinct_branches": len(branches),
+        }
 
     def _dedupe_candidates(
         self,

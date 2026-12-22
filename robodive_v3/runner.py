@@ -693,6 +693,8 @@ class PreemptibleSessionProxy:
         # P0-2: Independent immutable >= 1.5s minimum for continuous zero-progress stall detection!
         self._mid_preempt_stall_min_s: float = max(1.5, _env_float("CAG_MID_PREEMPT_STALL_MIN_S", 1.5))
         self._progress_ledger = RoboticProgressLedger(step_limit=step_limit)
+        self._early_live_s2_enabled: bool = _env_bool("RTC_CAG_EARLY_LIVE_S2", False)
+        self._early_s2_triggered_key: Tuple[int, int] = (-1, -1)
 
     def _is_at_terminal_target(
         self,
@@ -744,6 +746,190 @@ class PreemptibleSessionProxy:
                     upd_fn(_clone(snap))
             except Exception:
                 pass
+
+    def _is_early_live_s2_enabled(self) -> bool:
+        """RUN-P1-01: Strict default-OFF parity check for speculative Early Live-S2."""
+        if self._gateway_getter is None:
+            return False
+        try:
+            gw = self._gateway_getter()
+            if gw is None:
+                return False
+            gw_flag = getattr(gw, "_early_live_s2_enabled", None)
+            if type(gw_flag) is bool:
+                return gw_flag
+            return bool(self._early_live_s2_enabled)
+        except Exception:
+            return False
+
+    def _validate_unified_cag_switch(
+        self,
+        sw: Any,
+        *,
+        arm: Optional[str],
+        switches_done: int,
+        pre_holding: Optional[bool],
+        pre_arms_holding: Optional[Mapping[str, Optional[bool]]],
+        cur_angles: Optional[Tuple[float, float, float]],
+    ) -> Optional[Tuple[Tuple[float, float, float], Optional[Tuple[float, float, float]], float]]:
+        """RUN-P1-03: Strict unified CAG switch validator enforcing budget, arm parity, valid angles (reject malformed!),
+        fresh holding continuity, and fail-closed IK `ok == True` before committing replacement target."""
+        if switches_done >= self._max_switches:
+            return None
+        if not isinstance(sw, Mapping) or str(sw.get("action") or "") != "switch":
+            return None
+        # RUN-P1-03(a): Strict arm parity check (when eff_arm is set, REQUIRE explicit matching `"arm"` in `sw`!)
+        eff_arm: Optional[str] = None
+        if arm is not None:
+            if not isinstance(arm, str):
+                return None
+            norm_a = arm.strip().lower()
+            if norm_a not in ("left", "right"):
+                return None
+            eff_arm = norm_a
+        if eff_arm is not None:
+            if "arm" not in sw or not isinstance(sw["arm"], str) or sw["arm"].strip().lower() != eff_arm:
+                return None
+        else:
+            if sw.get("arm") is not None:
+                return None
+        # Target validation (exact 3 finite non-bool floats!)
+        raw_pt = sw.get("target_xyz")
+        if not (
+            isinstance(raw_pt, (list, tuple))
+            and len(raw_pt) == 3
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in raw_pt)
+        ):
+            return None
+        new_pt = (float(raw_pt[0]), float(raw_pt[1]), float(raw_pt[2]))
+        # RUN-P1-03(c): Angles validation — require EXACT length 3 (reject 4-element / partial / non-finite!)
+        new_ang: Optional[Tuple[float, float, float]] = None
+        if "angles" in sw and sw["angles"] is not None:
+            raw_ang = sw["angles"]
+            if not (
+                isinstance(raw_ang, (list, tuple))
+                and len(raw_ang) == 3
+                and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in raw_ang)
+            ):
+                return None
+            new_ang = (float(raw_ang[0]), float(raw_ang[1]), float(raw_ang[2]))
+        if cur_angles is not None and not (
+            isinstance(cur_angles, (list, tuple))
+            and len(cur_angles) == 3
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in cur_angles)
+        ):
+            return None
+        # RUN-P1-03(b): Fail-closed fresh holding continuity check (reject unavailable/indeterminate holding!)
+        cur_h, cur_ah, _ = self._read_holding_and_arms(arm=eff_arm)
+        if self._has_unexpected_holding_drop(pre_holding, cur_h, pre_arms_holding, cur_ah, set()):
+            return None
+        if eff_arm is None:
+            if not (isinstance(pre_holding, bool) and isinstance(cur_h, bool) and pre_holding == cur_h):
+                return None
+        else:
+            if not (isinstance(pre_arms_holding, Mapping) and isinstance(cur_ah, Mapping)):
+                return None
+            prev_ah_v = pre_arms_holding.get(eff_arm)
+            cur_ah_v = cur_ah.get(eff_arm)
+            if not (isinstance(prev_ah_v, bool) and isinstance(cur_ah_v, bool) and prev_ah_v == cur_ah_v):
+                return None
+        # RUN-P1-03(d): Fail-closed IK check — NEVER silently drop `arm=eff_arm` on TypeError when eff_arm is set!
+        if self._ik_check_fn is None:
+            return None
+        exec_ang = new_ang if new_ang is not None else cur_angles
+        try:
+            if eff_arm is not None:
+                ik_res = self._ik_check_fn(new_pt, exec_ang, arm=eff_arm)
+            else:
+                try:
+                    ik_res = self._ik_check_fn(new_pt, exec_ang, arm=None)
+                except TypeError:
+                    ik_res = self._ik_check_fn(new_pt, exec_ang)
+            if not (isinstance(ik_res, Mapping) and ik_res.get("ok") is True):
+                return None
+        except Exception:
+            return None
+        raw_ts = sw.get("obs_ts")
+        obs_ts = (
+            float(raw_ts)
+            if (isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(float(raw_ts)) and float(raw_ts) > 0.0)
+            else time.monotonic()
+        )
+        return new_pt, new_ang, obs_ts
+
+    def _maybe_prelaunch_early_s2(
+        self,
+        cag_live: Any,
+        *,
+        eta_rem_s: float,
+        obs_now: float,
+        arm: Optional[str],
+        tcp: Optional[Tuple[float, float, float]],
+    ) -> bool:
+        """Wave-7 P0-3 <-> P0-2 hook: When `RTC_CAG_EARLY_LIVE_S2=1`, `0.0 <= eta_rem_s <= 0.8s`, and CAG predicts
+        a likely miss, notify Track 7A gateway to speculatively pre-launch Live-S2 once per `(hard_epoch, turn_seq)`."""
+        if cag_live is None or not self._is_early_live_s2_enabled():
+            return False
+        # RUN-P1-04: Reject bool, non-finite, or negative ETA sentinels before clamping!
+        if (
+            isinstance(eta_rem_s, bool)
+            or not isinstance(eta_rem_s, (int, float))
+            or not math.isfinite(float(eta_rem_s))
+        ):
+            return False
+        eff_eta = float(eta_rem_s)
+        if eff_eta < 0.0 or eff_eta > 0.8:
+            return False
+        try:
+            gw = self._gateway_getter() if self._gateway_getter is not None else None
+            prelaunch_fn = getattr(gw, "maybe_prelaunch_early_live_s2", None)
+            if not callable(prelaunch_fn):
+                return False
+            pred_fn = getattr(cag_live, "predict_likely_miss", None)
+            if not callable(pred_fn):
+                return False
+            snap = cag_live.scheduler.latest_snapshot()
+            tkey = (int(snap.hard_epoch), int(snap.turn_seq))
+            if tkey == self._early_s2_triggered_key:
+                return False
+            if not bool(pred_fn(eta_rem_s=eff_eta)):
+                return False
+            obs_rgb: Dict[str, Any] = {
+                "primary_rgb": snap.primary_rgb,
+                "wrist_rgb": snap.wrist_rgb,
+                "left_wrist_rgb": snap.left_wrist_rgb,
+                "obs_ts": float(snap.obs_ts or obs_now),
+            }
+            obs_state: Dict[str, Any] = {
+                "tcp_xyz": (tuple(tcp) if tcp is not None else snap.tcp_xyz),
+                "arms_tcp": (dict(snap.arms_tcp) if snap.arms_tcp else None),
+                "holding": snap.holding,
+                "arms_holding": (dict(snap.arms_holding) if snap.arms_holding else None),
+                "hard_epoch": int(snap.hard_epoch),
+                "obs_epoch": int(snap.obs_epoch),
+                "turn_seq": int(snap.turn_seq),
+                "motion_seq": int(snap.motion_seq),
+                "arm": arm,
+                "obs_ts": float(obs_now),
+            }
+            launched = bool(prelaunch_fn(eff_eta, obs_rgb=obs_rgb, obs_state=obs_state))
+            if launched:
+                self._early_s2_triggered_key = tkey
+            return launched
+        except Exception:
+            self._cancel_early_s2(reason="early_s2_error")
+            return False
+
+    def _cancel_early_s2(self, reason: str = "") -> None:
+        if self._gateway_getter is None:
+            return
+        try:
+            gw = self._gateway_getter()
+            cancel_fn = getattr(gw, "cancel_early_live_s2", None)
+            if callable(cancel_fn):
+                cancel_fn(reason=str(reason or ""))
+        except Exception:
+            pass
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._session, name)
@@ -947,6 +1133,9 @@ class PreemptibleSessionProxy:
                 cag.on_motion_exception(exec_status)
             except Exception:
                 pass
+            self._cancel_early_s2(reason=exec_status)
+        elif forced_abort_reason:
+            self._cancel_early_s2(reason=forced_abort_reason)
         elif (not forced_abort_reason) and _is_recoverable_partial_move(res, early_stopped=early_stopped, exc_raised=exc_raised):
             exec_status = "partial_move"
             try:
@@ -964,6 +1153,14 @@ class PreemptibleSessionProxy:
                 if holding_after is None:
                     holding_after = rh
                 post_arms_holding = rah
+                if self._has_unexpected_holding_drop(
+                    pre_holding,
+                    holding_after,
+                    pre_arms_holding,
+                    post_arms_holding,
+                    set(released_arms or ()),
+                ):
+                    self._cancel_early_s2(reason="unexpected_holding_drop")
 
             # Hyper-Fluid Mid-Motion Fail-Fast Abort (`CAG_MID_PREEMPT=1`, 0-line hexashell diff!):
             # If a step in a multi-call cell hits NotExecuted or arm-specific unexpected holding drop, abort tail calls!
@@ -993,6 +1190,7 @@ class PreemptibleSessionProxy:
                         eff_abort_tseq = int(m_turn_seq)
                     self._cag_cell_aborted_turn_seq = eff_abort_tseq
                     self._cag_cell_abort_reason = abort_reason
+                    self._cancel_early_s2(reason=abort_reason)
                     exec_status = "mid_preempt"
                     if hasattr(cag, "record_mid_preempt"):
                         cag.record_mid_preempt(reason=abort_reason, turn_seq=eff_abort_tseq)
@@ -1305,6 +1503,7 @@ class PreemptibleSessionProxy:
         motion_start_ts: Optional[float] = None,
         motion_turn_seq: int = 0,
         drop_latch_out: Optional[List[bool]] = None,
+        active_angles: Optional[Tuple[float, float, float]] = None,
     ) -> Iterator[None]:
         """Hook `RoboDojoSession.host.driver.transmit` (0-line `hexashell/` diff) for mid-motion RGB sampling, S1 preemption & Mid-Preempt v2."""
         host = getattr(self._session, "host", None)
@@ -1424,6 +1623,7 @@ class PreemptibleSessionProxy:
                         has_rec_fn = getattr(cag_live, "has_ready_recovery", None)
                         has_rec = bool(callable(has_rec_fn) and has_rec_fn())
                         full_reason = f"{mp_reason}_recovery_ready" if has_rec else mp_reason
+                        self._cancel_early_s2(reason=full_reason)
                         _lock_driver_pose()
                         raise _InFlightPreempt(
                             types.SimpleNamespace(action="early_stop", reason=full_reason),
@@ -1431,6 +1631,85 @@ class PreemptibleSessionProxy:
                             is_cag_mid_preempt=True,
                             mid_preempt_reason=full_reason,
                         )
+                # Wave-7 P0-3: Near-end speculative Early Live-S2 trigger (gated on RTC_CAG_EARLY_LIVE_S2, fail-safe!)
+                # + Unified CAG -> In-Motion Switch Bridge (gated on CAG_UNIFIED_INMOTION_BRIDGE!)
+                if cag_live is not None and not _is_session_over(self._session):
+                    early_s2_on = self._is_early_live_s2_enabled()
+                    bridge_on = bool(
+                        streamer is None
+                        and getattr(getattr(cag_live, "config", None), "unified_inmotion_bridge", False)
+                        and (can_switch_fn is None or can_switch_fn())
+                    )
+                    if early_s2_on or bridge_on:
+                        has_v_tgt = target_xyz is not None and all(math.isfinite(v) for v in target_xyz)
+                        cur_tcp_w7 = self._read_tcp_xyz(arm=eff_arm) if has_v_tgt else None
+                        has_v_tcp = cur_tcp_w7 is not None and all(math.isfinite(v) for v in cur_tcp_w7)
+                        if early_s2_on and has_v_tgt and has_v_tcp:
+                            try:
+                                obs_now_w7 = time.monotonic()
+                                elapsed_w7 = max(0.0, obs_now_w7 - m_t0)
+                                rem_d_w7 = math.dist(cur_tcp_w7, target_xyz)  # type: ignore[arg-type]
+                                moved_w7 = (
+                                    math.dist(start_tcp, cur_tcp_w7)  # type: ignore[arg-type]
+                                    if (start_tcp is not None and all(math.isfinite(v) for v in start_tcp))
+                                    else 0.0
+                                )
+                                if elapsed_w7 >= 0.30 or moved_w7 >= 0.01:
+                                    est_fn = getattr(cag_live, "estimate_motion_eta_rem_s", None)
+                                    if callable(est_fn):
+                                        raw_eta_w7 = est_fn(rem_d_w7, elapsed_w7, moved_w7)
+                                        if (
+                                            not isinstance(raw_eta_w7, bool)
+                                            and isinstance(raw_eta_w7, (int, float))
+                                            and math.isfinite(float(raw_eta_w7))
+                                            and 0.0 <= float(raw_eta_w7) <= 0.8
+                                        ):
+                                            self._maybe_prelaunch_early_s2(
+                                                cag_live,
+                                                eta_rem_s=float(raw_eta_w7),
+                                                obs_now=obs_now_w7,
+                                                arm=eff_arm,
+                                                tcp=cur_tcp_w7,
+                                            )
+                            except Exception:
+                                self._cancel_early_s2(reason="early_s2_error")
+                        if bridge_on and has_v_tgt:
+                            sw_validated = None
+                            try:
+                                insp_fn = getattr(cag_live, "inspect_in_motion_switch", None)
+                                if callable(insp_fn):
+                                    sw = insp_fn(
+                                        active_target=target_xyz,
+                                        active_angles=active_angles,
+                                        arm=eff_arm,
+                                        current_tcp=cur_tcp_w7,
+                                        between_call=False,
+                                        ik_check_fn=self._ik_check_fn,
+                                    )
+                                    sw_validated = self._validate_unified_cag_switch(
+                                        sw,
+                                        arm=eff_arm,
+                                        switches_done=(0 if (can_switch_fn is None or can_switch_fn()) else self._max_switches),
+                                        pre_holding=pre_holding,
+                                        pre_arms_holding=pre_arms_holding,
+                                        cur_angles=active_angles,
+                                    )
+                            except Exception:
+                                sw_validated = None
+                            if sw_validated is not None:
+                                v_pt, v_ang, v_ts = sw_validated
+                                self._cancel_early_s2(reason="in_motion_switch")
+                                _lock_driver_pose()
+                                raise _InFlightPreempt(
+                                    types.SimpleNamespace(
+                                        action="switch",
+                                        arm=eff_arm,
+                                        target_xyz=v_pt,
+                                        angles=v_ang,
+                                        obs_ts=v_ts,
+                                    ),
+                                    steps_taken=steps_taken,
+                                )
             if streamer is not None and hasattr(streamer, "poll_preemption"):
                 preempt = streamer.poll_preemption(clear=True)
                 p_act = str(getattr(preempt, "action", "continue_active")) if preempt is not None else "continue_active"
@@ -1685,7 +1964,7 @@ class PreemptibleSessionProxy:
         return None
 
     def _confirm_preempt_safe(self, streamer: Any, decision: Any) -> None:
-        if decision is not None and hasattr(streamer, "confirm_preemption"):
+        if streamer is not None and decision is not None and hasattr(streamer, "confirm_preemption"):
             try:
                 streamer.confirm_preemption(decision)
             except Exception:
@@ -1701,7 +1980,7 @@ class PreemptibleSessionProxy:
         active_summary: str,
         arm: Optional[str],
     ) -> None:
-        if hasattr(streamer, "update_active_motion"):
+        if streamer is not None and hasattr(streamer, "update_active_motion"):
             try:
                 streamer.update_active_motion(
                     target_xyz,
@@ -2069,6 +2348,7 @@ class PreemptibleSessionProxy:
                 )
                 act = str(getattr(decision, "action", "continue_active") or "continue_active")
                 if act in ("early_stop", "slow_thinking"):
+                    self._cancel_early_s2(reason=act)
                     self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
                     if prep is not None:
                         self._partial_move_turn_seq = -1
@@ -2088,6 +2368,50 @@ class PreemptibleSessionProxy:
                         active_obs_ts = new_ts
                         eff_args = (arm, list(eff_target)) if (self._is_dual and arm is not None) else (list(eff_target),)
                         switches_done += 1
+                        self._cancel_early_s2(reason="streamer_switch")
+            elif (
+                streamer is None
+                and cag is not None
+                and is_between_call
+                and switches_done < self._max_switches
+                and getattr(getattr(cag, "config", None), "unified_inmotion_bridge", False)
+            ):
+                try:
+                    pre_h_bc, pre_ah_bc, _ = self._read_holding_and_arms(arm=arm)
+                    insp_fn = getattr(cag, "inspect_in_motion_switch", None)
+                    if callable(insp_fn):
+                        sw = insp_fn(
+                            active_target=eff_target,
+                            active_angles=cur_angles,
+                            arm=arm,
+                            current_tcp=tcp,
+                            active_summary=self._build_op_summary("goto", eff_args, eff_kw, arm, eff_target),
+                            between_call=True,
+                            ik_check_fn=self._ik_check_fn,
+                        )
+                        sw_val = self._validate_unified_cag_switch(
+                            sw,
+                            arm=arm,
+                            switches_done=switches_done,
+                            pre_holding=pre_h_bc,
+                            pre_arms_holding=pre_ah_bc,
+                            cur_angles=cur_angles,
+                        )
+                        if sw_val is not None:
+                            new_pt, new_ang, new_ts = sw_val
+                            eff_target = new_pt
+                            eff_kw.pop("grip", None)
+                            eff_kw.pop("xyz", None)
+                            eff_kw.pop("arm", None)
+                            if new_ang is not None:
+                                cur_angles = new_ang
+                                eff_kw["pitch"], eff_kw["yaw"], eff_kw["roll"] = cur_angles
+                            active_obs_ts = new_ts
+                            eff_args = (arm, list(eff_target)) if (self._is_dual and arm is not None) else (list(eff_target),)
+                            switches_done += 1
+                            self._cancel_early_s2(reason="in_motion_switch")
+                except Exception:
+                    pass
 
             early_stopped = False
             exc_raised = False
@@ -2113,6 +2437,22 @@ class PreemptibleSessionProxy:
                 self._cag_active_motion_seq = m_seq
                 pre_h_g, pre_ah_g, _ = self._read_holding_and_arms(arm=arm)
                 self._sample_live_slot(None, arm=arm, motion_seq=m_seq, active_summary=act_summary, is_in_motion=True)
+                if is_between_call and self._is_early_live_s2_enabled():
+                    try:
+                        est_fn = getattr(cag, "estimate_motion_eta_rem_s", None)
+                        if callable(est_fn):
+                            raw_eta = est_fn(math.dist(tcp, eff_target), 0.0, 0.0)
+                            if (
+                                not isinstance(raw_eta, bool)
+                                and isinstance(raw_eta, (int, float))
+                                and math.isfinite(float(raw_eta))
+                                and 0.0 <= float(raw_eta) <= 0.8
+                            ):
+                                self._maybe_prelaunch_early_s2(
+                                    cag, eta_rem_s=float(raw_eta), obs_now=m_t0, arm=arm, tcp=tcp
+                                )
+                    except Exception:
+                        self._cancel_early_s2(reason="early_s2_error")
             if prep is not None:
                 self._start_contingency_wave(
                     prep,
@@ -2152,6 +2492,7 @@ class PreemptibleSessionProxy:
                                 motion_start_ts=m_t0,
                                 motion_turn_seq=m_turn_seq,
                                 drop_latch_out=drop_latch_g,
+                                active_angles=cur_angles,
                             ):
                                 res = self._session.dispatch("goto", eff_args, eff_kw)
                         else:
@@ -2186,6 +2527,7 @@ class PreemptibleSessionProxy:
                                     active_obs_ts = new_ts
                                     eff_args = (arm, list(eff_target)) if (self._is_dual and arm is not None) else (list(eff_target),)
                                     switches_done += 1
+                                    self._cancel_early_s2(reason="streamer_switch")
                                     sw_sum = self._build_op_summary("goto", eff_args, eff_kw, arm, eff_target)
                                     self._update_active_motion_safe(
                                         streamer,
@@ -2301,6 +2643,7 @@ class PreemptibleSessionProxy:
             )
             pre_act = str(getattr(pre_dec, "action", "continue_active") or "continue_active")
             if pre_act in ("early_stop", "slow_thinking"):
+                self._cancel_early_s2(reason=pre_act)
                 self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
                 if prep is not None:
                     self._partial_move_turn_seq = -1
@@ -2316,6 +2659,7 @@ class PreemptibleSessionProxy:
                         cur_angles = new_ang
                     active_obs_ts = new_ts
                     switches_done += 1
+                    self._cancel_early_s2(reason="streamer_switch")
 
         chunk_summary = self._build_op_summary("goto", args, kwargs, arm, target_xyz)
         if prep is not None:
@@ -2423,6 +2767,7 @@ class PreemptibleSessionProxy:
                                     cur_tcp = cur_tcp_now
                                     switches_done += 1
                                     switched = True
+                                    self._cancel_early_s2(reason="streamer_switch")
                                     sw_sum = self._build_op_summary("goto", chunk_args, chunk_kw, arm, cur_target)
                                     self._update_active_motion_safe(
                                         streamer,

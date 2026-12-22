@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, List, Tuple
 
 import numpy as np
+import pytest
 
 from robodive_v3.runner import PreemptibleSessionProxy
 from robodive_v3.vision_ik import (
@@ -165,6 +166,10 @@ def test_v32_preemptible_proxy_early_stop_aborts_immediately() -> None:
     assert abs(gotos[0][0] - 0.08) < 1e-6
 
 
+@pytest.mark.skipif(
+    not Path("ops/v3/summarize.py").is_file(),
+    reason="ops/v3/summarize.py not present in standalone public checkout",
+)
 def test_v32_summarize_aggregates_async_metrics(tmp_path: Path) -> None:
     ep = tmp_path / "run_v32" / "libero_object_t1_D05_s152"
     ep.mkdir(parents=True)
@@ -180,7 +185,7 @@ def test_v32_summarize_aggregates_async_metrics(tmp_path: Path) -> None:
         "micro_chunks_executed": 22,
     }))
     out_json = tmp_path / "sum.json"
-    subprocess.run([sys.executable, "/ytech_m2v8_hdd/tcz/agentic-rtc/ops/v3/summarize.py", "--run", f"V32={tmp_path / 'run_v32'}", "--out-json", str(out_json)], check=True)
+    subprocess.run([sys.executable, "ops/v3/summarize.py", "--run", f"V32={tmp_path / 'run_v32'}", "--out-json", str(out_json)], check=True)
     row = json.loads(out_json.read_text())["runs"][0]
     assert row["bg_stagger_requests"] == 18
     assert row["in_motion_switches"] == 2

@@ -145,7 +145,7 @@
 │   ├── async_rtc.py                            # 异步 RTC 运行时与候选生命周期管理
 │   ├── vision_ik.py                            # 多视角纯 RGB 3D 轨迹投影叠加与 IK 预检
 │   └── admission.py                            # 请求准入与预算控制
-├── tests/                                      # 单元与回归测试集（212 项 RoboDive v3 测试全通过）
+├── tests/                                      # 单元与回归测试集（251 项 RoboDive v3 测试全通过）
 ├── hexashell/                                  # 未修改的上游 HexaShell（Apache-2.0，0 diff）
 ├── robodive_v2/                                # 保留的 RoboDive v2 基线模块
 ├── README.md                                   # 英文 README

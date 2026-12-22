@@ -769,6 +769,145 @@ def _build_bg_effort_mix_slots(cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
     return (s0, s1, s2, s3, s4)
 
 
+def _build_phase_diverse_slots(phase: str, cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
+    """Wave-7 P0-4 (`CAG_PHASE_DIVERSE_SLOTS=1`, default OFF): Replace redundant `live_fresh_fast` clones
+    with 4-5 genuinely distinct semantic roles (nominal continuation, fine local visual adjustment,
+    phase-conditioned failure-recovery retract, next-subgoal lookahead, and approach-clearance offset)
+    using ONLY verified `SenseNova-RoboRSI-27B` controls (never invalid `'high'`)."""
+    fast_tok = max(64, min(1024, int(cfg.bg_max_tokens)))
+    look_tok = max(128, min(640, int(cfg.deep_max_tokens)))
+
+    if phase == "grasp_close":
+        s0_prompt = (
+            "NOMINAL CONTINUATION (GRASP SUCCEEDED): Assume the active gripper-close/grasp succeeds cleanly "
+            "and holds the object securely. Emit ONLY the next-stage lift-and-transport executable motion "
+            "`python` tool call (1-3 lines) using already-computed REPL coordinates. " + _API_HYGIENE_CONTRACT
+        )
+        s2 = SlotSpec(
+            slot_id=2,
+            branch_type="contingency_grasp_fail",
+            enable_thinking=False,
+            reasoning_effort=None,
+            max_tokens=fast_tok,
+            allow_fast_nominal_override=False,
+            scenario_label="grasp_fail_retract",
+            scenario_prompt=(
+                "FAILURE-RECOVERY RETRACT (EMPTY GRASP / SLIP): Assume the active grasp closes empty or slips. "
+                "Emit ONLY a safe open-gripper, lift-clear, and re-align retry executable motion `python` tool call. "
+                + _API_HYGIENE_CONTRACT
+            ),
+            temperature=0.25,
+            effort_tier="low",
+        )
+    elif phase == "goto":
+        s0_prompt = (
+            "NOMINAL CONTINUATION (APPROACH REACHED): Assume the active `goto` reaches its target cleanly. "
+            "Emit ONLY the next physical phase (e.g., descend/grasp/release/transport) as a 1-3 line executable "
+            "`python` tool call reusing verified REPL coordinates. " + _API_HYGIENE_CONTRACT
+        )
+        s2 = SlotSpec(
+            slot_id=2,
+            branch_type="contingency_blocked_retract",
+            enable_thinking=False,
+            reasoning_effort=None,
+            max_tokens=fast_tok,
+            allow_fast_nominal_override=False,
+            scenario_label="blocked_retract",
+            scenario_prompt=(
+                "FAILURE-RECOVERY RETRACT (BLOCKED / SHORT): Assume the active `goto` is blocked or stops short. "
+                "Emit ONLY a safe upward/clearance retract (`+Z` clearance) and obstacle-avoiding retry `python` call. "
+                + _API_HYGIENE_CONTRACT
+            ),
+            temperature=0.25,
+            effort_tier="low",
+        )
+    else:
+        s0_prompt = (
+            "NOMINAL CONTINUATION: Assume the currently executing motion block succeeds cleanly. Reuse "
+            "already-computed 3D coordinates/variables from REPL history and emit ONLY the next-stage executable "
+            "physical motion `python` tool call (1-3 lines). " + _API_HYGIENE_CONTRACT
+        )
+        s2 = SlotSpec(
+            slot_id=2,
+            branch_type="contingency_recovery",
+            enable_thinking=False,
+            reasoning_effort=None,
+            max_tokens=fast_tok,
+            allow_fast_nominal_override=False,
+            scenario_label="recovery_retract",
+            scenario_prompt=(
+                "FAILURE-RECOVERY RETRACT: Assume the current motion slips, blocks, or loses alignment. "
+                "Emit ONLY a safe retract-and-retry executable physical motion `python` tool call. "
+                + _API_HYGIENE_CONTRACT
+            ),
+            temperature=0.25,
+            effort_tier="low",
+        )
+
+    s0 = SlotSpec(
+        slot_id=0,
+        branch_type="contingency_nominal",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=fast_tok,
+        allow_fast_nominal_override=True,
+        scenario_label="nominal_continuation",
+        scenario_prompt=s0_prompt,
+        temperature=0.15,
+        effort_tier="low",
+    )
+    s1 = SlotSpec(
+        slot_id=1,
+        branch_type="live_fresh_fast",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=fast_tok,
+        allow_fast_nominal_override=False,
+        scenario_label="fine_local_adjust",
+        scenario_prompt=(
+            "FINE LOCAL VISUAL ADJUSTMENT: Inspect the latest live RGB frames closely for small 1.5-4cm XY/Z "
+            "alignment offsets, gripper centering errors, or clearance tight spots relative to the target. "
+            "Emit ONLY a precise local corrective physical motion `python` tool call strictly distinct from the "
+            "nominal next stage. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.25,
+        effort_tier="low",
+    )
+    s3 = SlotSpec(
+        slot_id=3,
+        branch_type="live_fresh_deep",
+        enable_thinking=True,
+        reasoning_effort="low",
+        max_tokens=look_tok,
+        allow_fast_nominal_override=False,
+        scenario_label="next_subgoal_lookahead",
+        scenario_prompt=(
+            "NEXT-SUBGOAL LOOKAHEAD: Reason briefly over the latest live RGB frames, task progress, and verified "
+            "REPL 3D coordinates to plan the next multi-step physical subgoal continuation (1-3 chained primitives) "
+            "strictly distinct from both the active cell and small local tweaks. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.35,
+        effort_tier="medium",
+    )
+    s4 = SlotSpec(
+        slot_id=4,
+        branch_type="contingency_misalign",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=fast_tok,
+        allow_fast_nominal_override=False,
+        scenario_label="approach_clearance",
+        scenario_prompt=(
+            "APPROACH CLEARANCE / OFFSET CORRECTION: Assume the gripper needs an explicit higher clearance "
+            "approach or subtle lateral re-centering before contact. Emit ONLY a distinct safe clearance/alignment "
+            "executable physical motion `python` tool call. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.35,
+        effort_tier="low",
+    )
+    return (s0, s1, s2, s3, s4)
+
+
 @dataclass(frozen=True)
 class _PrevMotionContext:
     hard_epoch: int = 0
@@ -853,12 +992,19 @@ class ContinuousS2Scheduler:
             "other": _build_dual_speed_slots("other", cfg),
         }
         self._bg_effort_mix_slots: Tuple[SlotSpec, ...] = _build_bg_effort_mix_slots(cfg)
+        self._phase_diverse_matrices: Dict[str, Tuple[SlotSpec, ...]] = {
+            "grasp_close": _build_phase_diverse_slots("grasp_close", cfg),
+            "goto": _build_phase_diverse_slots("goto", cfg),
+            "other": _build_phase_diverse_slots("other", cfg),
+        }
         if cfg.dual_speed_enabled:
             slot_matrix = self._dual_speed_matrices["other"]
         elif cfg.phase_matrix_enabled:
             slot_matrix = PHASE_OTHER_MATRIX
         elif cfg.bg_effort_mix_enabled:
             slot_matrix = self._bg_effort_mix_slots
+        elif cfg.phase_diverse_slots:
+            slot_matrix = self._phase_diverse_matrices["other"]
         elif cfg.rolling_live_fresh:
             slot_matrix = HYPERFLUID_SLOT_MATRIX
         else:
@@ -1707,6 +1853,62 @@ class ContinuousS2Scheduler:
                 l_p75 = min(float(self._cfg.adaptive_join_max_s), max(float(self._cfg.join_wait_s), 1.5))
             return True, oldest_age, l_p75
 
+    def motion_dur_p50_s(self) -> Optional[float]:
+        with self._state_lock:
+            if not self._motion_durations_s:
+                return None
+            ordered = sorted(self._motion_durations_s)
+            return float(ordered[len(ordered) // 2])
+
+    def inflight_arrival_counts(
+        self,
+        hard_epoch: int,
+        *,
+        turn_seq: int = 0,
+        eta_rem_s: float = 0.0,
+        allow_fresh: bool = True,
+        allow_stale: bool = True,
+    ) -> Tuple[int, int]:
+        """Wave-7 P0-3 (ENG-P1-05): Return `(inflight_total, inflight_arriving_within_eta)` filtered by
+        same-epoch/turn and consecutive-hit `(allow_fresh, allow_stale)` eligibility under `_state_lock`."""
+        now = time.monotonic()
+        eff_eta = max(0.0, float(eta_rem_s)) if math.isfinite(float(eta_rem_s)) else 0.0
+        if not (allow_fresh or allow_stale):
+            return 0, 0
+        with self._state_lock:
+            if len(self._nothink_latencies) >= 3:
+                sl = sorted(self._nothink_latencies)
+                nt_est = float(sl[min(len(sl) - 1, int(0.75 * (len(sl) - 1)))])
+            else:
+                nt_est = 1.2
+            deep_est = max(2.5, nt_est * 2.0)
+            deep_age = self._cfg.deep_max_turn_age if self._cfg.dual_speed_enabled else 0
+            total = 0
+            arriving = 0
+            for rec in self._inflight.values():
+                if rec.hard_epoch != hard_epoch:
+                    continue
+                is_fresh_rec = rec.branch_type.startswith("live_fresh")
+                if is_fresh_rec and not allow_fresh:
+                    continue
+                if (not is_fresh_rec) and not allow_stale:
+                    continue
+                if turn_seq > 0 and rec.turn_seq != turn_seq:
+                    if not (
+                        deep_age > 0
+                        and rec.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES
+                        and rec.turn_seq > 0
+                        and 0 <= (turn_seq - rec.turn_seq) <= deep_age
+                    ):
+                        continue
+                total += 1
+                elapsed = max(0.0, now - rec.spawn_ts)
+                est_dur = deep_est if rec.enable_thinking else nt_est
+                est_rem = max(0.0, est_dur - elapsed)
+                if est_rem <= (eff_eta + 0.15):
+                    arriving += 1
+            return total, arriving
+
     def has_healthy_inflight(
         self,
         hard_epoch: int,
@@ -1880,6 +2082,10 @@ class ContinuousS2Scheduler:
         if self._cfg.dual_speed_enabled:
             phase = _classify_active_phase(snap.active_actions, snap.active_code)
             mat = self._dual_speed_matrices.get(phase, self._dual_speed_matrices["other"])
+            return mat[: max(1, min(len(mat), self._effective_concurrency))]
+        if (not self._cfg.phase_matrix_enabled) and (not self._cfg.bg_effort_mix_enabled) and self._cfg.phase_diverse_slots:
+            phase = _classify_active_phase(snap.active_actions, snap.active_code)
+            mat = self._phase_diverse_matrices.get(phase, self._phase_diverse_matrices["other"])
             return mat[: max(1, min(len(mat), self._effective_concurrency))]
         if not self._cfg.phase_matrix_enabled:
             return self._slots
@@ -2963,6 +3169,8 @@ class ContinuousS1Consumer:
         self._join_wait_extended = 0
         self._multi_gather_waits = 0
         self._multi_gather_hits = 0
+        self._candidate_ready_rounds = 0
+        self._multi_candidate_rounds = 0
         self._replans = 0
         self._low_conf = 0
         self._empty_misses = 0
@@ -2979,6 +3187,13 @@ class ContinuousS1Consumer:
             self._zero_progress_consec = 0
             self._last_commit_tcp = None
             self._last_holding = None
+
+    def allowed_candidate_modes(self) -> Tuple[bool, bool]:
+        """Return `(allow_fresh, allow_stale)` respecting consecutive-hit caps under `_lock`."""
+        with self._lock:
+            allow_fresh = self._fresh_consec < int(self._cfg.max_fresh_consec)
+            allow_stale = self._stale_consec < int(self._cfg.max_stale_consec)
+            return allow_fresh, allow_stale
 
 
     def _build_s1_options_and_overlay(
@@ -3192,7 +3407,8 @@ class ContinuousS1Consumer:
         if self._scheduler.is_context_invalidated and self._pool.size() == 0:
             return CAGSelectionResult(hit=False, decision="paused_perception")
 
-        self._rounds += 1
+        with self._lock:
+            self._rounds += 1
         snap = self._scheduler.latest_snapshot()
         # E-P1-01: Pin selection to entry hard_epoch — NEVER cross a hard invalidation during join/gather/S1/replan!
         selection_hard_epoch = snap.hard_epoch
@@ -3256,6 +3472,9 @@ class ContinuousS1Consumer:
             motion_outcome=motion_outcome,
             prefer_recovery=prefer_recovery,
         )
+        if cands:
+            with self._lock:
+                self._candidate_ready_rounds += 1
 
         joined_inflight = False
         wait_join_s = 0.0
@@ -3566,8 +3785,10 @@ class ContinuousS1Consumer:
             else (None, None)
         )
         self._s1_calls += 1
-        if any(c.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES for c in shown):
-            with self._lock:
+        with self._lock:
+            if len(shown) >= 2:
+                self._multi_candidate_rounds += 1
+            if any(c.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES for c in shown):
                 self._deep_presented_to_s1 += 1
         backend_name = str(getattr(getattr(self._d2, "config", None), "backend", "local_vllm") or "local_vllm")
         try:
@@ -3886,8 +4107,11 @@ class ContinuousS1Consumer:
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
+            rounds_snap = int(self._rounds)
             tier_hits_snap = dict(self._hits_by_effort_tier)
             mid_fresh_hits_snap = int(self._hits_mid_motion_fresh)
+            ready_rounds_snap = int(self._candidate_ready_rounds)
+            multi_rounds_snap = int(self._multi_candidate_rounds)
         tot_hits = self._hits_fresh + self._hits_contingency + self._hits_joined
         p50_ms = (
             round(sorted(self._s1_latencies_ms)[len(self._s1_latencies_ms) // 2], 1)
@@ -3895,7 +4119,7 @@ class ContinuousS1Consumer:
             else 0.0
         )
         return {
-            "cag_rounds": self._rounds,
+            "cag_rounds": rounds_snap,
             "cag_hits": tot_hits,
             "cag_hits_fresh": self._hits_fresh,
             "cag_hits_contingency": self._hits_contingency,
@@ -3908,7 +4132,11 @@ class ContinuousS1Consumer:
             "cag_join_wait_extended": self._join_wait_extended,
             "cag_multi_gather_waits": self._multi_gather_waits,
             "cag_multi_gather_hits": self._multi_gather_hits,
-            "cag_hit_rate": round(tot_hits / max(1, self._rounds), 4),
+            "cag_candidate_ready_rounds": ready_rounds_snap,
+            "candidate_ready_rate": (round(ready_rounds_snap / rounds_snap, 4) if rounds_snap > 0 else 0.0),
+            "cag_multi_candidate_rounds": multi_rounds_snap,
+            "multi_candidate_rate": (round(multi_rounds_snap / rounds_snap, 4) if rounds_snap > 0 else 0.0),
+            "cag_hit_rate": round(tot_hits / max(1, rounds_snap), 4),
             "cag_replans": self._replans,
             "cag_low_conf": self._low_conf,
             "cag_empty_misses": self._empty_misses,
@@ -3971,6 +4199,8 @@ class CAGEngine:
         self._mid_preempt_tail_skipped = 0
         self._mid_preempt_pending = False
         self._mid_preempt_reason = ""
+        self._in_motion_switch_count = 0
+        self._ik_check_fn = ik_check_fn
         self._meta_lock = threading.Lock()
         if cfg.enabled:
             self.scheduler.start()
@@ -4006,6 +4236,424 @@ class CAGEngine:
         snap = self.scheduler.latest_snapshot()
         motion_outcome = self.scheduler.latest_motion_outcome(snap.hard_epoch, snap.motion_seq)
         return self.pool.has_ready_recovery(snap, motion_outcome=motion_outcome)
+
+    def estimate_motion_eta_rem_s(
+        self,
+        dist_m: float,
+        elapsed_s: float = 0.0,
+        moved_m: float = 0.0,
+    ) -> float:
+        """Wave-7 P0-3: Estimate remaining motion time (seconds) from remaining distance, elapsed time, and rolling speed."""
+        if (
+            isinstance(dist_m, bool)
+            or not isinstance(dist_m, (int, float))
+            or not math.isfinite(float(dist_m))
+        ):
+            return 0.0
+        rem_d = max(0.0, float(dist_m))
+        if rem_d <= 0.005:
+            return 0.0
+        el = (
+            max(0.0, float(elapsed_s))
+            if (isinstance(elapsed_s, (int, float)) and not isinstance(elapsed_s, bool) and math.isfinite(float(elapsed_s)))
+            else 0.0
+        )
+        mv = (
+            max(0.0, float(moved_m))
+            if (isinstance(moved_m, (int, float)) and not isinstance(moved_m, bool) and math.isfinite(float(moved_m)))
+            else 0.0
+        )
+        if el >= 0.15 and mv >= 0.005:
+            speed = max(0.04, min(0.60, mv / el))
+            eta = rem_d / speed
+        else:
+            p50 = self.scheduler.motion_dur_p50_s()
+            if p50 is not None and p50 > 0.0 and el > 0.0:
+                eta = max(0.0, p50 - el)
+            else:
+                eta = rem_d / 0.15
+        return round(max(0.0, min(30.0, eta)), 3)
+
+    def predict_likely_miss_detail(self, eta_rem_s: float = 0.0) -> Dict[str, Any]:
+        """Wave-7 P0-3: Thread-safe read-only CAG-miss predictor for Track 7A speculative early Live-S2 pre-launch."""
+        eff_eta = (
+            max(0.0, min(60.0, float(eta_rem_s)))
+            if (isinstance(eta_rem_s, (int, float)) and not isinstance(eta_rem_s, bool) and math.isfinite(float(eta_rem_s)))
+            else 0.0
+        )
+        snap = self.scheduler.latest_snapshot()
+        if not self.enabled or not self.scheduler.armed or self.scheduler.is_context_invalidated:
+            return {
+                "likely_miss": True,
+                "reason": "not_armed_or_invalidated",
+                "hard_epoch": int(snap.hard_epoch),
+                "obs_epoch": int(snap.obs_epoch),
+                "turn_seq": int(snap.turn_seq),
+                "motion_seq": int(snap.motion_seq),
+                "eta_rem_s": round(eff_eta, 3),
+                "ready_total": 0,
+                "ready_fresh": 0,
+                "distinct_branches": 0,
+                "inflight_total": 0,
+                "inflight_arriving_soon": 0,
+            }
+        allow_fresh, allow_stale = self.consumer.allowed_candidate_modes()
+        motion_outcome = self.scheduler.latest_motion_outcome(snap.hard_epoch, snap.motion_seq)
+        ready = self.pool.count_healthy_ready(snap, motion_outcome=motion_outcome)
+        ready_stale = max(0, int(ready["ready_total"]) - int(ready["ready_fresh"]))
+        eff_ready = (int(ready["ready_fresh"]) if allow_fresh else 0) + (ready_stale if allow_stale else 0)
+        inf_total, inf_soon = self.scheduler.inflight_arrival_counts(
+            snap.hard_epoch,
+            turn_seq=snap.turn_seq,
+            eta_rem_s=eff_eta,
+            allow_fresh=allow_fresh,
+            allow_stale=allow_stale,
+        )
+        if not (allow_fresh or allow_stale):
+            likely_miss = True
+            reason = "consec_cap_exhausted"
+        elif eff_ready >= 1:
+            likely_miss = False
+            reason = "ready_candidate_in_pool"
+        elif inf_soon >= 1 and eff_eta > 0.25:
+            likely_miss = False
+            reason = "inflight_arriving_soon"
+        else:
+            likely_miss = True
+            reason = "empty_pool_no_imminent_arrival"
+        return {
+            "likely_miss": likely_miss,
+            "reason": reason,
+            "hard_epoch": int(snap.hard_epoch),
+            "obs_epoch": int(snap.obs_epoch),
+            "turn_seq": int(snap.turn_seq),
+            "motion_seq": int(snap.motion_seq),
+            "eta_rem_s": round(eff_eta, 3),
+            "ready_total": int(ready["ready_total"]),
+            "ready_fresh": int(ready["ready_fresh"]),
+            "distinct_branches": int(ready["distinct_branches"]),
+            "inflight_total": int(inf_total),
+            "inflight_arriving_soon": int(inf_soon),
+        }
+
+    def predict_likely_miss(self, eta_rem_s: float = 0.0) -> bool:
+        """Wave-7 P0-3 (#1186 contract): Return True iff CAG pool has no ready candidate and no imminent arrival."""
+        return bool(self.predict_likely_miss_detail(eta_rem_s=eta_rem_s)["likely_miss"])
+
+    def record_in_motion_switch(
+        self,
+        *,
+        req_id: str,
+        arm: Optional[str] = None,
+        from_target: Optional[Tuple[float, float, float]] = None,
+        to_target: Optional[Tuple[float, float, float]] = None,
+        conf: float = 0.0,
+        between_call: bool = False,
+    ) -> int:
+        """Wave-7 P0-1/P0-3: Record a confirmed unified CAG in-motion switch on the timeline & telemetry."""
+        with self._meta_lock:
+            self._in_motion_switch_count += 1
+            sw_cnt = self._in_motion_switch_count
+            c_idx = self._cell_idx
+            m_seq = self._motion_seq
+            t_seq = max(self._last_turn_seq, self._current_turn_seq)
+        t_now = time.monotonic()
+        op_lbl = "in_motion_switch"
+        self.timeline.log_s0(
+            event="in_motion_switch",
+            cell_idx=c_idx,
+            turn_seq=int(t_seq),
+            motion_seq=int(m_seq),
+            op=op_lbl,
+            t_start=t_now,
+            t_end=t_now,
+            steps=0,
+            source="cag_in_motion_switch",
+        )
+        return sw_cnt
+
+    def inspect_in_motion_switch(
+        self,
+        *,
+        active_target: Tuple[float, float, float],
+        active_angles: Optional[Tuple[float, float, float]] = None,
+        arm: Optional[str] = None,
+        current_tcp: Optional[Tuple[float, float, float]] = None,
+        active_code: str = "",
+        active_summary: str = "",
+        between_call: bool = False,
+        ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Wave-7 P0-3 Unified CAG -> In-Motion Monitor Bridge (`CAG_UNIFIED_INMOTION_BRIDGE=1`, default OFF).
+        ENG-P0-01: Fail-closed IK check with exact execution orientation before consumption.
+        ENG-P0-02/P1-02: Enforced <=0.35s monotonic deadline via owning-loop bridge (NEVER `asyncio.run`).
+        ENG-P0-03: Complete `[0, 1]` probability validation across offered options + `none_replan` & real runner-up margin.
+        ENG-P1-03: Strict strip/lower arm normalization rejecting invalid explicit arm values."""
+        if not (self.enabled and self.config.unified_inmotion_bridge):
+            return None
+        if (
+            not isinstance(active_target, (list, tuple))
+            or len(active_target) != 3
+            or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in active_target)
+        ):
+            return None
+        act_tgt = (float(active_target[0]), float(active_target[1]), float(active_target[2]))
+
+        # ENG-P0-01: Validate active_angles strictly (exact 3 finite non-bool floats, reject 4-tuples/malformed!)
+        eff_active_angles: Optional[Tuple[float, float, float]] = None
+        if active_angles is not None:
+            if (
+                not isinstance(active_angles, (list, tuple))
+                or len(active_angles) != 3
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in active_angles)
+            ):
+                return None
+            eff_active_angles = (float(active_angles[0]), float(active_angles[1]), float(active_angles[2]))
+
+        # ENG-P1-03: Normalize arm BEFORE membership check; reject explicitly supplied invalid arm strings!
+        eff_arm: Optional[str] = None
+        if arm is not None:
+            if not isinstance(arm, str):
+                return None
+            norm_arm = arm.strip().lower()
+            if norm_arm not in ("left", "right"):
+                return None
+            eff_arm = norm_arm
+
+        # ENG-P0-01: Fail-closed if no IK checker is configured!
+        eff_ik = ik_check_fn if ik_check_fn is not None else self._ik_check_fn
+        if not callable(eff_ik):
+            return None
+
+        d2 = getattr(self.consumer, "_d2", None)
+        if d2 is None or not hasattr(d2, "select_contingency"):
+            return None
+        if self.scheduler.is_context_invalidated:
+            return None
+
+        snap = self.scheduler.latest_snapshot()
+        if not _has_valid_rgb_image(snap.primary_rgb) and not _has_valid_rgb_image(snap.wrist_rgb) and not _has_valid_rgb_image(snap.left_wrist_rgb):
+            return None
+        motion_outcome = self.scheduler.latest_motion_outcome(snap.hard_epoch, snap.motion_seq)
+        cands, _raw_sz = self.pool.select_eligible(
+            snap,
+            ik_check_fn=eff_ik,
+            allow_fresh=True,
+            allow_stale_contingency=False,
+            active_code=active_code,
+            max_candidates=3,
+            min_obs_epoch=max(1, snap.obs_epoch - 2),
+            motion_outcome=motion_outcome,
+        )
+        if not cands:
+            return None
+
+        switchable: List[
+            Tuple[CAGCandidate, Tuple[float, float, float], Optional[Tuple[float, float, float]], Optional[Tuple[float, float, float]]]
+        ] = []
+        for c in cands:
+            if not c.branch_type.startswith("live_fresh"):
+                continue
+            acts = extract_structured_actions(c.code)
+            if not acts:
+                continue
+            first = acts[0]
+            if first.get("fn") != "goto":
+                continue
+            c_arm_raw = first.get("arm")
+            c_arm: Optional[str] = None
+            if c_arm_raw is not None:
+                if not isinstance(c_arm_raw, str):
+                    continue
+                c_arm_norm = c_arm_raw.strip().lower()
+                if c_arm_norm not in ("left", "right"):
+                    continue
+                c_arm = c_arm_norm
+            if eff_arm is not None and c_arm != eff_arm:
+                continue
+            if eff_arm is None and c_arm is not None:
+                continue
+            txyz = first.get("target_xyz")
+            if not (isinstance(txyz, (list, tuple)) and len(txyz) == 3):
+                continue
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in txyz):
+                continue
+            new_pt = (float(txyz[0]), float(txyz[1]), float(txyz[2]))
+            shift_m = math.dist(new_pt, act_tgt)
+            if shift_m < 0.015 or shift_m > 0.25:
+                continue
+            # ENG-P0-01: Reject partial/malformed orientation (never silently drop to None!)
+            ang_vals = [first.get(k) for k in ("pitch", "yaw", "roll")]
+            new_ang: Optional[Tuple[float, float, float]] = None
+            if any(v is not None for v in ang_vals):
+                if not all(
+                    v is not None and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                    for v in ang_vals
+                ):
+                    continue
+                new_ang = (float(ang_vals[0]), float(ang_vals[1]), float(ang_vals[2]))
+            exec_ang = new_ang if new_ang is not None else eff_active_angles
+            # ENG-P0-01: Explicit fail-closed IK check for exact final `(arm, new_pt, exec_ang)`!
+            try:
+                ik_res = eff_ik(new_pt, exec_ang, arm=eff_arm)
+            except Exception:
+                continue
+            if not _ik_result_is_ok(ik_res):
+                continue
+            switchable.append((c, new_pt, new_ang, exec_ang))
+
+        if not switchable:
+            return None
+
+        shown = [item[0] for item in switchable[:3]]
+        meta_by_id = {item[0].req_id: (item[1], item[2], item[3]) for item in switchable[:3]}
+        opt_by_key, d2_options, overlay_rgb = self.consumer._build_s1_options_and_overlay(shown, snap)
+        if not _has_valid_rgb_image(overlay_rgb):
+            return None
+
+        eff_timeout = min(0.35, float(self.config.s1_timeout_s))
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0.0:
+            return None
+        deadline_mono = time.monotonic() + eff_timeout
+        d2_kwargs = self.consumer._build_d2_select_kwargs(
+            overlay_rgb=overlay_rgb,
+            timeout_s=eff_timeout,
+            post_state_summary=str(active_summary or snap.active_summary or ""),
+            selection_mode="auto",
+            include_none_replan=True,
+        )
+
+        # ENG-P0-02 & ENG-P1-02: Enforce STRICT external monotonic deadline via background scheduler loop ONLY!
+        # Never call sync callables unbounded on main thread, never call unbounded `run_fn`, never call `asyncio.run`,
+        # and never apply a `max(0.01, ...)` floor past `deadline_mono`!
+        verdict = None
+        try:
+            sched_loop = getattr(self.scheduler, "_loop", None)
+            cur_running_loop = None
+            try:
+                cur_running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                cur_running_loop = None
+
+            if not (sched_loop is not None and sched_loop.is_running() and cur_running_loop is not sched_loop):
+                return None
+
+            rem_submit = deadline_mono - time.monotonic()
+            if rem_submit <= 0.0:
+                return None
+
+            task_desc_arg = snap.task_description
+            active_sum_arg = active_summary or snap.active_summary or _extract_code_summary(active_code)
+            is_async_fn = inspect.iscoroutinefunction(d2.select_contingency)
+
+            async def _bounded_s1_call() -> Any:
+                if is_async_fn:
+                    return await d2.select_contingency(task_desc_arg, active_sum_arg, d2_options, **d2_kwargs)
+                sync_res = await asyncio.to_thread(
+                    d2.select_contingency, task_desc_arg, active_sum_arg, d2_options, **d2_kwargs
+                )
+                if inspect.iscoroutine(sync_res):
+                    try:
+                        sync_res.close()
+                    except Exception:
+                        pass
+                    return None
+                return sync_res
+
+            fut = self.scheduler.submit_background_coro(asyncio.wait_for(_bounded_s1_call(), timeout=rem_submit))
+            if fut is None:
+                return None
+            wait_rem = deadline_mono - time.monotonic()
+            if wait_rem <= 0.0:
+                fut.cancel()
+                return None
+            try:
+                verdict = fut.result(timeout=wait_rem)
+            except Exception:
+                fut.cancel()
+                return None
+        except Exception:
+            return None
+
+        # ENG-P0-02: Hard monotonic deadline enforcement!
+        if time.monotonic() > deadline_mono:
+            return None
+
+        if verdict is None or getattr(verdict, "timed_out", False) or getattr(verdict, "error", None):
+            return None
+        choice = str(getattr(verdict, "choice", "") or "").strip().lower()
+        chosen = opt_by_key.get(choice)
+        if chosen is None or chosen.req_id not in meta_by_id:
+            return None
+
+        # ENG-P0-03: Strict probability distribution validation — reject duplicate normalized keys, extra/missing keys,
+        # non-finite / out-of-[0,1] values, and invalid total probability mass (`abs(sum - 1.0) > 0.05`)!
+        raw_probs = getattr(verdict, "probs", None)
+        if not isinstance(raw_probs, Mapping) or not raw_probs:
+            return None
+        norm_probs: Dict[str, float] = {}
+        for k, v in raw_probs.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return None
+            fv = float(v)
+            if not math.isfinite(fv) or fv < 0.0 or fv > 1.0:
+                return None
+            nk = str(k).strip().lower()
+            if not nk or nk in norm_probs:
+                return None
+            norm_probs[nk] = fv
+        expected_keys = {str(k).strip().lower() for k in opt_by_key.keys()} | {"none_replan"}
+        if set(norm_probs.keys()) != expected_keys:
+            return None
+        prob_sum = sum(norm_probs.values())
+        if not math.isfinite(prob_sum) or abs(prob_sum - 1.0) > 0.05:
+            return None
+        conf = norm_probs[choice]
+        alt_keys = expected_keys - {choice}
+        if not alt_keys:
+            return None
+        second_p = max(norm_probs[k] for k in alt_keys)
+        margin = conf - second_p
+        min_p = max(0.80, float(self.config.live_fresh_min_prob))
+        min_m = max(0.30, float(self.config.live_fresh_min_margin))
+        if conf < min_p or margin < min_m:
+            return None
+
+        # ENG-P0-01: Re-verify IK for exact final `(arm, new_pt, exec_ang)` immediately before atomic consumption!
+        new_pt, _new_ang, exec_ang = meta_by_id[chosen.req_id]
+        try:
+            ik_final = eff_ik(new_pt, exec_ang, arm=eff_arm)
+        except Exception:
+            return None
+        if not _ik_result_is_ok(ik_final):
+            return None
+
+        consumed, _cur_snap = self.scheduler.atomic_consume_candidate(
+            chosen.req_id,
+            expected_hard_epoch=snap.hard_epoch,
+            expected_obs_epoch=snap.obs_epoch,
+        )
+        if consumed is None:
+            return None
+        self.record_in_motion_switch(
+            req_id=consumed.req_id,
+            arm=eff_arm,
+            from_target=act_tgt,
+            to_target=new_pt,
+            conf=conf,
+            between_call=between_call,
+        )
+        return {
+            "action": "switch",
+            "arm": eff_arm,
+            "target_xyz": new_pt,
+            "angles": exec_ang,
+            "obs_ts": float(consumed.obs_ts),
+            "req_id": str(consumed.req_id),
+            "conf": round(conf, 4),
+            "margin": round(margin, 4),
+            "branch_type": str(consumed.branch_type),
+        }
 
     def record_mid_preempt(self, *, reason: str, turn_seq: int) -> None:
         """Record a mid-motion fail-fast abort (`CAG_MID_PREEMPT=1`), preserving fresh/recovery pool candidates."""
@@ -4065,8 +4713,11 @@ class CAGEngine:
         with self._meta_lock:
             mp_aborts = self._mid_preempt_aborts
             mp_skips = self._mid_preempt_tail_skipped
+            sw_cnt = self._in_motion_switch_count
         out: Dict[str, Any] = {
             "cag_enabled": bool(self.enabled),
+            "cag_unified_inmotion_bridge": bool(self.config.unified_inmotion_bridge),
+            "cag_phase_diverse_slots": bool(self.config.phase_diverse_slots),
             "cag_concurrency": int(self.config.concurrency),
             "cag_stagger_s": float(self.config.stagger_s),
             "cag_macro_chunk": bool(self.config.macro_chunk),
@@ -4093,6 +4744,9 @@ class CAGEngine:
         out.update(self.scheduler.stats())
         out.update(self.pool.stats())
         out.update(self.consumer.stats())
+        tl_metrics = self.timeline.continuity_metrics()
+        tl_metrics["in_motion_switch_count"] = max(int(tl_metrics.get("in_motion_switch_count", 0)), int(sw_cnt))
+        out.update(tl_metrics)
         return out
 
 

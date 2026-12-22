@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 import types
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from typing import Any, AsyncIterator, Dict, List, Tuple
 
 import httpx
 import numpy as np
+import pytest
 
 from hexashell.runtime.episode import TOOLS as NATIVE_TOOLS
 from hexashell.runtime.llm import Reply
@@ -734,6 +736,10 @@ def test_v33_hooks_and_early_stop_saved_telemetry() -> None:
         gw.close()
 
 
+@pytest.mark.skipif(
+    not os.path.isfile("ops/v3/summarize.py"),
+    reason="ops/v3/summarize.py not present in standalone public checkout",
+)
 def test_v33_summarize_aggregates_inflight_and_wall_saved_metrics(tmp_path) -> None:
     """Verify ops/v3/summarize.py cleanly aggregates v3.3 inflight_* + wall_saved_s counters."""
     import subprocess
@@ -769,7 +775,7 @@ def test_v33_summarize_aggregates_inflight_and_wall_saved_metrics(tmp_path) -> N
     )
     out_json = tmp_path / "sum.json"
     subprocess.run(
-        [sys.executable, "/ytech_m2v8_hdd/tcz/agentic-rtc/ops/v3/summarize.py", "--run", f"V33={tmp_path / 'run_v33'}", "--out-json", str(out_json)],
+        [sys.executable, "ops/v3/summarize.py", "--run", f"V33={tmp_path / 'run_v33'}", "--out-json", str(out_json)],
         check=True,
     )
     row = json.loads(out_json.read_text())["runs"][0]
