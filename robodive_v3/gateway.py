@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import copy
+import inspect
 import json
 import math
 import os
@@ -638,6 +640,81 @@ def _reasoning_depth_key(c: _ClassifiedReply) -> Tuple[int, int, int, float]:
     return (reas_tok, reas_chars, comp_tok, -c.arrived_at)
 
 
+_ALLOWED_LEDGER_OUTCOMES = frozenset(
+    {
+        "ok",
+        "grasp_acquired",
+        "released",
+        "grasp_missed",
+        "holding_dropped",
+        "blocked",
+        "unreached",
+        "perception_reloc",
+        "mid_preempt",
+    }
+)
+
+
+def _summarize_action_code_ast(
+    code: str,
+    *,
+    history_env: Optional[Mapping[str, Any]] = None,
+    max_len: int = 160,
+) -> str:
+    """Wave-4 (#1038): Extract canonical AST `goto`/`gripper`/`both`/`home` summary (NEVER truncated `# comment` line-0!)."""
+    src = str(code or "").strip()
+    if not src:
+        return ""
+    try:
+        from robodive_v3.contingency import extract_structured_actions
+
+        acts = extract_structured_actions(src, history_env=history_env)
+    except Exception:
+        acts = ()
+    parts: List[str] = []
+    for act in list(acts)[:3]:
+        if not isinstance(act, Mapping):
+            continue
+        fn = str(act.get("fn") or "").strip().lower()
+        arm = str(act.get("arm") or "").strip().lower()
+        arm_tag = f"[{arm}]" if arm in ("left", "right") else ""
+        if fn == "goto":
+            txyz = act.get("target_xyz")
+            dxyz = act.get("delta_xyz")
+            grip = str(act.get("grip_cmd") or "").strip().lower()
+            g_part = f", grip='{grip}'" if grip in ("open", "close") else ""
+            if isinstance(txyz, (list, tuple)) and len(txyz) >= 3 and not any(type(v) is bool for v in txyz[:3]):
+                try:
+                    x, y, z = float(txyz[0]), float(txyz[1]), float(txyz[2])
+                    if all(math.isfinite(v) for v in (x, y, z)):
+                        parts.append(f"goto{arm_tag}(({x:.3f}, {y:.3f}, {z:.3f}){g_part})")
+                        continue
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            if isinstance(dxyz, (list, tuple)) and len(dxyz) >= 3 and not any(type(v) is bool for v in dxyz[:3]):
+                try:
+                    dx, dy, dz = float(dxyz[0]), float(dxyz[1]), float(dxyz[2])
+                    if all(math.isfinite(v) for v in (dx, dy, dz)):
+                        parts.append(f"goto{arm_tag}(by=({dx:+.3f}, {dy:+.3f}, {dz:+.3f}){g_part})")
+                        continue
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            parts.append(f"goto{arm_tag}(...{g_part})")
+        elif fn in ("gripper", "open_gripper", "close_gripper"):
+            grip = str(act.get("grip_cmd") or "").strip().lower()
+            if not grip:
+                grip = "open" if fn == "open_gripper" else ("close" if fn == "close_gripper" else "")
+            if grip in ("open", "close"):
+                parts.append(f"gripper{arm_tag}('{grip}')")
+            else:
+                parts.append(f"gripper{arm_tag}()")
+        elif fn in ("both", "home"):
+            parts.append(f"{fn}{arm_tag}()")
+    if parts:
+        return " -> ".join(parts)[:max_len]
+    return ""
+
+
 def _classify_prev_turn_kind(messages: Sequence[Mapping[str, Any]]) -> str:
     """Task-agnostic classification of the most recent assistant REPL tool turn for Smart K=1 routing (#257/#259).
 
@@ -763,6 +840,7 @@ class AgenticRtcGateway(Gateway):
         idle_margin: Optional[float] = None,
         idle_min_prob: Optional[float] = None,
         bok_timeout_s: Optional[float] = None,
+        bok_solo_grace_s: Optional[float] = None,
         admission: Optional[LoadAdmissionController] = None,
         decision2_client: Any = None,
         decision2_init_ok: Optional[bool] = None,
@@ -910,6 +988,12 @@ class AgenticRtcGateway(Gateway):
         self._idle_margin = max(0.0, float(idle_margin)) if idle_margin is not None else _env_float("RTC_BEST_OF_K_IDLE_MARGIN", 0.25, minimum=0.0)
         self._idle_min_prob = max(0.0, float(idle_min_prob)) if idle_min_prob is not None else _env_float("RTC_BEST_OF_K_IDLE_MIN_PROB", 0.60, minimum=0.0)
         self._bok_timeout_s = max(0.5, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 10.0, minimum=0.5)
+        if bok_solo_grace_s is not None and not isinstance(bok_solo_grace_s, bool):
+            raw_grace = _as_finite_float(bok_solo_grace_s)
+            self._bok_solo_grace_s = max(0.0, min(5.0, raw_grace)) if raw_grace is not None else 1.5
+        else:
+            raw_grace = _env_float("CAG_BOK_SOLO_GRACE_S", 1.5, minimum=0.0)
+            self._bok_solo_grace_s = max(0.0, min(5.0, raw_grace)) if math.isfinite(raw_grace) else 1.5
 
         self._admission = admission
         self._decision2_client = decision2_client
@@ -951,6 +1035,8 @@ class AgenticRtcGateway(Gateway):
         self._bok_skipped_insufficient_cands = 0
         self._bok_skipped_no_overlay = 0
         self._bok_skipped_no_client = 0
+        self._bok_solo_grace_waits = 0
+        self._bok_solo_grace_rescued = 0
         self._ik_check_calls = 0
         self._ik_check_error = ""
         self._ik_rejected_unreachable = 0
@@ -986,6 +1072,8 @@ class AgenticRtcGateway(Gateway):
         self._mc_early_launches = 0
         self._conv_lock = threading.Lock()
         self._last_messages: Tuple[Dict[str, Any], ...] = ()
+        self._progress_ledger_snap: Optional[Mapping[str, Any]] = None
+        self._progress_ledger_last_outcome: str = ""
         self._last_tools: Tuple[Dict[str, Any], ...] = ()
         self._turn_seq: int = 0
         self._render_contingency_overlay_fn = (
@@ -1145,6 +1233,8 @@ class AgenticRtcGateway(Gateway):
             "bok_skipped_insufficient_cands": self._bok_skipped_insufficient_cands,
             "bok_skipped_no_overlay": self._bok_skipped_no_overlay,
             "bok_skipped_no_client": self._bok_skipped_no_client,
+            "bok_solo_grace_waits": self._bok_solo_grace_waits,
+            "bok_solo_grace_rescued": self._bok_solo_grace_rescued,
             "ik_check_calls": self._ik_check_calls,
             "ik_check_error": self._ik_check_error,
             "ik_rejected_unreachable": self._ik_rejected_unreachable,
@@ -1239,6 +1329,38 @@ class AgenticRtcGateway(Gateway):
     @property
     def cag_engine(self) -> Any:
         return self._cag_engine
+
+    def set_progress_ledger(self, ledger: Optional[Mapping[str, Any]]) -> None:
+        """Wave-3/Wave-4 (P1-02): Strictly sanitize & freeze episode progress ledger via `_sanitize_progress_ledger` before storing or forwarding."""
+        sanitized_snap: Optional[Mapping[str, Any]] = None
+        sanitized_outcome = ""
+        if isinstance(ledger, Mapping):
+            try:
+                from robodive_v3.cag_pool import _sanitize_progress_ledger
+
+                sanitized_snap = _sanitize_progress_ledger(ledger)
+            except Exception:
+                sanitized_snap = None
+            raw_lo = ledger.get("last_outcome")
+            if type(raw_lo) is str:
+                cand_lo = raw_lo.strip().lower()
+                if cand_lo in _ALLOWED_LEDGER_OUTCOMES:
+                    sanitized_outcome = cand_lo
+            if not sanitized_outcome and isinstance(sanitized_snap, Mapping):
+                ms = sanitized_snap.get("milestones")
+                if isinstance(ms, (list, tuple)) and ms and isinstance(ms[-1], Mapping):
+                    m_out = ms[-1].get("outcome")
+                    if type(m_out) is str and m_out in _ALLOWED_LEDGER_OUTCOMES:
+                        sanitized_outcome = m_out
+        with self._conv_lock:
+            self._progress_ledger_snap = sanitized_snap
+            self._progress_ledger_last_outcome = sanitized_outcome
+        cag = self._cag_engine
+        if cag is not None and hasattr(cag, "update_progress_ledger"):
+            try:
+                cag.update_progress_ledger(ledger)
+            except Exception:
+                pass
 
     def snapshot_conversation(self) -> Tuple[Tuple[Dict[str, Any], ...], Tuple[Dict[str, Any], ...]]:
         with self._conv_lock:
@@ -1499,12 +1621,29 @@ class AgenticRtcGateway(Gateway):
             self.log(chosen.event)
         return chosen.reply, []
 
-    @staticmethod
+    @classmethod
     def _has_trailing_tool_error_or_perception(
+        cls,
         messages: Sequence[Mapping[str, Any]],
         *,
         allow_partial_move: bool = False,
+        allow_mid_preempt: bool = False,
     ) -> bool:
+        return bool(
+            cls._classify_trailing_tool_status(
+                messages,
+                allow_partial_move=allow_partial_move,
+                allow_mid_preempt=allow_mid_preempt,
+            )
+        )
+
+    @staticmethod
+    def _classify_trailing_tool_status(
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        allow_partial_move: bool = False,
+        allow_mid_preempt: bool = False,
+    ) -> str:
         """F05/#53/v3.8.1: Detect if the just-executed cell raised an error/blocked/dropped or emitted perception stdout.
 
         Audited against real HexaShell LIBERO-Pro 2.0 `cells.jsonl`:
@@ -1519,25 +1658,37 @@ class AgenticRtcGateway(Gateway):
         """
         trailing_tools: List[str] = []
         for m in reversed(messages):
+            if not isinstance(m, Mapping):
+                continue
             role = str(m.get("role") or "").strip().lower()
             if role == "tool":
+                # GW-P1-02: Fail-closed on structured error flags or non-"text" error blocks before perception inspection!
+                if m.get("is_error") or m.get("error"):
+                    return "error"
                 content = m.get("content")
                 if isinstance(content, str):
                     trailing_tools.append(content)
+                elif isinstance(content, Mapping):
+                    if str(content.get("type") or "").strip().lower() == "error" or content.get("error"):
+                        return "error"
+                    # GW-P1-03: Preserve ALL mapping fields (e.g. sibling `stderr`) so errors are never masked by truthy `text`!
+                    trailing_tools.append(str(content))
                 elif isinstance(content, list):
-                    parts = [
-                        str(p.get("text") or "")
-                        for p in content
-                        if isinstance(p, Mapping) and str(p.get("type") or "") == "text"
-                    ]
+                    parts: List[str] = []
+                    for p in content:
+                        if isinstance(p, Mapping):
+                            if str(p.get("type") or "").strip().lower() == "error" or p.get("error"):
+                                return "error"
+                            if str(p.get("type") or "") == "text":
+                                parts.append(str(p) if any(k not in ("type", "text") for k in p) else str(p.get("text") or ""))
                     trailing_tools.append("\n".join(parts))
                 elif content is not None:
                     trailing_tools.append(str(content))
             elif role == "assistant":
                 break
         if not trailing_tools:
-            return False
-        hard_err_markers = (
+            return ""
+        hard_exc_markers = (
             "traceback (most recent call last)",
             "traceback (cell lines)",
             "roboterror",
@@ -1548,9 +1699,11 @@ class AgenticRtcGateway(Gateway):
             "typeerror",
             "valueerror",
             "nameerror",
-            "dropped",
             "not reachable",
             "not closed",
+        )
+        mid_preempt_markers = (
+            "dropped",
             "not executed",
             "notexecuted",
             "refused",
@@ -1561,7 +1714,11 @@ class AgenticRtcGateway(Gateway):
             '"ok": false',
             '"reached": false',
         )
-        err_markers = hard_err_markers if allow_partial_move else (hard_err_markers + partial_move_markers)
+        err_markers = hard_exc_markers
+        if not allow_mid_preempt:
+            err_markers = err_markers + mid_preempt_markers
+        if not allow_partial_move:
+            err_markers = err_markers + partial_move_markers
         perc_markers = (
             "thinglist(",
             "mask(",
@@ -1575,11 +1732,16 @@ class AgenticRtcGateway(Gateway):
             "(grid)",
             "(marks)",
         )
-        for txt in trailing_tools:
-            low = txt.lower()
-            if any(tok in low for tok in err_markers) or any(tok in low for tok in perc_markers):
-                return True
-        return False
+        lows = [txt.lower() for txt in trailing_tools]
+        # GW-P1-01: Fail-closed priority — check ALL trailing tool messages for hard error markers OR standalone
+        # Python `*Error:` / `*Exception:` lines (even without a `Traceback` header!) BEFORE perception stdout!
+        if any(any(tok in low for tok in err_markers) for low in lows) or any(
+            re.search(r"\b[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)\s*:", txt) is not None for txt in trailing_tools
+        ):
+            return "error"
+        if any(any(tok in low for tok in perc_markers) for low in lows):
+            return "perception"
+        return ""
 
     def body(self, messages: Any, tools: Any, tool_choice: str = "auto") -> Dict[str, Any]:
         """Override Gateway.body() with thread-local compaction guard (`enable_thinking=False` + `<=2048`),
@@ -1916,15 +2078,30 @@ class AgenticRtcGateway(Gateway):
         deadline: float,
         stop: Callable[[], bool] = lambda: False,
     ) -> Tuple[Optional[Reply], str, str, List[_ClassifiedReply]]:
-        """Clock-2 CAG zero-wait / in-flight-join visual selection (preserves Turn-1 Deep-CoT Anchor)."""
+        """Clock-2 CAG zero-wait / pre-selected / in-flight-join visual selection (preserves Turn-1 Deep-CoT Anchor)."""
         cag = self._cag_engine
         if cag is None or not getattr(cag, "enabled", False):
             return None, "", "", []
         if self._native_rtc_turns < 1:
             return None, "", "", []
-        # Hard-invalidate on real exceptions or perception/3D-coord stdout; allow recoverable partial moves!
-        if self._has_trailing_tool_error_or_perception(messages, allow_partial_move=True):
+        mid_preempted = False
+        if hasattr(cag, "consume_mid_preempt_flag"):
+            mid_preempted, _mp_reason = cag.consume_mid_preempt_flag()
+        # Hard-invalidate on real Python exceptions; soft-invalidate zero-motion perception stdout (still returning None so live S2 consumes fresh 3D coords)!
+        trailing_status = self._classify_trailing_tool_status(
+            messages,
+            allow_partial_move=True,
+            allow_mid_preempt=mid_preempted,
+        )
+        if trailing_status == "error":
             cag.scheduler.invalidate_hard("trailing_error_or_perception")
+            cag.consumer.reset_consec()
+            return None, "", "", []
+        if trailing_status == "perception":
+            if hasattr(cag.scheduler, "invalidate_perception_soft"):
+                cag.scheduler.invalidate_perception_soft("trailing_perception_stdout")
+            else:
+                cag.scheduler.invalidate_hard("trailing_error_or_perception")
             cag.consumer.reset_consec()
             return None, "", "", []
 
@@ -1936,21 +2113,38 @@ class AgenticRtcGateway(Gateway):
             if self._cag_s2_latencies
             else 5.0
         )
-        res = cag.consumer.select_or_join(
-            turn_seq=self._turn_seq + 1,
-            active_code=snap.active_code,
-            active_actions=snap.active_actions,
-            post_state_info=post_state,
-            history_env=history_env,
-            estimated_live_s2_s=est_s2,
-            deadline=deadline,
-            stop=stop,
-        )
+        sel_kwargs: Dict[str, Any] = {
+            "turn_seq": self._turn_seq + 1,
+            "active_code": snap.active_code,
+            "active_actions": snap.active_actions,
+            "post_state_info": post_state,
+            "history_env": history_env,
+            "estimated_live_s2_s": est_s2,
+            "deadline": deadline,
+            "stop": stop,
+        }
+        try:
+            import inspect as _inspect
+
+            _sel_sig = _inspect.signature(cag.consumer.select_or_join)
+            if "prefer_recovery" in _sel_sig.parameters or any(
+                p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sel_sig.parameters.values()
+            ):
+                sel_kwargs["prefer_recovery"] = mid_preempted
+        except Exception:
+            pass
+        res = cag.consumer.select_or_join(**sel_kwargs)
         if res.hit and res.chosen is not None:
             ch = res.chosen
+            ch_kind = str(getattr(ch, "kind", "action") or "action")
             self._native_rtc_turns += 1
-            self._action_turns += 1
-            self._consec_perception_turns = 0
+            if ch_kind == "perception":
+                self._perception_turns += 1
+                self._consec_perception_turns += 1
+                self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
+            else:
+                self._action_turns += 1
+                self._consec_perception_turns = 0
             self._overlap_saved_s += res.wall_saved_s
             self._total_prompt_tokens += int(ch.prompt_tokens)
             self._total_completion_tokens += int(ch.completion_tokens)
@@ -1963,6 +2157,7 @@ class AgenticRtcGateway(Gateway):
                     "usage": ch.reply.usage or {},
                     "native_rtc": True,
                     "cag_hit": True,
+                    "cag_kind": ch_kind,
                     "cag_decision": res.decision,
                     "cag_source": res.source,
                     "cag_req_id": ch.req_id,
@@ -2588,6 +2783,7 @@ class AgenticRtcGateway(Gateway):
             return None if allow_reject_none else _select_fallback(action_cands, self._fallback_strategy)[1]
 
         try:
+            hist_env = _extract_history_bindings(messages)
             overlay_meta: List[Dict[str, Any]] = []
             d2_cands: List[Dict[str, Any]] = []
             for idx, c in enumerate(action_cands):
@@ -2598,6 +2794,7 @@ class AgenticRtcGateway(Gateway):
                     elif c.ik_result.get("ok") is False:
                         err_mm = c.ik_result.get("err_mm")
                         ik_tag = f"[IK: UNREACHABLE err={float(err_mm):.1f}mm]" if err_mm is not None else "[IK: UNREACHABLE]"
+                ast_summary = _summarize_action_code_ast(c.code, history_env=hist_env, max_len=160) or "action()"
                 overlay_meta.append(
                     {"candidate_id": f"cand_{idx}", "index": idx, "code": c.code, "targets_xyz": [list(xyz) for xyz in c.targets_xyz], "arm": c.arm}
                 )
@@ -2605,7 +2802,7 @@ class AgenticRtcGateway(Gateway):
                     {
                         "candidate_id": f"cand_{idx}",
                         "code": c.code,
-                        "summary": c.code.splitlines()[0][:120] if c.code else "",
+                        "summary": ast_summary,
                         "targets_xyz": [list(xyz) for xyz in c.targets_xyz],
                         "ik_status": ik_tag,
                         "arm": c.arm,
@@ -2634,24 +2831,111 @@ class AgenticRtcGateway(Gateway):
                     if om.get("raw_only"):
                         self._overlay_raw_only_count += 1
 
+            # Wave-4 (#1038/#1041): Build verified proprioceptive state_telemetry + AST last_action_summary (zero sim GT, zero raw prose!)
+            post_info = self._collect_post_state_info(messages)
+            post_state_summary = str(post_info.get("summary") or "")[:200]
+            state_telemetry: Dict[str, Any] = {}
+            if isinstance(post_info.get("holding"), bool):
+                state_telemetry["holding"] = bool(post_info["holding"])
+            raw_ah = post_info.get("arms_holding")
+            if isinstance(raw_ah, Mapping):
+                clean_ah = {
+                    str(ak).strip().lower(): bool(av)
+                    for ak, av in raw_ah.items()
+                    if str(ak).strip().lower() in ("left", "right") and isinstance(av, bool)
+                }
+                if clean_ah:
+                    state_telemetry["arms_holding"] = clean_ah
+            raw_tcp = post_info.get("tcp_xyz")
+            if isinstance(raw_tcp, (list, tuple)) and len(raw_tcp) >= 3 and not any(type(v) is bool for v in raw_tcp[:3]):
+                try:
+                    tpt = (float(raw_tcp[0]), float(raw_tcp[1]), float(raw_tcp[2]))
+                    if all(math.isfinite(v) for v in tpt):
+                        state_telemetry["tcp_xyz"] = tpt
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            raw_atcp = post_info.get("arms_tcp")
+            if isinstance(raw_atcp, Mapping):
+                clean_atcp: Dict[str, Tuple[float, float, float]] = {}
+                for ak, av in raw_atcp.items():
+                    ak_s = str(ak).strip().lower()
+                    if ak_s in ("left", "right") and isinstance(av, (list, tuple)) and len(av) >= 3 and not any(type(v) is bool for v in av[:3]):
+                        try:
+                            apt = (float(av[0]), float(av[1]), float(av[2]))
+                            if all(math.isfinite(v) for v in apt):
+                                clean_atcp[ak_s] = apt
+                        except (TypeError, ValueError, OverflowError):
+                            pass
+                if clean_atcp:
+                    state_telemetry["arms_tcp"] = clean_atcp
+            if isinstance(post_info.get("reached"), bool):
+                state_telemetry["reached"] = bool(post_info["reached"])
+            if isinstance(post_info.get("blocked"), bool):
+                state_telemetry["blocked"] = bool(post_info["blocked"])
+            with self._conv_lock:
+                pl_snap = self._progress_ledger_snap
+                pl_outcome = self._progress_ledger_last_outcome
+            if isinstance(pl_snap, Mapping) and pl_snap:
+                state_telemetry["progress_ledger"] = pl_snap
+                raw_op = pl_snap.get("last_op")
+                if type(raw_op) is str and raw_op in ("goto", "gripper", "both", "home", "find", "measure", "look", "look_crop", "to_world", "to_pixel", "state"):
+                    state_telemetry["last_op"] = raw_op
+            if pl_outcome in _ALLOWED_LEDGER_OUTCOMES:
+                state_telemetry["last_outcome"] = pl_outcome
+
+            last_action_summary = ""
+            for m_prev in reversed(messages):
+                if not isinstance(m_prev, Mapping) or str(m_prev.get("role") or "").strip().lower() != "assistant":
+                    continue
+                tcs_prev = m_prev.get("tool_calls")
+                if not isinstance(tcs_prev, list) or not tcs_prev:
+                    continue
+                prev_code_parts: List[str] = []
+                for tc_p in tcs_prev:
+                    if not isinstance(tc_p, Mapping):
+                        continue
+                    fn_p = tc_p.get("function")
+                    if not isinstance(fn_p, Mapping):
+                        continue
+                    fn_nm = str(fn_p.get("name") or "").strip().lower()
+                    if fn_nm not in ("python", "run_python", "exec_python"):
+                        continue
+                    raw_args_p = fn_p.get("arguments")
+                    try:
+                        parsed_p = json.loads(raw_args_p) if isinstance(raw_args_p, str) else raw_args_p
+                    except Exception:
+                        parsed_p = None
+                    if isinstance(parsed_p, Mapping) and isinstance(parsed_p.get("code"), str) and parsed_p["code"].strip():
+                        prev_code_parts.append(parsed_p["code"].strip())
+                if prev_code_parts:
+                    last_action_summary = _summarize_action_code_ast("\n".join(prev_code_parts), history_env=hist_env, max_len=160)
+                break
+
             self._action_bok_calls += 1
             t_d2 = time.monotonic()
             eff_bok_to = min(self._bok_timeout_s, max(0.5, deadline - time.monotonic())) if deadline is not None else self._bok_timeout_s
+            # P1-01: Inspect `select_best_idle` signature upfront and invoke EXACTLY ONCE (never mask internal TypeErrors via retry!)
+            select_fn = self._decision2_client.select_best_idle
+            select_kwargs: Dict[str, Any] = {
+                "overlay_rgb": overlay_rgb,
+                "timeout_s": eff_bok_to,
+            }
             try:
-                verdict = await self._decision2_client.select_best_idle(
-                    _extract_task(messages),
-                    d2_cands,
-                    overlay_rgb=overlay_rgb,
-                    timeout_s=eff_bok_to,
-                    include_none_replan=allow_reject_none,
-                )
-            except TypeError:
-                verdict = await self._decision2_client.select_best_idle(
-                    _extract_task(messages),
-                    d2_cands,
-                    overlay_rgb=overlay_rgb,
-                    timeout_s=eff_bok_to,
-                )
+                sig = inspect.signature(select_fn)
+                params = sig.parameters
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            except (TypeError, ValueError):
+                params = {}
+                has_varkw = False
+            if has_varkw or "include_none_replan" in params:
+                select_kwargs["include_none_replan"] = allow_reject_none
+            if has_varkw or "post_state_summary" in params:
+                select_kwargs["post_state_summary"] = post_state_summary
+            if has_varkw or "last_action_summary" in params:
+                select_kwargs["last_action_summary"] = last_action_summary
+            if has_varkw or "state_telemetry" in params:
+                select_kwargs["state_telemetry"] = (state_telemetry or None)
+            verdict = await select_fn(_extract_task(messages), d2_cands, **select_kwargs)
             d2_ms = round(max(0.0, (time.monotonic() - t_d2) * 1000.0), 1)
             timed_out = bool(getattr(verdict, "timed_out", False))
             sel_opt, overruled = _select_action_unbiased(
@@ -2842,6 +3126,7 @@ class AgenticRtcGateway(Gateway):
             fin_first_ts: Optional[float] = None
             winner: Optional[_ClassifiedReply] = None
             action_priority_counted = False
+            solo_grace_counted = False
             # Fast-perc speeds up read-only turns (find/measure), but auto-disables after 2 consec perc turns to prevent starvation
             # and on Turn 1 when Turn-1 Deep-CoT Anchor is enabled (wait for all `live_k` Turn-1 racers up to `perc_wait_s`).
             if is_turn1_anchor:
@@ -2871,13 +3156,40 @@ class AgenticRtcGateway(Gateway):
                         break
                     wait_to = max(0.05, deadline - now - 0.5)
                     if action_priority_active and first_valid_ts is not None:
-                        rem = self._action_harvest_s - (now - first_valid_ts)
+                        cur_total_act = len(hs_actions) + len(live_action_cands)
+                        eff_harv = self._action_harvest_s
+                        if (
+                            self._action_m >= 2
+                            and self._action_harvest_s > 0.0
+                            and self._bok_solo_grace_s > 0.0
+                            and cur_total_act == 1
+                            and bool(tasks)
+                            and (now - first_valid_ts) >= self._action_harvest_s
+                        ):
+                            eff_harv = self._action_harvest_s + self._bok_solo_grace_s
+                            if not solo_grace_counted:
+                                solo_grace_counted = True
+                                self._bok_solo_grace_waits += 1
+                        rem = eff_harv - (now - first_valid_ts)
                         if rem <= 0.0:
                             break
                         wait_to = min(wait_to, max(0.01, rem))
                     elif act_first_ts is not None:
                         cur_total_act = len(hs_actions) + len(live_action_cands)
-                        rem = self._action_harvest_s - (now - act_first_ts)
+                        eff_harv = self._action_harvest_s
+                        if (
+                            self._action_m >= 2
+                            and self._action_harvest_s > 0.0
+                            and self._bok_solo_grace_s > 0.0
+                            and cur_total_act == 1
+                            and bool(tasks)
+                            and (now - act_first_ts) >= self._action_harvest_s
+                        ):
+                            eff_harv = self._action_harvest_s + self._bok_solo_grace_s
+                            if not solo_grace_counted:
+                                solo_grace_counted = True
+                                self._bok_solo_grace_waits += 1
+                        rem = eff_harv - (now - act_first_ts)
                         if (not self._no_shallow_cancel) and cur_total_act >= 3 and self._action_m > 3:
                             rem = min(rem, 2.0 - (now - act_first_ts))
                         if rem <= 0.0:
@@ -2896,6 +3208,20 @@ class AgenticRtcGateway(Gateway):
 
                     done_set, tasks = await asyncio.wait(tasks, timeout=wait_to, return_when=asyncio.FIRST_COMPLETED)
                     if not done_set:
+                        cur_total_act_to = len(hs_actions) + len(live_action_cands)
+                        if (
+                            (not solo_grace_counted)
+                            and self._action_m >= 2
+                            and self._action_harvest_s > 0.0
+                            and self._bok_solo_grace_s > 0.0
+                            and cur_total_act_to == 1
+                            and bool(tasks)
+                            and (deadline - time.monotonic()) > 0.5
+                            and ((action_priority_active and first_valid_ts is not None) or (act_first_ts is not None))
+                        ):
+                            solo_grace_counted = True
+                            self._bok_solo_grace_waits += 1
+                            continue
                         break
 
                     batch: List[_ClassifiedReply] = []
@@ -2995,6 +3321,9 @@ class AgenticRtcGateway(Gateway):
                                 break
             finally:
                 await self._cancel_losers(tasks, task_eps)
+
+            if solo_grace_counted and (len(hs_actions) + len(live_action_cands)) >= 2:
+                self._bok_solo_grace_rescued += 1
 
             # Unified Mixed-Pool Arbitration (v3.3/v3.5/v3.6/#79 P1-2/#238):
             # 1) Pre-screen IK on `live_action_cands`: ONLY merge `hs_actions` if >=1 fresh live action survives IK

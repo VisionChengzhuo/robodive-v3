@@ -1,812 +1,172 @@
-"""Continuous Asynchronous Generation (CAG) — True 3-Clock Decoupled Engine for Agentic RTC.
+"""Continuous Asynchronous Generation (CAG) — Wave-3 Dual-Speed 3-Clock Engine for Agentic RTC.
 
-Decouples the three clocks of closed-loop robotic execution:
-  - Clock 1 (`ContinuousS2Scheduler`): Persistent background asyncio daemon maintaining
-    `C = 4..5` staggered concurrent S2 requests on a fixed stagger interval (`CAG_STAGGER_S`)
-    plus observation-epoch refreshes, continuously refilling a rolling `CandidatePool`
-    without waiting for S1 selection or S0 motion completion.
-  - Clock 2 (`ContinuousS1Consumer`): Zero-wait / sub-second visual discriminator pulling
-    fresh eligible candidates from `CandidatePool` (or joining the earliest healthy
-    in-flight staggered S2 request on transient empty pool instead of cold-starting `K=5`).
-  - Clock 3 (`S0` execution hooks in `PreemptibleSessionProxy`): Main-thread-only
-    `LiveObsSnapshot` publishing + optional generic reversible macro-chunk guidance so
-    effective supply interval `dt_supply = L_S2 / C < T_action_cover`.
+Decouples the three clocks of closed-loop robotic execution with Dual-Speed Async S2:
+  - Clock 1 (`ContinuousS2Scheduler`): Persistent background asyncio daemon running fast NoThink
+    intra-subgoal continuations (`fast_nominal`) alongside async Deep-Reasoning S2 (`deep_subgoal_next`)
+    and differentiated outcome-gated physical recovery (`deep_grasp_fail` / `deep_blocked_retract`).
+  - Clock 2 (`ContinuousS1Consumer`): Subgoal-aware multi-candidate Delta-Frame Visual S1 consumer
+    with Adaptive ETA-Aware `join_wait` (`0` dead-wait) and True Multi-Candidate Gather (`CAG_MULTI_GATHER_MS`).
+  - Clock 3 (`S0` execution hooks in `PreemptibleSessionProxy`): Main-thread-only `LiveObsSnapshot` +
+    `progress_ledger` publishing and Active Mid-Motion Failure Preemption (`Mid-Preempt v2`).
 
-Strict Invariants:
-  - Zero `hexashell/` edits, zero `robodive_v2` imports, Pure RGB (`depth=False`),
-    zero simulator ground truth, zero task/object-name rules, zero secrets in logs.
-  - Background S2 threads NEVER touch `session` or call `ik_check_fn` directly;
-    `LiveObsSnapshot` publishing and `dry_run=True` IK screening run strictly on main thread.
-  - Dedicated fast-nominal endpoints NEVER inherit the main provider's API key unless
-    every dedicated origin is a subset of the main provider origins, and redirects are disabled.
+Pool, safety guards, immutable detachment, config & timeline live cleanly in `robodive_v3/cag_pool.py`.
 """
 from __future__ import annotations
 
-import ast
 import asyncio
-import base64
+import collections
 import copy
-from dataclasses import dataclass, field
-import errno
+from dataclasses import dataclass
 import inspect
-import io
 import json
 import math
-import os
 from pathlib import Path
-import secrets
 import ssl
-import stat
 import threading
 import time
-import urllib.parse
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import httpx
-import numpy as np
-from PIL import Image
 
 from hexashell.runtime.llm import Reply, read_usage  # type: ignore[import]
 
 from .contingency import (
-    ContingencyOption,
     ContingencyScenario,
     _build_synthetic_tool_outcome,
-    _dedupe_spatially_overlapping_options,
     _extract_code_summary,
     _extract_visual_trigger,
-    _has_invalid_robot_api_usage,
-    _is_holding_retry_suppressed,
-    _is_stale_replay_option,
-    _violates_holding_safety,
     extract_structured_actions,
 )
-
-
-MACRO_CHUNK_GUIDANCE = (
-    "Prefer safe, reversible 2-3 primitive macro-blocks (for example, approach + descend + gripper, "
-    "or lift + transit + align) when targets are already localized, avoiding isolated tiny micro-moves."
+from .cag_pool import (  # noqa: F401 — re-exported for backwards-compatible imports
+    CAGConfig,
+    CAGCandidate,
+    CAGSelectionResult,
+    CAGTimelineLogger,
+    CandidateEntry,
+    CandidatePool,
+    LiveObsSnapshot,
+    MACRO_CHUNK_GUIDANCE,
+    _ALLOWED_ERROR_NAMES,
+    _BLOCKED_RETRACT_BRANCH_TYPES,
+    _DEEP_SUBGOAL_BRANCH_TYPES,
+    _DEEP_SUBGOAL_MIN_MARGIN_FLOOR,
+    _DEEP_SUBGOAL_MIN_PROB_FLOOR,
+    _DEFAULT_ALLOWED_TOOL_NAMES,
+    _DetachedPostState,
+    _EXPECTED_HOLDING_ELIGIBLE_BRANCHES,
+    _FAST_NOMINAL_BRANCH_TYPES,
+    _FrozenReplyTemplate,
+    _GRASP_FAIL_BRANCH_TYPES,
+    _HARD_INVALID_PERC_OPS,
+    _LIVE_FRESH_BRANCH_TYPES,
+    _MAX_RESPONSE_BYTES,
+    _MAX_TOOL_CALLS,
+    _MAX_TOOL_CALL_ARGS_BYTES,
+    _NOMGATE_MIN_MARGIN_FLOOR,
+    _NOMGATE_MIN_PROB_FLOOR,
+    _OUTCOME_GATED_RECOVERY_BRANCHES,
+    _PERCEPTION_RELOCALIZE_BRANCHES,
+    _PoolEntry,
+    _RECOVERY_S1_MIN_MARGIN_FLOOR,
+    _RECOVERY_S1_MIN_PROB_FLOOR,
+    _RELATIVE_GOTO_MAX_DRIFT_M,
+    _SAFE_STATUS_TOKENS,
+    _blocked_retract_outcome_matched,
+    _canonical_actions_from_code,
+    _classify_active_phase,
+    _classify_code_kind,
+    _copy_rgb,
+    _count_goto_calls,
+    _deep_freeze,
+    _derive_canonical_relative_goto_arms,
+    _derive_expected_holding,
+    _detach_arms_holding_opt,
+    _detach_arms_tcp,
+    _detach_json_value,
+    _detach_opt_xyz,
+    _detach_post_state_info,
+    _encode_rgb_jpeg_data_url,
+    _ends_with_unresolved_tool_call,
+    _env_bool,
+    _env_float,
+    _env_int,
+    _extract_all_codes_from_reply,
+    _extract_allowed_tool_names,
+    _extract_ast_relative_goto_arms,
+    _extract_code_from_reply,
+    _extract_code_from_tool_call,
+    _extract_first_goto_xyz,
+    _extract_last_goto_xyz,
+    _extract_last_goto_xyz_by_arm,
+    _extract_primary_tool_name,
+    _extract_relative_goto_arms,
+    _format_active_steps_summary,
+    _format_progress_ledger_text,
+    _freeze_reply_once,
+    _grasp_fail_outcome_matched,
+    _has_grounded_robot_perception_call,
+    _has_relative_goto,
+    _has_valid_rgb_image,
+    _ik_result_is_ok,
+    _is_finite_xyz,
+    _is_valid_image_bytes,
+    _last_assistant_code,
+    _materialize_candidate,
+    _merge_authoritative_snap_state,
+    _normalize_chat_completions_url,
+    _plain_bool,
+    _plain_float,
+    _plain_int,
+    _plain_str,
+    _register_authoritative_scheduler_cls,
+    _sanitize_progress_ledger,
+    _sanitize_status_reason,
+    _sanitize_url,
+    _strict_finite_float,
+    _strict_int,
+    _thaw_reply,
+    _unpack_authenticated_motion_outcome,
+    _url_origin,
 )
-
-_HARD_INVALID_PERC_OPS: Set[str] = {
-    "find",
-    "measure",
-    "to_world",
-    "to_pixel",
-    "look_crop",
-    "crop",
-    "grid",
-    "wait",
-    "things",
-    "task",
-}
-
-_SAFE_STATUS_TOKENS: Set[str] = {
-    "ok",
-    "in_flight",
-    "streaming",
-    "admitted",
-    "cancelled",
-    "stale_hard_epoch",
-    "pool_cap",
-    "hard_epoch_mismatch",
-    "ttl_expired",
-    "obs_too_old",
-    "holding_flipped",
-    "tcp_drift",
-    "stale_replay",
-    "holding_safety_veto",
-    "holding_retry_suppressed",
-    "ik_unreachable",
-    "trailing_error_or_perception",
-    "motion_exception",
-    "early_stop",
-    "look_exception",
-    "passive_op_exc",
-    "episode_end",
-    "superseded_turn",
-    "exception",
-    "rejected_empty_code",
-    "rejected_syntax_error",
-    "rejected_non_action_perception",
-    "rejected_non_action_finish",
-    "rejected_non_action_no_tool",
-    "rejected_invalid_robot_api",
-    "rejected_invalid_tool_call",
-}
-
-_ALLOWED_ERROR_NAMES: Set[str] = {
-    "TimeoutError",
-    "CancelledError",
-    "RuntimeError",
-    "ValueError",
-    "TypeError",
-    "KeyError",
-    "OSError",
-    "ConnectionError",
-    "HTTPError",
-    "HTTPStatusError",
-    "RequestError",
-    "ConnectError",
-    "ReadTimeout",
-    "WriteTimeout",
-    "ConnectTimeout",
-    "PoolTimeout",
-    "RemoteProtocolError",
-    "LocalProtocolError",
-    "DecodingError",
-    "JSONDecodeError",
-    "UnicodeDecodeError",
-}
-
-
-def _sanitize_status_reason(reason: str) -> str:
-    """Restrict persisted JSONL status/reason values to a strict closed allowlist (never leak URLs/secrets)."""
-    raw = str(reason or "").strip()
-    if raw in _SAFE_STATUS_TOKENS:
-        return raw
-    if raw.startswith("perception_op:"):
-        op = raw.split(":", 1)[1].strip().lower()
-        if op in _HARD_INVALID_PERC_OPS:
-            return f"perception_op:{op}"
-        return "perception_op:other"
-    if raw.startswith("error:"):
-        cls_nm = raw.split(":", 1)[1].strip()
-        if cls_nm in _ALLOWED_ERROR_NAMES:
-            return f"error:{cls_nm}"
-        return "error:other"
-    return "exception"
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not str(raw).strip():
-        return default
-    return str(raw).strip().lower() not in ("0", "false", "no", "off")
-
-
-def _env_int(name: str, default: int, lo: int, hi: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return max(lo, min(hi, int(raw)))
-    except ValueError:
-        return default
-
-
-def _env_float(name: str, default: float, lo: float, hi: float) -> float:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        v = float(raw)
-        if not math.isfinite(v):
-            return default
-        return max(lo, min(hi, v))
-    except ValueError:
-        return default
-
-
-_MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB hard cumulative cap on HTTP JSON/SSE responses
-_MAX_TOOL_CALLS = 16
-_MAX_TOOL_CALL_ARGS_BYTES = 256 * 1024  # 256 KiB per tool call
-
-
-def _sanitize_url(url: str) -> str:
-    """Return ONLY normalized origin (`scheme://host[:port]`), stripping userinfo, path, query, and fragment."""
-    raw = str(url or "").strip()
-    if not raw:
-        return ""
-    try:
-        parts = urllib.parse.urlsplit(raw)
-        scheme = parts.scheme.lower()
-        host = (parts.hostname or "").lower()
-        if not scheme or not host:
-            return ""
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        port = parts.port
-        if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
-            netloc = f"{host}:{port}"
-        else:
-            netloc = host
-        return f"{scheme}://{netloc}"
-    except Exception:
-        return ""
-
-
-def _normalize_chat_completions_url(ep_url: str) -> str:
-    """Normalize endpoint URL path to `/chat/completions` using urlsplit (preserves custom prefixes & query)."""
-    raw = str(ep_url or "").strip()
-    if not raw:
-        return ""
-    parts = urllib.parse.urlsplit(raw)
-    path = parts.path.rstrip("/")
-    if path.endswith("/chat/completions"):
-        norm_path = path
-    elif not path:
-        norm_path = "/v1/chat/completions"
-    else:
-        norm_path = path + "/chat/completions"
-    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, norm_path, parts.query, parts.fragment))
-
-
-def _url_origin(url: str) -> Tuple[str, str, Optional[int]]:
-    parts = urllib.parse.urlsplit(str(url or "").strip())
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    port = parts.port
-    if port is None:
-        if scheme == "https":
-            port = 443
-        elif scheme == "http":
-            port = 80
-    return (scheme, host, port)
-
-
-def _copy_rgb(rgb: Any) -> Any:
-    """Make an immutable private copy of camera RGB arrays/images so driver buffer reuse cannot mutate snapshots."""
-    if rgb is None:
-        return None
-    try:
-        if isinstance(rgb, np.ndarray):
-            return np.array(rgb, copy=True)
-        if isinstance(rgb, Image.Image):
-            return rgb.copy()
-        if hasattr(rgb, "copy") and callable(rgb.copy):
-            return rgb.copy()
-    except Exception:
-        pass
-    return copy.deepcopy(rgb)
-
-
-def _is_valid_image_bytes(raw: bytes) -> bool:
-    return len(raw) >= 8 and (raw[:3] == b"\xff\xd8\xff" or raw[:8] == b"\x89PNG\r\n\x1a\n")
-
-
-def _has_valid_rgb_image(obj: Any) -> bool:
-    """Strict F08 RGB check: accept ONLY 3/4-ch RGB NumPy arrays, RGB/RGBA PIL Images, or valid JPEG/PNG bytes/data-URLs."""
-    if obj is None:
-        return False
-    if isinstance(obj, np.ndarray):
-        return obj.ndim == 3 and obj.shape[0] > 0 and obj.shape[1] > 0 and obj.shape[2] in (3, 4) and obj.size > 0
-    if isinstance(obj, Image.Image):
-        w, h = obj.size
-        return obj.mode in ("RGB", "RGBA") and w > 0 and h > 0
-    if isinstance(obj, (bytes, bytearray)):
-        return _is_valid_image_bytes(bytes(obj))
-    if isinstance(obj, str):
-        s = obj.strip()
-        if s.startswith(("data:image/jpeg;base64,", "data:image/png;base64,")):
-            try:
-                raw = base64.b64decode(s.split(",", 1)[1], validate=True)
-                return _is_valid_image_bytes(raw)
-            except Exception:
-                return False
-        return False
-    if isinstance(obj, Mapping):
-        return any(_has_valid_rgb_image(v) for k, v in obj.items() if not str(k).startswith("_"))
-    if isinstance(obj, (list, tuple)):
-        return any(_has_valid_rgb_image(v) for v in obj)
-    return False
-
-
-def _encode_rgb_jpeg_data_url(rgb: Any, *, max_side: int = 448, quality: int = 85) -> Optional[str]:
-    if rgb is None:
-        return None
-    try:
-        arr = np.asarray(rgb)
-        if arr.ndim != 3 or arr.shape[0] <= 0 or arr.shape[1] <= 0 or arr.shape[2] < 3:
-            return None
-        if arr.dtype != np.uint8:
-            arr = np.clip(arr, 0, 255).astype(np.uint8)
-        img = Image.fromarray(arr[:, :, :3], mode="RGB")
-        w, h = img.size
-        if max(w, h) > max_side > 0:
-            scale = max_side / float(max(w, h))
-            img = img.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.BILINEAR)
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=quality)
-        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-    except Exception:
-        return None
-
-
-def _extract_allowed_tool_names(tools: Sequence[Mapping[str, Any]]) -> Set[str]:
-    """Return ONLY declared Python-code tool names (restricted to code-executing tools)."""
-    names: Set[str] = set()
-    for t in tools:
-        if not isinstance(t, Mapping):
-            continue
-        fn = t.get("function")
-        if isinstance(fn, Mapping):
-            nm = str(fn.get("name") or "").strip()
-            params = fn.get("parameters")
-            props = params.get("properties") if isinstance(params, Mapping) else None
-            has_code_param = isinstance(props, Mapping) and "code" in props
-            if nm and (nm in _DEFAULT_ALLOWED_TOOL_NAMES or has_code_param):
-                names.add(nm)
-        else:
-            nm2 = str(t.get("name") or "").strip()
-            if nm2 and nm2 in _DEFAULT_ALLOWED_TOOL_NAMES:
-                names.add(nm2)
-    return names
-
-
-def _extract_primary_tool_name(tools: Sequence[Mapping[str, Any]]) -> str:
-    allowed = _extract_allowed_tool_names(tools)
-    for t in tools:
-        fn = t.get("function") if isinstance(t, Mapping) else None
-        nm = str(fn.get("name") or "").strip() if isinstance(fn, Mapping) else (str(t.get("name") or "").strip() if isinstance(t, Mapping) else "")
-        if nm and nm in allowed and nm in _DEFAULT_ALLOWED_TOOL_NAMES:
-            return nm
-    for t in tools:
-        fn = t.get("function") if isinstance(t, Mapping) else None
-        nm = str(fn.get("name") or "").strip() if isinstance(fn, Mapping) else (str(t.get("name") or "").strip() if isinstance(t, Mapping) else "")
-        if nm and nm in allowed:
-            return nm
-    return "python"
-
-
-def _extract_code_from_tool_call(tc: Mapping[str, Any]) -> Optional[str]:
-    """Extract Python `code` from a tool call; returns None if arguments are malformed/non-dict JSON."""
-    fn = tc.get("function")
-    raw_args: Any = fn.get("arguments") if isinstance(fn, Mapping) else tc.get("arguments")
-    if isinstance(raw_args, Mapping):
-        code = raw_args.get("code")
-        return str(code).strip() if isinstance(code, str) else None
-    if isinstance(raw_args, str) and raw_args.strip():
-        try:
-            parsed = json.loads(raw_args)
-            if isinstance(parsed, Mapping) and isinstance(parsed.get("code"), str):
-                return parsed["code"].strip()
-        except Exception:
-            return None
-    return None
-
-
-_DEFAULT_ALLOWED_TOOL_NAMES: Set[str] = {"python", "run", "run_python"}
-
-
-def _extract_all_codes_from_reply(
-    reply: Reply, *, allowed_tool_names: Optional[Set[str]] = None
-) -> Tuple[List[str], bool]:
-    """Return `(codes, all_calls_valid)` covering EVERY tool call in `reply.calls` and checking allowed tool names."""
-    eff_allowed = _DEFAULT_ALLOWED_TOOL_NAMES if allowed_tool_names is None else allowed_tool_names
-    calls = getattr(reply, "calls", None) or []
-    if calls:
-        codes: List[str] = []
-        for tc in calls:
-            if not isinstance(tc, Mapping):
-                return [], False
-            fn = tc.get("function")
-            if isinstance(fn, Mapping):
-                nm = str(fn.get("name") or "").strip()
-            else:
-                nm = str(tc.get("name") or "").strip()
-            if not nm or nm not in eff_allowed:
-                return [], False
-            code = _extract_code_from_tool_call(tc)
-            if not code:
-                return [], False
-            codes.append(code)
-        return codes, True
-    # P1-04: Text fallback (fenced or unfenced) MUST require an authorized Python-code tool name
-    # AND enforce _MAX_TOOL_CALL_ARGS_BYTES BEFORE `.strip()`, `.split()`, or AST parsing!
-    if not (eff_allowed & _DEFAULT_ALLOWED_TOOL_NAMES):
-        return [], False
-    raw_txt = str(getattr(reply, "text", "") or "")
-    if len(raw_txt.encode("utf-8", "replace")) > _MAX_TOOL_CALL_ARGS_BYTES:
-        return [], False
-    txt = raw_txt.strip()
-    if not txt:
-        return [], True
-    if "```" in txt:
-        parts = txt.split("```")
-        if len(parts) >= 3:
-            blk = parts[1]
-            if blk.startswith("python"):
-                blk = blk[6:]
-            elif blk.startswith("py"):
-                blk = blk[2:]
-            blk = blk.strip()
-            if blk:
-                return [blk], True
-    # v3.9.2 (#716/#717/#721): Under enable_thinking=False, 27B frequently emits clean unfenced Python
-    # (`# TRIGGER: ...\nrobot.goto(...)`) directly in reply.text in 1.0-1.2s; accept ONLY if valid AST action!
-    if _classify_code_kind(txt) == "action":
-        return [txt], True
-    return [], True
-
-
-def _extract_code_from_reply(reply: Reply, *, allowed_tool_names: Optional[Set[str]] = None) -> str:
-    codes, ok = _extract_all_codes_from_reply(reply, allowed_tool_names=allowed_tool_names)
-    if not ok or not codes:
-        return ""
-    return "\n".join(codes)
-
-
-def _classify_code_kind(code: str) -> str:
-    src = str(code or "").strip()
-    if not src:
-        return "no_tool"
-    try:
-        tree = ast.parse(src)
-    except SyntaxError:
-        return "syntax_error"
-    has_action = False
-    has_finish = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            fn = node.func
-            name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
-            if name in ("goto", "gripper", "move_to", "open_gripper", "close_gripper", "both", "home"):
-                has_action = True
-            elif name == "finish":
-                has_finish = True
-    if has_finish:
-        return "finish"
-    if has_action:
-        return "action"
-    return "perception"
-
-
-def _extract_last_goto_xyz(actions: Sequence[Mapping[str, Any]]) -> Optional[Tuple[float, float, float]]:
-    last_pt: Optional[Tuple[float, float, float]] = None
-    for a in actions:
-        if a.get("fn") == "goto" and a.get("target_xyz") is not None:
-            xyz = a.get("target_xyz")
-            if isinstance(xyz, (list, tuple)) and len(xyz) >= 3:
-                try:
-                    pt = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
-                    if all(math.isfinite(v) for v in pt):
-                        last_pt = pt
-                except (TypeError, ValueError):
-                    continue
-    return last_pt
-
-
-def _extract_first_goto_xyz(actions: Sequence[Mapping[str, Any]]) -> Optional[Tuple[float, float, float]]:
-    for a in actions:
-        if a.get("fn") == "goto" and a.get("target_xyz") is not None:
-            xyz = a.get("target_xyz")
-            if isinstance(xyz, (list, tuple)) and len(xyz) >= 3:
-                try:
-                    pt = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
-                    if all(math.isfinite(v) for v in pt):
-                        return pt
-                except (TypeError, ValueError):
-                    continue
-    return None
-
-
-_LIVE_FRESH_BRANCH_TYPES: FrozenSet[str] = frozenset({"live_fresh_fast", "live_fresh_deep"})
-_EXPECTED_HOLDING_ELIGIBLE_BRANCHES: FrozenSet[str] = frozenset(
-    {"contingency_nominal", "live_fresh_fast", "live_fresh_deep"}
-)
-
-
-def _derive_expected_holding(
-    active_actions: Sequence[Mapping[str, Any]],
-    arms_holding_at_spawn: Optional[Mapping[str, Optional[bool]]] = None,
-    *,
-    holding_at_spawn: Optional[bool] = None,
-    branch_type: Optional[str] = None,
-) -> Tuple[Optional[bool], Optional[Dict[str, bool]]]:
-    """Derive expected post-cell holding state STRICTLY for monotonic planned grasps (`open* -> close+`).
-
-    Safety invariants (P0-01 / P1-02 / v3.9.2.1):
-    - ONLY enabled for `contingency_nominal` and `live_fresh_*` (NEVER `contingency_recovery`/`misalign`).
-    - Allows leading approach `open` (`goto(..., grip='open')` / `gripper('open')`) ONLY when:
-      (1) followed monotonically by `close` (`open* -> close+`, NEVER `close -> open` and NEVER ending in `open`), AND
-      (2) target arm(s) (or global holding when unqualified) had `holding_at_spawn is False` (NEVER already `True`,
-          so an unexpected drop during `open` or failed re-grasp while holding can NEVER pass!).
-    - Fail-closed on ANY unresolved gripper command, unknown arm name, mixed explicit/unqualified arm addressing,
-      any `close -> open` transition, any touched arm ending in `open`, or non-False spawn holding on leading `open`.
-    """
-    if branch_type is not None and branch_type not in _EXPECTED_HOLDING_ELIGIBLE_BRANCHES:
-        return None, None
-
-    arm_state: Dict[str, bool] = {}
-    arm_saw_open: Set[str] = set()
-    has_explicit_arm = False
-    has_unqualified_arm = False
-    unqual_state: Optional[bool] = None
-    unqual_saw_open = False
-
-    for act in active_actions or ():
-        if not isinstance(act, Mapping):
-            continue
-        fn = str(act.get("fn") or "").strip().lower()
-        is_grip_action = (
-            fn == "gripper"
-            or ("grip" in act)
-            or ("open" in act)
-            or ("grip_cmd" in act)
-        )
-        if not is_grip_action:
-            continue
-        grip_cmd = str(act.get("grip_cmd") or "").strip().lower()
-        if grip_cmd not in ("close", "open"):
-            return None, None
-        raw_arm = act.get("arm")
-        arm_str = str(raw_arm).strip().lower() if raw_arm is not None else ""
-        if arm_str not in ("", "left", "right", "both"):
-            return None, None
-        is_close = grip_cmd == "close"
-        if arm_str in ("left", "right", "both"):
-            has_explicit_arm = True
-            if has_unqualified_arm:
-                return None, None
-            targets = ("left", "right") if arm_str == "both" else (arm_str,)
-            for t_arm in targets:
-                if not is_close:
-                    # Strictly monotonic open* -> close+ ONLY: reject any close -> open!
-                    if arm_state.get(t_arm) is True:
-                        return None, None
-                    arm_saw_open.add(t_arm)
-                    arm_state[t_arm] = False
-                else:
-                    arm_state[t_arm] = True
-        else:
-            has_unqualified_arm = True
-            if has_explicit_arm:
-                return None, None
-            if not is_close:
-                if unqual_state is True:
-                    return None, None
-                unqual_saw_open = True
-                unqual_state = False
-            else:
-                unqual_state = True
-
-    if arm_state:
-        if not all(v is True for v in arm_state.values()):
-            return None, None
-        if arm_saw_open:
-            # P1-01: Require complete known boolean dual-arm telemetry so an untracked arm cannot mask a drop!
-            if (
-                not arms_holding_at_spawn
-                or any(type(arms_holding_at_spawn.get(a)) is not bool for a in ("left", "right"))
-                or any(type(v) is not bool for v in arms_holding_at_spawn.values())
-            ):
-                return None, None
-            for t_arm in arm_saw_open:
-                if arms_holding_at_spawn.get(t_arm) is not False:
-                    return None, None
-        return True, dict(arm_state)
-
-    if unqual_state is True:
-        if unqual_saw_open:
-            if holding_at_spawn is not False:
-                return None, None
-            if arms_holding_at_spawn is not None and (
-                any(arms_holding_at_spawn.get(a) is not False for a in ("left", "right"))
-                or any(v is not False for v in arms_holding_at_spawn.values())
-            ):
-                return None, None
-        return True, None
-
-    return None, None
-
-
-def _format_active_steps_summary(
-    active_actions: Sequence[Mapping[str, Any]],
-    expected_holding: Optional[bool],
-    expected_arms_holding: Optional[Mapping[str, bool]],
-    *,
-    max_steps: int = 8,
-    max_bytes: int = 512,
-) -> Tuple[str, int]:
-    """Format a bounded, canonical summary of physical steps in Turn-(t-1) (P1-03: canonical arms, max 8 steps / 512B)."""
-    step_strs: List[str] = []
-    total_phys = 0
-    for act in active_actions or ():
-        if not isinstance(act, Mapping):
-            continue
-        fn = str(act.get("fn") or "").strip().lower()
-        if fn not in ("goto", "gripper", "both", "home"):
-            continue
-        total_phys += 1
-        if len(step_strs) >= max_steps:
-            continue
-        raw_arm = str(act.get("arm") or "").strip().lower()
-        arm = raw_arm if raw_arm in ("left", "right", "both") else ""
-        arm_prefix = f"{arm}, " if arm else ""
-        if fn == "goto":
-            txyz = act.get("target_xyz")
-            bxyz = act.get("by_xyz")
-            if _is_finite_xyz(txyz):
-                loc = f"[{float(txyz[0]):.3f},{float(txyz[1]):.3f},{float(txyz[2]):.3f}]"
-            elif act.get("has_by") and _is_finite_xyz(bxyz):
-                loc = f"by=[{float(bxyz[0]):.3f},{float(bxyz[1]):.3f},{float(bxyz[2]):.3f}]"
-            else:
-                loc = "..."
-            gcmd = str(act.get("grip_cmd") or "").strip().lower()
-            gbit = f", grip='{gcmd}'" if gcmd in ("close", "open") else ""
-            step_strs.append(f"goto({arm_prefix}{loc}{gbit})")
-        elif fn == "gripper":
-            gcmd = str(act.get("grip_cmd") or "").strip().lower()
-            glabel = f"'{gcmd}'" if gcmd in ("close", "open") else "'?'"
-            step_strs.append(f"gripper({arm_prefix}{glabel})")
-        else:
-            step_strs.append(f"{fn}({arm})" if arm else f"{fn}()")
-    if not step_strs:
-        return "", 0
-    seq_txt = " -> ".join(f"step {i}: {s}" for i, s in enumerate(step_strs, 1))
-    if total_phys > len(step_strs):
-        seq_txt += f" -> ... (+{total_phys - len(step_strs)} more)"
-    if expected_arms_holding:
-        arm_h_txt = ", ".join(f"{k}={v}" for k, v in sorted(expected_arms_holding.items()))
-        seq_txt += f" [expected_arms_holding: {arm_h_txt}]"
-    elif expected_holding is not None:
-        seq_txt += f" [expected_holding={expected_holding}]"
-    raw_b = seq_txt.encode("utf-8", "replace")
-    if len(raw_b) > max_bytes:
-        seq_txt = raw_b[: max(0, max_bytes - 3)].decode("utf-8", "ignore") + "..."
-    return seq_txt, total_phys
-
-
-def _last_assistant_code(conv_wire: Sequence[Mapping[str, Any]]) -> str:
-    for m in reversed(conv_wire):
-        if str(m.get("role") or "").strip().lower() == "assistant":
-            for tc in (m.get("tool_calls") or []):
-                if isinstance(tc, Mapping):
-                    code = _extract_code_from_tool_call(tc)
-                    if code:
-                        return code
-            return ""
-    return ""
-
-
-def _count_goto_calls(code: str) -> int:
-    """Return exact AST count of `goto`/`move_to` calls in `code`, or `-1` on syntax error."""
-    try:
-        tree = ast.parse(str(code or ""))
-    except SyntaxError:
-        return -1
-    count = 0
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            fn = node.func
-            name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
-            if name in ("goto", "move_to"):
-                count += 1
-    return count
-
-
-def _plain_str(value: Any) -> str:
-    """Return an exact built-in `str` (stripping any `str` subclass with custom `__hash__`/`__eq__`)."""
-    s = str(value)
-    return s if type(s) is str else str.__str__(s)
-
-
-def _plain_int(value: Any) -> int:
-    """Return an exact built-in `int` (stripping any `int` subclass)."""
-    i = int(value)
-    return i if type(i) is int else int.__int__(i)
-
-
-def _plain_float(value: Any) -> float:
-    """Return an exact built-in `float` (stripping any `float` subclass)."""
-    f = float(value)
-    return f if type(f) is float else float.__float__(f)
-
-
-def _is_finite_xyz(pt: Any) -> bool:
-    if not isinstance(pt, (list, tuple)) or len(pt) < 3:
-        return False
-    try:
-        return all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in pt[:3])
-    except (TypeError, ValueError):
-        return False
-
-
-def _ends_with_unresolved_tool_call(conv_wire: Sequence[Mapping[str, Any]]) -> bool:
-    """Return True if ANY assistant `tool_call` ID in `conv_wire` lacks a subsequent matching `role=="tool"` response."""
-    if not conv_wire:
-        return False
-    pending_ids: Set[str] = set()
-    for m in conv_wire:
-        role = str(m.get("role") or "").strip().lower()
-        if role == "assistant":
-            tcs = m.get("tool_calls")
-            if isinstance(tcs, (list, tuple)) and len(tcs) > 0:
-                for tc in tcs:
-                    if not isinstance(tc, Mapping):
-                        return True
-                    tc_id = str(tc.get("id") or "").strip()
-                    if not tc_id:
-                        return True
-                    pending_ids.add(tc_id)
-        elif role == "tool":
-            tid = str(m.get("tool_call_id") or "").strip()
-            if tid:
-                pending_ids.discard(tid)
-    return bool(pending_ids)
-
-
-@dataclass(frozen=True)
-class CAGConfig:
-    enabled: bool = False
-    concurrency: int = 4
-    stagger_s: float = 0.35
-    ttl_s: float = 8.0
-    max_obs_age_s: float = 10.0
-    max_tcp_drift_m: float = 0.12
-    join_wait_s: float = 2.0
-    replan_join_wait_s: float = 1.5
-    macro_chunk: bool = True
-    max_stale_consec: int = 1
-    max_fresh_consec: int = 4
-    min_prob: float = 0.68
-    min_margin: float = 0.25
-    live_fresh_min_prob: float = 0.78
-    live_fresh_min_margin: float = 0.35
-    non_nominal_min_prob: float = 0.92
-    non_nominal_min_margin: float = 0.75
-    tool_choice_mode: str = "auto"
-    fast_nominal_model: str = ""
-    fast_nominal_bases: Tuple[str, ...] = ()
-    fast_nominal_api_key: str = ""
-    s1_timeout_s: float = 5.0
-    request_timeout_s: float = 20.0
-    max_pool_size: int = 12
-    image_max_side: int = 448
-    image_quality: int = 85
-
-    @classmethod
-    def from_env(cls) -> "CAGConfig":
-        raw_bases = os.environ.get("CAG_FAST_NOMINAL_BASES", "").strip()
-        fn_bases = tuple(u.strip() for u in raw_bases.split(",") if u.strip())
-        raw_tc = os.environ.get("CAG_TOOL_CHOICE", "auto").strip().lower()
-        tc_mode = raw_tc if raw_tc in ("auto", "required", "function") else "auto"
-        return cls(
-            enabled=_env_bool("RTC_CAG_ENABLED", False),
-            concurrency=_env_int("CAG_CONCURRENCY", 4, 1, 8),
-            stagger_s=_env_float("CAG_STAGGER_S", 0.35, 0.05, 10.0),
-            ttl_s=_env_float("CAG_TTL_S", 8.0, 0.5, 60.0),
-            max_obs_age_s=_env_float("CAG_MAX_OBS_AGE_S", 10.0, 0.5, 60.0),
-            max_tcp_drift_m=_env_float("CAG_MAX_TCP_DRIFT_M", 0.12, 0.01, 1.0),
-            join_wait_s=_env_float("CAG_JOIN_WAIT_S", 2.0, 0.0, 15.0),
-            replan_join_wait_s=_env_float("CAG_REPLAN_JOIN_WAIT_S", 1.5, 0.0, 10.0),
-            macro_chunk=_env_bool("CAG_MACRO_CHUNK", True),
-            max_stale_consec=_env_int("CAG_MAX_STALE_CONSEC", 1, 0, 10),
-            max_fresh_consec=_env_int("CAG_MAX_FRESH_CONSEC", 4, 0, 20),
-            min_prob=_env_float("CAG_MIN_PROB", 0.68, 0.0, 1.0),
-            min_margin=_env_float("CAG_MIN_MARGIN", 0.25, 0.0, 1.0),
-            live_fresh_min_prob=_env_float("CAG_LIVE_FRESH_MIN_PROB", 0.78, 0.0, 1.0),
-            live_fresh_min_margin=_env_float("CAG_LIVE_FRESH_MIN_MARGIN", 0.35, 0.0, 1.0),
-            non_nominal_min_prob=_env_float("CAG_NON_NOMINAL_MIN_PROB", 0.92, 0.0, 1.0),
-            non_nominal_min_margin=_env_float("CAG_NON_NOMINAL_MIN_MARGIN", 0.75, 0.0, 1.0),
-            tool_choice_mode=tc_mode,
-            fast_nominal_model=os.environ.get("CAG_FAST_NOMINAL_MODEL", "").strip(),
-            fast_nominal_bases=fn_bases,
-            fast_nominal_api_key=os.environ.get("CAG_FAST_NOMINAL_API_KEY", "").strip(),
-            s1_timeout_s=_env_float("CAG_S1_TIMEOUT_S", 5.0, 0.2, 30.0),
-            request_timeout_s=_env_float("CAG_REQUEST_TIMEOUT_S", 20.0, 1.0, 120.0),
-            max_pool_size=_env_int("CAG_MAX_POOL_SIZE", 12, 2, 64),
-        )
 
 
 @dataclass(frozen=True)
 class SlotSpec:
     slot_id: int
-    branch_type: str  # live_fresh_fast | live_fresh_deep | contingency_nominal | contingency_misalign | contingency_recovery
+    branch_type: str  # fast_nominal | deep_subgoal_next | deep_grasp_fail | deep_blocked_retract | live_fresh_fast | live_fresh_deep | contingency_*
     enable_thinking: bool
     reasoning_effort: Optional[str]
     max_tokens: int
     allow_fast_nominal_override: bool = False
+    allow_perception_relocalize: bool = False
     scenario_label: str = ""
     scenario_prompt: str = ""
+    temperature: Optional[float] = None
 
+
+_MOTION_ONLY_CONTINUATION_DIRECTIVE = (
+    "MOTION-ONLY CONTINUATION: Do NOT call `find()`, `measure()`, `to_world()`, `to_pixel()`, `look()`, "
+    "`state()`, `camera()`, `things()`, `wait()`, or `finish()` — any perception-only cell is AUTOMATICALLY "
+    "DISCARDED. Reuse the 3D coordinates and Python variables ALREADY present in the REPL history above "
+    "together with the latest live RGB frames to emit ONLY direct executable robot motion (`robot.goto(...)`, "
+    "`robot.gripper('close'|'open')`, `robot.both(...)`, or `robot.home()`). NEVER repeat any step from the "
+    "currently executing cell above — emit ONLY the next phase or a fine-alignment correction."
+)
 
 _API_HYGIENE_CONTRACT = (
     "Start your Python code with line-1 `# TRIGGER: <concise observable post-motion RGB condition>`. "
-    "You MUST call `robot.goto(...)` or `robot.gripper('close'|'open')` (trailing `robot.look('all')`/`robot.state()` "
-    "is allowed ONLY after a physical motion/grip call; NEVER emit a perception-only `look`/`find`/`measure`/`state` cell, "
-    "NEVER repeat the currently executing move/grasp, and NEVER call `finish()`). "
+    + _MOTION_ONLY_CONTINUATION_DIRECTIVE
+    + " API hygiene: use `robot.gripper('close')` or `robot.gripper('open')` (never partial floats like `0.4`), "
+    "use `grip='open'|'close'` on `goto` (never `gripper=`), and never read `.holding` on a `Move` result."
+)
+
+_DEEP_SUBGOAL_CONTRACT = (
+    "Start your Python code with line-1 `# TRIGGER: <concise observable post-motion RGB condition>`. "
+    "NEVER repeat any step from the currently executing cell above, NEVER emit print-only/no-op cells, and NEVER call `finish()`. "
+    "You MAY emit EITHER direct executable robot motion (`robot.goto(...)`, `robot.gripper('close'|'open')`, `robot.both(...)`, "
+    "`robot.home()`) reusing verified 3D coordinates/variables from REPL history, OR a clean grounded perception relocalization "
+    "call (`find(...)`, `measure(...)`, `to_world(...)`, `to_pixel(...)`, `look(...)`, `state()`, `camera()`, `things()`) "
+    "ONLY when transitioning to a new subgoal/object whose 3D pose is not yet localized or when recovery requires re-finding a shifted object. "
     "API hygiene: use `robot.gripper('close')` or `robot.gripper('open')` (never partial floats like `0.4`), "
     "use `grip='open'|'close'` on `goto` (never `gripper=`), and never read `.holding` on a `Move` result."
 )
@@ -827,9 +187,9 @@ DEFAULT_SLOT_MATRIX: Tuple[SlotSpec, ...] = (
         allow_fast_nominal_override=True,
         scenario_label="nominal_success",
         scenario_prompt=(
-            "Assume the currently executing motion block succeeds cleanly. Prefer direct goto/gripper continuation "
-            "from already-localized coordinates (avoid perception-only turns). Emit ONLY the next-stage executable "
-            "Python action `python` tool call (1-3 lines). " + _API_HYGIENE_CONTRACT
+            "Assume the currently executing motion block succeeds cleanly. Reuse already-computed 3D coordinates "
+            "and variables from the REPL history (never call perception functions) and emit ONLY the next-stage "
+            "executable physical motion `python` tool call (1-3 lines). " + _API_HYGIENE_CONTRACT
         ),
     ),
     SlotSpec(
@@ -840,8 +200,9 @@ DEFAULT_SLOT_MATRIX: Tuple[SlotSpec, ...] = (
         max_tokens=384,
         scenario_label="live_fresh_fast",
         scenario_prompt=(
-            "Based on the latest live camera images and robot state, the active cell above is ALREADY EXECUTING/COMPLETING. "
-            "Emit ONLY the NEXT distinct executable physical action `python` tool call (1-3 lines). " + _API_HYGIENE_CONTRACT
+            "Using the latest live RGB frames and 3D coordinates/variables already in the REPL history (no perception "
+            "calls), the active cell above is ALREADY EXECUTING/COMPLETING. Emit ONLY the NEXT distinct executable "
+            "physical motion `python` tool call (1-3 lines) without repeating the active cell. " + _API_HYGIENE_CONTRACT
         ),
     ),
     SlotSpec(
@@ -865,9 +226,10 @@ DEFAULT_SLOT_MATRIX: Tuple[SlotSpec, ...] = (
         max_tokens=1280,
         scenario_label="live_fresh_deep",
         scenario_prompt=(
-            "Reason carefully about 3D geometry, gripper alignment, and collisions from the latest live images; the active "
-            "cell above is ALREADY EXECUTING/COMPLETING. Emit ONLY the NEXT distinct executable physical action `python` "
-            "tool call. " + _API_HYGIENE_CONTRACT
+            "Reason carefully about 3D geometry, gripper alignment, and collisions from the latest live RGB frames and "
+            "already-computed REPL coordinates/variables (no perception calls); the active cell above is ALREADY "
+            "EXECUTING/COMPLETING. Emit ONLY the NEXT distinct executable physical motion `python` tool call. "
+            + _API_HYGIENE_CONTRACT
         ),
     ),
     SlotSpec(
@@ -885,1021 +247,437 @@ DEFAULT_SLOT_MATRIX: Tuple[SlotSpec, ...] = (
     ),
 )
 
+# Hyper-Fluid rolling heartbeat matrix (`CAG_ROLLING_LIVE_FRESH=1` / `CAG_SLOTS=4..6`):
+# Keeps 3 distinct-temperature NoThink live-RGB slots rolling continuously alongside `s0:nominal`
+# so S1 runs multi-trajectory competition on fresh frames while sustaining high `avg_s2_inflight`!
+HYPERFLUID_SLOT_MATRIX: Tuple[SlotSpec, ...] = (
+    SlotSpec(
+        slot_id=0,
+        branch_type="contingency_nominal",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=384,
+        allow_fast_nominal_override=True,
+        scenario_label="nominal_success",
+        scenario_prompt=(
+            "Assume the currently executing motion block succeeds cleanly. Reuse already-computed 3D coordinates "
+            "and variables from the REPL history (never call perception functions) and emit ONLY the next-stage "
+            "executable physical motion `python` tool call (1-3 lines). " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.20,
+    ),
+    SlotSpec(
+        slot_id=1,
+        branch_type="live_fresh_fast",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=384,
+        scenario_label="live_fresh_fast",
+        scenario_prompt=(
+            "Using the latest live RGB frames and 3D coordinates/variables already in the REPL history (no perception "
+            "calls), the active cell above is ALREADY EXECUTING/COMPLETING. Emit ONLY the NEXT distinct executable "
+            "physical motion `python` tool call (1-3 lines) without repeating the active cell. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.25,
+    ),
+    SlotSpec(
+        slot_id=2,
+        branch_type="live_fresh_fast",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=384,
+        scenario_label="live_fresh_fast",
+        scenario_prompt=(
+            "Using the latest live RGB frames and already-computed REPL coordinates/variables (no perception calls), "
+            "propose a clean, well-aligned NEXT executable physical motion `python` tool call (1-3 lines) strictly "
+            "distinct from the currently executing cell above. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.40,
+    ),
+    SlotSpec(
+        slot_id=3,
+        branch_type="live_fresh_fast",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=384,
+        scenario_label="live_fresh_fast",
+        scenario_prompt=(
+            "Using the latest live RGB frames and already-computed REPL coordinates/variables (no perception calls), "
+            "account for any small visual positional offset or approach clearance and emit a precise NEXT executable "
+            "physical motion `python` tool call (1-3 lines) distinct from the active cell. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.55,
+    ),
+    SlotSpec(
+        slot_id=4,
+        branch_type="contingency_misalign",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=384,
+        allow_fast_nominal_override=False,
+        scenario_label="minor_misalignment",
+        scenario_prompt=(
+            "Assume the current motion finishes with a small 1-3cm positional offset or stops slightly short of target. "
+            "Emit ONLY a corrective fine-alignment executable Python action `python` tool call. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.25,
+    ),
+    SlotSpec(
+        slot_id=5,
+        branch_type="live_fresh_deep",
+        enable_thinking=True,
+        reasoning_effort="medium",
+        max_tokens=1280,
+        scenario_label="live_fresh_deep",
+        scenario_prompt=(
+            "Reason carefully about 3D geometry, gripper alignment, and collisions from the latest live RGB frames and "
+            "already-computed REPL coordinates/variables (no perception calls); the active cell above is ALREADY "
+            "EXECUTING/COMPLETING. Emit ONLY the NEXT distinct executable physical motion `python` tool call. "
+            + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.35,
+    ),
+)
+
+# Wave-2 Phase-Conditioned 3-Slot S2-for-S1 Matrices (`CAG_PHASE_MATRIX=1`, default `CAG_SLOTS=3`):
+# Eliminates 3x live_fresh_fast decode contention while directly covering physical failure branches
+# (`grasp_ok` vs `grasp_fail` on grasp-close; `nominal` vs `blocked_retract` on goto) gated deterministically by post-motion telemetry + Delta-S1!
+_PHASE_LIVE_FRESH_SLOT = SlotSpec(
+    slot_id=2,
+    branch_type="live_fresh_fast",
+    enable_thinking=False,
+    reasoning_effort=None,
+    max_tokens=192,
+    scenario_label="live_fresh_fast",
+    scenario_prompt=(
+        "Using the latest live RGB frames and already-computed REPL coordinates/variables (no perception calls), "
+        "emit ONLY the NEXT distinct executable physical motion `python` tool call (1-2 lines, concise) after "
+        "the currently executing cell finishes. " + _API_HYGIENE_CONTRACT
+    ),
+    temperature=0.35,
+)
+
+_PHASE_EXTRA_SLOTS: Tuple[SlotSpec, ...] = (
+    SlotSpec(
+        slot_id=3,
+        branch_type="contingency_misalign",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=192,
+        allow_fast_nominal_override=False,
+        scenario_label="minor_misalignment",
+        scenario_prompt=(
+            "Assume the current motion finishes with a small 1-3cm positional offset or stops slightly short of target. "
+            "Emit ONLY a concise corrective fine-alignment executable physical motion `python` tool call (1-2 lines). "
+            + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.25,
+    ),
+    SlotSpec(
+        slot_id=4,
+        branch_type="live_fresh_fast",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=192,
+        scenario_label="live_fresh_fast",
+        scenario_prompt=(
+            "Using the latest live RGB frames and already-computed REPL coordinates/variables (no perception calls), "
+            "propose an alternative clean NEXT executable physical motion `python` tool call (1-2 lines) distinct "
+            "from the active cell. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.50,
+    ),
+    SlotSpec(
+        slot_id=5,
+        branch_type="live_fresh_deep",
+        enable_thinking=True,
+        reasoning_effort="medium",
+        max_tokens=1280,
+        scenario_label="live_fresh_deep",
+        scenario_prompt=(
+            "Reason carefully about 3D geometry, gripper alignment, and collisions from the latest live RGB frames and "
+            "already-computed REPL coordinates/variables (no perception calls); emit ONLY the NEXT distinct physical "
+            "motion `python` tool call. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.35,
+    ),
+)
+
+PHASE_GRASP_CLOSE_MATRIX: Tuple[SlotSpec, ...] = (
+    SlotSpec(
+        slot_id=0,
+        branch_type="contingency_grasp_ok",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=192,
+        allow_fast_nominal_override=True,
+        scenario_label="grasp_ok",
+        scenario_prompt=(
+            "Assume the currently executing grasp-close SUCCEEDS cleanly (`holding=True`). Reuse already-computed 3D "
+            "coordinates/variables from the REPL history (no perception calls) and emit ONLY the next-stage lift/carry "
+            "physical motion `python` tool call (1-2 lines, concise). " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.20,
+    ),
+    SlotSpec(
+        slot_id=1,
+        branch_type="contingency_grasp_fail",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=192,
+        allow_fast_nominal_override=False,
+        scenario_label="grasp_fail",
+        scenario_prompt=(
+            "Assume the currently executing grasp-close FAILS (`holding=False`, gripper closed empty or slipped). "
+            "Do NOT lift or transport empty air; emit ONLY a safe recovery motion `python` tool call (1-2 lines: open "
+            "gripper and retract upward / re-approach above the target using already-computed REPL coordinates). "
+            + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.25,
+    ),
+    _PHASE_LIVE_FRESH_SLOT,
+) + _PHASE_EXTRA_SLOTS
+
+PHASE_GOTO_MATRIX: Tuple[SlotSpec, ...] = (
+    SlotSpec(
+        slot_id=0,
+        branch_type="contingency_nominal",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=192,
+        allow_fast_nominal_override=True,
+        scenario_label="nominal_success",
+        scenario_prompt=(
+            "Assume the currently executing motion succeeds cleanly (`reached=True, blocked=False`). Reuse "
+            "already-computed 3D coordinates/variables from the REPL history (no perception calls) and emit ONLY the "
+            "next-stage executable physical motion `python` tool call (1-2 lines, concise). " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.20,
+    ),
+    SlotSpec(
+        slot_id=1,
+        branch_type="contingency_blocked_retract",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=192,
+        allow_fast_nominal_override=False,
+        scenario_label="blocked_retract",
+        scenario_prompt=(
+            "Assume the currently executing motion is BLOCKED by contact/collision or stops short (`blocked=True` or "
+            "`reached=False`). Do NOT push further into the obstacle; emit ONLY a safe vertical clearance lift / "
+            "retract-and-reapproach physical motion `python` tool call (1-2 lines) using already-computed REPL coordinates. "
+            + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.25,
+    ),
+    _PHASE_LIVE_FRESH_SLOT,
+) + _PHASE_EXTRA_SLOTS
+
+PHASE_OTHER_MATRIX: Tuple[SlotSpec, ...] = (
+    SlotSpec(
+        slot_id=0,
+        branch_type="contingency_nominal",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=192,
+        allow_fast_nominal_override=True,
+        scenario_label="nominal_success",
+        scenario_prompt=(
+            "Assume the currently executing action succeeds cleanly. Reuse already-computed 3D coordinates/variables "
+            "from the REPL history (no perception calls) and emit ONLY the next-stage executable physical motion "
+            "`python` tool call (1-2 lines, concise). " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.20,
+    ),
+    SlotSpec(
+        slot_id=1,
+        branch_type="contingency_misalign",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=192,
+        allow_fast_nominal_override=False,
+        scenario_label="minor_misalignment",
+        scenario_prompt=(
+            "Assume the current action finishes with a small 1-3cm positional offset or clearance issue. Emit ONLY a "
+            "concise corrective fine-alignment executable physical motion `python` tool call (1-2 lines). "
+            + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.25,
+    ),
+    _PHASE_LIVE_FRESH_SLOT,
+) + _PHASE_EXTRA_SLOTS
+
+
+def _build_dual_speed_slots(phase: str, cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
+    """Wave-3 Dual-Speed Async S2 slot matrix (`CAG_DUAL_SPEED=1`):
+    - s0: `fast_nominal` (NoThink, `bg_max_tokens`, Motion-Only Continuation — sustains ~1s intra-subgoal fluidity)
+    - s1: `deep_subgoal_next` (Thinking `deep_reasoning_effort`, `deep_max_tokens`, full conv + `[Progress Ledger]` + live RGB, `allow_perception_relocalize=True`)
+    - s2: Phase-conditioned Deep Recovery (`deep_grasp_fail` on grasp_close, `deep_blocked_retract` on goto, `contingency_misalign` on other)
+    - s3 (optional when `CAG_SLOTS>=4`): `live_fresh_fast` (NoThink, tightened `0.85/0.45` S1 gate)
+    """
+    fast_tok = max(64, int(cfg.bg_max_tokens))
+    deep_tok = max(128, int(cfg.deep_max_tokens))
+    deep_rec_tok = max(128, min(512, deep_tok))
+    deep_eff = str(cfg.deep_reasoning_effort or "low").strip().lower() or "low"
+
+    if phase == "grasp_close":
+        s0 = SlotSpec(
+            slot_id=0,
+            branch_type="fast_nominal",
+            enable_thinking=False,
+            reasoning_effort=None,
+            max_tokens=fast_tok,
+            allow_fast_nominal_override=True,
+            allow_perception_relocalize=False,
+            scenario_label="grasp_ok",
+            scenario_prompt=(
+                "Assume the currently executing grasp-close SUCCEEDS cleanly (`holding=True`). Reuse already-computed 3D "
+                "coordinates/variables from the REPL history (no perception calls) and emit ONLY the next-stage lift/carry "
+                "physical motion `python` tool call (1-2 lines, concise). " + _API_HYGIENE_CONTRACT
+            ),
+            temperature=0.20,
+        )
+        s2 = SlotSpec(
+            slot_id=2,
+            branch_type="deep_grasp_fail",
+            enable_thinking=True,
+            reasoning_effort=deep_eff,
+            max_tokens=deep_rec_tok,
+            allow_fast_nominal_override=False,
+            allow_perception_relocalize=True,
+            scenario_label="grasp_fail",
+            scenario_prompt=(
+                "Assume the currently executing grasp-close FAILS (`holding=False`, gripper closed empty or object slipped). "
+                "Do NOT lift or transport empty air. Reason over the `[Progress Ledger]` and live RGB to emit a safe "
+                "recovery `python` tool call: open gripper and retract upward / re-approach above the target, OR call "
+                "`find()`/`measure()` if the target shifted and needs relocalization. " + _DEEP_SUBGOAL_CONTRACT
+            ),
+            temperature=0.25,
+        )
+    elif phase == "goto":
+        s0 = SlotSpec(
+            slot_id=0,
+            branch_type="fast_nominal",
+            enable_thinking=False,
+            reasoning_effort=None,
+            max_tokens=fast_tok,
+            allow_fast_nominal_override=True,
+            allow_perception_relocalize=False,
+            scenario_label="nominal_success",
+            scenario_prompt=(
+                "Assume the currently executing motion succeeds cleanly (`reached=True, blocked=False`). Reuse "
+                "already-computed 3D coordinates/variables from the REPL history (no perception calls) and emit ONLY the "
+                "next-stage executable physical motion `python` tool call (1-2 lines, concise). " + _API_HYGIENE_CONTRACT
+            ),
+            temperature=0.20,
+        )
+        s2 = SlotSpec(
+            slot_id=2,
+            branch_type="deep_blocked_retract",
+            enable_thinking=True,
+            reasoning_effort=deep_eff,
+            max_tokens=deep_rec_tok,
+            allow_fast_nominal_override=False,
+            allow_perception_relocalize=True,
+            scenario_label="blocked_retract",
+            scenario_prompt=(
+                "Assume the currently executing motion is BLOCKED by contact/collision or stops short (`blocked=True` or "
+                "`reached=False`). Do NOT push further into the obstacle. Reason over the `[Progress Ledger]` and live RGB "
+                "to emit a safe vertical clearance retract/re-approach `python` tool call (or grounded perception relocalization "
+                "if the target pose is occluded/shifted). " + _DEEP_SUBGOAL_CONTRACT
+            ),
+            temperature=0.25,
+        )
+    else:
+        s0 = SlotSpec(
+            slot_id=0,
+            branch_type="fast_nominal",
+            enable_thinking=False,
+            reasoning_effort=None,
+            max_tokens=fast_tok,
+            allow_fast_nominal_override=True,
+            allow_perception_relocalize=False,
+            scenario_label="nominal_success",
+            scenario_prompt=(
+                "Assume the currently executing action succeeds cleanly. Reuse already-computed 3D coordinates/variables "
+                "from the REPL history (no perception calls) and emit ONLY the next-stage executable physical motion "
+                "`python` tool call (1-2 lines, concise). " + _API_HYGIENE_CONTRACT
+            ),
+            temperature=0.20,
+        )
+        s2 = SlotSpec(
+            slot_id=2,
+            branch_type="contingency_misalign",
+            enable_thinking=False,
+            reasoning_effort=None,
+            max_tokens=fast_tok,
+            allow_fast_nominal_override=False,
+            allow_perception_relocalize=False,
+            scenario_label="minor_misalignment",
+            scenario_prompt=(
+                "Assume the current action finishes with a small 1-3cm positional offset or clearance issue. Emit ONLY a "
+                "concise corrective fine-alignment executable physical motion `python` tool call (1-2 lines). "
+                + _API_HYGIENE_CONTRACT
+            ),
+            temperature=0.25,
+        )
+
+    s1 = SlotSpec(
+        slot_id=1,
+        branch_type="deep_subgoal_next",
+        enable_thinking=True,
+        reasoning_effort=deep_eff,
+        max_tokens=deep_tok,
+        allow_fast_nominal_override=False,
+        allow_perception_relocalize=True,
+        scenario_label="deep_subgoal_next",
+        scenario_prompt=(
+            "Reason carefully over the full task goal, `[Progress Ledger]`, REPL history, and latest live RGB frames. "
+            "Assume the currently executing cell finishes cleanly: decide the highest-value NEXT subgoal step! "
+            "If the next target is already accurately localized in REPL variables, emit direct executable physical motion; "
+            "if a new object/container/articulation must now be localized or verified visually before moving, emit a clean "
+            "grounded perception relocalization cell (`find()`, `measure()`, `look()`, etc.). " + _DEEP_SUBGOAL_CONTRACT
+        ),
+        temperature=0.30,
+    )
+    s3 = SlotSpec(
+        slot_id=3,
+        branch_type="live_fresh_fast",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=fast_tok,
+        allow_fast_nominal_override=False,
+        allow_perception_relocalize=False,
+        scenario_label="live_fresh_fast",
+        scenario_prompt=(
+            "Using the latest live RGB frames and already-computed REPL coordinates/variables (no perception calls), "
+            "emit ONLY the NEXT distinct executable physical motion `python` tool call (1-2 lines, concise) after "
+            "the currently executing cell finishes. " + _API_HYGIENE_CONTRACT
+        ),
+        temperature=0.35,
+    )
+    return (s0, s1, s2, s3)
+
 
 @dataclass(frozen=True)
-class LiveObsSnapshot:
-    obs_epoch: int = 0
+class _PrevMotionContext:
     hard_epoch: int = 0
-    turn_seq: int = 0
     motion_seq: int = 0
-    committed_seq: int = 0
-    obs_ts: float = 0.0
-    rgb_ts: float = 0.0
-    primary_rgb_ts: float = 0.0
-    wrist_rgb_ts: float = 0.0
-    left_wrist_rgb_ts: float = 0.0
     primary_rgb: Any = None
     wrist_rgb: Any = None
     left_wrist_rgb: Any = None
-    projectors: Optional[Dict[str, Any]] = None
     tcp_xyz: Optional[Tuple[float, float, float]] = None
     arms_tcp: Optional[Dict[str, Tuple[float, float, float]]] = None
     holding: Optional[bool] = None
     arms_holding: Optional[Dict[str, Optional[bool]]] = None
-    active_summary: str = ""
-    active_code: str = ""
-    active_actions: Tuple[Dict[str, Any], ...] = ()
-    conv_wire: Tuple[Dict[str, Any], ...] = ()
-    tools: Tuple[Dict[str, Any], ...] = ()
-    task_description: str = ""
-    is_in_motion: bool = False
+    action_summary: str = ""
+    motion_start_ts: float = 0.0
+    motion_duration_s: float = 0.0
+    exec_status: str = "ok"
+    reached: Optional[bool] = None
+    blocked: Optional[bool] = None
 
 
-@dataclass
-class CAGCandidate:
-    req_id: str
-    slot_id: int
-    model: str
-    endpoint: str
-    branch_type: str
-    scenario_label: str
-    obs_epoch: int
-    hard_epoch: int
-    motion_seq: int
-    turn_seq: int
-    spawn_ts: float
-    first_tok_ts: Optional[float]
-    done_ts: float
-    obs_ts: float
-    expected_tcp: Optional[Tuple[float, float, float]]
-    tcp_at_spawn: Optional[Tuple[float, float, float]]
-    holding_at_spawn: Optional[bool]
-    arms_holding_at_spawn: Optional[Dict[str, Optional[bool]]]
-    trigger: str
-    code: str
-    reply: Reply
-    kind: str
-    actions: List[Dict[str, Any]] = field(default_factory=list)
-    rgb_ts: float = 0.0
-    used_synthetic_no_rgb: bool = False
-    arms_tcp_at_spawn: Optional[Dict[str, Tuple[float, float, float]]] = None
-    active_target_tcp: Optional[Tuple[float, float, float]] = None
-    expected_holding: Optional[bool] = None
-    expected_arms_holding: Optional[Dict[str, bool]] = None
-    ik_verified: bool = False
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    reasoning_tokens: int = 0
-
-    @property
-    def is_fresh(self) -> bool:
-        return self.branch_type in _LIVE_FRESH_BRANCH_TYPES
-
-    @property
-    def is_non_nominal_contingency(self) -> bool:
-        return self.branch_type in ("contingency_misalign", "contingency_recovery")
-
-
-@dataclass
-class CAGSelectionResult:
-    hit: bool = False
-    chosen: Optional[CAGCandidate] = None
-    decision: str = "empty"
-    conf: float = 0.0
-    margin: float = 0.0
-    s1_latency_ms: float = 0.0
-    wait_join_s: float = 0.0
-    wall_saved_s: float = 0.0
-    source: str = ""
-    reusable_candidates: List[CAGCandidate] = field(default_factory=list)
-
-
-class CAGTimelineLogger:
-    """Thread-safe multi-lane timeline recorder emitting exact `#653` §4 `cag_timeline.jsonl` schema."""
-
-    def __init__(self, ep_t0: Optional[float] = None) -> None:
-        self._ep_t0 = float(ep_t0 if ep_t0 is not None else time.monotonic())
-        self._lock = threading.RLock()
-        self._records: List[Dict[str, Any]] = []
-        self._last_motion_end_ts: Optional[float] = None
-
-    @property
-    def ep_t0(self) -> float:
-        return self._ep_t0
-
-    def rel_t(self, mono_ts: Optional[float] = None) -> float:
-        ts = time.monotonic() if mono_ts is None else float(mono_ts)
-        return round(max(0.0, ts - self._ep_t0), 4)
-
-    def append(self, rec: Dict[str, Any]) -> None:
-        now_m = time.monotonic()
-        row = dict(rec)
-        row.setdefault("t_rel_s", round(max(0.0, now_m - self._ep_t0), 4))
-        row.setdefault("ts_unix", round(time.time(), 4))
-        if "endpoint" in row and row["endpoint"]:
-            row["endpoint"] = _sanitize_url(str(row["endpoint"]))
-        if "status" in row and row["status"]:
-            row["status"] = _sanitize_status_reason(str(row["status"]))
-        if "reason" in row and row["reason"]:
-            row["reason"] = _sanitize_status_reason(str(row["reason"]))
-        with self._lock:
-            self._records.append(row)
-
-    def log_s2(
-        self,
-        *,
-        event: str,
-        req_id: str,
-        slot_id: int,
-        model: str,
-        endpoint: str,
-        branch_type: str,
-        obs_epoch: int,
-        hard_epoch: int,
-        motion_seq: int,
-        t_spawn: float,
-        t_first_tok: Optional[float] = None,
-        t_done: Optional[float] = None,
-        status: str = "ok",
-        prompt_tok: int = 0,
-        comp_tok: int = 0,
-        reas_tok: int = 0,
-        has_trigger: bool = False,
-    ) -> None:
-        self.append(
-            {
-                "lane": "s2",
-                "event": str(event),
-                "req_id": str(req_id),
-                "slot_id": int(slot_id),
-                "model": str(model),
-                "endpoint": _sanitize_url(endpoint),
-                "branch_type": str(branch_type),
-                "obs_epoch": int(obs_epoch),
-                "hard_epoch": int(hard_epoch),
-                "motion_seq": int(motion_seq),
-                "t_spawn": self.rel_t(t_spawn),
-                "t_first_tok": (self.rel_t(t_first_tok) if t_first_tok is not None else None),
-                "t_done": (self.rel_t(t_done) if t_done is not None else None),
-                "status": _sanitize_status_reason(status),
-                "prompt_tok": int(prompt_tok),
-                "comp_tok": int(comp_tok),
-                "reas_tok": int(reas_tok),
-                "has_trigger": bool(has_trigger),
-            }
-        )
-
-    def log_s1(
-        self,
-        *,
-        turn_seq: int,
-        obs_epoch: int,
-        t_start: float,
-        t_end: float,
-        backend: str,
-        pool_size_raw: int,
-        candidate_ids: Sequence[str],
-        chosen_id: Optional[str],
-        decision: str,
-        conf: float,
-        margin: float,
-    ) -> None:
-        self.append(
-            {
-                "lane": "s1",
-                "event": "select",
-                "turn_seq": int(turn_seq),
-                "obs_epoch": int(obs_epoch),
-                "t_start": self.rel_t(t_start),
-                "t_end": self.rel_t(t_end),
-                "latency_ms": round(max(0.0, (t_end - t_start) * 1000.0), 2),
-                "backend": str(backend),
-                "pool_size_raw": int(pool_size_raw),
-                "candidate_ids": list(candidate_ids),
-                "chosen_id": chosen_id,
-                "decision": str(decision),
-                "conf": round(float(conf), 4),
-                "margin": round(float(margin), 4),
-            }
-        )
-
-    def log_s0(
-        self,
-        *,
-        event: str,
-        cell_idx: int,
-        turn_seq: int,
-        motion_seq: int,
-        op: str,
-        t_start: float,
-        t_end: float,
-        steps: int,
-        source: str,
-        reached: Optional[bool] = None,
-        blocked: Optional[bool] = None,
-        holding_after: Optional[bool] = None,
-    ) -> None:
-        with self._lock:
-            gap = (
-                round(max(0.0, t_start - self._last_motion_end_ts), 4)
-                if (event == "motion" and self._last_motion_end_ts is not None)
-                else None
-            )
-            if event == "motion":
-                self._last_motion_end_ts = float(t_end)
-            now_m = time.monotonic()
-            self._records.append(
-                {
-                    "lane": "s0",
-                    "event": str(event),
-                    "cell_idx": int(cell_idx),
-                    "turn_seq": int(turn_seq),
-                    "motion_seq": int(motion_seq),
-                    "op": str(op),
-                    "t_start": self.rel_t(t_start),
-                    "t_end": self.rel_t(t_end),
-                    "dur_s": round(max(0.0, t_end - t_start), 4),
-                    "gap_from_prev_s": gap,
-                    "steps": int(steps),
-                    "source": str(source),
-                    "reached": reached,
-                    "blocked": blocked,
-                    "holding_after": holding_after,
-                    "t_rel_s": round(max(0.0, now_m - self._ep_t0), 4),
-                    "ts_unix": round(time.time(), 4),
-                }
-            )
-
-    def records(self) -> List[Dict[str, Any]]:
-        with self._lock:
-            return list(self._records)
-
-    def write_jsonl(self, ep_dir: Path) -> Path:
-        """Atomically write `cag_timeline.jsonl` via step-by-step POSIX `dir_fd` (`O_DIRECTORY|O_NOFOLLOW`) traversal + `O_EXCL` temp."""
-        abs_dir = Path(ep_dir).absolute()
-        if not abs_dir.is_absolute():
-            raise RuntimeError(f"Expected absolute directory path: {abs_dir}")
-        parts = [p for p in abs_dir.parts if p not in ("", "/")]
-        open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-
-        dir_fd = os.open("/", root_flags)
-        final_name = "cag_timeline.jsonl"
-        tmp_name: Optional[str] = None
-        try:
-            for part in parts:
-                if part in (".", ".."):
-                    raise RuntimeError(f"Refusing relative traversal component in timeline path: {abs_dir}")
-                try:
-                    next_fd = os.open(part, open_flags, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    try:
-                        os.mkdir(part, 0o755, dir_fd=dir_fd)
-                    except FileExistsError:
-                        pass
-                    try:
-                        next_fd = os.open(part, open_flags, dir_fd=dir_fd)
-                    except OSError as exc:
-                        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                            raise RuntimeError(f"Refusing symlink/non-dir component in timeline path: {abs_dir}") from exc
-                        raise
-                except OSError as exc:
-                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                        raise RuntimeError(f"Refusing symlink/non-dir component in timeline path: {abs_dir}") from exc
-                    raise
-                os.close(dir_fd)
-                dir_fd = next_fd
-
-            dir_st = os.fstat(dir_fd)
-            if not stat.S_ISDIR(dir_st.st_mode):
-                raise RuntimeError(f"Invalid CAG timeline directory fd: {abs_dir}")
-
-            def _check_target_safe() -> None:
-                try:
-                    t_st = os.lstat(final_name, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    return
-                if stat.S_ISLNK(t_st.st_mode) or not stat.S_ISREG(t_st.st_mode) or t_st.st_nlink > 1:
-                    raise RuntimeError(
-                        f"Refusing to overwrite symlink/hardlink/non-regular timeline target: {abs_dir / final_name}"
-                    )
-
-            _check_target_safe()
-            recs = self.records()
-            cand_tmp = f".cag_timeline.{secrets.token_hex(12)}.tmp"
-            tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            tmp_fd = os.open(cand_tmp, tmp_flags, 0o600, dir_fd=dir_fd)
-            tmp_name = cand_tmp
-            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-                for r in recs:
-                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
-                f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except OSError:
-                    pass
-            _check_target_safe()
-            os.replace(tmp_name, final_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            tmp_name = None
-        finally:
-            if tmp_name is not None:
-                try:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
-                except OSError:
-                    pass
-            os.close(dir_fd)
-        return abs_dir / final_name
-
-
-class CandidatePool:
-    """Thread-safe rolling candidate pool with pre-pool admission, staleness eviction, IK & 3D dedup."""
-
-    def __init__(self, cfg: CAGConfig, timeline: CAGTimelineLogger) -> None:
-        self._cfg = cfg
-        self._timeline = timeline
-        self._lock = threading.RLock()
-        self._items: List[CAGCandidate] = []
-        self._eviction_hist: Dict[str, int] = {}
-        self._admitted_total = 0
-        self._api_rejected = 0
-        self._syntax_rejected = 0
-        self._non_action_rejected = 0
-        self._ik_rejected = 0
-        self._spatial_dedup_dropped = 0
-        self._replay_rejected = 0
-        self._holding_vetoed = 0
-
-    def _record_evict(self, cand: CAGCandidate, reason: str) -> None:
-        safe_reason = _sanitize_status_reason(reason)
-        with self._lock:
-            self._eviction_hist[safe_reason] = self._eviction_hist.get(safe_reason, 0) + 1
-        self._timeline.log_s2(
-            event="evict",
-            req_id=cand.req_id,
-            slot_id=cand.slot_id,
-            model=cand.model,
-            endpoint=cand.endpoint,
-            branch_type=cand.branch_type,
-            obs_epoch=cand.obs_epoch,
-            hard_epoch=cand.hard_epoch,
-            motion_seq=cand.motion_seq,
-            t_spawn=cand.spawn_ts,
-            t_first_tok=cand.first_tok_ts,
-            t_done=cand.done_ts,
-            status=safe_reason,
-            prompt_tok=cand.prompt_tokens,
-            comp_tok=cand.completion_tokens,
-            reas_tok=cand.reasoning_tokens,
-            has_trigger=bool(cand.trigger),
-        )
-
-    def admit(
-        self, cand: CAGCandidate, *, allowed_tool_names: Optional[Set[str]] = None
-    ) -> Tuple[bool, str]:
-        """Pre-pool static admission screening EVERY tool call in `cand.reply` (syntax, action, AST robot API guard)."""
-        codes, calls_valid = _extract_all_codes_from_reply(cand.reply, allowed_tool_names=allowed_tool_names)
-        if not calls_valid:
-            with self._lock:
-                self._api_rejected += 1
-            return False, "invalid_tool_call"
-        if not codes:
-            raw_code = str(cand.code or "").strip()
-            if not raw_code:
-                with self._lock:
-                    self._non_action_rejected += 1
-                return False, "empty_code"
-            codes = [raw_code]
-
-        for c_part in codes:
-            k_part = _classify_code_kind(c_part)
-            if k_part == "syntax_error":
-                with self._lock:
-                    self._syntax_rejected += 1
-                return False, "syntax_error"
-            if k_part != "action":
-                with self._lock:
-                    self._non_action_rejected += 1
-                return False, f"non_action_{k_part}"
-            if _has_invalid_robot_api_usage(c_part):
-                with self._lock:
-                    self._api_rejected += 1
-                return False, "invalid_robot_api"
-
-        cand.kind = "action"
-
-        evicted: List[CAGCandidate] = []
-        with self._lock:
-            self._items.append(cand)
-            self._admitted_total += 1
-            while len(self._items) > self._cfg.max_pool_size:
-                self._items.sort(key=lambda c: (c.obs_epoch, c.done_ts))
-                evicted.append(self._items.pop(0))
-        for ev in evicted:
-            self._record_evict(ev, "pool_cap")
-        return True, "admitted"
-
-    def drain_below_hard_epoch(self, new_hard_epoch: int) -> List[CAGCandidate]:
-        """Atomically remove all candidates with `hard_epoch < new_hard_epoch` (caller logs evictions outside locks)."""
-        with self._lock:
-            keep: List[CAGCandidate] = []
-            removed: List[CAGCandidate] = []
-            for c in self._items:
-                if c.hard_epoch < new_hard_epoch:
-                    removed.append(c)
-                else:
-                    keep.append(c)
-            self._items = keep
-            return removed
-
-    def drain_below_turn_seq(self, new_turn_seq: int) -> List[CAGCandidate]:
-        """Atomically remove stale pre-action candidates from earlier turns (`turn_seq < new_turn_seq`)."""
-        with self._lock:
-            keep: List[CAGCandidate] = []
-            removed: List[CAGCandidate] = []
-            for c in self._items:
-                if c.turn_seq < new_turn_seq:
-                    removed.append(c)
-                else:
-                    keep.append(c)
-            self._items = keep
-            return removed
-
-    def flush_all(self, reason: str) -> int:
-        safe_reason = _sanitize_status_reason(reason)
-        with self._lock:
-            old = list(self._items)
-            self._items.clear()
-        for c in old:
-            self._record_evict(c, safe_reason)
-        return len(old)
-
-    def size(self) -> int:
-        with self._lock:
-            return len(self._items)
-
-    @staticmethod
-    def _holding_flipped(
-        cand: CAGCandidate,
-        live_holding: Optional[bool],
-        live_arms_holding: Optional[Mapping[str, Optional[bool]]],
-    ) -> bool:
-        """Arm-aware, fail-closed holding consistency guard (P0-01 / P1-01):
-        Allows planned grasp transitions (`expected_holding=True` / `expected_arms_holding={arm: True}`),
-        while strictly failing closed on missing arm/global observations, failed grasps, untouched-arm flips,
-        and ANY unexpected drop (`True -> False`)!"""
-        exp_arms = cand.expected_arms_holding or {}
-        spawn_arms = cand.arms_holding_at_spawn or {}
-        required_arms = set(exp_arms.keys()) | {k for k, v in spawn_arms.items() if v is not None}
-        if required_arms:
-            if not live_arms_holding:
-                return True
-            for arm_k in required_arms:
-                cur_v = live_arms_holding.get(arm_k)
-                if cur_v is None:
-                    return True
-                if arm_k in exp_arms:
-                    if cur_v != exp_arms[arm_k]:
-                        return True
-                else:
-                    prev_v = spawn_arms.get(arm_k)
-                    if prev_v is not None and cur_v != prev_v:
-                        return True
-        if cand.expected_holding is not None:
-            if live_holding is None or live_holding != cand.expected_holding:
-                return True
-        elif cand.holding_at_spawn is not None:
-            if live_holding is None or live_holding != cand.holding_at_spawn:
-                return True
-        return False
-
-    @staticmethod
-    def _tcp_drifted(
-        cand: CAGCandidate,
-        live_tcp: Optional[Tuple[float, float, float]],
-        live_arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]],
-        max_drift_m: float,
-    ) -> bool:
-        if not (isinstance(max_drift_m, (int, float)) and math.isfinite(float(max_drift_m))):
-            return True
-        if live_tcp is not None or cand.tcp_at_spawn is not None:
-            if live_tcp is not None and not _is_finite_xyz(live_tcp):
-                return True
-            if cand.tcp_at_spawn is not None and not _is_finite_xyz(cand.tcp_at_spawn):
-                return True
-            if cand.active_target_tcp is not None and not _is_finite_xyz(cand.active_target_tcp):
-                return True
-            if live_tcp is not None and cand.tcp_at_spawn is not None:
-                try:
-                    live_pt = (float(live_tcp[0]), float(live_tcp[1]), float(live_tcp[2]))
-                    d_spawn = math.dist(
-                        live_pt,
-                        (float(cand.tcp_at_spawn[0]), float(cand.tcp_at_spawn[1]), float(cand.tcp_at_spawn[2])),
-                    )
-                    if not math.isfinite(d_spawn):
-                        return True
-                    eff_d = d_spawn
-                    # v3.9.1 (#700 §4): During a normal >12cm goto, live_tcp moves toward active_target_tcp!
-                    if cand.active_target_tcp is not None:
-                        d_tgt = math.dist(
-                            live_pt,
-                            (
-                                float(cand.active_target_tcp[0]),
-                                float(cand.active_target_tcp[1]),
-                                float(cand.active_target_tcp[2]),
-                            ),
-                        )
-                        if not math.isfinite(d_tgt):
-                            return True
-                        eff_d = min(d_spawn, d_tgt)
-                    if eff_d > max_drift_m:
-                        return True
-                except Exception:
-                    return True
-        # P1-09: Independently validate EVERY arm coord first (fail closed on NaN/Inf or missing spawn arm!)
-        if live_arms_tcp:
-            for cur_pt in live_arms_tcp.values():
-                if not _is_finite_xyz(cur_pt):
-                    return True
-        if cand.arms_tcp_at_spawn:
-            for prev_pt in cand.arms_tcp_at_spawn.values():
-                if not _is_finite_xyz(prev_pt):
-                    return True
-        if live_arms_tcp:
-            if not cand.arms_tcp_at_spawn:
-                return True
-            for ak, cur_pt in live_arms_tcp.items():
-                prev_pt = cand.arms_tcp_at_spawn.get(ak)
-                if prev_pt is None:
-                    return True
-                try:
-                    d = math.dist(
-                        (float(cur_pt[0]), float(cur_pt[1]), float(cur_pt[2])),
-                        (float(prev_pt[0]), float(prev_pt[1]), float(prev_pt[2])),
-                    )
-                    if (not math.isfinite(d)) or d > max_drift_m:
-                        return True
-                except Exception:
-                    return True
-        return False
-
-    @staticmethod
-    def _to_contingency_option(cand: CAGCandidate, option_id: str) -> ContingencyOption:
-        targets: List[Tuple[float, float, float]] = []
-        angles: Optional[Tuple[float, float, float]] = None
-        arm: Optional[str] = None
-        for act in cand.actions:
-            if arm is None and act.get("arm"):
-                arm = str(act.get("arm"))
-            if act.get("fn") == "goto":
-                txyz = act.get("target_xyz")
-                if isinstance(txyz, (list, tuple)) and len(txyz) >= 3:
-                    try:
-                        pt = (float(txyz[0]), float(txyz[1]), float(txyz[2]))
-                        if all(math.isfinite(v) for v in pt):
-                            targets.append(pt)
-                    except (TypeError, ValueError):
-                        pass
-                if angles is None and all(act.get(k) is not None for k in ("pitch", "yaw", "roll")):
-                    try:
-                        angles = (float(act["pitch"]), float(act["yaw"]), float(act["roll"]))
-                    except (TypeError, ValueError):
-                        pass
-        return ContingencyOption(
-            option_id=option_id,
-            scenario_label=cand.scenario_label,
-            scenario_title=cand.branch_type,
-            color_name="GREEN",
-            code=cand.code,
-            reply=cand.reply,
-            kind=cand.kind,
-            extracted_actions=tuple(dict(a) for a in cand.actions),
-            targets_xyz=tuple(targets),
-            angles_deg=angles,
-            arm=arm,
-            obs_timestamp=cand.obs_ts,
-            created_at=cand.done_ts,
-            gen_latency_s=max(0.0, cand.done_ts - cand.spawn_ts),
-            endpoint_url=cand.endpoint,
-            turn_seq=cand.turn_seq,
-            reasoning_tokens=cand.reasoning_tokens,
-            visual_trigger=cand.trigger,
-            has_explicit_trigger=bool(cand.trigger),
-        )
-
-    def select_eligible(
-        self,
-        live_snap: LiveObsSnapshot,
-        *,
-        ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
-        allow_fresh: bool = True,
-        allow_stale_contingency: bool = True,
-        active_code: str = "",
-        active_actions: Sequence[Mapping[str, Any]] = (),
-        post_state_info: Optional[Mapping[str, Any]] = None,
-        history_env: Optional[Mapping[str, Any]] = None,
-        max_candidates: int = 4,
-        min_obs_epoch: int = 0,
-    ) -> Tuple[List[CAGCandidate], int]:
-        """Main-thread candidate filtering: TTL, rgb_ts age, epochs, holding flip/safety, dual-arm TCP drift, replay, fail-closed IK, 3D dedup."""
-        now = time.monotonic()
-        with self._lock:
-            raw_items = list(self._items)
-            pool_size_raw = len(raw_items)
-
-        survivors: List[CAGCandidate] = []
-        evicted_pairs: List[Tuple[CAGCandidate, str]] = []
-
-        # NEW-02 & P1-79C-02 & P1-4CF-02: Authoritative live_snap for holding & TCP; ignore stale older obs_epoch
-        # post_state_info, and NEVER let unversioned post_state_info mask holding flips OR TCP drift in live_snap!
-        live_holding = live_snap.holding
-        live_arms_holding = live_snap.arms_holding
-        live_tcp = live_snap.tcp_xyz
-        live_arms_tcp = live_snap.arms_tcp
-        post_holding_extra: Optional[bool] = None
-        post_arms_holding_extra: Optional[Dict[str, Optional[bool]]] = None
-        post_tcp_extra: Optional[Tuple[float, float, float]] = None
-        post_arms_tcp_extra: Optional[Dict[str, Tuple[float, float, float]]] = None
-        if post_state_info:
-            pe = post_state_info.get("obs_epoch")
-            post_is_older = isinstance(pe, int) and not isinstance(pe, bool) and pe < live_snap.obs_epoch
-            if not post_is_older:
-                if isinstance(post_state_info.get("holding"), bool):
-                    if live_holding is None:
-                        live_holding = post_state_info.get("holding")
-                    else:
-                        post_holding_extra = post_state_info.get("holding")
-                if isinstance(post_state_info.get("arms_holding"), Mapping):
-                    if live_arms_holding is None:
-                        live_arms_holding = dict(post_state_info["arms_holding"])
-                    else:
-                        post_arms_holding_extra = dict(post_state_info["arms_holding"])
-                if isinstance(post_state_info.get("arms_tcp"), Mapping):
-                    parsed_arms_tcp = dict(post_state_info["arms_tcp"])
-                    if live_arms_tcp is None:
-                        live_arms_tcp = parsed_arms_tcp
-                    else:
-                        post_arms_tcp_extra = parsed_arms_tcp
-                if (
-                    isinstance(post_state_info.get("tcp_xyz"), (list, tuple))
-                    and len(post_state_info["tcp_xyz"]) >= 3
-                ):
-                    try:
-                        parsed_tcp = (
-                            float(post_state_info["tcp_xyz"][0]),
-                            float(post_state_info["tcp_xyz"][1]),
-                            float(post_state_info["tcp_xyz"][2]),
-                        )
-                        if live_tcp is None:
-                            live_tcp = parsed_tcp
-                        else:
-                            post_tcp_extra = parsed_tcp
-                    except (TypeError, ValueError):
-                        pass
-
-        arms_holding_bool: Optional[Dict[str, bool]] = (
-            {str(k): bool(v) for k, v in live_arms_holding.items() if isinstance(v, bool)}
-            if live_arms_holding
-            else None
-        )
-
-        for c in raw_items:
-            # 1. Hard epoch & TTL & RGB/obs age -> permanently evict from pool
-            if c.hard_epoch != live_snap.hard_epoch:
-                evicted_pairs.append((c, "hard_epoch_mismatch"))
-                continue
-            if (now - c.done_ts) > self._cfg.ttl_s:
-                evicted_pairs.append((c, "ttl_expired"))
-                continue
-            # v3.9.1 (P1-03): Restrict obs_too_old exemption STRICTLY to synthetic no-RGB active-turn contingency slots!
-            active_turn_contingency = (
-                (c.used_synthetic_no_rgb is True)
-                and (not c.is_fresh)
-                and c.turn_seq > 0
-                and (c.turn_seq == live_snap.turn_seq)
-            )
-            if not active_turn_contingency:
-                if c.rgb_ts > 0.0 and (now - c.rgb_ts) > self._cfg.max_obs_age_s:
-                    evicted_pairs.append((c, "obs_too_old"))
-                    continue
-                if c.obs_ts > 0.0 and (now - c.obs_ts) > self._cfg.max_obs_age_s:
-                    evicted_pairs.append((c, "obs_too_old"))
-                    continue
-
-            # 2. Holding flip guard on live_fresh_* (single & dual-arm; checks BOTH live_snap and non-older post_state_info!)
-            if c.is_fresh:
-                flipped_live = self._holding_flipped(c, live_holding, live_arms_holding)
-                flipped_post = (
-                    (post_holding_extra is not None or post_arms_holding_extra is not None)
-                    and self._holding_flipped(
-                        c,
-                        post_holding_extra if post_holding_extra is not None else live_holding,
-                        post_arms_holding_extra if post_arms_holding_extra is not None else live_arms_holding,
-                    )
-                )
-                if flipped_live or flipped_post:
-                    evicted_pairs.append((c, "holding_flipped"))
-                    continue
-
-            # 3. Single-arm & dual-arm TCP drift guard on live_fresh_* (checks BOTH authoritative live_snap & non-older post_state_info!)
-            if c.is_fresh:
-                drifted_live = self._tcp_drifted(c, live_tcp, live_arms_tcp, self._cfg.max_tcp_drift_m)
-                drifted_post = (
-                    (post_tcp_extra is not None or post_arms_tcp_extra is not None)
-                    and self._tcp_drifted(
-                        c,
-                        post_tcp_extra if post_tcp_extra is not None else live_tcp,
-                        post_arms_tcp_extra if post_arms_tcp_extra is not None else live_arms_tcp,
-                        self._cfg.max_tcp_drift_m,
-                    )
-                )
-                if drifted_live or drifted_post:
-                    evicted_pairs.append((c, "tcp_drift"))
-                    continue
-
-            # 4. Replay & holding-safety guards (reuse contingency.py battle-tested filters)
-            opt_c = self._to_contingency_option(c, c.req_id)
-            if _is_stale_replay_option(
-                opt_c,
-                active_code=active_code,
-                active_actions=list(active_actions),
-                post_tcp_xyz=live_tcp,
-                arms_tcp=live_arms_tcp,
-                holding=live_holding,
-            ):
-                with self._lock:
-                    self._replay_rejected += 1
-                evicted_pairs.append((c, "stale_replay"))
-                continue
-
-            if _violates_holding_safety(
-                opt_c,
-                holding=live_holding,
-                post_tcp_xyz=live_tcp,
-                arms_holding=arms_holding_bool,
-                arms_tcp=live_arms_tcp,
-            ):
-                with self._lock:
-                    self._holding_vetoed += 1
-                evicted_pairs.append((c, "holding_safety_veto"))
-                continue
-
-            if (not c.is_fresh) and _is_holding_retry_suppressed(
-                opt_c,
-                holding=live_holding,
-                arms_holding=arms_holding_bool,
-            ):
-                with self._lock:
-                    self._holding_vetoed += 1
-                evicted_pairs.append((c, "holding_retry_suppressed"))
-                continue
-
-            if c.obs_epoch < min_obs_epoch:
-                continue
-            if c.is_fresh and not allow_fresh:
-                continue
-            if (not c.is_fresh) and not allow_stale_contingency:
-                continue
-
-            # 5. Main-thread-only fail-closed dry_run IK verification (P1-10 + v3.9.1 #702: real vision_ik signature + relative by=!)
-            c.ik_verified = False
-            total_gotos = _count_goto_calls(c.code)
-            goto_acts = [act for act in c.actions if act.get("fn") == "goto"]
-            if total_gotos < 0 or len(goto_acts) != total_gotos:
-                with self._lock:
-                    self._ik_rejected += 1
-                evicted_pairs.append((c, "ik_unreachable"))
-                continue
-
-            resolved_targets: List[Tuple[Tuple[float, float, float], Optional[Tuple[Optional[float], Optional[float], Optional[float]]], Optional[str]]] = []
-            cur_tcp_by_arm: Dict[str, Tuple[float, float, float]] = {}
-            if live_arms_tcp:
-                for ak, av in live_arms_tcp.items():
-                    if _is_finite_xyz(av):
-                        cur_tcp_by_arm[str(ak)] = (float(av[0]), float(av[1]), float(av[2]))
-            if live_tcp is not None and _is_finite_xyz(live_tcp):
-                cur_tcp_by_arm["_default"] = (float(live_tcp[0]), float(live_tcp[1]), float(live_tcp[2]))
-
-            targets_valid = True
-            for act in goto_acts:
-                raw_arm = act.get("arm")
-                a_arm: Optional[str] = None
-                if raw_arm is not None and str(raw_arm).strip():
-                    norm_arm = str(raw_arm).strip().lower()
-                    if norm_arm not in ("left", "right"):
-                        targets_valid = False
-                        break
-                    a_arm = norm_arm
-                arm_key = a_arm if a_arm is not None else "_default"
-                txyz = act.get("target_xyz")
-                eff_xyz: Optional[Tuple[float, float, float]] = None
-                if _is_finite_xyz(txyz):
-                    eff_xyz = (float(txyz[0]), float(txyz[1]), float(txyz[2]))
-                elif act.get("has_by") and _is_finite_xyz(act.get("by_xyz")):
-                    # P1-01: When a_arm is explicitly specified, NEVER fall back to "_default" — fail closed if missing!
-                    base_pt = cur_tcp_by_arm.get(a_arm) if a_arm is not None else cur_tcp_by_arm.get("_default")
-                    if base_pt is not None:
-                        by = act["by_xyz"]
-                        cand_pt = (base_pt[0] + float(by[0]), base_pt[1] + float(by[1]), base_pt[2] + float(by[2]))
-                        if _is_finite_xyz(cand_pt):
-                            eff_xyz = cand_pt
-                if eff_xyz is None:
-                    targets_valid = False
-                    break
-                cur_tcp_by_arm[arm_key] = eff_xyz
-                # P1-02: Fail closed if ANY explicitly provided orientation component is non-numeric or non-finite!
-                angles_arg: Optional[Tuple[Optional[float], Optional[float], Optional[float]]] = None
-                if any(act.get(k) is not None for k in ("pitch", "yaw", "roll")):
-                    parsed_ang: List[Optional[float]] = []
-                    for k in ("pitch", "yaw", "roll"):
-                        raw_v = act.get(k)
-                        if raw_v is None:
-                            parsed_ang.append(None)
-                        else:
-                            if isinstance(raw_v, bool):
-                                targets_valid = False
-                                break
-                            try:
-                                fv = float(raw_v)
-                            except (TypeError, ValueError, OverflowError):
-                                targets_valid = False
-                                break
-                            if not math.isfinite(fv):
-                                targets_valid = False
-                                break
-                            parsed_ang.append(fv)
-                    if not targets_valid:
-                        break
-                    angles_arg = (parsed_ang[0], parsed_ang[1], parsed_ang[2])
-                resolved_targets.append((eff_xyz, angles_arg, a_arm))
-
-            if not targets_valid:
-                with self._lock:
-                    self._ik_rejected += 1
-                evicted_pairs.append((c, "ik_unreachable"))
-                continue
-
-            if resolved_targets:
-                if ik_check_fn is None:
-                    with self._lock:
-                        self._ik_rejected += 1
-                    evicted_pairs.append((c, "ik_unreachable"))
-                    continue
-                ik_ok = True
-                for eff_xyz, angles_arg, a_arm in resolved_targets:
-                    try:
-                        # Exact `vision_ik.build_session_ik_checker` signature: `(target_xyz, angles=None, arm=None)`
-                        res = ik_check_fn(eff_xyz, angles_arg, arm=a_arm)
-                    except Exception:
-                        ik_ok = False
-                        break
-                    if not isinstance(res, Mapping) or (res.get("ok") is not True and res.get("reachable") is not True):
-                        ik_ok = False
-                        break
-                if not ik_ok:
-                    with self._lock:
-                        self._ik_rejected += 1
-                    evicted_pairs.append((c, "ik_unreachable"))
-                    continue
-                c.ik_verified = True
-            else:
-                c.ik_verified = ik_check_fn is not None
-
-            survivors.append(c)
-
-        evicted_ids = {c.req_id for c, _ in evicted_pairs}
-        if evicted_ids:
-            with self._lock:
-                self._items = [c for c in self._items if c.req_id not in evicted_ids]
-            for c, reason in evicted_pairs:
-                self._record_evict(c, reason)
-
-        if not survivors:
-            return [], pool_size_raw
-
-        survivors.sort(
-            key=lambda c: (
-                int(c.obs_epoch),
-                1 if c.is_fresh else 0,
-                int(c.reasoning_tokens),
-                float(c.done_ts),
-            ),
-            reverse=True,
-        )
-
-        # 6. 3D spatial deduplication (<1.5cm, <10 deg) so S1 sees genuinely distinct trajectories
-        deduped = self._dedupe_candidates(survivors, live_tcp=live_tcp, live_arms_tcp=live_arms_tcp)
-        return deduped[: max(1, int(max_candidates))], pool_size_raw
-
-    def _dedupe_candidates(
-        self,
-        cands: List[CAGCandidate],
-        *,
-        live_tcp: Optional[Tuple[float, float, float]] = None,
-        live_arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]] = None,
-    ) -> List[CAGCandidate]:
-        if len(cands) <= 1:
-            return cands
-        wrapped: List[ContingencyOption] = []
-        by_id: Dict[str, CAGCandidate] = {}
-        for i, c in enumerate(cands):
-            oid = f"cag_{i}"
-            by_id[oid] = c
-            wrapped.append(self._to_contingency_option(c, oid))
-        kept_opts, dropped = _dedupe_spatially_overlapping_options(
-            wrapped, post_tcp=live_tcp, post_arms_tcp=live_arms_tcp
-        )
-        if dropped > 0:
-            with self._lock:
-                self._spatial_dedup_dropped += int(dropped)
-        return [by_id[o.option_id] for o in kept_opts if o.option_id in by_id]
-
-    def consume(
-        self,
-        req_id: str,
-        *,
-        expected_hard_epoch: Optional[int] = None,
-        current_turn_seq: Optional[int] = None,
-        deadline: Optional[float] = None,
-        now: Optional[float] = None,
-        live_holding: Optional[bool] = None,
-        live_arms_holding: Optional[Mapping[str, Optional[bool]]] = None,
-        check_holding: bool = False,
-        live_tcp: Optional[Tuple[float, float, float]] = None,
-        live_arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]] = None,
-        post_tcp_extra: Optional[Tuple[float, float, float]] = None,
-        post_arms_tcp_extra: Optional[Mapping[str, Tuple[float, float, float]]] = None,
-        check_tcp: bool = False,
-    ) -> Optional[CAGCandidate]:
-        """Atomically re-verify deadline, presence, hard_epoch, TTL, RGB age, holding, and TCP drift INSIDE `_lock` (zero external callbacks)."""
-        evicted_reason: Optional[str] = None
-        found: Optional[CAGCandidate] = None
-        with self._lock:
-            ts = time.monotonic() if now is None else float(now)
-            if deadline is not None and ts >= float(deadline) - 0.1:
-                return None
-            for idx, c in enumerate(self._items):
-                if c.req_id == req_id:
-                    found = self._items.pop(idx)
-                    break
-            if found is None:
-                return None
-            active_turn_cont = (
-                (found.used_synthetic_no_rgb is True)
-                and (not found.is_fresh)
-                and found.turn_seq > 0
-                and (current_turn_seq is not None)
-                and (found.turn_seq == int(current_turn_seq))
-            )
-            do_holding_check = check_holding or (live_holding is not None) or (live_arms_holding is not None)
-            do_tcp_check = (
-                check_tcp
-                or (live_tcp is not None)
-                or (live_arms_tcp is not None)
-                or (post_tcp_extra is not None)
-                or (post_arms_tcp_extra is not None)
-            )
-            if expected_hard_epoch is not None and found.hard_epoch != expected_hard_epoch:
-                evicted_reason = "hard_epoch_mismatch"
-            elif (ts - found.done_ts) > self._cfg.ttl_s:
-                evicted_reason = "ttl_expired"
-            elif (not active_turn_cont) and found.rgb_ts > 0.0 and (ts - found.rgb_ts) > self._cfg.max_obs_age_s:
-                evicted_reason = "obs_too_old"
-            elif (not active_turn_cont) and found.obs_ts > 0.0 and (ts - found.obs_ts) > self._cfg.max_obs_age_s:
-                evicted_reason = "obs_too_old"
-            elif do_holding_check and self._holding_flipped(found, live_holding, live_arms_holding):
-                evicted_reason = "holding_flipped"
-            elif do_tcp_check and found.is_fresh and (
-                self._tcp_drifted(found, live_tcp, live_arms_tcp, self._cfg.max_tcp_drift_m)
-                or (
-                    (post_tcp_extra is not None or post_arms_tcp_extra is not None)
-                    and self._tcp_drifted(
-                        found,
-                        post_tcp_extra if post_tcp_extra is not None else live_tcp,
-                        post_arms_tcp_extra if post_arms_tcp_extra is not None else live_arms_tcp,
-                        self._cfg.max_tcp_drift_m,
-                    )
-                )
-            ):
-                evicted_reason = "tcp_drift"
-        if evicted_reason is not None:
-            self._record_evict(found, evicted_reason)
-            return None
-        return found
-
-    def stats(self) -> Dict[str, Any]:
-        with self._lock:
-            return {
-                "cag_pool_size": len(self._items),
-                "cag_admitted_total": self._admitted_total,
-                "cag_api_rejected": self._api_rejected,
-                "cag_syntax_rejected": self._syntax_rejected,
-                "cag_non_action_rejected": self._non_action_rejected,
-                "cag_ik_rejected": self._ik_rejected,
-                "cag_spatial_dedup_dropped": self._spatial_dedup_dropped,
-                "cag_replay_rejected": self._replay_rejected,
-                "cag_holding_vetoed": self._holding_vetoed,
-                "cag_pool_eviction_hist": dict(self._eviction_hist),
-            }
 
 
 @dataclass
@@ -1911,6 +689,8 @@ class _InFlightRecord:
     hard_epoch: int
     spawn_ts: float
     turn_seq: int = 0
+    soft_epoch: int = 0
+    enable_thinking: bool = False
     task: Optional[asyncio.Task[Any]] = None
 
 
@@ -1955,13 +735,37 @@ class ContinuousS2Scheduler:
         else:
             self._fast_nom_api_key = self._api_key
 
-        self._slots = DEFAULT_SLOT_MATRIX[: max(1, min(len(DEFAULT_SLOT_MATRIX), cfg.concurrency))]
+        self._dual_speed_matrices: Dict[str, Tuple[SlotSpec, ...]] = {
+            "grasp_close": _build_dual_speed_slots("grasp_close", cfg),
+            "goto": _build_dual_speed_slots("goto", cfg),
+            "other": _build_dual_speed_slots("other", cfg),
+        }
+        if cfg.dual_speed_enabled:
+            slot_matrix = self._dual_speed_matrices["other"]
+        elif cfg.phase_matrix_enabled:
+            slot_matrix = PHASE_OTHER_MATRIX
+        elif cfg.rolling_live_fresh:
+            slot_matrix = HYPERFLUID_SLOT_MATRIX
+        else:
+            slot_matrix = DEFAULT_SLOT_MATRIX
+        self._slots = slot_matrix[: max(1, min(len(slot_matrix), cfg.concurrency))]
+        self._effective_concurrency = len(self._slots)
         self._state_lock = threading.RLock()
         self._pool_cond = threading.Condition(self._state_lock)
         self._live_snap = LiveObsSnapshot()
+        self._prev_motion = _PrevMotionContext()
+        self._prev_motion_outcome_tuple: Optional[Tuple[Optional[bool], Optional[bool], int, int]] = None
+        if hasattr(pool, "_bind_authoritative_outcome_scheduler"):
+            pool._bind_authoritative_outcome_scheduler(self)
         self._armed = False  # Armed after Turn 1 completes (preserves Turn-1 Deep-CoT Anchor!)
         self._context_invalidated = False  # Pauses spawning after hard_invalidate until fresh conv arrives!
-        self._live_s2_active = False  # v3.9.1 (#698/#701): Suppresses background spawns while live S2 K=5 is thinking!
+        self._spawn_paused_for_non_action = False  # Wave-3.2: Pauses NEW spawns during zero-motion perception without aborting streaming deep_subgoal_next!
+        self._soft_epoch: int = 0  # ENG-P1-01: Monotonic soft-invalidation epoch blocking racing pre-perception non-deep admissions!
+        self._live_s2_active = False  # Suppresses background spawns while live S2 K=5 is thinking!
+        self._cancel_inflight_on_live_s2: bool = _env_bool(
+            "CAG_CANCEL_INFLIGHT_ON_LIVE_S2", not bool(cfg.dual_speed_enabled)
+        )
+        self._cancelled_on_live_s2: int = 0
         self._closed = False
         self._disabled_due_to_error = False
         self._init_error = ""
@@ -1983,8 +787,11 @@ class ContinuousS2Scheduler:
         self._completion_tokens_total = 0
         self._inflight_samples: List[int] = []
         self._supply_done_ts: List[float] = []
+        self._nothink_latencies: "collections.deque[float]" = collections.deque(maxlen=32)
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._async_client: Optional[httpx.AsyncClient] = None
+        self._active_tasks: Optional[Set[asyncio.Task[Any]]] = None
         self._wake_event: Optional[asyncio.Event] = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -2028,9 +835,49 @@ class ContinuousS2Scheduler:
         self._notify_loop()
 
     def pause_for_live_s2(self) -> None:
-        """v3.9.1 (#698/#701): Suppress background spawns on frozen obs_epoch while live S2 K=5 fallback is thinking."""
+        """v3.9.1 (#698/#701) + Wave-4 (#1038): Suppress background spawns AND (under CAG_CANCEL_INFLIGHT_ON_LIVE_S2)
+        immediately cancel obsolete in-flight background CAG streams + bump `_soft_epoch` + drain stale non-deep
+        pool entries so live `K=5` BoK racers get 100% uncontended vLLM bandwidth with zero post-cancel admission race!"""
+        stale_tasks: List[asyncio.Task[Any]] = []
+        removed: List[_PoolEntry] = []
+        loop: Optional[asyncio.AbstractEventLoop] = None
         with self._state_lock:
             self._live_s2_active = True
+            if self._cancel_inflight_on_live_s2:
+                self._soft_epoch += 1
+                preserve_deep = bool(self._cfg.dual_speed_enabled and self._cfg.deep_max_turn_age > 0)
+                if preserve_deep:
+                    # Lock order: _state_lock -> _pool._lock (strict DAG, zero cycle)
+                    removed, _ = self._pool.drain_non_deep(
+                        current_turn_seq=self._live_snap.turn_seq,
+                        deep_max_turn_age=self._cfg.deep_max_turn_age,
+                    )
+                    stale_tasks = [
+                        rec.task
+                        for rec in self._inflight.values()
+                        if rec.branch_type not in _DEEP_SUBGOAL_BRANCH_TYPES
+                        and rec.task is not None
+                        and not rec.task.done()
+                    ]
+                else:
+                    # Wave-1 Fast-First (`dual_speed_enabled=False`): drain ALL stale pre-live-S2 entries & cancel ALL obsolete streams!
+                    removed, _ = self._pool.drain_non_deep(current_turn_seq=0, deep_max_turn_age=-1)
+                    stale_tasks = [
+                        rec.task
+                        for rec in self._inflight.values()
+                        if rec.task is not None and not rec.task.done()
+                    ]
+                self._cancelled_on_live_s2 += len(stale_tasks)
+                loop = self._loop
+                self._pool_cond.notify_all()
+        for c in removed:
+            self._pool._record_evict(c, "superseded_turn")
+        if loop is not None and stale_tasks:
+            for t in stale_tasks:
+                try:
+                    loop.call_soon_threadsafe(t.cancel)
+                except RuntimeError:
+                    pass
         self._notify_loop()
 
     def resume_after_live_s2(self) -> None:
@@ -2060,139 +907,253 @@ class ContinuousS2Scheduler:
         expected_hard_epoch: int,
         expected_obs_epoch: int,
         post_state_info: Optional[Mapping[str, Any]] = None,
+        max_obs_age_s: Optional[float] = None,
         deadline: Optional[float] = None,
         stop: Callable[[], bool] = lambda: False,
     ) -> Tuple[Optional[CAGCandidate], LiveObsSnapshot]:
-        """Atomically normalize caller inputs BEFORE locks, run final stop() FIRST under `_state_lock -> _pool._lock`,
-        then read snap and validate hard_epoch, authoritative holding & TCP drift, TTL, and pop with ZERO post-read callbacks!"""
-        # P1-CB5-01 & P1-80C-01: Extract all caller inputs into exact built-in primitives BEFORE acquiring any lock!
+        """P1-01 & E-P1-03: Normalize caller inputs & config floats and check external `stop()` strictly BEFORE locks;
+        unconditionally enforce BOTH required `expected_hard_epoch` and required `expected_obs_epoch` atomically under `_state_lock -> _pool._lock`!"""
         req_id_s = _plain_str(req_id)
-        exp_hard = _plain_int(expected_hard_epoch)
-        dl_f: Optional[float] = _plain_float(deadline) if deadline is not None else None
-        post_ep: Optional[int] = None
-        post_hold: Optional[bool] = None
-        post_arms_hold: Optional[Dict[str, bool]] = None
-        post_tcp: Optional[Tuple[float, float, float]] = None
-        post_tcp_invalid = False
-        post_arms_tcp: Optional[Dict[str, Tuple[float, float, float]]] = None
-        post_arms_tcp_invalid = False
-        if post_state_info is not None:
-            raw_ep = post_state_info.get("obs_epoch")
-            if type(raw_ep) is int:
-                post_ep = raw_ep
-            raw_hold = post_state_info.get("holding")
-            if type(raw_hold) is bool:
-                post_hold = raw_hold
-            raw_arms_h = post_state_info.get("arms_holding")
-            if isinstance(raw_arms_h, Mapping):
-                parsed_ah: Dict[str, bool] = {}
-                for ak, av in raw_arms_h.items():
-                    if type(av) is bool:
-                        parsed_ah[_plain_str(ak)] = av
-                if parsed_ah:
-                    post_arms_hold = parsed_ah
-            raw_tcp = post_state_info.get("tcp_xyz")
-            if raw_tcp is not None:
-                if isinstance(raw_tcp, (list, tuple)) and len(raw_tcp) >= 3:
-                    try:
-                        post_tcp = (_plain_float(raw_tcp[0]), _plain_float(raw_tcp[1]), _plain_float(raw_tcp[2]))
-                    except (TypeError, ValueError, OverflowError):
-                        post_tcp_invalid = True
-                else:
-                    post_tcp_invalid = True
-            raw_arms_tcp = post_state_info.get("arms_tcp")
-            if raw_arms_tcp is not None:
-                if isinstance(raw_arms_tcp, Mapping):
-                    parsed_at: Dict[str, Tuple[float, float, float]] = {}
-                    for ak, av in raw_arms_tcp.items():
-                        if isinstance(av, (list, tuple)) and len(av) >= 3:
-                            try:
-                                parsed_at[_plain_str(ak)] = (
-                                    _plain_float(av[0]),
-                                    _plain_float(av[1]),
-                                    _plain_float(av[2]),
-                                )
-                            except (TypeError, ValueError, OverflowError):
-                                post_arms_tcp_invalid = True
-                                break
-                        else:
-                            post_arms_tcp_invalid = True
-                            break
-                    if not post_arms_tcp_invalid and parsed_at:
-                        post_arms_tcp = parsed_at
-                else:
-                    post_arms_tcp_invalid = True
+        exp_hard = _strict_int(expected_hard_epoch)
+        if exp_hard is None:
+            return None, self.latest_snapshot()
+        exp_obs = _strict_int(expected_obs_epoch)
+        if exp_obs is None:
+            return None, self.latest_snapshot()
+        dl_f: Optional[float] = None
+        if deadline is not None:
+            dl_f = _strict_finite_float(deadline)
+            if dl_f is None:
+                return None, self.latest_snapshot()
+        eff_obs_override: Optional[float] = None
+        if max_obs_age_s is not None:
+            eff_obs_override = _strict_finite_float(max_obs_age_s)
+            if eff_obs_override is None or eff_obs_override <= 0.0:
+                return None, self.latest_snapshot()
+        post = _detach_post_state_info(post_state_info)
+        ttl_s = _plain_float(self._cfg.ttl_s)
+        max_tcp_drift_m = _plain_float(self._cfg.max_tcp_drift_m)
 
         if stop():
             return None, self.latest_snapshot()
+        deferred_evicts: List[Tuple[_PoolEntry, str]] = []
+        consumed: Optional[CAGCandidate] = None
         with self._state_lock:
             with self._pool._lock:
-                # P1-4CF-01: Execute FINAL stop() BEFORE reading self._live_snap;
-                # ZERO external callbacks or caller-object methods run after this line!
-                if stop():
-                    return None, self._live_snap
                 snap = self._live_snap
-                if (
+                if not (
                     self._closed
                     or self._stop_event.is_set()
                     or self._context_invalidated
                     or snap.hard_epoch != exp_hard
+                    or snap.obs_epoch != exp_obs
                 ):
-                    return None, snap
-                eff_hold = snap.holding
-                eff_arms_hold = snap.arms_holding
-                eff_tcp = snap.tcp_xyz
-                eff_arms_tcp = snap.arms_tcp
-                post_tcp_extra: Optional[Tuple[float, float, float]] = None
-                post_arms_tcp_extra: Optional[Dict[str, Tuple[float, float, float]]] = None
-                # P1-79C-02 & P1-4CF-02: Treat snap holding & TCP under _state_lock as authoritative!
-                if post_ep is not None and post_ep == snap.obs_epoch:
-                    if post_tcp_invalid or post_arms_tcp_invalid:
-                        return None, snap
-                    if post_hold is not None:
-                        if eff_hold is not None and eff_hold != post_hold:
-                            return None, snap
-                        if eff_hold is None:
-                            eff_hold = post_hold
-                    if post_arms_hold is not None:
-                        merged_arms: Dict[str, Optional[bool]] = dict(eff_arms_hold) if eff_arms_hold else {}
-                        for ak, pv in post_arms_hold.items():
-                            sv = merged_arms.get(ak)
-                            if type(sv) is bool and sv != pv:
-                                return None, snap
-                            if sv is None:
-                                merged_arms[ak] = pv
-                        if merged_arms:
-                            eff_arms_hold = merged_arms
-                    if post_arms_tcp is not None:
-                        if eff_arms_tcp is None:
-                            eff_arms_tcp = post_arms_tcp
-                        else:
-                            post_arms_tcp_extra = post_arms_tcp
-                    if post_tcp is not None:
-                        if eff_tcp is None:
-                            eff_tcp = post_tcp
-                        else:
-                            post_tcp_extra = post_tcp
-                consumed = self._pool.consume(
-                    req_id_s,
-                    expected_hard_epoch=snap.hard_epoch,
-                    current_turn_seq=snap.turn_seq,
-                    deadline=dl_f,
-                    live_holding=eff_hold,
-                    live_arms_holding=eff_arms_hold,
-                    check_holding=True,
-                    live_tcp=eff_tcp,
-                    live_arms_tcp=eff_arms_tcp,
-                    post_tcp_extra=post_tcp_extra,
-                    post_arms_tcp_extra=post_arms_tcp_extra,
-                    check_tcp=True,
+                    merged = _merge_authoritative_snap_state(snap, post)
+                    if merged is not None:
+                        eff_hold, eff_arms_hold, eff_tcp, eff_arms_tcp, post_tcp_extra, post_arms_tcp_extra = merged
+                        consumed = self._pool.consume(
+                            req_id_s,
+                            expected_hard_epoch=snap.hard_epoch,
+                            current_turn_seq=snap.turn_seq,
+                            current_motion_seq=snap.motion_seq,
+                            deadline=dl_f,
+                            live_holding=eff_hold,
+                            live_arms_holding=eff_arms_hold,
+                            live_in_motion=bool(snap.is_in_motion),
+                            check_holding=True,
+                            live_tcp=eff_tcp,
+                            live_arms_tcp=eff_arms_tcp,
+                            post_tcp_extra=post_tcp_extra,
+                            post_arms_tcp_extra=post_arms_tcp_extra,
+                            check_tcp=True,
+                            ttl_s=ttl_s,
+                            max_obs_age_s=eff_obs_override,
+                            max_tcp_drift_m=max_tcp_drift_m,
+                            defer_evict_log=deferred_evicts,
+                        )
+        # P1-01: Log deferred evictions strictly AFTER BOTH `_state_lock` and `_pool._lock` have exited!
+        for ev_ent, ev_r in deferred_evicts:
+            self._pool._record_evict(ev_ent, ev_r)
+        return consumed, snap
+
+
+    def record_motion_outcome(
+        self,
+        *,
+        motion_seq: int,
+        duration_s: float,
+        exec_status: str = "ok",
+        reached: Optional[bool] = None,
+        blocked: Optional[bool] = None,
+        origin_hard_epoch: Optional[int] = None,
+    ) -> None:
+        # P1-11: Strict exact-`int` `origin_hard_epoch` (unconditionally rejects `"1"`, `1.9`, `True`, `None`!)
+        if type(origin_hard_epoch) is not int:
+            return
+        try:
+            orig_he = origin_hard_epoch
+            m_seq_i = _plain_int(motion_seq)
+        except (TypeError, ValueError, OverflowError):
+            return
+        safe_st = _sanitize_status_reason(exec_status)
+        dur = max(0.0, float(duration_s)) if math.isfinite(float(duration_s)) else 0.0
+        norm_reached = _plain_bool(reached)
+        norm_blocked = _plain_bool(blocked)
+        with self._state_lock:
+            pm = self._prev_motion
+            cur_he = self._live_snap.hard_epoch
+            if (
+                pm.motion_seq > 0
+                and pm.motion_seq == m_seq_i
+                and pm.hard_epoch == cur_he
+                and orig_he == cur_he
+            ):
+                new_reached = norm_reached if norm_reached is not None else pm.reached
+                new_blocked = norm_blocked if norm_blocked is not None else pm.blocked
+                self._prev_motion = _PrevMotionContext(
+                    hard_epoch=cur_he,
+                    motion_seq=m_seq_i,
+                    primary_rgb=pm.primary_rgb,
+                    wrist_rgb=pm.wrist_rgb,
+                    left_wrist_rgb=pm.left_wrist_rgb,
+                    tcp_xyz=pm.tcp_xyz,
+                    arms_tcp=pm.arms_tcp,
+                    holding=pm.holding,
+                    arms_holding=pm.arms_holding,
+                    action_summary=pm.action_summary,
+                    motion_start_ts=pm.motion_start_ts,
+                    motion_duration_s=dur,
+                    exec_status=safe_st,
+                    reached=new_reached,
+                    blocked=new_blocked,
                 )
-                return consumed, snap
+                self._prev_motion_outcome_tuple = (new_blocked, new_reached, cur_he, m_seq_i)
+
+    def build_delta_s1_context(
+        self,
+        snap: LiveObsSnapshot,
+        post_state_info: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Build `(prev_frame, delta_telemetry)` matching `#804/#806/#807` interface for Delta-Frame S1 (P1-11: epoch-bound & deep-copied!)."""
+        with self._state_lock:
+            pm = self._prev_motion
+        if pm.motion_seq <= 0 or pm.hard_epoch != snap.hard_epoch:
+            return None, None
+        prev_imgs: Dict[str, Any] = {}
+        if _has_valid_rgb_image(pm.primary_rgb):
+            prev_imgs["primary"] = _copy_rgb(pm.primary_rgb)
+        if _has_valid_rgb_image(pm.wrist_rgb):
+            prev_imgs["wrist"] = _copy_rgb(pm.wrist_rgb)
+        if _has_valid_rgb_image(pm.left_wrist_rgb):
+            prev_imgs["left_wrist"] = _copy_rgb(pm.left_wrist_rgb)
+        prev_frame: Optional[Dict[str, Any]] = prev_imgs if prev_imgs else None
+
+        cur_tcp = snap.tcp_xyz
+        cur_arms_tcp = snap.arms_tcp
+        cur_hold = snap.holding
+        cur_arms_hold = snap.arms_holding
+        if post_state_info:
+            ph = _plain_bool(post_state_info.get("holding"))
+            if cur_hold is None and ph is not None:
+                cur_hold = ph
+            if cur_arms_hold is None and isinstance(post_state_info.get("arms_holding"), Mapping):
+                cur_arms_hold = {str(k): _plain_bool(v) for k, v in post_state_info["arms_holding"].items()}
+
+        dtcp_xyz: Any = None
+        dtcp_m: Optional[float] = None
+        if pm.arms_tcp and cur_arms_tcp:
+            arm_d: Dict[str, List[float]] = {}
+            max_d = 0.0
+            for ak in ("left", "right"):
+                p0 = pm.arms_tcp.get(ak)
+                p1 = cur_arms_tcp.get(ak)
+                if _is_finite_xyz(p0) and _is_finite_xyz(p1):
+                    dvec = [round(float(p1[i]) - float(p0[i]), 4) for i in range(3)]  # type: ignore[index]
+                    arm_d[ak] = dvec
+                    max_d = max(max_d, math.sqrt(dvec[0] ** 2 + dvec[1] ** 2 + dvec[2] ** 2))
+            if arm_d:
+                dtcp_xyz = arm_d
+                dtcp_m = round(max_d, 4)
+        elif _is_finite_xyz(pm.tcp_xyz) and _is_finite_xyz(cur_tcp):
+            dvec = [round(float(cur_tcp[i]) - float(pm.tcp_xyz[i]), 4) for i in range(3)]  # type: ignore[index]
+            dtcp_xyz = dvec
+            dtcp_m = round(math.sqrt(dvec[0] ** 2 + dvec[1] ** 2 + dvec[2] ** 2), 4)
+
+        hold_prev: Any = dict(pm.arms_holding) if pm.arms_holding else pm.holding
+        hold_curr: Any = dict(cur_arms_hold) if cur_arms_hold else cur_hold
+        delta_tel: Dict[str, Any] = {
+            "last_action": str(pm.action_summary or snap.active_summary or "")[:180],
+            "delta_tcp_xyz": dtcp_xyz,
+            "dtcp_xyz": dtcp_xyz,
+            "delta_tcp_m": dtcp_m,
+            "tcp_prev": ([round(float(v), 4) for v in pm.tcp_xyz] if _is_finite_xyz(pm.tcp_xyz) else None),
+            "tcp_curr": ([round(float(v), 4) for v in cur_tcp] if _is_finite_xyz(cur_tcp) else None),
+            "holding_prev": hold_prev,
+            "holding_curr": hold_curr,
+            "arms_holding_prev": (dict(pm.arms_holding) if pm.arms_holding else None),
+            "arms_holding_curr": (dict(cur_arms_hold) if cur_arms_hold else None),
+            "motion_duration_s": round(float(pm.motion_duration_s), 3),
+            "exec_status": str(pm.exec_status or "ok"),
+            "reached": pm.reached,
+            "blocked": pm.blocked,
+            "progress_ledger": (_detach_json_value(snap.progress_ledger) if snap.progress_ledger else None),
+        }
+        return prev_frame, delta_tel
+
+    def submit_background_coro(self, coro: Any) -> Any:
+        """Schedule a pure-async coroutine (ZERO session/IK access!) on the persistent scheduler event loop."""
+        with self._state_lock:
+            loop = self._loop
+            if self._closed or self._stop_event.is_set() or loop is None:
+                if inspect.iscoroutine(coro):
+                    coro.close()
+                return None
+        try:
+            return asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            if inspect.iscoroutine(coro):
+                coro.close()
+            return None
 
     def arrival_seq(self) -> int:
         with self._state_lock:
             return self._arrival_seq
+
+    def update_progress_ledger(self, ledger: Optional[Mapping[str, Any]]) -> LiveObsSnapshot:
+        """Wave-3: Publish sanitized immutable episode progress ledger for Deep Async S2 & Subgoal-Aware S1."""
+        san = _sanitize_progress_ledger(ledger)
+        with self._state_lock:
+            prev = self._live_snap
+            snap = LiveObsSnapshot(
+                obs_epoch=prev.obs_epoch,
+                hard_epoch=prev.hard_epoch,
+                turn_seq=prev.turn_seq,
+                motion_seq=prev.motion_seq,
+                committed_seq=prev.committed_seq,
+                obs_ts=prev.obs_ts,
+                rgb_ts=prev.rgb_ts,
+                primary_rgb_ts=prev.primary_rgb_ts,
+                wrist_rgb_ts=prev.wrist_rgb_ts,
+                left_wrist_rgb_ts=prev.left_wrist_rgb_ts,
+                primary_rgb=prev.primary_rgb,
+                wrist_rgb=prev.wrist_rgb,
+                left_wrist_rgb=prev.left_wrist_rgb,
+                projectors=prev.projectors,
+                tcp_xyz=prev.tcp_xyz,
+                arms_tcp=prev.arms_tcp,
+                holding=prev.holding,
+                arms_holding=prev.arms_holding,
+                active_summary=prev.active_summary,
+                active_code=prev.active_code,
+                active_actions=prev.active_actions,
+                conv_wire=prev.conv_wire,
+                tools=prev.tools,
+                task_description=prev.task_description,
+                is_in_motion=prev.is_in_motion,
+                progress_ledger=san,
+            )
+            self._live_snap = snap
+            return snap
 
     def update_conversation_context(
         self,
@@ -2242,20 +1203,45 @@ class ContinuousS2Scheduler:
                 tools=tuple(copy.deepcopy(dict(t)) for t in tools),
                 task_description=str(task_description or prev.task_description),
                 is_in_motion=prev.is_in_motion,
+                progress_ledger=prev.progress_ledger,
             )
             self._live_snap = snap
-            # Pause speculative spawns during pure perception/finish cells (guaranteed to hard-invalidate 4ms later!)
-            self._context_invalidated = is_non_action_cell
+            deep_age = self._cfg.deep_max_turn_age if self._cfg.dual_speed_enabled else 0
+            deep_inflight_survived = 0
+            # Wave-3.2: Under dual-speed cross-turn survival, pause NEW spawns during pure perception cells
+            # without setting `_context_invalidated` (which would abort streaming `deep_subgoal_next` futures!).
+            if is_non_action_cell:
+                if deep_age > 0:
+                    self._spawn_paused_for_non_action = True
+                else:
+                    self._context_invalidated = True
+                    self._spawn_paused_for_non_action = False
+            else:
+                self._context_invalidated = False
+                self._spawn_paused_for_non_action = False
             if is_committed_action:
-                # v3.9.1 (#698/#701): Cancel obsolete in-flight slots from earlier turns & flush earlier-turn stale pool
-                # so Slot 0 (fastest contingency_nominal ~1.2s) launches at t+0.00s on the new live action!
-                stale_tasks = [
-                    rec.task for rec in self._inflight.values() if rec.turn_seq < int(turn_seq) and rec.task is not None
-                ]
-                removed_cands = self._pool.drain_below_turn_seq(int(turn_seq))
+                # v3.9.1 (#698/#701) + Wave-3.2: Cancel obsolete earlier-turn slots & flush earlier-turn pool
+                # while allowing `deep_subgoal_next` to survive across up to `deep_max_turn_age` fast turns!
+                new_ts_i = int(turn_seq)
+                stale_tasks = []
+                for rec in self._inflight.values():
+                    if rec.turn_seq < new_ts_i:
+                        if (
+                            deep_age > 0
+                            and rec.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES
+                            and rec.turn_seq > 0
+                            and 0 <= (new_ts_i - rec.turn_seq) <= deep_age
+                        ):
+                            deep_inflight_survived += 1
+                            continue
+                        if rec.task is not None:
+                            stale_tasks.append(rec.task)
+                removed_cands = self._pool.drain_below_turn_seq(new_ts_i, deep_max_turn_age=deep_age)
                 self._rr_slot_cursor = 0
                 self._last_spawn_ts = 0.0
                 loop = self._loop
+        if deep_inflight_survived > 0:
+            self._pool.record_deep_survived_cross_turn(deep_inflight_survived)
         for c in removed_cands:
             self._pool._record_evict(c, "superseded_turn")
         if loop is not None and stale_tasks:
@@ -2339,8 +1325,29 @@ class ContinuousS2Scheduler:
                 tools=prev.tools,
                 task_description=prev.task_description,
                 is_in_motion=bool(is_in_motion) if is_in_motion is not None else prev.is_in_motion,
+                progress_ledger=prev.progress_ledger,
             )
             self._live_snap = snap
+            # P1-11: Capture deep-copied pre-motion RGB & epoch-bound state snapshot on new motion start!
+            if bool(is_in_motion) and snap.motion_seq > 0 and (
+                snap.motion_seq != self._prev_motion.motion_seq or snap.hard_epoch != self._prev_motion.hard_epoch
+            ):
+                self._prev_motion = _PrevMotionContext(
+                    hard_epoch=snap.hard_epoch,
+                    motion_seq=snap.motion_seq,
+                    primary_rgb=_copy_rgb(eff_p) if eff_p is not None else None,
+                    wrist_rgb=_copy_rgb(eff_w) if eff_w is not None else None,
+                    left_wrist_rgb=_copy_rgb(eff_lw) if eff_lw is not None else None,
+                    tcp_xyz=snap.tcp_xyz,
+                    arms_tcp=dict(snap.arms_tcp) if snap.arms_tcp else None,
+                    holding=snap.holding,
+                    arms_holding=dict(snap.arms_holding) if snap.arms_holding else None,
+                    action_summary=snap.active_summary,
+                    motion_start_ts=now,
+                    motion_duration_s=0.0,
+                    exec_status="ok",
+                )
+                self._prev_motion_outcome_tuple = None
         self._notify_loop()
         return snap
 
@@ -2376,8 +1383,13 @@ class ContinuousS2Scheduler:
                 tools=prev.tools,
                 task_description=prev.task_description,
                 is_in_motion=False,
+                progress_ledger=prev.progress_ledger,
             )
             self._context_invalidated = True
+            self._spawn_paused_for_non_action = False
+            self._soft_epoch += 1
+            self._prev_motion = _PrevMotionContext()
+            self._prev_motion_outcome_tuple = None
             # Lock order: _state_lock -> _pool._lock (strict DAG, zero cycle)
             removed = self._pool.drain_below_hard_epoch(new_hard)
             stale_tasks = [
@@ -2395,6 +1407,132 @@ class ContinuousS2Scheduler:
                     pass
         self._notify_loop()
         return new_hard
+
+    def invalidate_perception_soft(self, reason: str) -> int:
+        """Wave-3.2: Soft zero-motion perception invalidation — drains/cancels non-`deep_subgoal_next` entries &
+        in-flight tasks and pauses new spawns WITHOUT bumping `hard_epoch`, so slow `deep_subgoal_next` plans survive
+        read-only perception ops (`measure`/`find`/`to_world`/`to_pixel`/`look_crop`) until live RGB Delta-S1 checks them."""
+        if not (self._cfg.dual_speed_enabled and self._cfg.deep_max_turn_age > 0):
+            return self.invalidate_hard(reason)
+        safe_reason = _sanitize_status_reason(reason)
+        kept_deep_inflight = 0
+        with self._state_lock:
+            prev = self._live_snap
+            cur_hard = prev.hard_epoch
+            self._live_snap = LiveObsSnapshot(
+                obs_epoch=prev.obs_epoch + 1,
+                hard_epoch=cur_hard,
+                turn_seq=prev.turn_seq,
+                motion_seq=prev.motion_seq,
+                committed_seq=prev.committed_seq,
+                obs_ts=prev.obs_ts,
+                rgb_ts=prev.rgb_ts,
+                primary_rgb_ts=prev.primary_rgb_ts,
+                wrist_rgb_ts=prev.wrist_rgb_ts,
+                left_wrist_rgb_ts=prev.left_wrist_rgb_ts,
+                primary_rgb=prev.primary_rgb,
+                wrist_rgb=prev.wrist_rgb,
+                left_wrist_rgb=prev.left_wrist_rgb,
+                projectors=prev.projectors,
+                tcp_xyz=prev.tcp_xyz,
+                arms_tcp=prev.arms_tcp,
+                holding=prev.holding,
+                arms_holding=prev.arms_holding,
+                active_summary="",
+                active_code="",
+                active_actions=(),
+                conv_wire=prev.conv_wire,
+                tools=prev.tools,
+                task_description=prev.task_description,
+                is_in_motion=False,
+                progress_ledger=prev.progress_ledger,
+            )
+            self._spawn_paused_for_non_action = True
+            self._soft_epoch += 1
+            self._prev_motion = _PrevMotionContext()
+            self._prev_motion_outcome_tuple = None
+            # Lock order: _state_lock -> _pool._lock (strict DAG, zero cycle)
+            deep_age = self._cfg.deep_max_turn_age
+            removed, _kept_deep_pool = self._pool.drain_non_deep(
+                current_turn_seq=prev.turn_seq,
+                deep_max_turn_age=deep_age,
+            )
+            stale_tasks = []
+            for rec in self._inflight.values():
+                if rec.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES and rec.hard_epoch == cur_hard:
+                    turn_ok = (rec.turn_seq == prev.turn_seq) or (
+                        rec.turn_seq > 0 and prev.turn_seq > 0 and 0 <= (prev.turn_seq - rec.turn_seq) <= deep_age
+                    )
+                    if turn_ok:
+                        kept_deep_inflight += 1
+                        continue
+                if rec.task is not None:
+                    stale_tasks.append(rec.task)
+            loop = self._loop
+            self._pool_cond.notify_all()
+        if kept_deep_inflight > 0:
+            self._pool.record_deep_survived_perception_op(kept_deep_inflight)
+        for c in removed:
+            self._pool._record_evict(c, safe_reason)
+        if loop is not None and stale_tasks:
+            for t in stale_tasks:
+                try:
+                    loop.call_soon_threadsafe(t.cancel)
+                except RuntimeError:
+                    pass
+        self._notify_loop()
+        return cur_hard
+
+    def latest_motion_outcome(
+        self, hard_epoch: int, motion_seq: int
+    ) -> Optional[Tuple[Optional[bool], Optional[bool], int, int]]:
+        """P1-03: Return authenticated `(blocked, reached, origin_hard_epoch, origin_motion_seq)` strictly when
+        `_prev_motion` matches `(hard_epoch, motion_seq)`, else `None`."""
+        with self._state_lock:
+            pm = self._prev_motion
+            if pm.motion_seq > 0 and pm.hard_epoch == int(hard_epoch) and pm.motion_seq == int(motion_seq):
+                return (pm.blocked, pm.reached, pm.hard_epoch, pm.motion_seq)
+            return None
+
+    def nothink_latency_p75_s(self) -> Optional[float]:
+        """Return rolling p75 completion latency (s) of admitted NoThink S2 slots, or None if < 3 samples."""
+        with self._state_lock:
+            if len(self._nothink_latencies) < 3:
+                return None
+            sl = sorted(self._nothink_latencies)
+            return sl[min(len(sl) - 1, int(0.75 * (len(sl) - 1)))]
+
+    def inflight_join_eta_info(
+        self,
+        hard_epoch: int,
+        *,
+        min_obs_epoch: int = 0,
+        allowed_branch_prefixes: Optional[Tuple[str, ...]] = None,
+    ) -> Tuple[bool, Optional[float], Optional[float]]:
+        """Wave-2 Adaptive ETA-Aware `join_wait`: return `(has_healthy, oldest_healthy_age_s, l_s2_p75_s)`."""
+        now = time.monotonic()
+        with self._state_lock:
+            matching = [
+                rec
+                for rec in self._inflight.values()
+                if rec.hard_epoch == hard_epoch
+                and rec.obs_epoch >= min_obs_epoch
+                and (
+                    not allowed_branch_prefixes
+                    or any(rec.branch_type.startswith(p) for p in allowed_branch_prefixes)
+                )
+            ]
+            if not matching:
+                return False, None, None
+            nt = [r for r in matching if not r.enable_thinking]
+            ref = nt if nt else matching
+            oldest_age = max(0.0, now - min(r.spawn_ts for r in ref))
+            if len(self._nothink_latencies) >= 3:
+                sl = sorted(self._nothink_latencies)
+                l_p75 = sl[min(len(sl) - 1, int(0.75 * (len(sl) - 1)))]
+            else:
+                l_p75 = min(float(self._cfg.adaptive_join_max_s), max(float(self._cfg.join_wait_s), 1.5))
+            return True, oldest_age, l_p75
 
     def has_healthy_inflight(
         self,
@@ -2414,6 +1552,25 @@ class ContinuousS2Scheduler:
                 return True
             return False
 
+    def has_distinct_branch_inflight(
+        self,
+        hard_epoch: int,
+        existing_branches: Sequence[str],
+        *,
+        allowed_branch_prefixes: Optional[Tuple[str, ...]] = None,
+    ) -> bool:
+        """Wave-3 Multi-Candidate Gather: True iff a same-epoch in-flight slot has a distinct branch_type."""
+        existing = {str(b) for b in existing_branches}
+        with self._state_lock:
+            for rec in self._inflight.values():
+                if rec.hard_epoch != hard_epoch:
+                    continue
+                if allowed_branch_prefixes and not any(rec.branch_type.startswith(p) for p in allowed_branch_prefixes):
+                    continue
+                if rec.branch_type not in existing:
+                    return True
+            return False
+
     def wait_for_inflight_join(
         self,
         hard_epoch: int,
@@ -2422,24 +1579,28 @@ class ContinuousS2Scheduler:
         after_seq: Optional[int] = None,
         min_obs_epoch: int = 0,
         allowed_branch_prefixes: Optional[Tuple[str, ...]] = None,
+        exclude_branches: Optional[Set[str]] = None,
         stop: Callable[[], bool] = lambda: False,
     ) -> Tuple[bool, int, float]:
         """Block up to `timeout_s` waiting for the next healthy in-flight staggered S2 request (NEVER calls `stop()` under lock)."""
         t0 = time.monotonic()
         start_seq = self.arrival_seq() if after_seq is None else int(after_seq)
-        if timeout_s <= 0.0:
+        # E-P1-02: Fail closed on non-finite or non-positive timeout_s!
+        to_f = _strict_finite_float(timeout_s)
+        if to_f is None or to_f <= 0.0:
             return False, start_seq, 0.0
-        deadline = t0 + float(timeout_s)
+        deadline = t0 + to_f
         while True:
             if stop():
                 return False, self.arrival_seq(), max(0.0, time.monotonic() - t0)
             with self._pool_cond:
                 if self._closed or self._disabled_due_to_error:
                     return False, self._arrival_seq, max(0.0, time.monotonic() - t0)
-                if self._arrival_seq > start_seq:
-                    return True, self._arrival_seq, max(0.0, time.monotonic() - t0)
+                # E-P1-01: Check hard_epoch BEFORE arrival_seq so epoch rollover ALWAYS aborts wait!
                 if self._live_snap.hard_epoch != hard_epoch:
                     return False, self._arrival_seq, max(0.0, time.monotonic() - t0)
+                if self._arrival_seq > start_seq:
+                    return True, self._arrival_seq, max(0.0, time.monotonic() - t0)
                 any_matching = any(
                     rec.hard_epoch == hard_epoch
                     and rec.obs_epoch >= min_obs_epoch
@@ -2447,6 +1608,7 @@ class ContinuousS2Scheduler:
                         not allowed_branch_prefixes
                         or any(rec.branch_type.startswith(p) for p in allowed_branch_prefixes)
                     )
+                    and (not exclude_branches or rec.branch_type not in exclude_branches)
                     for rec in self._inflight.values()
                 )
                 if not any_matching:
@@ -2540,13 +1702,39 @@ class ContinuousS2Scheduler:
             self._rr_ep_cursor += 1
         return eps[idx], model, key
 
-    def _pick_next_slot(self) -> Optional[SlotSpec]:
+    def _active_phase_slots(self, snap: LiveObsSnapshot) -> Tuple[SlotSpec, ...]:
+        """Wave-3 Dual-Speed (`CAG_DUAL_SPEED=1`) or Wave-2 Phase-Conditioned (`CAG_PHASE_MATRIX=1`) slot matrix."""
+        if self._cfg.dual_speed_enabled:
+            phase = _classify_active_phase(snap.active_actions, snap.active_code)
+            mat = self._dual_speed_matrices.get(phase, self._dual_speed_matrices["other"])
+            return mat[: max(1, min(len(mat), self._effective_concurrency))]
+        if not self._cfg.phase_matrix_enabled:
+            return self._slots
+        phase = _classify_active_phase(snap.active_actions, snap.active_code)
+        if phase == "grasp_close":
+            mat = PHASE_GRASP_CLOSE_MATRIX
+        elif phase == "goto":
+            mat = PHASE_GOTO_MATRIX
+        else:
+            mat = PHASE_OTHER_MATRIX
+        return mat[: max(1, min(len(mat), self._effective_concurrency))]
+
+    def _pick_next_slot(self, snap: Optional[LiveObsSnapshot] = None) -> Optional[SlotSpec]:
         with self._state_lock:
-            n = len(self._slots)
+            eff_snap = snap if snap is not None else self._live_snap
+            slots = self._active_phase_slots(eff_snap)
+            n = len(slots)
             for offset in range(n):
                 idx = (self._rr_slot_cursor + offset) % n
-                sl = self._slots[idx]
+                sl = slots[idx]
                 if sl.slot_id not in self._inflight_slots:
+                    if (
+                        sl.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES
+                        and self._cfg.dual_speed_enabled
+                        and self._cfg.deep_max_turn_age > 0
+                        and self._pool.has_fresh_deep_subgoal(eff_snap, max_turn_age=1)
+                    ):
+                        continue
                     self._rr_slot_cursor = (idx + 1) % n
                     return sl
             return None
@@ -2566,6 +1754,9 @@ class ContinuousS2Scheduler:
 
         active_tasks: Set[asyncio.Task[Any]] = set()
         async with httpx.AsyncClient(**client_kwargs) as client:
+            with self._state_lock:
+                self._async_client = client
+                self._active_tasks = active_tasks
             try:
                 while not self._stop_event.is_set():
                     self._maybe_spawn_one(client, active_tasks)
@@ -2578,6 +1769,9 @@ class ContinuousS2Scheduler:
                     else:
                         await asyncio.sleep(0.05)
             finally:
+                with self._state_lock:
+                    self._async_client = None
+                    self._active_tasks = None
                 for t in list(active_tasks):
                     if not t.done():
                         t.cancel()
@@ -2595,6 +1789,7 @@ class ContinuousS2Scheduler:
                 or self._disabled_due_to_error
                 or not self._armed
                 or self._context_invalidated
+                or self._spawn_paused_for_non_action
                 or self._live_s2_active
             ):
                 return
@@ -2604,14 +1799,14 @@ class ContinuousS2Scheduler:
             # P1-12: Never append user context directly after an unresolved assistant tool call
             if _ends_with_unresolved_tool_call(snap.conv_wire):
                 return
-            if len(self._inflight) >= self._cfg.concurrency:
+            if len(self._inflight) >= self._effective_concurrency:
                 return
             elapsed = now - self._last_spawn_ts
             min_gap = self._cfg.stagger_s * 0.5 if snap.obs_epoch > self._last_spawn_obs_epoch else self._cfg.stagger_s
             if self._last_spawn_ts > 0.0 and elapsed < min_gap:
                 return
 
-        slot = self._pick_next_slot()
+        slot = self._pick_next_slot(snap)
         if slot is None:
             return
         ep_url, model_name, api_key = self._pick_endpoint(slot)
@@ -2624,8 +1819,9 @@ class ContinuousS2Scheduler:
                 or self._disabled_due_to_error
                 or not self._armed
                 or self._context_invalidated
+                or self._spawn_paused_for_non_action
                 or self._live_s2_active
-                or len(self._inflight) >= self._cfg.concurrency
+                or len(self._inflight) >= self._effective_concurrency
             ):
                 return
             if slot.slot_id in self._inflight_slots:
@@ -2638,6 +1834,9 @@ class ContinuousS2Scheduler:
                 or not _extract_allowed_tool_names(snap.tools)
                 or _ends_with_unresolved_tool_call(snap.conv_wire)
             ):
+                return
+            # P1-01: Revalidate that `slot` still belongs to `_active_phase_slots(snap)` (prevents phase-switch TOCTOU!)
+            if slot not in self._active_phase_slots(snap):
                 return
             self._req_seq += 1
             req_id = f"cag-{self._req_seq:04d}-s{slot.slot_id}"
@@ -2652,6 +1851,8 @@ class ContinuousS2Scheduler:
                 hard_epoch=snap.hard_epoch,
                 spawn_ts=now,
                 turn_seq=snap.turn_seq,
+                soft_epoch=self._soft_epoch,
+                enable_thinking=bool(slot.enable_thinking),
             )
             self._inflight[req_id] = rec
             self._inflight_slots.add(slot.slot_id)
@@ -2682,16 +1883,15 @@ class ContinuousS2Scheduler:
         return msgs
 
     def _build_slot_messages_with_rgb_ts(
-        self, snap: LiveObsSnapshot, slot: SlotSpec
+        self, snap: LiveObsSnapshot, slot: SlotSpec, *, skip_synthetic_turn: bool = False
     ) -> Tuple[List[Dict[str, Any]], float, bool]:
         """Build S2 prompt messages excluding expired cameras, returning `(msgs, min_included_cam_ts, used_synthetic_no_rgb)`."""
         msgs: List[Dict[str, Any]] = [copy.deepcopy(dict(m)) for m in snap.conv_wire]
         tool_name = _extract_primary_tool_name(snap.tools)
 
         # Synthetic Turn-(t-1) anti-replay guard (#85/#93 + v3.9.1 #700 §2):
-        # Reuse `_build_synthetic_tool_outcome` on contingency_* slots so S2 sees the executed cell's projected outcome
-        # and emits ONLY the next-stage physical action instead of replaying Turn t-1!
-        raw_code = str(snap.active_code or "").strip()
+        # Skipped on post-motion fast-track replan (`skip_synthetic_turn=True`) where Turn-(t-1) is already in conv_wire!
+        raw_code = "" if skip_synthetic_turn else str(snap.active_code or "").strip()
         injected_synthetic = False
         if raw_code and msgs:
             tail_role = str(msgs[-1].get("role") or "").strip().lower()
@@ -2736,24 +1936,48 @@ class ContinuousS2Scheduler:
                         snap.active_actions,
                         snap.tcp_xyz,
                     )
-                    # v3.9.2 (#722 / P1-03): Hypothetical completion phrasing strictly on nominal_success!
-                    if slot.scenario_label == "nominal_success" and n_phys_steps > 0 and steps_summary:
+                    # v3.9.2 (#722 / P1-03) + Wave-3 Dual-Speed: Hypothetical completion phrasing strictly on nominal/grasp_ok/deep_subgoal_next!
+                    if slot.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES and n_phys_steps > 0 and steps_summary:
+                        status_txt += (
+                            f"\nHypothetical nominal completion of ALL {n_phys_steps} step(s) in this cell: {steps_summary}. "
+                            f"Do NOT repeat ANY step above; inspect the `[Progress Ledger]` and live RGB to emit the NEXT "
+                            f"subgoal step (direct motion or clean grounded perception relocalization if a new object must be found)."
+                        )
+                    elif slot.scenario_label in ("nominal_success", "grasp_ok") and n_phys_steps > 0 and steps_summary:
                         status_txt += (
                             f"\nHypothetical nominal completion of ALL {n_phys_steps} step(s) in this cell: {steps_summary}. "
                             f"Do NOT repeat ANY step above (including intermediate gripper or lift calls); "
                             f"emit ONLY the NEXT stage after step {n_phys_steps}."
+                        )
+                    elif slot.branch_type in _GRASP_FAIL_BRANCH_TYPES:
+                        status_txt = (
+                            f"Hypothetical physical outcome: GRASP FAILED (`holding=False`, gripper closed empty or object slipped "
+                            f"during: {steps_summary or snap.active_summary or _extract_code_summary(raw_code)}). "
+                            f"Do NOT lift or transport empty air; emit a safe recovery (`gripper('open')` + vertical retract/re-approach"
+                            + (" or grounded `find()`/`measure()` if the target shifted)." if slot.allow_perception_relocalize else ").")
+                        )
+                    elif slot.branch_type in _BLOCKED_RETRACT_BRANCH_TYPES:
+                        status_txt = (
+                            f"Hypothetical physical outcome: MOVE BLOCKED / NOT REACHED (`blocked=True` or `reached=False` "
+                            f"during: {steps_summary or snap.active_summary or _extract_code_summary(raw_code)}). "
+                            f"Do NOT push into the obstacle; emit a safe vertical clearance lift / retract-and-reapproach"
+                            + (" (or grounded perception relocalization if occluded)." if slot.allow_perception_relocalize else " motion.")
                         )
                 else:
                     # P1-03: On live_fresh_*, label steps strictly as planned in-flight (never claim conditional steps already ran)!
                     if n_phys_steps > 0 and steps_summary:
                         status_txt = (
                             f"IN-FLIGHT (currently executing cell, planned steps: {steps_summary}). "
-                            f"Verify the actual physical state from the latest live RGB frames below and emit ONLY the NEXT distinct physical action."
+                            f"Your proposed cell runs ONLY AFTER the active cell finishes: do NOT repeat ANY step above "
+                            f"and do NOT call find/measure/to_world/to_pixel/look/state. Using the latest live RGB frames "
+                            f"below and 3D coordinates/variables already in the REPL history, emit ONLY the NEXT distinct physical motion."
                         )
                     else:
                         status_txt = (
                             f"IN-FLIGHT (currently executing cell: {snap.active_summary or _extract_code_summary(raw_code)}). "
-                            f"Verify the actual physical state from the latest live RGB frames below and emit ONLY the NEXT distinct physical action."
+                            f"Your proposed cell runs ONLY AFTER the active cell finishes: do NOT repeat it and "
+                            f"do NOT call find/measure/to_world/to_pixel/look/state. Using the latest live RGB frames "
+                            f"below and 3D coordinates/variables already in the REPL history, emit ONLY the NEXT distinct physical motion."
                         )
                 msgs.append(
                     {
@@ -2781,6 +2005,12 @@ class ContinuousS2Scheduler:
             state_lines.append(
                 f"CURRENTLY EXECUTING CELL (will finish before your code runs): {snap.active_summary}"
             )
+        if snap.progress_ledger and (
+            slot.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES or slot.branch_type in _OUTCOME_GATED_RECOVERY_BRANCHES
+        ):
+            ledger_txt = _format_progress_ledger_text(snap.progress_ledger)
+            if ledger_txt:
+                state_lines.append(ledger_txt)
         state_lines.append(slot.scenario_prompt)
         if self._cfg.macro_chunk:
             state_lines.append(MACRO_CHUNK_GUIDANCE)
@@ -2788,9 +2018,14 @@ class ContinuousS2Scheduler:
         parts: List[Dict[str, Any]] = [{"type": "text", "text": "\n".join(state_lines)}]
         now_img = time.monotonic()
         included_cam_ts: List[float] = []
-        # #119/#120: On contingency_* slots with synthetic Turn-(t-1) completion, do NOT re-attach pre-motion RGB
-        # after the simulated post-motion tool outcome (avoids contradicting the outcome and causing stale_replay!).
-        attach_live_rgb = slot.branch_type.startswith("live_fresh") or (not injected_synthetic)
+        # #119/#120 + Wave-3: Do NOT attach pre-motion RGB on fast NoThink contingency slots with synthetic completion;
+        # DO attach live RGB on `live_fresh_*` and Wave-3 deep reasoning slots (`deep_subgoal_next`, `deep_grasp_fail`, `deep_blocked_retract`).
+        attach_live_rgb = (
+            slot.branch_type.startswith("live_fresh")
+            or slot.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES
+            or slot.branch_type in ("deep_grasp_fail", "deep_blocked_retract")
+            or (not injected_synthetic)
+        )
         if attach_live_rgb:
             for label, rgb, cam_ts in (
                 ("primary", snap.primary_rgb, snap.primary_rgb_ts),
@@ -2812,7 +2047,7 @@ class ContinuousS2Scheduler:
                     parts.append({"type": "text", "text": f"[live_{label}_rgb]"})
                     parts.append({"type": "image_url", "image_url": {"url": data_url}})
         used_rgb_ts = min(included_cam_ts) if included_cam_ts else 0.0
-        used_synthetic_no_rgb = bool(injected_synthetic and (not attach_live_rgb) and (not included_cam_ts))
+        used_synthetic_no_rgb = bool(injected_synthetic and (not included_cam_ts))
         if msgs and str(msgs[-1].get("role") or "").strip().lower() == "user":
             tail_u = dict(msgs[-1])
             prev_c = tail_u.get("content")
@@ -2837,8 +2072,13 @@ class ContinuousS2Scheduler:
         model_name: str,
         api_key: str,
         tool_name: str,
+        *,
+        skip_synthetic_turn: bool = False,
+        request_timeout_override_s: Optional[float] = None,
     ) -> Tuple[Optional[float], List[str], List[str], Dict[int, Dict[str, str]], Optional[str], Dict[str, Any], bool, float, bool]:
-        msgs, used_rgb_ts, used_synthetic_no_rgb = self._build_slot_messages_with_rgb_ts(snap, slot)
+        msgs, used_rgb_ts, used_synthetic_no_rgb = self._build_slot_messages_with_rgb_ts(
+            snap, slot, skip_synthetic_turn=skip_synthetic_turn
+        )
         allowed_tool_names = _extract_allowed_tool_names(snap.tools)
         tc_mode = self._cfg.tool_choice_mode
         if not snap.tools or not allowed_tool_names:
@@ -2850,13 +2090,23 @@ class ContinuousS2Scheduler:
         else:
             eff_tool_choice = "auto"
 
+        eff_temp = (
+            float(slot.temperature)
+            if slot.temperature is not None
+            else (0.4 if slot.branch_type.startswith("live_fresh") else 0.2)
+        )
+        eff_max_tokens = (
+            max(64, min(int(slot.max_tokens), int(self._cfg.bg_max_tokens)))
+            if (not slot.enable_thinking)
+            else int(slot.max_tokens)
+        )
         payload: Dict[str, Any] = {
             "model": model_name,
             "messages": msgs,
             "tools": list(snap.tools),
             "tool_choice": eff_tool_choice,
-            "max_tokens": int(slot.max_tokens),
-            "temperature": 0.4 if slot.branch_type.startswith("live_fresh") else 0.2,
+            "max_tokens": eff_max_tokens,
+            "temperature": eff_temp,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
@@ -2881,27 +2131,48 @@ class ContinuousS2Scheduler:
         raw_usage: Dict[str, Any] = {}
         saw_done = False
 
+        req_to = float(request_timeout_override_s) if request_timeout_override_s is not None else self._cfg.request_timeout_s
         async with client.stream(
             "POST",
             url,
             json=payload,
             headers=headers,
-            timeout=self._cfg.request_timeout_s,
+            timeout=req_to,
         ) as resp:
             resp.raise_for_status()
             ce = str(resp.headers.get("content-encoding") or "").strip().lower()
             if ce and ce != "identity":
                 raise ValueError("unsupported_content_encoding")
 
+            is_deep_protected_stream = (
+                self._cfg.dual_speed_enabled
+                and self._cfg.deep_max_turn_age > 0
+                and slot.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES
+            )
+
+            def _soft_or_hard_stale() -> bool:
+                with self._state_lock:
+                    if self._closed or self._context_invalidated or self._live_snap.hard_epoch != rec.hard_epoch:
+                        return True
+                    if (not is_deep_protected_stream) and self._soft_epoch != rec.soft_epoch:
+                        return True
+                    return False
+
             async def _iter_raw_chunks() -> Any:
                 if getattr(resp, "is_stream_consumed", False):
+                    if _soft_or_hard_stale():
+                        raise asyncio.CancelledError()
                     raw_b = resp.content
                     if len(raw_b) > _MAX_RESPONSE_BYTES:
                         raise RuntimeError("response_too_large")
                     for off in range(0, len(raw_b), 65536):
+                        if _soft_or_hard_stale():
+                            raise asyncio.CancelledError()
                         yield raw_b[off : off + 65536]
                     return
                 async for ch in resp.aiter_raw():
+                    if _soft_or_hard_stale():
+                        raise asyncio.CancelledError()
                     yield ch
 
             ctype = str(resp.headers.get("content-type") or "").lower()
@@ -3082,7 +2353,17 @@ class ContinuousS2Scheduler:
         try:
             # P1-03: Immediate guard against hard_invalidation occurring right at task startup
             with self._state_lock:
-                if self._closed or self._context_invalidated or self._live_snap.hard_epoch != rec.hard_epoch:
+                is_deep_protected = (
+                    self._cfg.dual_speed_enabled
+                    and self._cfg.deep_max_turn_age > 0
+                    and slot.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES
+                )
+                if (
+                    self._closed
+                    or self._context_invalidated
+                    or self._live_snap.hard_epoch != rec.hard_epoch
+                    or ((not is_deep_protected) and self._soft_epoch != rec.soft_epoch)
+                ):
                     raise asyncio.CancelledError()
 
             # P1-05: Overall per-request wall deadline (prevents SSE keepalives from pinning slots indefinitely!)
@@ -3182,6 +2463,7 @@ class ContinuousS2Scheduler:
                 branch_type=slot.branch_type,
             )
 
+            cand_kind = _classify_code_kind(code) if code else "action"
             cand = CAGCandidate(
                 req_id=rec.req_id,
                 slot_id=slot.slot_id,
@@ -3203,6 +2485,7 @@ class ContinuousS2Scheduler:
                 tcp_at_spawn=snap.tcp_xyz,
                 arms_tcp_at_spawn=(dict(snap.arms_tcp) if snap.arms_tcp else None),
                 active_target_tcp=_extract_last_goto_xyz(snap.active_actions),
+                active_arms_target_tcp=_extract_last_goto_xyz_by_arm(snap.active_actions),
                 holding_at_spawn=snap.holding,
                 arms_holding_at_spawn=(dict(snap.arms_holding) if snap.arms_holding else None),
                 expected_holding=exp_holding,
@@ -3210,20 +2493,31 @@ class ContinuousS2Scheduler:
                 trigger=trigger,
                 code=code,
                 reply=reply,
-                kind="action",
+                kind=cand_kind,
                 actions=actions,
                 prompt_tokens=prompt_tok,
                 completion_tokens=comp_tok,
                 reasoning_tokens=reas_tok,
             )
 
-            # P1-03 + v3.9.1: Atomic hard_epoch + turn_seq check + pool admission under single critical section
+            # P1-03 + v3.9.1 + Wave-3.2: Atomic hard_epoch + turn_seq check (with bounded cross-turn window for deep_subgoal_next)
             with self._state_lock:
+                deep_age = self._cfg.deep_max_turn_age if self._cfg.dual_speed_enabled else 0
+                if deep_age > 0 and slot.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES:
+                    turn_ok = (self._live_snap.turn_seq == rec.turn_seq) or (
+                        rec.turn_seq > 0 and 0 <= (self._live_snap.turn_seq - rec.turn_seq) <= deep_age
+                    )
+                else:
+                    turn_ok = self._live_snap.turn_seq == rec.turn_seq
+                soft_ok = (
+                    deep_age > 0 and slot.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES
+                ) or (self._soft_epoch == rec.soft_epoch)
                 still_valid_epoch = (
                     (not self._closed)
                     and (not self._context_invalidated)
                     and (self._live_snap.hard_epoch == rec.hard_epoch)
-                    and (self._live_snap.turn_seq == rec.turn_seq)
+                    and soft_ok
+                    and turn_ok
                 )
                 if not still_valid_epoch:
                     status = "stale_hard_epoch"
@@ -3260,6 +2554,10 @@ class ContinuousS2Scheduler:
                 self._completion_tokens_total += comp_tok
                 if admitted_cand is not None:
                     self._supply_done_ts.append(done_ts)
+                    if not slot.enable_thinking:
+                        lat_s = done_ts - rec.spawn_ts
+                        if math.isfinite(lat_s) and 0.0 < lat_s <= 30.0:
+                            self._nothink_latencies.append(lat_s)
         except asyncio.CancelledError:
             self._timeline.log_s2(
                 event="cancel",
@@ -3305,6 +2603,7 @@ class ContinuousS2Scheduler:
                 self._pool_cond.notify_all()
             self._notify_loop()
 
+
     def stats(self) -> Dict[str, Any]:
         with self._state_lock:
             avg_inf = (
@@ -3322,6 +2621,7 @@ class ContinuousS2Scheduler:
                 "cag_spawned": self._spawned_total,
                 "cag_completed": self._completed_total,
                 "cag_cancelled": self._cancelled_total,
+                "cag_cancelled_on_live_s2": self._cancelled_on_live_s2,
                 "cag_failed": self._failed_total,
                 "cag_avg_s2_inflight": avg_inf,
                 "cag_supply_interval_p50_s": supply_p50,
@@ -3332,7 +2632,7 @@ class ContinuousS2Scheduler:
 
 
 class ContinuousS1Consumer:
-    """Clock 2: Zero-wait / sub-second visual candidate discriminator with in-flight join & fast replan."""
+    """Clock 2: Sub-second visual candidate discriminator with adaptive in-flight join & multi-candidate gather."""
 
     def __init__(
         self,
@@ -3367,6 +2667,12 @@ class ContinuousS1Consumer:
         self._hits_fresh = 0
         self._hits_contingency = 0
         self._hits_joined = 0
+        self._hits_deep_subgoal = 0
+        self._deep_presented_to_s1 = 0
+        self._hits_recovery = 0
+        self._join_wait_extended = 0
+        self._multi_gather_waits = 0
+        self._multi_gather_hits = 0
         self._replans = 0
         self._low_conf = 0
         self._empty_misses = 0
@@ -3384,6 +2690,193 @@ class ContinuousS1Consumer:
             self._last_commit_tcp = None
             self._last_holding = None
 
+
+    def _build_s1_options_and_overlay(
+        self,
+        shown: Sequence[CAGCandidate],
+        snap: LiveObsSnapshot,
+    ) -> Tuple[Dict[str, CAGCandidate], List[Dict[str, Any]], Any]:
+        """Build S1 option dicts (with `branch_type`/`source_type`/`is_fresh`/`candidate_age_s`) + overlay RGB on main thread."""
+        letters = ["A", "B", "C", "D"]
+        colors = ["GREEN", "BLUE", "ORANGE", "CYAN"]
+        now_opt = time.monotonic()
+        opt_by_key: Dict[str, CAGCandidate] = {}
+        overlay_metas: List[Dict[str, Any]] = []
+        d2_options: List[Dict[str, Any]] = []
+        for idx, c in enumerate(list(shown)[: len(letters)]):
+            let = letters[idx]
+            col = colors[idx]
+            key = f"opt_{let.lower()}"
+            opt_by_key[key] = c
+            proj_targets: List[List[float]] = []
+            arm_hint: Optional[str] = None
+            for act in c.actions:
+                if act.get("arm") and arm_hint is None:
+                    arm_hint = str(act.get("arm"))
+                if act.get("fn") == "goto" and act.get("target_xyz") is not None:
+                    xyz = act.get("target_xyz")
+                    if isinstance(xyz, (list, tuple)) and len(xyz) >= 3:
+                        try:
+                            pt = [float(xyz[0]), float(xyz[1]), float(xyz[2])]
+                            if all(math.isfinite(v) for v in pt):
+                                proj_targets.append(pt)
+                        except (TypeError, ValueError):
+                            pass
+            overlay_metas.append(
+                {
+                    "option_id": let,
+                    "scenario_label": c.scenario_label,
+                    "color_name": col,
+                    "code": c.code,
+                    "targets_xyz": proj_targets,
+                    "arm": arm_hint,
+                }
+            )
+            opt_entry: Dict[str, Any] = {
+                "option_key": key,
+                "option_id": let,
+                "scenario_label": c.scenario_label,
+                "scenario_title": c.branch_type,
+                "branch_type": c.branch_type,
+                "source_type": c.branch_type,
+                "kind": str(c.kind or "action"),
+                "is_fresh": bool(c.is_fresh),
+                "candidate_age_s": round(max(0.0, now_opt - float(c.done_ts)), 3),
+                "color_name": col,
+                "match_hint": "",
+                "visual_trigger": c.trigger or c.branch_type,
+                "code": c.code,
+                "summary": _extract_code_summary(c.code, max_len=140),
+                "targets_xyz": proj_targets,
+                "arm": arm_hint,
+            }
+            if c.ik_verified:
+                opt_entry["ik_status"] = "IK_OK"
+            d2_options.append(opt_entry)
+
+        overlay_rgb: Any = None
+        if self._render_overlay_fn is not None:
+            try:
+                overlay_rgb = self._render_overlay_fn(overlay_metas)
+            except Exception:
+                overlay_rgb = None
+        if isinstance(overlay_rgb, dict) and "_overlay_meta" in overlay_rgb:
+            overlay_rgb = {k: v for k, v in overlay_rgb.items() if k != "_overlay_meta"}
+        if not _has_valid_rgb_image(overlay_rgb):
+            now_fb = time.monotonic()
+
+            def _cam_fresh(img: Any, cam_ts: float) -> bool:
+                return (
+                    _has_valid_rgb_image(img)
+                    and isinstance(cam_ts, (int, float))
+                    and math.isfinite(float(cam_ts))
+                    and float(cam_ts) > 0.0
+                    and (now_fb - float(cam_ts)) <= self._cfg.max_obs_age_s
+                )
+
+            fallback_imgs: Dict[str, Any] = {}
+            if _cam_fresh(snap.primary_rgb, snap.primary_rgb_ts):
+                fallback_imgs["primary"] = snap.primary_rgb
+            if _cam_fresh(snap.wrist_rgb, snap.wrist_rgb_ts):
+                fallback_imgs["wrist"] = snap.wrist_rgb
+            if _cam_fresh(snap.left_wrist_rgb, snap.left_wrist_rgb_ts):
+                fallback_imgs["left_wrist"] = snap.left_wrist_rgb
+            overlay_rgb = fallback_imgs if fallback_imgs else None
+        return opt_by_key, d2_options, overlay_rgb
+
+    def _d2_accepts_delta_context(self) -> bool:
+        """Skip unnecessary RGB copies in `build_delta_s1_context` when S1 client doesn't accept delta kwargs."""
+        if self._d2 is None or not hasattr(self._d2, "select_contingency"):
+            return False
+        try:
+            sig = inspect.signature(self._d2.select_contingency)
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                return True
+            return ("prev_frame" in sig.parameters) or ("delta_telemetry" in sig.parameters)
+        except (TypeError, ValueError):
+            return False
+
+    def _build_d2_select_kwargs(
+        self,
+        *,
+        overlay_rgb: Any,
+        timeout_s: float,
+        post_state_summary: str,
+        prev_frame: Any = None,
+        delta_telemetry: Optional[Mapping[str, Any]] = None,
+        selection_mode: str = "auto",
+        include_none_replan: bool = True,
+    ) -> Dict[str, Any]:
+        """Inspect `select_contingency` signature and pass only supported optional kwargs (100% backward-compatible)."""
+        d2_kwargs: Dict[str, Any] = {
+            "overlay_rgb": overlay_rgb,
+            "timeout_s": timeout_s,
+        }
+        opt_map: Dict[str, Any] = {
+            "post_state_summary": post_state_summary,
+            "prev_frame": prev_frame,
+            "delta_telemetry": delta_telemetry,
+            "selection_mode": selection_mode,
+            "include_none_replan": include_none_replan,
+        }
+        try:
+            sig = inspect.signature(self._d2.select_contingency)
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            for k, v in opt_map.items():
+                if has_varkw or k in sig.parameters:
+                    d2_kwargs[k] = v
+        except (TypeError, ValueError):
+            d2_kwargs["post_state_summary"] = post_state_summary
+        return d2_kwargs
+
+    @staticmethod
+    def _parse_s1_verdict(verdict: Any) -> Tuple[str, float, float]:
+        """P1-19: Guarded S1 probability & margin parsing (fail-closed on timed_out / NaN / inf / out-of-range!)."""
+        if bool(getattr(verdict, "timed_out", False)):
+            return "none_replan", 0.0, 0.0
+        choice = str(getattr(verdict, "choice", "none_replan") or "none_replan").strip().lower()
+        raw_probs = getattr(verdict, "probs", None)
+        probs: Dict[str, float] = {}
+        if isinstance(raw_probs, Mapping):
+            for pk, pv in raw_probs.items():
+                fv = float(pv)
+                if not (math.isfinite(fv) and 0.0 <= fv <= 1.0):
+                    raise ValueError("non_finite_s1_prob")
+                probs[str(pk).strip().lower()] = fv
+        raw_conf = probs.get(choice, getattr(verdict, "confidence", 0.0))
+        conf = float(raw_conf if raw_conf is not None else 0.0)
+        if not (math.isfinite(conf) and 0.0 <= conf <= 1.0):
+            raise ValueError("non_finite_s1_conf")
+        other_probs = [v for k, v in probs.items() if k != choice]
+        margin = conf - (max(other_probs) if other_probs else 0.0)
+        if not math.isfinite(margin):
+            raise ValueError("non_finite_s1_margin")
+        return choice, conf, margin
+
+    def _required_thresholds(self, chosen: CAGCandidate, *, outcome_matched: bool = False) -> Tuple[float, float]:
+        if chosen.branch_type in _FAST_NOMINAL_BRANCH_TYPES:
+            return self._cfg.min_prob, self._cfg.min_margin
+        if chosen.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES:
+            return (
+                max(_DEEP_SUBGOAL_MIN_PROB_FLOOR, float(self._cfg.deep_subgoal_min_prob)),
+                max(_DEEP_SUBGOAL_MIN_MARGIN_FLOOR, float(self._cfg.deep_subgoal_min_margin)),
+            )
+        if chosen.is_fresh:
+            return self._cfg.live_fresh_min_prob, self._cfg.live_fresh_min_margin
+        # Wave-2/Wave-3: Deterministically outcome-matched physical recovery slots (`deep_grasp_fail`/`contingency_grasp_fail`
+        # on `holding==False`, `deep_blocked_retract`/`contingency_blocked_retract` on `blocked or not reached`)
+        # use calibrated recovery floors (`>=0.70 / >=0.30`, default `0.75 / 0.35`).
+        if outcome_matched and chosen.branch_type in _OUTCOME_GATED_RECOVERY_BRANCHES:
+            return (
+                max(_RECOVERY_S1_MIN_PROB_FLOOR, float(self._cfg.recovery_s1_min_prob)),
+                max(_RECOVERY_S1_MIN_MARGIN_FLOOR, float(self._cfg.recovery_s1_min_margin)),
+            )
+        # P1-07: Immutable NomGate floor (>= 0.92 / >= 0.75) for ALL other non-nominal contingencies!
+        return (
+            max(_NOMGATE_MIN_PROB_FLOOR, float(self._cfg.non_nominal_min_prob)),
+            max(_NOMGATE_MIN_MARGIN_FLOOR, float(self._cfg.non_nominal_min_margin)),
+        )
+
     def select_or_join(
         self,
         *,
@@ -3395,14 +2888,24 @@ class ContinuousS1Consumer:
         estimated_live_s2_s: float = 5.0,
         deadline: Optional[float] = None,
         stop: Callable[[], bool] = lambda: False,
+        prefer_recovery: bool = False,
     ) -> CAGSelectionResult:
         """Consume best ready candidate from pool or join earliest healthy in-flight staggered S2."""
+        # E-P1-02: Validate deadline strictly at entry — nonfinite deadline fails closed immediately (0 S1, 0 waits, 0 consumes)!
+        eff_deadline: Optional[float] = None
+        if deadline is not None:
+            eff_deadline = _strict_finite_float(deadline)
+            if eff_deadline is None:
+                return CAGSelectionResult(hit=False, decision="deadline_expired")
+
         # v3.9.2 (#716/#717): Do not log misleading S1 "empty" events when CAG was intentionally paused on a perception turn!
         if self._scheduler.is_context_invalidated and self._pool.size() == 0:
             return CAGSelectionResult(hit=False, decision="paused_perception")
 
         self._rounds += 1
         snap = self._scheduler.latest_snapshot()
+        # E-P1-01: Pin selection to entry hard_epoch — NEVER cross a hard invalidation during join/gather/S1/replan!
+        selection_hard_epoch = snap.hard_epoch
 
         # Check holding flip & 2-consecutive zero-progress safety valve (update _last_commit_tcp ONLY on committed hits!)
         cur_holding = (post_state_info or {}).get("holding", snap.holding)
@@ -3450,6 +2953,7 @@ class ContinuousS1Consumer:
 
         # P1-14: Capture arrival_seq BEFORE pool scan to eliminate lost-arrival races!
         seq_before = self._scheduler.arrival_seq()
+        motion_outcome = self._scheduler.latest_motion_outcome(snap.hard_epoch, snap.motion_seq)
         cands, raw_sz = self._pool.select_eligible(
             snap,
             ik_check_fn=self._ik_check_fn,
@@ -3459,35 +2963,87 @@ class ContinuousS1Consumer:
             active_actions=active_actions,
             post_state_info=post_state_info,
             history_env=history_env,
+            motion_outcome=motion_outcome,
+            prefer_recovery=prefer_recovery,
         )
 
         joined_inflight = False
         wait_join_s = 0.0
 
-        # P1-15 & P1-16: Empty-pool in-flight join matching all allowed branch prefixes and clamped to caller deadline!
-        if not cands and self._cfg.join_wait_s > 0.0 and not stop():
-            allowed_pref = tuple(
-                p
-                for p, ok in (
-                    ("live_fresh", allow_fresh),
-                    ("contingency_", allow_stale),
+        # P1-15 & P1-16 + Wave-2/Wave-3 Adaptive ETA-Aware `join_wait`:
+        # When `CAG_ADAPTIVE_JOIN=1` and a healthy same-epoch slot is mid-decode, extend join_wait up to
+        # `clamp(L_s2_p75 - oldest_age + 0.35s, cfg.join_wait_s, min(adaptive_join_max_s, 0.35 * est_live_s2_s))`;
+        # if NO healthy slot is in-flight (and no lost arrival), return `empty` IMMEDIATELY (zero dead-wait!).
+        allowed_pref_list: List[str] = []
+        if allow_fresh:
+            allowed_pref_list.append("live_fresh")
+        if allow_stale:
+            allowed_pref_list.extend(("contingency_", "fast_", "deep_"))
+        allowed_pref = tuple(allowed_pref_list)
+        eff_join_wait_s = float(self._cfg.join_wait_s)
+        if not cands and allowed_pref and not stop():
+            if self._cfg.adaptive_join_enabled:
+                has_h, oldest_age, l_p75 = self._scheduler.inflight_join_eta_info(
+                    selection_hard_epoch,
+                    allowed_branch_prefixes=allowed_pref,
                 )
-                if ok
-            )
+                if not has_h:
+                    if self._scheduler.arrival_seq() > seq_before:
+                        seq_before = self._scheduler.arrival_seq()
+                        ref_snap = self._scheduler.latest_snapshot()
+                        if ref_snap.hard_epoch == selection_hard_epoch:
+                            snap = ref_snap
+                            motion_outcome = self._scheduler.latest_motion_outcome(selection_hard_epoch, snap.motion_seq)
+                            cands, raw_sz = self._pool.select_eligible(
+                                snap,
+                                ik_check_fn=self._ik_check_fn,
+                                allow_fresh=allow_fresh,
+                                allow_stale_contingency=allow_stale,
+                                active_code=active_code,
+                                active_actions=active_actions,
+                                post_state_info=post_state_info,
+                                history_env=history_env,
+                                motion_outcome=motion_outcome,
+                                prefer_recovery=prefer_recovery,
+                            )
+                            if cands:
+                                joined_inflight = True
+                    if not cands:
+                        eff_join_wait_s = 0.0
+                elif oldest_age is not None and l_p75 is not None:
+                    max_aj = float(self._cfg.adaptive_join_max_s)
+                    base_join = min(float(self._cfg.join_wait_s), max_aj)
+                    eta_rem = max(0.0, l_p75 - oldest_age) + 0.35
+                    est_live = _strict_finite_float(estimated_live_s2_s)
+                    live_cap = (0.35 * max(0.0, est_live)) if est_live is not None else max_aj
+                    hi_cap = min(max_aj, max(base_join, live_cap))
+                    eff_join_wait_s = max(base_join, min(eta_rem, hi_cap))
+                    if eff_join_wait_s > base_join + 1e-6:
+                        with self._lock:
+                            self._join_wait_extended += 1
+
+        if not cands and eff_join_wait_s > 0.0 and not stop():
             join_t0 = time.monotonic()
-            join_deadline = join_t0 + self._cfg.join_wait_s
-            if deadline is not None:
-                join_deadline = min(join_deadline, float(deadline) - 0.8)
+            join_deadline = join_t0 + eff_join_wait_s
+            if eff_deadline is not None:
+                join_deadline = min(join_deadline, eff_deadline - 0.8)
             cur_seq = seq_before
             while allowed_pref and not cands and not stop():
                 rem = join_deadline - time.monotonic()
                 if rem <= 0.0:
                     break
+                if self._scheduler.latest_snapshot().hard_epoch != selection_hard_epoch:
+                    break
                 # Re-check pool immediately if an arrival already landed since cur_seq
                 latest_seq = self._scheduler.arrival_seq()
                 if latest_seq > cur_seq:
                     cur_seq = latest_seq
-                    snap = self._scheduler.latest_snapshot()
+                    ref_snap = self._scheduler.latest_snapshot()
+                    if ref_snap.hard_epoch != selection_hard_epoch:
+                        cands = []
+                        break
+                    snap = ref_snap
+                    motion_outcome = self._scheduler.latest_motion_outcome(selection_hard_epoch, snap.motion_seq)
                     cands, raw_sz = self._pool.select_eligible(
                         snap,
                         ik_check_fn=self._ik_check_fn,
@@ -3497,18 +3053,20 @@ class ContinuousS1Consumer:
                         active_actions=active_actions,
                         post_state_info=post_state_info,
                         history_env=history_env,
+                        motion_outcome=motion_outcome,
+                        prefer_recovery=prefer_recovery,
                     )
                     if cands:
                         joined_inflight = True
                         break
                     continue
-                if not self._scheduler.has_healthy_inflight(snap.hard_epoch, allowed_branch_prefixes=allowed_pref):
+                if not self._scheduler.has_healthy_inflight(selection_hard_epoch, allowed_branch_prefixes=allowed_pref):
                     # Lost-arrival guard: check once more if an arrival finished right as inflight cleared
-                    if self._scheduler.arrival_seq() > cur_seq:
+                    if self._scheduler.arrival_seq() > cur_seq and self._scheduler.latest_snapshot().hard_epoch == selection_hard_epoch:
                         continue
                     break
                 got_new, cur_seq, _dt = self._scheduler.wait_for_inflight_join(
-                    snap.hard_epoch,
+                    selection_hard_epoch,
                     rem,
                     after_seq=cur_seq,
                     allowed_branch_prefixes=allowed_pref,
@@ -3517,7 +3075,12 @@ class ContinuousS1Consumer:
                 wait_join_s = max(0.0, time.monotonic() - join_t0)
                 if not got_new:
                     break
-                snap = self._scheduler.latest_snapshot()
+                ref_snap = self._scheduler.latest_snapshot()
+                if ref_snap.hard_epoch != selection_hard_epoch:
+                    cands = []
+                    break
+                snap = ref_snap
+                motion_outcome = self._scheduler.latest_motion_outcome(selection_hard_epoch, snap.motion_seq)
                 cands, raw_sz = self._pool.select_eligible(
                     snap,
                     ik_check_fn=self._ik_check_fn,
@@ -3527,10 +3090,112 @@ class ContinuousS1Consumer:
                     active_actions=active_actions,
                     post_state_info=post_state_info,
                     history_env=history_env,
+                    motion_outcome=motion_outcome,
+                    prefer_recovery=prefer_recovery,
                 )
                 if cands:
                     joined_inflight = True
                     break
+            seq_before = cur_seq
+
+        # Wave-3 True Multi-Candidate Gather (`CAG_MULTI_GATHER_MS`, default 250ms when `CAG_DUAL_SPEED=1`):
+        # When exactly 1 candidate is ready and another distinct-branch same-epoch slot (e.g. `deep_subgoal_next`
+        # alongside `fast_nominal`) is in-flight, wait briefly so Delta-S1 compares >=2 genuinely distinct candidates!
+        if len(cands) == 1 and self._cfg.multi_gather_ms > 0.0 and allowed_pref and not stop():
+            gather_s = float(self._cfg.multi_gather_ms) / 1000.0
+            gather_t0 = time.monotonic()
+            gather_deadline = gather_t0 + gather_s
+            if eff_deadline is not None:
+                gather_deadline = min(gather_deadline, eff_deadline - 0.8)
+            existing_branches = tuple(c.branch_type for c in cands)
+            cur_g_seq = seq_before
+            has_pending_or_new = (
+                self._scheduler.arrival_seq() > cur_g_seq
+                or self._scheduler.has_distinct_branch_inflight(
+                    selection_hard_epoch, existing_branches, allowed_branch_prefixes=allowed_pref
+                )
+            )
+            if has_pending_or_new and gather_deadline > gather_t0 and self._scheduler.latest_snapshot().hard_epoch == selection_hard_epoch:
+                with self._lock:
+                    self._multi_gather_waits += 1
+                while len(cands) < 2 and not stop():
+                    rem_g = gather_deadline - time.monotonic()
+                    if rem_g <= 0.0:
+                        break
+                    if self._scheduler.latest_snapshot().hard_epoch != selection_hard_epoch:
+                        cands = []
+                        break
+                    latest_g_seq = self._scheduler.arrival_seq()
+                    if latest_g_seq > cur_g_seq:
+                        cur_g_seq = latest_g_seq
+                        ref_snap = self._scheduler.latest_snapshot()
+                        if ref_snap.hard_epoch != selection_hard_epoch:
+                            cands = []
+                            break
+                        snap = ref_snap
+                        motion_outcome = self._scheduler.latest_motion_outcome(selection_hard_epoch, snap.motion_seq)
+                        cands, raw_sz = self._pool.select_eligible(
+                            snap,
+                            ik_check_fn=self._ik_check_fn,
+                            allow_fresh=allow_fresh,
+                            allow_stale_contingency=allow_stale,
+                            active_code=active_code,
+                            active_actions=active_actions,
+                            post_state_info=post_state_info,
+                            history_env=history_env,
+                            motion_outcome=motion_outcome,
+                            prefer_recovery=prefer_recovery,
+                        )
+                        if len(cands) >= 2 or not cands:
+                            break
+                        existing_branches = tuple(c.branch_type for c in cands)
+                        continue
+                    if not self._scheduler.has_distinct_branch_inflight(
+                        selection_hard_epoch, existing_branches, allowed_branch_prefixes=allowed_pref
+                    ):
+                        if self._scheduler.arrival_seq() > cur_g_seq and self._scheduler.latest_snapshot().hard_epoch == selection_hard_epoch:
+                            continue
+                        break
+                    got_g, cur_g_seq, _dt_g = self._scheduler.wait_for_inflight_join(
+                        selection_hard_epoch,
+                        rem_g,
+                        after_seq=cur_g_seq,
+                        allowed_branch_prefixes=allowed_pref,
+                        exclude_branches=set(existing_branches),
+                        stop=stop,
+                    )
+                    if not got_g:
+                        break
+                    ref_snap = self._scheduler.latest_snapshot()
+                    if ref_snap.hard_epoch != selection_hard_epoch:
+                        cands = []
+                        break
+                    snap = ref_snap
+                    motion_outcome = self._scheduler.latest_motion_outcome(selection_hard_epoch, snap.motion_seq)
+                    cands, raw_sz = self._pool.select_eligible(
+                        snap,
+                        ik_check_fn=self._ik_check_fn,
+                        allow_fresh=allow_fresh,
+                        allow_stale_contingency=allow_stale,
+                        active_code=active_code,
+                        active_actions=active_actions,
+                        post_state_info=post_state_info,
+                        history_env=history_env,
+                        motion_outcome=motion_outcome,
+                        prefer_recovery=prefer_recovery,
+                    )
+                    if len(cands) >= 2 or not cands:
+                        break
+                    existing_branches = tuple(c.branch_type for c in cands)
+                wait_join_s += max(0.0, time.monotonic() - gather_t0)
+                if self._scheduler.latest_snapshot().hard_epoch != selection_hard_epoch:
+                    cands = []
+                elif len(cands) >= 2:
+                    with self._lock:
+                        self._multi_gather_hits += 1
+
+        if self._scheduler.latest_snapshot().hard_epoch != selection_hard_epoch:
+            cands = []
 
         if not cands:
             self._empty_misses += 1
@@ -3564,87 +3229,8 @@ class ContinuousS1Consumer:
             return CAGSelectionResult(hit=False, decision="empty", wait_join_s=wait_join_s)
 
         t_s1_start = time.monotonic()
-        letters = ["A", "B", "C", "D"]
-        colors = ["GREEN", "BLUE", "ORANGE", "CYAN"]
-        shown = cands[: len(letters)]
-        opt_by_key: Dict[str, CAGCandidate] = {}
-        overlay_metas: List[Dict[str, Any]] = []
-        d2_options: List[Dict[str, Any]] = []
-        for idx, c in enumerate(shown):
-            let = letters[idx]
-            col = colors[idx]
-            key = f"opt_{let.lower()}"
-            opt_by_key[key] = c
-            proj_targets: List[List[float]] = []
-            arm_hint: Optional[str] = None
-            for act in c.actions:
-                if act.get("arm") and arm_hint is None:
-                    arm_hint = str(act.get("arm"))
-                if act.get("fn") == "goto" and act.get("target_xyz") is not None:
-                    xyz = act.get("target_xyz")
-                    if isinstance(xyz, (list, tuple)) and len(xyz) >= 3:
-                        try:
-                            pt = [float(xyz[0]), float(xyz[1]), float(xyz[2])]
-                            if all(math.isfinite(v) for v in pt):
-                                proj_targets.append(pt)
-                        except (TypeError, ValueError):
-                            pass
-            overlay_metas.append(
-                {
-                    "option_id": let,
-                    "scenario_label": c.scenario_label,
-                    "color_name": col,
-                    "code": c.code,
-                    "targets_xyz": proj_targets,
-                    "arm": arm_hint,
-                }
-            )
-            opt_entry: Dict[str, Any] = {
-                "option_key": key,
-                "option_id": let,
-                "scenario_label": c.scenario_label,
-                "scenario_title": c.branch_type,
-                "color_name": col,
-                "match_hint": "",
-                "visual_trigger": c.trigger or c.branch_type,
-                "code": c.code,
-                "summary": _extract_code_summary(c.code, max_len=140),
-                "targets_xyz": proj_targets,
-                "arm": arm_hint,
-            }
-            if c.ik_verified:
-                opt_entry["ik_status"] = "IK_OK"
-            d2_options.append(opt_entry)
-
-        overlay_rgb: Any = None
-        if self._render_overlay_fn is not None:
-            try:
-                overlay_rgb = self._render_overlay_fn(overlay_metas)
-            except Exception:
-                overlay_rgb = None
-        if isinstance(overlay_rgb, dict) and "_overlay_meta" in overlay_rgb:
-            overlay_rgb = {k: v for k, v in overlay_rgb.items() if k != "_overlay_meta"}
-        if not _has_valid_rgb_image(overlay_rgb):
-            # P1-NEW-03: Require finite fresh per-camera timestamp for each fallback RGB frame!
-            now_fb = time.monotonic()
-
-            def _cam_fresh(img: Any, cam_ts: float) -> bool:
-                return (
-                    _has_valid_rgb_image(img)
-                    and isinstance(cam_ts, (int, float))
-                    and math.isfinite(float(cam_ts))
-                    and float(cam_ts) > 0.0
-                    and (now_fb - float(cam_ts)) <= self._cfg.max_obs_age_s
-                )
-
-            fallback_imgs: Dict[str, Any] = {}
-            if _cam_fresh(snap.primary_rgb, snap.primary_rgb_ts):
-                fallback_imgs["primary"] = snap.primary_rgb
-            if _cam_fresh(snap.wrist_rgb, snap.wrist_rgb_ts):
-                fallback_imgs["wrist"] = snap.wrist_rgb
-            if _cam_fresh(snap.left_wrist_rgb, snap.left_wrist_rgb_ts):
-                fallback_imgs["left_wrist"] = snap.left_wrist_rgb
-            overlay_rgb = fallback_imgs if fallback_imgs else None
+        shown = cands[:4]
+        opt_by_key, d2_options, overlay_rgb = self._build_s1_options_and_overlay(shown, snap)
 
         # P1-13 / F08 Hard RGB Gate: require >= 1 real non-empty RGB image array/bytes!
         if not _has_valid_rgb_image(overlay_rgb):
@@ -3670,10 +3256,10 @@ class ContinuousS1Consumer:
                 reusable_candidates=shown,
             )
 
-        # NEW-01: Compute remaining S1 timeout AFTER overlay render (abort if deadline already expired!)
+        # NEW-01 & E-P1-02: Compute remaining S1 timeout AFTER overlay render using validated finite `eff_deadline`!
         eff_s1_timeout = self._cfg.s1_timeout_s
-        if deadline is not None:
-            rem_budget = float(deadline) - time.monotonic() - 0.5
+        if eff_deadline is not None:
+            rem_budget = eff_deadline - time.monotonic() - 0.5
             if rem_budget <= 0.15:
                 return CAGSelectionResult(
                     hit=False,
@@ -3684,21 +3270,26 @@ class ContinuousS1Consumer:
             eff_s1_timeout = min(eff_s1_timeout, rem_budget)
 
         post_state_summary = str((post_state_info or {}).get("summary") or "")
+        prev_frame, delta_tel = (
+            self._scheduler.build_delta_s1_context(snap, post_state_info=post_state_info)
+            if self._d2_accepts_delta_context()
+            else (None, None)
+        )
         self._s1_calls += 1
+        if any(c.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES for c in shown):
+            with self._lock:
+                self._deep_presented_to_s1 += 1
         backend_name = str(getattr(getattr(self._d2, "config", None), "backend", "local_vllm") or "local_vllm")
         try:
-            d2_kwargs: Dict[str, Any] = {
-                "overlay_rgb": overlay_rgb,
-                "timeout_s": eff_s1_timeout,
-            }
-            try:
-                sig = inspect.signature(self._d2.select_contingency)
-                if "post_state_summary" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    d2_kwargs["post_state_summary"] = post_state_summary
-            except (TypeError, ValueError):
-                d2_kwargs["post_state_summary"] = post_state_summary
+            d2_kwargs = self._build_d2_select_kwargs(
+                overlay_rgb=overlay_rgb,
+                timeout_s=eff_s1_timeout,
+                post_state_summary=post_state_summary,
+                prev_frame=prev_frame,
+                delta_telemetry=delta_tel,
+                selection_mode="auto",
+                include_none_replan=True,
+            )
 
             maybe_verdict = self._d2.select_contingency(
                 snap.task_description,
@@ -3714,24 +3305,7 @@ class ContinuousS1Consumer:
             else:
                 verdict = maybe_verdict
 
-            # P1-19: Guarded S1 probability & margin parsing (reject NaN / inf / out-of-range!)
-            choice = str(getattr(verdict, "choice", "none_replan") or "none_replan").strip().lower()
-            raw_probs = getattr(verdict, "probs", None)
-            probs: Dict[str, float] = {}
-            if isinstance(raw_probs, Mapping):
-                for pk, pv in raw_probs.items():
-                    fv = float(pv)
-                    if not (math.isfinite(fv) and 0.0 <= fv <= 1.0):
-                        raise ValueError("non_finite_s1_prob")
-                    probs[str(pk).strip().lower()] = fv
-            raw_conf = probs.get(choice, getattr(verdict, "confidence", 0.0))
-            conf = float(raw_conf if raw_conf is not None else 0.0)
-            if not (math.isfinite(conf) and 0.0 <= conf <= 1.0):
-                raise ValueError("non_finite_s1_conf")
-            other_probs = [v for k, v in probs.items() if k != choice]
-            margin = conf - (max(other_probs) if other_probs else 0.0)
-            if not math.isfinite(margin):
-                raise ValueError("non_finite_s1_margin")
+            choice, conf, margin = self._parse_s1_verdict(verdict)
         except Exception:
             self._s1_errors += 1
             t_s1_end = time.monotonic()
@@ -3763,25 +3337,39 @@ class ContinuousS1Consumer:
         # 4. Evaluate S1 verdict
         if choice in opt_by_key:
             chosen = opt_by_key[choice]
-            if chosen.branch_type == "contingency_nominal":
-                req_prob = self._cfg.min_prob
-                req_margin = self._cfg.min_margin
-            elif chosen.is_fresh:
-                req_prob = self._cfg.live_fresh_min_prob
-                req_margin = self._cfg.live_fresh_min_margin
-            else:
-                # Fail-closed: non-nominal contingencies AND any unknown branch_type use strictest NomGate!
-                req_prob = self._cfg.non_nominal_min_prob
-                req_margin = self._cfg.non_nominal_min_margin
+            merged_chk = _merge_authoritative_snap_state(snap, _detach_post_state_info(post_state_info))
+            outcome_matched = False
+            if merged_chk is not None:
+                eff_h_chk, eff_arms_h_chk = merged_chk[0], merged_chk[1]
+                if chosen.branch_type in _GRASP_FAIL_BRANCH_TYPES:
+                    outcome_matched = (
+                        snap.motion_seq > 0
+                        and chosen.motion_seq == snap.motion_seq
+                        and chosen.hard_epoch == selection_hard_epoch
+                        and _grasp_fail_outcome_matched(chosen, eff_h_chk, eff_arms_h_chk)
+                    )
+                elif chosen.branch_type in _BLOCKED_RETRACT_BRANCH_TYPES:
+                    m_blk_v, m_rch_v, orig_he_v, orig_ms_v = _unpack_authenticated_motion_outcome(motion_outcome)
+                    outcome_matched = (
+                        snap.motion_seq > 0
+                        and chosen.motion_seq == snap.motion_seq
+                        and orig_he_v is not None
+                        and orig_he_v == selection_hard_epoch
+                        and orig_he_v == chosen.hard_epoch
+                        and orig_ms_v is not None
+                        and orig_ms_v == snap.motion_seq
+                        and _blocked_retract_outcome_matched(m_blk_v, m_rch_v)
+                    )
+            req_prob, req_margin = self._required_thresholds(chosen, outcome_matched=outcome_matched)
             if conf >= req_prob and margin >= req_margin:
-                # P1-11 & NEW-01 & P1-05 & P1-NEW-03: Atomically re-verify hard_epoch, obs_epoch-ordered holding,
-                # TTL, and pop candidate under a single `_state_lock -> _pool._lock` critical section!
+                # P1-11 & E-P1-01 & E-P1-03: Atomically re-verify pinned `selection_hard_epoch`, `snap.obs_epoch`,
+                # obs_epoch-ordered holding, TTL, and pop candidate under a single `_state_lock -> _pool._lock` critical section!
                 consumed, live_after = self._scheduler.atomic_consume_candidate(
                     chosen.req_id,
-                    expected_hard_epoch=snap.hard_epoch,
+                    expected_hard_epoch=selection_hard_epoch,
                     expected_obs_epoch=snap.obs_epoch,
                     post_state_info=post_state_info,
-                    deadline=deadline,
+                    deadline=eff_deadline,
                     stop=stop,
                 )
                 if consumed is None:
@@ -3820,6 +3408,10 @@ class ContinuousS1Consumer:
                     decision = "hit_contingency"
                     source = "cag_hit_contingency"
                     self._hits_contingency += 1
+                if consumed.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES:
+                    self._hits_deep_subgoal += 1
+                if outcome_matched and consumed.branch_type in _OUTCOME_GATED_RECOVERY_BRANCHES:
+                    self._hits_recovery += 1
 
                 # P1-18: Update _last_commit_tcp, _last_holding, and zero_progress_consec ONLY on committed hits!
                 with self._lock:
@@ -3889,36 +3481,43 @@ class ContinuousS1Consumer:
                 reusable_candidates=shown,
             )
 
-        # 5. S1 chose `none_replan`: join any NEWER live_fresh_* in-flight slot (respecting allow_fresh & deadline!)
+        # 5. S1 chose `none_replan`: join any NEWER live_fresh_* in-flight slot (respecting allow_fresh, selection_hard_epoch & eff_deadline!)
         self._replans += 1
         max_shown_obs = max((c.obs_epoch for c in shown), default=0)
         replan_reusable: List[CAGCandidate] = []
         if allow_fresh and self._cfg.replan_join_wait_s > 0.0 and not stop():
             rep_deadline = time.monotonic() + self._cfg.replan_join_wait_s
-            if deadline is not None:
-                rep_deadline = min(rep_deadline, float(deadline) - 0.8)
+            if eff_deadline is not None:
+                rep_deadline = min(rep_deadline, eff_deadline - 0.8)
             # P1-14: Capture arrival_seq BEFORE pool scan
             cur_seq = self._scheduler.arrival_seq()
             newer_snap = self._scheduler.latest_snapshot()
-            replan_reusable, _ = self._pool.select_eligible(
-                newer_snap,
-                ik_check_fn=self._ik_check_fn,
-                allow_fresh=allow_fresh,
-                allow_stale_contingency=False,
-                active_code=active_code,
-                active_actions=active_actions,
-                post_state_info=post_state_info,
-                history_env=history_env,
-                min_obs_epoch=max_shown_obs + 1,
-            )
+            if newer_snap.hard_epoch == selection_hard_epoch:
+                replan_reusable, _ = self._pool.select_eligible(
+                    newer_snap,
+                    ik_check_fn=self._ik_check_fn,
+                    allow_fresh=allow_fresh,
+                    allow_stale_contingency=False,
+                    active_code=active_code,
+                    active_actions=active_actions,
+                    post_state_info=post_state_info,
+                    history_env=history_env,
+                    min_obs_epoch=max_shown_obs + 1,
+                )
             while not replan_reusable and not stop():
                 rem = rep_deadline - time.monotonic()
                 if rem <= 0.0:
+                    break
+                if self._scheduler.latest_snapshot().hard_epoch != selection_hard_epoch:
+                    replan_reusable = []
                     break
                 latest_seq = self._scheduler.arrival_seq()
                 if latest_seq > cur_seq:
                     cur_seq = latest_seq
                     newer_snap = self._scheduler.latest_snapshot()
+                    if newer_snap.hard_epoch != selection_hard_epoch:
+                        replan_reusable = []
+                        break
                     replan_reusable, _ = self._pool.select_eligible(
                         newer_snap,
                         ik_check_fn=self._ik_check_fn,
@@ -3934,15 +3533,15 @@ class ContinuousS1Consumer:
                         break
                     continue
                 if not self._scheduler.has_healthy_inflight(
-                    snap.hard_epoch,
+                    selection_hard_epoch,
                     min_obs_epoch=max_shown_obs + 1,
                     allowed_branch_prefixes=("live_fresh",),
                 ):
-                    if self._scheduler.arrival_seq() > cur_seq:
+                    if self._scheduler.arrival_seq() > cur_seq and self._scheduler.latest_snapshot().hard_epoch == selection_hard_epoch:
                         continue
                     break
                 got_newer, cur_seq, _w = self._scheduler.wait_for_inflight_join(
-                    snap.hard_epoch,
+                    selection_hard_epoch,
                     rem,
                     after_seq=cur_seq,
                     min_obs_epoch=max_shown_obs + 1,
@@ -3952,6 +3551,9 @@ class ContinuousS1Consumer:
                 if not got_newer:
                     break
                 newer_snap = self._scheduler.latest_snapshot()
+                if newer_snap.hard_epoch != selection_hard_epoch:
+                    replan_reusable = []
+                    break
                 replan_reusable, _ = self._pool.select_eligible(
                     newer_snap,
                     ik_check_fn=self._ik_check_fn,
@@ -4000,6 +3602,12 @@ class ContinuousS1Consumer:
             "cag_hits_fresh": self._hits_fresh,
             "cag_hits_contingency": self._hits_contingency,
             "cag_hits_joined": self._hits_joined,
+            "cag_hits_deep_subgoal": self._hits_deep_subgoal,
+            "cag_deep_presented_to_s1": self._deep_presented_to_s1,
+            "cag_hits_recovery": self._hits_recovery,
+            "cag_join_wait_extended": self._join_wait_extended,
+            "cag_multi_gather_waits": self._multi_gather_waits,
+            "cag_multi_gather_hits": self._multi_gather_hits,
             "cag_hit_rate": round(tot_hits / max(1, self._rounds), 4),
             "cag_replans": self._replans,
             "cag_low_conf": self._low_conf,
@@ -4059,6 +3667,10 @@ class CAGEngine:
         self._last_turn_seq = 0
         self._cell_idx = 0
         self._motion_seq = 0
+        self._mid_preempt_aborts = 0
+        self._mid_preempt_tail_skipped = 0
+        self._mid_preempt_pending = False
+        self._mid_preempt_reason = ""
         self._meta_lock = threading.Lock()
         if cfg.enabled:
             self.scheduler.start()
@@ -4079,14 +3691,60 @@ class CAGEngine:
             return self._cell_idx
 
     def next_motion_seq(self) -> Tuple[int, int, int, str]:
+        cur_t = self._current_turn_seq
         with self._meta_lock:
             self._motion_seq += 1
-            return self._motion_seq, self._cell_idx, self._last_turn_seq, self._last_cell_source
+            eff_turn = max(self._last_turn_seq, cur_t)
+            return self._motion_seq, self._cell_idx, eff_turn, self._last_cell_source
+
+    def update_progress_ledger(self, ledger: Optional[Mapping[str, Any]]) -> LiveObsSnapshot:
+        """Wave-3: Publish sanitized episode progress ledger for Deep Async S2 & Subgoal-Aware S1."""
+        return self.scheduler.update_progress_ledger(ledger)
+
+    def has_ready_recovery(self) -> bool:
+        """Wave-3 Mid-Preempt v2: True iff an unexpired recovery branch is ready in pool for the active motion."""
+        snap = self.scheduler.latest_snapshot()
+        motion_outcome = self.scheduler.latest_motion_outcome(snap.hard_epoch, snap.motion_seq)
+        return self.pool.has_ready_recovery(snap, motion_outcome=motion_outcome)
+
+    def record_mid_preempt(self, *, reason: str, turn_seq: int) -> None:
+        """Record a mid-motion fail-fast abort (`CAG_MID_PREEMPT=1`), preserving fresh/recovery pool candidates."""
+        safe_r = _sanitize_status_reason(reason)
+        with self._meta_lock:
+            self._mid_preempt_aborts += 1
+            self._mid_preempt_pending = True
+            self._mid_preempt_reason = safe_r
+            c_idx = self._cell_idx
+            m_seq = self._motion_seq
+        t_now = time.monotonic()
+        self.timeline.log_s0(
+            event="mid_preempt",
+            cell_idx=c_idx,
+            turn_seq=int(turn_seq),
+            motion_seq=m_seq,
+            op=safe_r,
+            t_start=t_now,
+            t_end=t_now,
+            steps=0,
+            source="cag_mid_preempt",
+        )
+
+    def record_mid_preempt_tail_skip(self) -> None:
+        with self._meta_lock:
+            self._mid_preempt_tail_skipped += 1
+
+    def consume_mid_preempt_flag(self) -> Tuple[bool, str]:
+        with self._meta_lock:
+            flag = self._mid_preempt_pending
+            reason = self._mid_preempt_reason
+            self._mid_preempt_pending = False
+            self._mid_preempt_reason = ""
+            return flag, reason
 
     def on_non_motion_op(self, op: str) -> None:
         norm = str(op or "").strip().lower()
         if norm in _HARD_INVALID_PERC_OPS:
-            self.scheduler.invalidate_hard(f"perception_op:{norm}")
+            self.scheduler.invalidate_perception_soft(f"perception_op:{norm}")
             self.consumer.reset_consec()
 
     def on_motion_exception(self, reason: str = "motion_exception") -> None:
@@ -4094,8 +3752,8 @@ class CAGEngine:
         self.consumer.reset_consec()
 
     def on_partial_move(self) -> None:
-        """Recoverable partial move (short_of_target / blocked): keep pool so fresh/misalign/recovery can assist."""
-        return
+        """Recoverable partial move (short_of_target / blocked): keep pool so deep recovery/fresh slots can assist."""
+        return None
 
     def write_timeline(self, ep_dir: Path) -> Path:
         return self.timeline.write_jsonl(ep_dir)
@@ -4104,13 +3762,35 @@ class CAGEngine:
         self.scheduler.close()
 
     def telemetry(self) -> Dict[str, Any]:
+        with self._meta_lock:
+            mp_aborts = self._mid_preempt_aborts
+            mp_skips = self._mid_preempt_tail_skipped
         out: Dict[str, Any] = {
             "cag_enabled": bool(self.enabled),
             "cag_concurrency": int(self.config.concurrency),
             "cag_stagger_s": float(self.config.stagger_s),
             "cag_macro_chunk": bool(self.config.macro_chunk),
+            "cag_rolling_live_fresh": bool(self.config.rolling_live_fresh),
+            "cag_dual_speed_enabled": bool(self.config.dual_speed_enabled),
+            "cag_deep_reasoning_effort": str(self.config.deep_reasoning_effort),
+            "cag_deep_max_tokens": int(self.config.deep_max_tokens),
+            "cag_deep_max_turn_age": int(self.config.deep_max_turn_age if self.config.dual_speed_enabled else 0),
+            "cag_multi_gather_ms": float(self.config.multi_gather_ms),
+            "cag_mid_preempt_enabled": bool(self.config.mid_preempt_enabled),
+            "cag_phase_matrix_enabled": bool(self.config.phase_matrix_enabled),
+            "cag_bg_max_tokens": int(self.config.bg_max_tokens),
+            "cag_adaptive_join_enabled": bool(self.config.adaptive_join_enabled),
+            "cag_adaptive_join_max_s": float(self.config.adaptive_join_max_s),
+            "cag_nothink_lat_p75_s": (
+                round(float(nt_p75), 3) if (nt_p75 := self.scheduler.nothink_latency_p75_s()) is not None else 0.0
+            ),
+            "cag_mid_preempt_aborts": mp_aborts,
+            "cag_mid_preempt_tail_skipped": mp_skips,
         }
         out.update(self.scheduler.stats())
         out.update(self.pool.stats())
         out.update(self.consumer.stats())
         return out
+
+
+_register_authoritative_scheduler_cls(ContinuousS2Scheduler)

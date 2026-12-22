@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RoboDive v3 Real-Trace Multi-Swimlane Timeline & Visual Switching</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --card: #1e293b;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --s0-live: #f59e0b;
+    --s0-cag: #10b981;
+    --s2-nom: #3b82f6;
+    --s2-fresh: #06b6d4;
+    --s2-mis: #a855f7;
+    --s2-cancel: #475569;
+    --s1-hit: #22c55e;
+    --s1-replan: #ef4444;
+    --bok-ov: #f43f5e;
+    --bok-keep: #64748b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 20px;
+    line-height: 1.5;
+  }
+  .container { max-width: 1440px; margin: 0 auto; }
+  h1 { font-size: 22px; font-weight: 700; margin-bottom: 6px; }
+  .subtitle { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+  .tabs { display: flex; gap: 10px; margin-bottom: 16px; flex-wrap: wrap; align-items: center; }
+  .tab {
+    background: var(--card);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 8px 14px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    transition: all 0.15s;
+  }
+  .tab.active { background: #1d4ed8; border-color: #60a5fa; }
+  .zoom-box { margin-left: auto; display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); }
+  .zoom-box input { width: 120px; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .kpi .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+  .kpi .val { font-size: 19px; font-weight: 700; margin-top: 2px; }
+  .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    padding: 10px 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    margin-bottom: 14px;
+    font-size: 12px;
+  }
+  .leg-item { display: flex; align-items: center; gap: 6px; }
+  .swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+  .diamond { width: 10px; height: 10px; transform: rotate(45deg); display: inline-block; }
+  .tl-shell {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    margin-bottom: 16px;
+  }
+  .tl-scroll { overflow-x: auto; position: relative; }
+  svg { display: block; }
+  .inspector {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin-bottom: 16px;
+  }
+  .inspector h3 { font-size: 14px; margin-bottom: 8px; color: #93c5fd; }
+  .inspector pre {
+    background: #020617;
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    padding: 10px;
+    font-size: 12px;
+    color: #cbd5e1;
+    overflow-x: auto;
+    white-space: pre-wrap;
+  }
+  .table-wrap {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .table-wrap h3 { font-size: 14px; margin-bottom: 10px; color: #e2e8f0; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #1e293b; }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; }
+  .pill {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .p-green { background: rgba(16,185,129,0.2); color: #34d399; }
+  .p-cyan { background: rgba(6,182,212,0.2); color: #22d3ee; }
+  .p-rose { background: rgba(244,63,94,0.2); color: #fb7185; }
+  .p-amber { background: rgba(245,158,11,0.2); color: #fbbf24; }
+  .tooltip {
+    position: fixed;
+    pointer-events: none;
+    background: rgba(2,6,23,0.96);
+    border: 1px solid #475569;
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 12px;
+    color: #f8fafc;
+    max-width: 340px;
+    z-index: 999;
+    display: none;
+    box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>RoboDive v3 Real-Trace Multi-Swimlane Timeline &amp; Visual Switching</h1>
+  <p class="subtitle">100% 真实运行日志重建（零合成数据）· 展示 S0 物理执行、S2 五路并发异步生成、S1 最新视觉判别切换与 Best-of-K 视觉推翻（点击任意色块/菱形查看原始日志字段）</p>
+
+  <div class="tabs">
+    <button class="tab active" onclick="selectTrace('rd_stack', this)">Case 1: RoboDojo 双臂 stack_blocks 胜局 (153.7s · 2 CAG 命中 + 5/9 BoK 视觉推翻)</button>
+    <button class="tab" onclick="selectTrace('libero_obj', this)">Case 2: LIBERO-Pro 2.0 Unstarved BoK CAG libero_object 胜局 (184.5s · 1 CAG 命中 + 1 BoK 视觉推翻)</button>
+    <div class="zoom-box">
+      <span>缩放 (px/s):</span>
+      <input type="range" id="zoomSlider" min="8" max="40" value="16" oninput="render()">
+      <span id="zoomVal">16</span>
+    </div>
+  </div>
+
+  <div class="kpi-grid" id="kpis"></div>
+
+  <div class="legend">
+    <div class="leg-item"><span class="swatch" style="background:var(--s0-live)"></span>S0 物理执行 (Live BoK 轨迹)</div>
+    <div class="leg-item"><span class="swatch" style="background:var(--s0-cag)"></span>S0 物理执行 (CAG 异步衔接命中)</div>
+    <div class="leg-item"><span class="swatch" style="background:var(--s2-nom)"></span>S2 Slot 0: contingency_nominal</div>
+    <div class="leg-item"><span class="swatch" style="background:var(--s2-fresh)"></span>S2 Slot 1–3: live_fresh_fast (最新 RGB 滚动生成)</div>
+    <div class="leg-item"><span class="swatch" style="background:var(--s2-mis)"></span>S2 Slot 4: contingency_misalign (错位/偏差分支)</div>
+    <div class="leg-item"><span class="swatch" style="background:var(--s2-cancel);opacity:.55"></span>已取消/淘汰候选 (不阻塞主链)</div>
+    <div class="leg-item"><span class="diamond" style="background:var(--s1-hit)"></span>S1 视觉判别命中</div>
+    <div class="leg-item"><span class="diamond" style="background:var(--bok-ov)"></span>BoK 视觉推翻 C0 → 切换更优轨迹</div>
+  </div>
+
+  <div class="tl-shell">
+    <div class="tl-scroll" id="tlScroll">
+      <svg id="tlSvg"></svg>
+    </div>
+  </div>
+
+  <div class="inspector">
+    <h3>点击时间轴事件查看真实日志字段（当前结构化证据 vs 自然语言解释说明）</h3>
+    <pre id="inspectorOut">点击上方时间轴中的任意 S0 动作块、S2 并发请求条、S1 判别菱形或 BoK 视觉推翻节点，即可查看对应真实日志 JSON（cag_timeline.jsonl / native_rtc_telemetry.json）。</pre>
+  </div>
+
+  <div class="table-wrap">
+    <h3>全量官方验证中的真实视觉切换统计（339 局 LIBERO-Pro 2.0 + 34 局 RoboDojo + Unstarved BoK CAG）</h3>
+    <table>
+      <thead>
+        <tr>
+          <th>视觉切换机制</th>
+          <th>真实触发量（已认证日志）</th>
+          <th>典型真实切换案例（来自 cag_timeline.jsonl / telemetry）</th>
+          <th>日志中记录的证据内容</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="pill p-cyan">CAG 最新帧轨迹切换</span><br><small>live_fresh_fast 替换 nominal</small></td>
+          <td><b>223 / 552 (40.4%)</b><br><small>LIBERO-Pro 2.0 339/339</small></td>
+          <td><code>libero_10_t8_cdc8e340</code> Turn 20：候选池同时存在 <code>cag-0023-s0 (nominal)</code> 与 <code>cag-0026-s3 (live_fresh_fast)</code>，S1 看最新 RGB 后弃用 nominal、切换至 <b>live_fresh_fast</b>（<code>conf=0.802, margin=0.623, 437ms</code>）</td>
+          <td>候选 ID/分支类型、置信度 <code>conf</code>、概率差 <code>margin</code>、耗时、对应前/后帧 RGB（单 token 极速判别，暂未生成长句自然语言理由）</td>
+        </tr>
+        <tr>
+          <td><span class="pill p-amber">CAG 偏差分支切换</span><br><small>contingency_misalign 命中</small></td>
+          <td><b>7 / 552 (1.3%)</b><br><small>LIBERO-Pro 2.0 339/339</small></td>
+          <td>S2 提前预判抓取/落点错位分支 <code>s4</code>，S1 结合当前帧与物理状态直接切到修正分支</td>
+          <td>同上（结构化分支标签 + 概率差 + 物理状态 <code>reached/blocked/holding</code>）</td>
+        </tr>
+        <tr>
+          <td><span class="pill p-rose">Best-of-K 视觉推翻切换</span><br><small>S1 弃用最快 C0 → 选 C1/C2/C3</small></td>
+          <td><b>253/1544 (16.4%)</b> LIBERO-339<br><b>111/821 (13.5%)</b> RoboDojo-34<br><b>4/17 (23.5%!)</b> Unstarved BoK</td>
+          <td><code>stack_blocks</code> 胜局（Case 1）：9 次 BoK 中 <b>5 次视觉推翻</b>！例：<code>p_c0=3.3% → 切至 C2 p=96.1% (margin=+0.928, 434ms)</code>；Unstarved BoK <code>libero_object</code>（Case 2）：<code>p_c0=32.1% → 切至 C1 p=67.9% (259ms)</code></td>
+          <td><code>chosen_idx</code>、<code>p_c0</code> vs <code>p_choice</code>、<code>margin</code>、<code>overruled=true</code>、耗时（已将完整 AST 动作坐标 + 本体物理状态喂给 S1）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+const TRACES = {
+  rd_stack: {
+    title: "RoboDojo Dual-Arm stack_blocks (WIN · 153.7s)",
+    ep: "stack_blocks_s0_l0",
+    seconds: 153.7,
+    cag_hits: 2,
+    bok_overruled: 5,
+    bok_ok: 9,
+    note: "双臂堆叠积木胜局：5 路 S2 后台并发流与 S0 物理动作重叠，Turn 3 (joined_inflight, gap=1.19s) 与 Turn 6 (hit_contingency, gap=0.55s) 直接无停顿衔接；全流程 9 次 BoK 中 S1 通过最新视觉 5 次推翻最快轨迹 C0 切到 C2。",
+    motions: [
+      {t0:18.625,t1:21.436,dur:2.812,gap:null,op:"goto",src:"live_s2_bok",turn:2,hold:false,reached:true},
+      {t0:22.627,t1:23.518,dur:0.891,gap:1.191,op:"goto",src:"cag_joined_inflight",turn:3,hold:false,reached:true},
+      {t0:48.108,t1:50.211,dur:2.103,gap:24.59,op:"goto",src:"live_s2_bok",turn:5,hold:false,reached:true},
+      {t0:50.213,t1:51.468,dur:1.255,gap:0.002,op:"goto",src:"live_s2_bok",turn:5,hold:false,reached:true},
+      {t0:51.469,t1:52.261,dur:0.791,gap:0.001,op:"gripper",src:"live_s2_bok",turn:5,hold:true,reached:null},
+      {t0:52.81,t1:54.192,dur:1.382,gap:0.549,op:"goto",src:"cag_hit_contingency",turn:6,hold:true,reached:true},
+      {t0:63.989,t1:66.193,dur:2.204,gap:9.797,op:"goto",src:"live_s2_bok",turn:7,hold:true,reached:true},
+      {t0:66.195,t1:67.195,dur:1.0,gap:0.002,op:"goto",src:"live_s2_bok",turn:7,hold:true,reached:true},
+      {t0:76.712,t1:77.64,dur:0.928,gap:9.517,op:"gripper",src:"live_s2_bok",turn:8,hold:false,reached:null},
+      {t0:77.643,t1:78.855,dur:1.212,gap:0.003,op:"goto",src:"live_s2_bok",turn:8,hold:false,reached:true},
+      {t0:94.421,t1:96.642,dur:2.221,gap:15.565,op:"goto",src:"live_s2_bok",turn:9,hold:false,reached:true},
+      {t0:109.709,t1:111.794,dur:2.086,gap:13.067,op:"goto",src:"live_s2_bok",turn:10,hold:false,reached:true},
+      {t0:111.796,t1:112.581,dur:0.785,gap:0.002,op:"gripper",src:"live_s2_bok",turn:10,hold:true,reached:null},
+      {t0:128.322,t1:130.176,dur:1.855,gap:15.741,op:"goto",src:"live_s2_bok",turn:11,hold:true,reached:true},
+      {t0:130.179,t1:132.122,dur:1.943,gap:0.003,op:"goto",src:"live_s2_bok",turn:11,hold:true,reached:true},
+      {t0:132.123,t1:133.307,dur:1.184,gap:0.002,op:"goto",src:"live_s2_bok",turn:11,hold:true,reached:true},
+      {t0:143.373,t1:144.312,dur:0.939,gap:10.066,op:"gripper",src:"live_s2_bok",turn:12,hold:false,reached:null},
+      {t0:144.314,t1:145.774,dur:1.459,gap:0.003,op:"goto",src:"live_s2_bok",turn:12,hold:false,reached:true},
+      {t0:151.167,t1:153.351,dur:2.184,gap:5.393,op:"home",src:"live_s2_bok",turn:13,hold:null,reached:null}
+    ],
+    selects: [
+      {t0:22.149,t1:22.618,ms:469.1,dec:"joined_inflight",cids:["cag-0001-s0"],ch:"cag-0001-s0",conf:0.9998,margin:0.9996,turn:3},
+      {t0:52.328,t1:52.801,ms:473.3,dec:"hit_contingency",cids:["cag-0014-s0"],ch:"cag-0014-s0",conf:0.9999,margin:0.9998,turn:6}
+    ],
+    bok_events: [
+      {t:18.2, turn:2, chosen_idx:2, p_c0:0.0611, p_choice:0.8441, margin:0.7829, ms:390.5, overruled:true},
+      {t:47.6, turn:5, chosen_idx:2, p_c0:0.0545, p_choice:0.6638, margin:0.6094, ms:439.3, overruled:true},
+      {t:63.5, turn:7, chosen_idx:0, p_c0:0.1464, p_choice:0.5110, margin:0.3646, ms:359.5, overruled:false},
+      {t:76.3, turn:8, chosen_idx:0, p_c0:0.2627, p_choice:0.3822, margin:0.1195, ms:348.4, overruled:false},
+      {t:93.9, turn:9, chosen_idx:0, p_c0:0.1635, p_choice:0.3461, margin:0.1826, ms:423.6, overruled:false},
+      {t:109.2, turn:10, chosen_idx:2, p_c0:0.0329, p_choice:0.9607, margin:0.9278, ms:434.2, overruled:true},
+      {t:127.8, turn:11, chosen_idx:2, p_c0:0.0320, p_choice:0.6425, margin:0.6105, ms:434.5, overruled:true},
+      {t:142.9, turn:12, chosen_idx:2, p_c0:0.3231, p_choice:0.6036, margin:0.2805, ms:351.2, overruled:true},
+      {t:150.6, turn:13, chosen_idx:0, p_c0:0.4190, p_choice:0.4190, margin:0.0, ms:534.6, overruled:false}
+    ],
+    reqs: [
+      {id:"cag-0001-s0",slot:0,branch:"contingency_nominal",t0:18.62,t1:22.137,status:"hit"},
+      {id:"cag-0002-s1",slot:1,branch:"live_fresh_fast",t0:18.827,t1:22.622,status:"cancelled"},
+      {id:"cag-0003-s2",slot:2,branch:"live_fresh_fast",t0:19.13,t1:22.622,status:"cancelled"},
+      {id:"cag-0004-s3",slot:3,branch:"live_fresh_fast",t0:19.483,t1:22.224,status:"admitted"},
+      {id:"cag-0005-s4",slot:4,branch:"contingency_misalign",t0:19.689,t1:22.622,status:"cancelled"},
+      {id:"cag-0008-s0",slot:0,branch:"contingency_nominal",t0:22.622,t1:27.463,status:"evicted"},
+      {id:"cag-0009-s1",slot:1,branch:"live_fresh_fast",t0:22.834,t1:27.725,status:"evicted"},
+      {id:"cag-0010-s2",slot:2,branch:"live_fresh_fast",t0:23.055,t1:27.727,status:"evicted"},
+      {id:"cag-0011-s3",slot:3,branch:"live_fresh_fast",t0:23.407,t1:27.81,status:"evicted"},
+      {id:"cag-0012-s4",slot:4,branch:"contingency_misalign",t0:23.625,t1:27.866,status:"evicted"},
+      {id:"cag-0014-s0",slot:0,branch:"contingency_nominal",t0:48.102,t1:51.878,status:"hit"},
+      {id:"cag-0015-s1",slot:1,branch:"live_fresh_fast",t0:48.311,t1:51.937,status:"evicted"},
+      {id:"cag-0016-s2",slot:2,branch:"live_fresh_fast",t0:48.663,t1:52.804,status:"cancelled"},
+      {id:"cag-0017-s3",slot:3,branch:"live_fresh_fast",t0:49.018,t1:52.19,status:"evicted"},
+      {id:"cag-0018-s4",slot:4,branch:"contingency_misalign",t0:49.229,t1:52.804,status:"cancelled"},
+      {id:"cag-0022-s0",slot:0,branch:"contingency_nominal",t0:52.804,t1:57.458,status:"evicted"},
+      {id:"cag-0023-s1",slot:1,branch:"live_fresh_fast",t0:53.013,t1:57.547,status:"evicted"},
+      {id:"cag-0024-s2",slot:2,branch:"live_fresh_fast",t0:53.36,t1:57.577,status:"evicted"},
+      {id:"cag-0025-s3",slot:3,branch:"live_fresh_fast",t0:53.713,t1:57.605,status:"evicted"},
+      {id:"cag-0026-s4",slot:4,branch:"contingency_misalign",t0:53.906,t1:57.661,status:"evicted"},
+      {id:"cag-0027-s0",slot:0,branch:"contingency_nominal",t0:63.983,t1:68.199,status:"evicted"},
+      {id:"cag-0028-s1",slot:1,branch:"live_fresh_fast",t0:64.191,t1:70.336,status:"evicted"},
+      {id:"cag-0029-s2",slot:2,branch:"live_fresh_fast",t0:64.544,t1:70.423,status:"evicted"},
+      {id:"cag-0030-s3",slot:3,branch:"live_fresh_fast",t0:64.759,t1:70.394,status:"evicted"},
+      {id:"cag-0031-s4",slot:4,branch:"contingency_misalign",t0:65.038,t1:70.452,status:"evicted"},
+      {id:"cag-0033-s0",slot:0,branch:"contingency_nominal",t0:76.707,t1:81.773,status:"evicted"},
+      {id:"cag-0034-s1",slot:1,branch:"live_fresh_fast",t0:76.915,t1:80.659,status:"evicted"},
+      {id:"cag-0035-s2",slot:2,branch:"live_fresh_fast",t0:77.268,t1:81.036,status:"evicted"},
+      {id:"cag-0036-s3",slot:3,branch:"live_fresh_fast",t0:77.621,t1:81.007,status:"evicted"},
+      {id:"cag-0037-s4",slot:4,branch:"contingency_misalign",t0:77.809,t1:81.009,status:"evicted"},
+      {id:"cag-0039-s0",slot:0,branch:"contingency_nominal",t0:109.701,t1:114.209,status:"evicted"},
+      {id:"cag-0040-s1",slot:1,branch:"live_fresh_fast",t0:109.913,t1:113.609,status:"evicted"},
+      {id:"cag-0041-s2",slot:2,branch:"live_fresh_fast",t0:110.113,t1:113.668,status:"evicted"},
+      {id:"cag-0042-s3",slot:3,branch:"live_fresh_fast",t0:110.467,t1:114.016,status:"evicted"},
+      {id:"cag-0043-s4",slot:4,branch:"contingency_misalign",t0:110.676,t1:115.348,status:"evicted"},
+      {id:"cag-0044-s0",slot:0,branch:"contingency_nominal",t0:128.314,t1:132.706,status:"evicted"},
+      {id:"cag-0045-s1",slot:1,branch:"live_fresh_fast",t0:128.524,t1:134.75,status:"evicted"},
+      {id:"cag-0046-s2",slot:2,branch:"live_fresh_fast",t0:128.845,t1:136.257,status:"evicted"},
+      {id:"cag-0047-s3",slot:3,branch:"live_fresh_fast",t0:129.199,t1:134.808,status:"evicted"},
+      {id:"cag-0048-s4",slot:4,branch:"contingency_misalign",t0:129.393,t1:136.695,status:"evicted"},
+      {id:"cag-0050-s0",slot:0,branch:"contingency_nominal",t0:143.363,t1:145.801,status:"cancelled"},
+      {id:"cag-0051-s1",slot:1,branch:"live_fresh_fast",t0:143.576,t1:145.801,status:"cancelled"},
+      {id:"cag-0052-s2",slot:2,branch:"live_fresh_fast",t0:143.93,t1:145.801,status:"cancelled"},
+      {id:"cag-0053-s3",slot:3,branch:"live_fresh_fast",t0:144.283,t1:145.801,status:"cancelled"},
+      {id:"cag-0054-s4",slot:4,branch:"contingency_misalign",t0:144.483,t1:145.802,status:"cancelled"},
+      {id:"cag-0055-s0",slot:0,branch:"contingency_nominal",t0:151.159,t1:153.352,status:"cancelled"},
+      {id:"cag-0056-s1",slot:1,branch:"live_fresh_fast",t0:151.37,t1:153.352,status:"cancelled"},
+      {id:"cag-0057-s2",slot:2,branch:"live_fresh_fast",t0:151.722,t1:153.352,status:"cancelled"},
+      {id:"cag-0058-s3",slot:3,branch:"live_fresh_fast",t0:152.074,t1:153.352,status:"cancelled"},
+      {id:"cag-0059-s4",slot:4,branch:"contingency_misalign",t0:152.426,t1:153.352,status:"cancelled"}
+    ]
+  },
+  libero_obj: {
+    title: "LIBERO-Pro 2.0 Unstarved BoK CAG libero_object_t1_BASE (WIN · 184.5s)",
+    ep: "libero_object_t1_BASE",
+    seconds: 184.5,
+    cag_hits: 1,
+    bok_overruled: 1,
+    bok_ok: 3,
+    note: "Unstarved BoK CAG 实测胜局：注意 42.19s / 142.06s / 165.83s / 174.95s 处所有废弃 CAG 后台流都被 pause_for_live_s2 毫秒级瞬间取消（灰条齐刷刷截断，零抢占 vLLM），59.02s 处 joined_inflight 0.59s 丝滑衔接，并在 BoK 中基于完整 AST 动作 + 本体状态 259ms 推翻 C0 切至 C1！",
+    motions: [
+      {t0:41.102,t1:42.176,dur:1.074,gap:null,op:"goto",src:"live_s2_bok",turn:6,hold:false,reached:true},
+      {t0:56.357,t1:57.992,dur:1.635,gap:14.181,op:"goto",src:"live_s2_bok",turn:8,hold:false,reached:true},
+      {t0:58.017,t1:58.262,dur:0.245,gap:0.024,op:"gripper",src:"live_s2_bok",turn:8,hold:true,reached:null},
+      {t0:58.286,t1:58.885,dur:0.599,gap:0.024,op:"goto",src:"live_s2_bok",turn:8,hold:null,reached:true},
+      {t0:59.472,t1:60.779,dur:1.307,gap:0.587,op:"goto",src:"cag_joined_inflight",turn:9,hold:null,reached:true},
+      {t0:141.219,t1:142.011,dur:0.792,gap:80.44,op:"goto",src:"live_s2_bok",turn:17,hold:null,reached:true},
+      {t0:165.206,t1:165.803,dur:0.597,gap:23.195,op:"goto",src:"live_s2_bok",turn:20,hold:null,reached:true},
+      {t0:174.049,t1:174.715,dur:0.666,gap:8.246,op:"goto",src:"live_s2_bok",turn:21,hold:null,reached:true},
+      {t0:174.732,t1:174.946,dur:0.214,gap:0.017,op:"gripper",src:"live_s2_bok",turn:21,hold:null,reached:null}
+    ],
+    selects: [
+      {t0:59.021,t1:59.468,ms:447.2,dec:"joined_inflight",cids:["cag-0005-s0"],ch:"cag-0005-s0",conf:0.9994,margin:0.9987,turn:9}
+    ],
+    bok_events: [
+      {t:40.7, turn:6, chosen_idx:0, p_c0:0.5568, p_choice:0.5568, margin:0.0, ms:292.6, overruled:false},
+      {t:56.0, turn:8, chosen_idx:1, p_c0:0.3208, p_choice:0.6792, margin:0.3584, ms:258.7, overruled:true},
+      {t:140.8, turn:17, chosen_idx:0, p_c0:0.1795, p_choice:0.3799, margin:0.2005, ms:270.6, overruled:false}
+    ],
+    reqs: [
+      {id:"cag-0001-s0",slot:0,branch:"contingency_nominal",t0:41.094,t1:42.193,status:"cancelled"},
+      {id:"cag-0002-s1",slot:1,branch:"live_fresh_fast",t0:41.304,t1:42.193,status:"cancelled"},
+      {id:"cag-0003-s2",slot:2,branch:"live_fresh_fast",t0:41.657,t1:42.193,status:"cancelled"},
+      {id:"cag-0004-s3",slot:3,branch:"live_fresh_fast",t0:42.021,t1:42.193,status:"cancelled"},
+      {id:"cag-0005-s0",slot:0,branch:"contingency_nominal",t0:56.35,t1:59.008,status:"hit"},
+      {id:"cag-0006-s1",slot:1,branch:"live_fresh_fast",t0:56.559,t1:59.471,status:"cancelled"},
+      {id:"cag-0007-s2",slot:2,branch:"live_fresh_fast",t0:56.91,t1:58.592,status:"evicted"},
+      {id:"cag-0008-s3",slot:3,branch:"live_fresh_fast",t0:57.263,t1:59.471,status:"cancelled"},
+      {id:"cag-0009-s4",slot:4,branch:"contingency_misalign",t0:57.616,t1:59.471,status:"cancelled"},
+      {id:"cag-0012-s0",slot:0,branch:"contingency_nominal",t0:59.472,t1:61.807,status:"cancelled"},
+      {id:"cag-0013-s1",slot:1,branch:"live_fresh_fast",t0:59.684,t1:61.546,status:"admitted"},
+      {id:"cag-0014-s2",slot:2,branch:"live_fresh_fast",t0:60.037,t1:61.605,status:"admitted"},
+      {id:"cag-0015-s3",slot:3,branch:"live_fresh_fast",t0:60.39,t1:61.807,status:"cancelled"},
+      {id:"cag-0016-s4",slot:4,branch:"contingency_misalign",t0:60.743,t1:61.807,status:"cancelled"},
+      {id:"cag-0018-s0",slot:0,branch:"contingency_nominal",t0:141.206,t1:142.059,status:"cancelled"},
+      {id:"cag-0019-s1",slot:1,branch:"live_fresh_fast",t0:141.421,t1:142.059,status:"cancelled"},
+      {id:"cag-0020-s2",slot:2,branch:"live_fresh_fast",t0:141.774,t1:142.059,status:"cancelled"},
+      {id:"cag-0021-s3",slot:3,branch:"live_fresh_fast",t0:142.026,t1:142.059,status:"cancelled"},
+      {id:"cag-0022-s0",slot:0,branch:"contingency_nominal",t0:165.193,t1:165.827,status:"cancelled"},
+      {id:"cag-0023-s1",slot:1,branch:"live_fresh_fast",t0:165.411,t1:165.827,status:"cancelled"},
+      {id:"cag-0024-s2",slot:2,branch:"live_fresh_fast",t0:165.765,t1:165.827,status:"cancelled"},
+      {id:"cag-0025-s0",slot:0,branch:"contingency_nominal",t0:174.035,t1:174.948,status:"cancelled"},
+      {id:"cag-0026-s1",slot:1,branch:"live_fresh_fast",t0:174.252,t1:174.948,status:"cancelled"},
+      {id:"cag-0027-s2",slot:2,branch:"live_fresh_fast",t0:174.605,t1:174.948,status:"cancelled"},
+      {id:"cag-0028-s3",slot:3,branch:"live_fresh_fast",t0:174.783,t1:174.948,status:"cancelled"}
+    ]
+  }
+};
+
+let curKey = 'rd_stack';
+const tooltip = document.getElementById('tooltip');
+
+function selectTrace(key, btn) {
+  curKey = key;
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  render();
+}
+
+function showTip(e, html) {
+  tooltip.innerHTML = html;
+  tooltip.style.display = 'block';
+  tooltip.style.left = Math.min(window.innerWidth - 360, e.clientX + 14) + 'px';
+  tooltip.style.top = Math.min(window.innerHeight - 160, e.clientY + 14) + 'px';
+}
+function hideTip() { tooltip.style.display = 'none'; }
+function inspect(obj) {
+  document.getElementById('inspectorOut').textContent = JSON.stringify(obj, null, 2);
+}
+
+function render() {
+  const tr = TRACES[curKey];
+  const pxPerS = parseFloat(document.getElementById('zoomSlider').value);
+  document.getElementById('zoomVal').textContent = pxPerS;
+
+  document.getElementById('kpis').innerHTML = `
+    <div class="kpi"><div class="label">真实胜局 / 总耗时</div><div class="val" style="color:#34d399">WIN · ${tr.seconds}s</div><div class="sub">${tr.ep}</div></div>
+    <div class="kpi"><div class="label">CAG 异步直连命中</div><div class="val" style="color:#38bdf8">${tr.cag_hits} 次</div><div class="sub">衔接到下一动作 gap 0.55–1.19s</div></div>
+    <div class="kpi"><div class="label">BoK 视觉推翻 (切换轨迹)</div><div class="val" style="color:#fb7185">${tr.bok_overruled} / ${tr.bok_ok}</div><div class="sub">S1 看最新 RGB 弃用 C0 切至更优轨</div></div>
+    <div class="kpi"><div class="label">S2 后台异步并发请求</div><div class="val">${tr.reqs.length} 条</div><div class="sub">5 路错峰生成 (nominal/fresh/misalign)</div></div>
+  `;
+
+  const lanes = [
+    { id: 's0', label: 'S0 机器人执行', y: 46, h: 32 },
+    { id: 's1', label: 'S1 视觉判别 & BoK', y: 92, h: 28 },
+    { id: 'slot0', label: 'S2 Slot 0 (nominal)', y: 136, h: 20 },
+    { id: 'slot1', label: 'S2 Slot 1 (fresh RGB)', y: 164, h: 20 },
+    { id: 'slot2', label: 'S2 Slot 2 (fresh RGB)', y: 192, h: 20 },
+    { id: 'slot3', label: 'S2 Slot 3 (fresh RGB)', y: 220, h: 20 },
+    { id: 'slot4', label: 'S2 Slot 4 (misalign)', y: 248, h: 20 }
+  ];
+
+  const leftPad = 165;
+  const maxT = Math.ceil(tr.seconds + 4);
+  const svgW = leftPad + maxT * pxPerS + 40;
+  const svgH = 296;
+
+  const svg = document.getElementById('tlSvg');
+  svg.setAttribute('width', svgW);
+  svg.setAttribute('height', svgH);
+  svg.innerHTML = '';
+
+  const ns = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs, parent=svg) => {
+    const n = document.createElementNS(ns, tag);
+    for (const [k,v] of Object.entries(attrs)) n.setAttribute(k, v);
+    parent.appendChild(n);
+    return n;
+  };
+
+  // Grid lines every 10s
+  for (let t = 0; t <= maxT; t += 10) {
+    const x = leftPad + t * pxPerS;
+    el('line', {x1:x, y1:24, x2:x, y2:svgH-12, stroke:'#1e293b', 'stroke-width':1});
+    el('text', {x:x+2, y:16, fill:'#64748b', 'font-size':11}).textContent = t + 's';
+  }
+
+  // Lane backgrounds and labels
+  lanes.forEach((l, i) => {
+    el('rect', {x:0, y:l.y-4, width:svgW, height:l.h+8, fill: i%2===0 ? '#0f172a' : '#111827'});
+    el('text', {x:12, y:l.y + l.h/2 + 4, fill:'#cbd5e1', 'font-size':12, 'font-weight': i<2 ? '700' : '500'}).textContent = l.label;
+  });
+
+  // Draw S2 requests
+  tr.reqs.forEach(r => {
+    const lane = lanes[2 + Math.min(4, Math.max(0, r.slot))];
+    const x = leftPad + r.t0 * pxPerS;
+    const w = Math.max(3, (r.t1 - r.t0) * pxPerS);
+    let fill = '#3b82f6';
+    if (r.branch === 'live_fresh_fast') fill = '#06b6d4';
+    else if (r.branch === 'contingency_misalign') fill = '#a855f7';
+    let opacity = 0.88;
+    let stroke = 'none';
+    if (r.status === 'cancelled' || r.status === 'evicted') { fill = '#475569'; opacity = 0.48; }
+    if (r.status === 'hit') { stroke = '#22c55e'; opacity = 1.0; }
+    const rect = el('rect', {
+      x, y: lane.y + 2, width: w, height: lane.h - 4, rx: 3,
+      fill, opacity, stroke, 'stroke-width': r.status === 'hit' ? 2 : 0,
+      style: 'cursor:pointer'
+    });
+    rect.addEventListener('mousemove', e => showTip(e, `<b>${r.id}</b> (${r.branch})<br>时间: ${r.t0}s → ${r.t1}s (${(r.t1-r.t0).toFixed(2)}s)<br>状态: <b>${r.status}</b>`));
+    rect.addEventListener('mouseleave', hideTip);
+    rect.addEventListener('click', () => inspect(r));
+  });
+
+  // Draw S0 motions
+  tr.motions.forEach(m => {
+    const lane = lanes[0];
+    const x = leftPad + m.t0 * pxPerS;
+    const w = Math.max(4, (m.t1 - m.t0) * pxPerS);
+    const isCag = m.src.startsWith('cag_');
+    const fill = isCag ? '#10b981' : '#f59e0b';
+    const rect = el('rect', {
+      x, y: lane.y + 3, width: w, height: lane.h - 6, rx: 4,
+      fill, stroke: '#0b1120', 'stroke-width': 1, style: 'cursor:pointer'
+    });
+    rect.addEventListener('mousemove', e => showTip(e, `<b>S0 ${m.op}</b> (Turn ${m.turn})<br>来源: <b>${m.src}</b><br>时间: ${m.t0}s → ${m.t1}s (${m.dur}s)<br>距上一步间隔 gap: ${m.gap===null?'-':m.gap+'s'}<br>holding=${m.hold}, reached=${m.reached}`));
+    rect.addEventListener('mouseleave', hideTip);
+    rect.addEventListener('click', () => inspect(m));
+  });
+
+  // Draw S1 CAG selects
+  tr.selects.forEach(s => {
+    const cx = leftPad + ((s.t0 + s.t1)/2) * pxPerS;
+    const cy = lanes[1].y + lanes[1].h/2;
+    const fill = s.ch ? '#22c55e' : '#ef4444';
+    const poly = el('polygon', {
+      points: `${cx},${cy-9} ${cx+9},${cy} ${cx},${cy+9} ${cx-9},${cy}`,
+      fill, stroke: '#ffffff', 'stroke-width': 1.2, style: 'cursor:pointer'
+    });
+    poly.addEventListener('mousemove', e => showTip(e, `<b>S1 CAG 判别 (Turn ${s.turn})</b><br>结果: <b>${s.dec}</b> → ${s.ch || 'none'}<br>耗时: ${s.ms}ms | conf=${s.conf} | margin=${s.margin}<br>候选: ${s.cids.join(', ')}`));
+    poly.addEventListener('mouseleave', hideTip);
+    poly.addEventListener('click', () => inspect(s));
+  });
+
+  // Draw BoK visual switches
+  tr.bok_events.forEach(b => {
+    const cx = leftPad + b.t * pxPerS;
+    const cy = lanes[1].y + lanes[1].h/2;
+    const fill = b.overruled ? '#f43f5e' : '#64748b';
+    const r = b.overruled ? 7 : 4.5;
+    const circ = el('circle', {
+      cx, cy, r, fill, stroke: b.overruled ? '#fde047' : '#94a3b8', 'stroke-width': b.overruled ? 2 : 1,
+      style: 'cursor:pointer'
+    });
+    circ.addEventListener('mousemove', e => showTip(e, `<b>${b.overruled ? 'BoK 视觉推翻切换!' : 'BoK 维持 C0'} (Turn ${b.turn})</b><br>选中: <b>cand_${b.chosen_idx}</b> | p_c0=${(b.p_c0*100).toFixed(1)}% → p_choice=${(b.p_choice*100).toFixed(1)}%<br>margin=+${b.margin} | S1耗时: ${b.ms}ms`));
+    circ.addEventListener('mouseleave', hideTip);
+    circ.addEventListener('click', () => inspect(b));
+  });
+}
+
+render();
+</script>
+</body>
+</html>

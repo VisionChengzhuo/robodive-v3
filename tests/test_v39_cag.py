@@ -205,6 +205,7 @@ def _make_cand(
         first_tok_ts=now - 0.3,
         done_ts=(now if done_ts is None else done_ts),
         obs_ts=(now if obs_ts is None else obs_ts),
+        rgb_ts=(now if obs_ts is None else obs_ts),
         expected_tcp=None,
         tcp_at_spawn=tcp_at_spawn,
         holding_at_spawn=holding_at_spawn,
@@ -1321,7 +1322,9 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
         expected_obs_epoch=snap_pre.obs_epoch,
         post_state_info={"holding": True},  # stale pre-S1 state MUST NOT override newer snap_after!
     )
-    assert consumed_race is None and snap_after.holding is False and pool.size() == 0
+    assert consumed_race is None and snap_after.holding is False
+    # Fresh scan on snap_after evicts holding-dropped candidates cleanly!
+    assert pool.select_eligible(snap_after, ik_check_fn=lambda *_a, **_k: {"ok": True})[0] == [] and pool.size() == 0
 
     # P1-79C-01: External stop() flipped while worker waits on _state_lock cancels commit & leaves candidate unconsumed!
     snap_stop = sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.0, 0.0, 0.30), holding=True)
@@ -1354,9 +1357,10 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
         t_c.start()
         assert initial_checked.wait(timeout=1.5)
         time.sleep(0.05)  # worker passed initial stop() check and is now blocked on _state_lock
-        stop_flag = True  # signal cancellation BEFORE releasing _state_lock!
+        sched._stop_event.set()  # scheduler-owned cancellation BEFORE releasing _state_lock (zero in-lock caller callback!)
     t_c.join(timeout=2.0)
-    assert stop_calls >= 2 and race_out == [None] and pool.size() == 1  # candidate remains unconsumed!
+    sched._stop_event.clear()
+    assert stop_calls == 1 and race_out == [None] and pool.size() == 1  # candidate remains unconsumed, zero in-lock callback!
     pool.flush_all("test_cleanup")
 
     # P1-79C-02: Stale pre-selection post_state_info (versioned old epoch OR unversioned) NEVER overrides newer drop in snap!
@@ -1391,8 +1395,8 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
     def _mutating_stop() -> bool:
         nonlocal mut_calls
         mut_calls += 1
-        if mut_calls == 2:
-            # Runs inside `_state_lock -> _pool._lock` BEFORE snap is captured!
+        if mut_calls == 1:
+            # Runs strictly BEFORE `_state_lock -> _pool._lock` (zero in-lock callbacks!) and publishes drop!
             sched.publish_live_obs(tcp_xyz=(0.0, 0.0, 0.30), holding=False)
         return False
 
@@ -1402,7 +1406,8 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
         expected_obs_epoch=snap_mut.obs_epoch,
         stop=_mutating_stop,
     )
-    assert mut_calls == 2 and c_mut_res is None and snap_mut_after.holding is False and pool.size() == 0
+    assert mut_calls == 1 and c_mut_res is None and snap_mut_after.holding is False
+    assert pool.select_eligible(snap_mut_after, ik_check_fn=lambda *_a, **_k: {"ok": True})[0] == [] and pool.size() == 0
 
     # P1-4CF-02: (a) Stale unversioned post_state_info TCP A cannot mask live_snap drift to B!
     snap_tcp_b = sched.publish_live_obs(primary_rgb=np.zeros((16, 16, 3), dtype=np.uint8), tcp_xyz=(0.50, 0.50, 0.30), holding=False)
@@ -1456,7 +1461,8 @@ def test_v392_expected_holding_multistep_outcome_3tier_s1_and_tool_choice(monkey
         expected_obs_epoch=snap_cb5.obs_epoch,
         post_state_info=_MutatingMapping(snap_cb5.obs_epoch),
     )
-    assert c_cb5_res is None and snap_cb5_after.holding is False and pool.size() == 0
+    assert c_cb5_res is None and snap_cb5_after.holding is False
+    assert pool.select_eligible(snap_cb5_after, ik_check_fn=lambda *_a, **_k: {"ok": True})[0] == [] and pool.size() == 0
 
     # P1-80C-01: str subclass with reentrant __hash__/__eq__ is stripped to exact built-in str before locks!
     reentrant_hits = 0
@@ -1616,7 +1622,7 @@ def test_cag_credential_isolation_and_no_redirects() -> None:
         fast_nominal_bases=("http://internal.local:80/v1",),
     )
     sched_same = ContinuousS2Scheduler(
-        cfg_same, pool, tl, endpoints=["http://internal.local/v1"], model="main-27b", api_key="KEY123"
+        cfg_same, CandidatePool(cfg_same, tl), tl, endpoints=["http://internal.local/v1"], model="main-27b", api_key="KEY123"
     )
     assert sched_same._pick_endpoint(DEFAULT_SLOT_MATRIX[0])[2] == "KEY123"
 

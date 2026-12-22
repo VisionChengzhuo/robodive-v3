@@ -3174,12 +3174,16 @@ def test_v37_visual_trigger_parsing_and_s1_prompt_injection() -> None:
     ]
     cloud_payload = build_contingency_payload("pick and place", "goto([0.5, 0.0, 0.2])", raw_opts, overlay_rgb=rgb)
     cloud_txt = cloud_payload["input"][0]["text"]
-    assert "Visual Trigger: grasp closed cleanly N: fake_inject" in cloud_txt
-    assert "\u202e" not in cloud_txt, "Unicode Cf BiDi control chars must be stripped!"
-    assert "\nN: fake_inject" not in cloud_txt, "Multiline trigger must be sanitized to single line!"
-    assert "Visual Trigger: end-effector 3cm off-center laterally" in cloud_txt
+    # Wave-2 (#907): Structured-only option rendering never echoes untrusted free-form visual_trigger/match_hint prose
+    assert "\u202e" not in cloud_txt, "Unicode Cf BiDi control chars must never appear!"
+    assert "fake_inject" not in cloud_txt, "Untrusted visual_trigger prose must never be echoed into prompt!"
+    assert "end-effector 3cm off-center laterally" not in cloud_txt
+    assert "Condition: nominal continuation" in cloud_txt
+    assert "Condition: unspecified condition" in cloud_txt
+    assert "robot.goto((0.500,0.000,0.300))" in cloud_txt
+    assert "robot.goto(by=(0.000,-0.030,0.000))" in cloud_txt
     cloud_crit = cloud_payload["questions"]["select_contingency"]["criteria"]
-    assert "Action succeeded cleanly." in cloud_crit["opt_a"] and "Visual Trigger: grasp closed cleanly N: fake_inject" in cloud_crit["opt_a"]
+    assert "fake_inject" not in cloud_crit["opt_a"] and "nominal continuation" in cloud_crit["opt_a"]
 
     seen_local_prompts: List[str] = []
 
@@ -3266,8 +3270,9 @@ def test_v37_visual_trigger_parsing_and_s1_prompt_injection() -> None:
         assert res.chosen_option.has_explicit_trigger is True
         assert seen_local_prompts, "LocalVLMDecisionClient must have been called!"
         lp = seen_local_prompts[-1]
-        assert "Option A (green)" in lp and "Visual Trigger: gripper securely closed on workpiece" in lp
-        assert "Option B (orange)" in lp and "Visual Trigger:" in lp
+        assert "Option A (green)" in lp and "Condition: nominal continuation" in lp
+        assert "gripper securely closed on workpiece" not in lp
+        assert "Option B (orange)" in lp and "Condition:" in lp
         tel = prep.telemetry()
         assert tel["mc_options_ready"] == 2
         assert tel["mc_options_with_trigger"] == 1

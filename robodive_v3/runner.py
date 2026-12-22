@@ -20,10 +20,12 @@ import numbers
 import os
 import re
 import sys
+import threading
 import time
 import types
+from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Deque, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 
 from .admission import LoadAdmissionController
@@ -311,15 +313,265 @@ _MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "arc", "push_arc"})
 # #38 Gate-2 guardrail: passive read-only status/geometry queries do NOT discover new objects or mutate sim,
 # so they preserve warm in-flight S2/contingency waves during a motion cell (`goto(); print(robot.state())`).
 _PASSIVE_READONLY_OPS = frozenset({"state", "image", "task", "camera"})
+_PERCEPTION_OPS = frozenset({"find", "measure", "look_crop", "to_world", "to_pixel", "things", "look"})
+_LEDGER_ALLOWED_OPS = frozenset(
+    {"goto", "gripper", "both", "home", "arc", "push_arc", "look", "find", "measure", "look_crop", "to_world", "to_pixel", "things", "wait", "none"}
+)
+_LEDGER_ALLOWED_SOURCES = frozenset(
+    {
+        "live_s2",
+        "fast_nominal",
+        "deep_subgoal_next",
+        "deep_grasp_fail",
+        "deep_blocked_retract",
+        "contingency_nominal",
+        "contingency_grasp_ok",
+        "contingency_grasp_fail",
+        "contingency_blocked_retract",
+        "contingency_misalign",
+        "live_fresh_fast",
+        "joined_inflight",
+        "none",
+    }
+)
+_LEDGER_ALLOWED_OUTCOMES = frozenset(
+    {"ok", "grasp_acquired", "released", "grasp_missed", "holding_dropped", "blocked", "unreached", "perception_reloc", "mid_preempt"}
+)
+_LEDGER_MAX_MILESTONES = 6
+
+
+class RoboticProgressLedger:
+    """General-purpose, thread-safe structured robotic progress ledger (ZERO task/object-name rules).
+
+    Tracks turn/step progress, holding transitions, motion outcomes, CAG source attribution,
+    recent perception re-localization count, and bounded physical milestones for Wave-3 Dual-Speed
+    `deep_subgoal_next` planning and Subgoal-Aware Delta-S1 discrimination.
+    """
+
+    def __init__(self, *, step_limit: int = 0) -> None:
+        self._lock = threading.Lock()
+        self._turn: int = 0
+        self._step: int = 0
+        self._step_limit: int = (
+            min(1_000_000, max(0, int(step_limit)))
+            if (isinstance(step_limit, int) and not isinstance(step_limit, bool))
+            else 0
+        )
+        self._last_op: str = "none"
+        self._holding_state: Optional[bool] = None
+        self._arms_holding: Optional[Dict[str, bool]] = None
+        self._reached: Optional[bool] = None
+        self._blocked: Optional[bool] = None
+        self._cag_source: str = "none"
+        self._recent_perception_count: int = 0
+        self._milestones: Deque[Dict[str, Any]] = deque(maxlen=_LEDGER_MAX_MILESTONES)
+
+    @staticmethod
+    def _norm_nonneg_int(val: Any) -> Optional[int]:
+        if isinstance(val, bool) or not isinstance(val, int):
+            return None
+        return val if 0 <= val <= 1_000_000 else None
+
+    @staticmethod
+    def _norm_arms_holding(raw: Optional[Mapping[str, Any]]) -> Optional[Dict[str, bool]]:
+        if not isinstance(raw, Mapping) or not raw:
+            return None
+        out: Dict[str, bool] = {}
+        for k, v in raw.items():
+            if type(k) is str and k.strip().lower() in ("left", "right") and isinstance(v, bool):
+                out[k.strip().lower()] = v
+        return out or None
+
+    def _derive_motion_outcome(
+        self,
+        *,
+        op: str,
+        exec_status: str,
+        pre_holding: Optional[bool],
+        post_holding: Optional[bool],
+        pre_arms: Optional[Dict[str, bool]],
+        post_arms: Optional[Dict[str, bool]],
+        released_arms: Set[str],
+        reached: Optional[bool],
+        blocked: Optional[bool],
+    ) -> str:
+        if exec_status == "mid_preempt":
+            return "mid_preempt"
+        if pre_arms and post_arms:
+            # R-P1-3: Check explicit unintended drops FIRST so partial missing_held can NEVER mask a drop on another arm!
+            unintended_drop = any(
+                (pre_arms.get(a) is True) and (post_arms.get(a) is False) and (a not in released_arms)
+                for a in ("left", "right")
+            )
+            if unintended_drop:
+                return "holding_dropped"
+            held_pre = {a for a, v in pre_arms.items() if v is True}
+            missing_held = {a for a in held_pre if a not in post_arms}
+            if post_holding is False and held_pre:
+                # Every previously held arm must be explicitly authorized for release when aggregate holding dropped to False!
+                return "released" if (held_pre <= released_arms) else "holding_dropped"
+            if missing_held and not (missing_held <= released_arms) and post_holding is False:
+                return "holding_dropped"
+            acquired = any((pre_arms.get(a) is False) and (post_arms.get(a) is True) for a in ("left", "right"))
+            intended_rel = any(
+                (pre_arms.get(a) is True) and (post_arms.get(a) is False) and (a in released_arms)
+                for a in ("left", "right")
+            )
+            if acquired:
+                return "grasp_acquired"
+            if intended_rel:
+                return "released"
+            # R-P1-3: Conservative fallback when pre_arms omitted the held arm (held_pre empty) while pre_holding True -> post_holding False!
+            if pre_holding is True and post_holding is False:
+                return "released" if "_global" in released_arms else "holding_dropped"
+        elif isinstance(pre_holding, bool) and isinstance(post_holding, bool):
+            if pre_holding is False and post_holding is True:
+                return "grasp_acquired"
+            if pre_holding is True and post_holding is False:
+                # P1-3: When pre_arms identifies holding arm(s), require EVERY held arm to be explicitly released!
+                if pre_arms:
+                    held_pre = {a for a, v in pre_arms.items() if v is True}
+                    if held_pre and held_pre <= released_arms:
+                        return "released"
+                    return "holding_dropped"
+                return "released" if "_global" in released_arms else "holding_dropped"
+        if op == "gripper" and post_holding is False and pre_holding is False and not released_arms:
+            return "grasp_missed"
+        if blocked is True and reached is not True:
+            return "blocked"
+        if reached is False:
+            return "unreached"
+        return "ok"
+
+    def record_motion(
+        self,
+        *,
+        turn: int,
+        steps_delta: int = 0,
+        steps_left: Optional[int] = None,
+        op: str = "goto",
+        holding_after: Optional[bool] = None,
+        arms_holding: Optional[Mapping[str, Any]] = None,
+        pre_holding: Optional[bool] = None,
+        pre_arms_holding: Optional[Mapping[str, Any]] = None,
+        released_arms: Optional[Set[str]] = None,
+        reached: Optional[bool] = None,
+        blocked: Optional[bool] = None,
+        cag_source: str = "",
+        exec_status: str = "ok",
+    ) -> Dict[str, Any]:
+        norm_op = str(op or "none").strip().lower()
+        if norm_op not in _LEDGER_ALLOWED_OPS:
+            norm_op = "none"
+        norm_src = str(cag_source or "").strip().lower()
+        if norm_src not in _LEDGER_ALLOWED_SOURCES:
+            norm_src = "live_s2" if norm_src else "none"
+        norm_arms = self._norm_arms_holding(arms_holding)
+        norm_pre_arms = self._norm_arms_holding(pre_arms_holding)
+        eff_rel = {str(a).strip().lower() for a in (released_arms or ()) if isinstance(a, str)}
+        r_val = reached if isinstance(reached, bool) else None
+        b_val = blocked if isinstance(blocked, bool) else None
+        if b_val is True and r_val is True:
+            r_val = False
+        # P1-1: Detect partial post-arm map omitting a previously-held arm when aggregate holding_after is supplied.
+        partial_missing_held = (
+            norm_arms is not None
+            and norm_pre_arms is not None
+            and any(v is True and a not in norm_arms for a, v in norm_pre_arms.items())
+        )
+        if isinstance(holding_after, bool) and (norm_arms is None or partial_missing_held):
+            h_val: Optional[bool] = holding_after
+        elif norm_arms is not None:
+            h_val = any(norm_arms.values())
+        else:
+            h_val = None
+        t_iv = self._norm_nonneg_int(turn)
+        sd_iv = self._norm_nonneg_int(steps_delta) or 0
+        sl_iv = self._norm_nonneg_int(steps_left)
+
+        with self._lock:
+            if t_iv is not None and t_iv >= self._turn:
+                self._turn = t_iv
+            self._step = min(1_000_000, self._step + sd_iv)
+            if sl_iv is not None:
+                inferred_limit = min(1_000_000, self._step + sl_iv)
+                if self._step_limit == 0 or inferred_limit > self._step_limit:
+                    self._step_limit = inferred_limit
+            self._last_op = norm_op
+            if norm_arms is not None and not partial_missing_held:
+                self._arms_holding = dict(norm_arms)
+                self._holding_state = any(norm_arms.values())
+            elif h_val is not None:
+                # P1-1 & P1-3: Invalidate stale/incomplete per-arm map when aggregate holding evidence supersedes it.
+                self._arms_holding = None
+                self._holding_state = h_val
+            self._reached = r_val
+            self._blocked = b_val
+            self._cag_source = norm_src
+            outcome = self._derive_motion_outcome(
+                op=norm_op,
+                exec_status=str(exec_status or "ok"),
+                pre_holding=pre_holding if isinstance(pre_holding, bool) else None,
+                post_holding=h_val,
+                pre_arms=norm_pre_arms,
+                post_arms=norm_arms,
+                released_arms=eff_rel,
+                reached=r_val,
+                blocked=b_val,
+            )
+            if outcome in _LEDGER_ALLOWED_OUTCOMES:
+                self._milestones.append({"turn": self._turn, "op": norm_op, "outcome": outcome})
+            return self._snapshot_unlocked()
+
+    def record_perception(self, *, turn: int, op: str) -> Dict[str, Any]:
+        norm_op = str(op or "look").strip().lower()
+        if norm_op not in _LEDGER_ALLOWED_OPS:
+            norm_op = "look"
+        t_iv = self._norm_nonneg_int(turn)
+        with self._lock:
+            if t_iv is not None and t_iv >= self._turn:
+                self._turn = t_iv
+            self._last_op = norm_op
+            self._recent_perception_count = min(1_000_000, self._recent_perception_count + 1)
+            self._milestones.append({"turn": self._turn, "op": norm_op, "outcome": "perception_reloc"})
+            return self._snapshot_unlocked()
+
+    def _snapshot_unlocked(self) -> Dict[str, Any]:
+        return {
+            "turn": self._turn,
+            "step": self._step,
+            "step_limit": self._step_limit,
+            "last_op": self._last_op,
+            "holding_state": self._holding_state,
+            "arms_holding": (dict(self._arms_holding) if self._arms_holding is not None else None),
+            "reached": self._reached,
+            "blocked": self._blocked,
+            "cag_source": self._cag_source,
+            "recent_perception_count": self._recent_perception_count,
+            "milestones": [dict(m) for m in self._milestones],
+        }
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return self._snapshot_unlocked()
 
 
 class _InFlightPreempt(Exception):
-    """Internal control-flow signal raised cleanly after `Driver.transmit()` when fixed-frequency S1 preempts a move."""
+    """Internal control-flow signal raised cleanly after `Driver.transmit()` when in-flight S1 or Mid-Preempt v2 aborts a move."""
 
-    def __init__(self, decision: Any, *, steps_taken: int = 0) -> None:
+    def __init__(
+        self,
+        decision: Any,
+        *,
+        steps_taken: int = 0,
+        is_cag_mid_preempt: bool = False,
+        mid_preempt_reason: str = "",
+    ) -> None:
         super().__init__(str(getattr(decision, "action", "preempt")))
         self.decision = decision
         self.steps_taken = int(steps_taken)
+        self.is_cag_mid_preempt = bool(is_cag_mid_preempt)
+        self.mid_preempt_reason = str(mid_preempt_reason or "")
 
 
 class PreemptibleSessionProxy:
@@ -340,6 +592,7 @@ class PreemptibleSessionProxy:
         *,
         contingency_getter: Optional[Callable[[], Any]] = None,
         cag_getter: Optional[Callable[[], Any]] = None,
+        gateway_getter: Optional[Callable[[], Any]] = None,
         ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
         in_motion_overlay_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
         chunk_m: Optional[float] = None,
@@ -347,11 +600,13 @@ class PreemptibleSessionProxy:
         max_switches_per_goto: int = 3,
         inflight_sample_period_s: Optional[float] = None,
         keep_mc_on_partial_move: Optional[bool] = None,
+        step_limit: int = 0,
     ) -> None:
         self._session = session
         self._streamer_getter = streamer_getter
         self._contingency_getter = contingency_getter
         self._cag_getter = cag_getter
+        self._gateway_getter = gateway_getter
         self._ik_check_fn = ik_check_fn
         self._in_motion_overlay_fn = in_motion_overlay_fn
         raw_cm = float(chunk_m) if chunk_m is not None else _env_float("RTC_V32_CHUNK_M", 0.0)
@@ -381,6 +636,65 @@ class PreemptibleSessionProxy:
             else _env_bool("RTC_MC_KEEP_ON_PARTIAL_MOVE", False)
         )
         self._partial_move_turn_seq: int = -1
+        self._cag_cell_aborted_turn_seq: int = -1
+        self._cag_cell_abort_reason: str = ""
+        self._cag_motion_start_ts: float = 0.0
+        self._cag_active_motion_seq: int = 0
+        self._mid_preempt_drop_min_s: float = max(0.0, _env_float("CAG_MID_PREEMPT_MIN_S", 0.3))
+        # P0-2: Independent immutable >= 1.5s minimum for continuous zero-progress stall detection!
+        self._mid_preempt_stall_min_s: float = max(1.5, _env_float("CAG_MID_PREEMPT_STALL_MIN_S", 1.5))
+        self._progress_ledger = RoboticProgressLedger(step_limit=step_limit)
+
+    def _is_at_terminal_target(
+        self,
+        res_obj: Any,
+        arm: Optional[str],
+        target_xyz: Optional[Tuple[float, float, float]],
+    ) -> bool:
+        """R-P1-2: Verify validated terminal TCP proximity (< 0.02m) before granting planned release attribution."""
+        if target_xyz is None or not all(math.isfinite(v) for v in target_xyz):
+            return False
+        term_tcp: Optional[Tuple[float, float, float]] = None
+        raw_at = getattr(res_obj, "at", None) if res_obj is not None else None
+        if isinstance(raw_at, (list, tuple)) and len(raw_at) >= 3:
+            try:
+                cand = (float(raw_at[0]), float(raw_at[1]), float(raw_at[2]))
+                if all(math.isfinite(v) for v in cand):
+                    term_tcp = cand
+            except (TypeError, ValueError):
+                term_tcp = None
+        if term_tcp is None:
+            cand = self._read_tcp_xyz(arm=arm)
+            if cand is not None and all(math.isfinite(v) for v in cand):
+                term_tcp = cand
+        if term_tcp is None:
+            return False
+        return math.dist(term_tcp, target_xyz) < 0.02
+
+    def _push_progress_ledger(self, cag: Any, snap: Dict[str, Any]) -> None:
+        """Forward independent copy-on-read progress ledger snapshots to gateway & CAG engine (main-thread, fail-safe)."""
+        def _clone(d: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                **d,
+                "arms_holding": (dict(d["arms_holding"]) if isinstance(d.get("arms_holding"), Mapping) else None),
+                "milestones": [dict(m) for m in (d.get("milestones") or ())],
+            }
+
+        if self._gateway_getter is not None:
+            try:
+                gw = self._gateway_getter()
+                set_fn = getattr(gw, "set_progress_ledger", None)
+                if callable(set_fn):
+                    set_fn(_clone(snap))
+            except Exception:
+                pass
+        if cag is not None:
+            try:
+                upd_fn = getattr(cag, "update_progress_ledger", None)
+                if callable(upd_fn):
+                    upd_fn(_clone(snap))
+            except Exception:
+                pass
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._session, name)
@@ -494,6 +808,62 @@ class PreemptibleSessionProxy:
         except Exception:
             pass
 
+    @staticmethod
+    def _is_not_executed_result(res: Any) -> bool:
+        if res is None:
+            return False
+        if type(res).__name__ == "NotExecuted":
+            return True
+        if getattr(res, "executed", True) is False:
+            return True
+        if getattr(res, "ok", True) is False:
+            why = str(getattr(res, "why", "") or "").lower().replace("_", "").replace(" ", "")
+            if "notexecuted" in why:
+                return True
+        return False
+
+    def _released_arms_for_op(self, op: str, args: tuple, kwargs: Mapping[str, Any], arm: Optional[str]) -> Set[str]:
+        """P1-B2: Return ONLY the specific arm(s) explicitly commanded to open (never exempt untouched arm on dual-arm!)."""
+        norm_op = str(op or "").strip().lower()
+        is_open = False
+        g_kw = str(kwargs.get("grip") or "").strip().lower()
+        if g_kw == "open":
+            is_open = True
+        elif norm_op == "gripper":
+            for a in args[:2]:
+                if isinstance(a, str) and a.strip().lower() == "open":
+                    is_open = True
+                    break
+            if str(kwargs.get("state") or kwargs.get("action") or kwargs.get("opening") or "").strip().lower() == "open":
+                is_open = True
+        if not is_open:
+            return set()
+        if not self._is_dual:
+            return {"_global"}
+        if arm in ("left", "right"):
+            return {arm}
+        if args and isinstance(args[0], str) and args[0].strip().lower() == "both":
+            return {"left", "right"}
+        return set()
+
+    @staticmethod
+    def _has_unexpected_holding_drop(
+        pre_holding: Optional[bool],
+        post_holding: Optional[bool],
+        pre_arms_holding: Optional[Mapping[str, Optional[bool]]],
+        post_arms_holding: Optional[Mapping[str, Optional[bool]]],
+        released_arms: Set[str],
+    ) -> bool:
+        """P1-B2: Check arm-specific unexpected holding drop (opening `left` MUST still abort if `right` drops!)."""
+        if pre_arms_holding and post_arms_holding:
+            for ak, pv in pre_arms_holding.items():
+                if pv is True and post_arms_holding.get(ak) is False and str(ak) not in released_arms:
+                    return True
+            return False
+        if "_global" in released_arms:
+            return False
+        return (pre_holding is True) and (post_holding is False)
+
     def _finalize_cag_motion(
         self,
         cag: Any,
@@ -508,18 +878,28 @@ class PreemptibleSessionProxy:
         res: Any,
         early_stopped: bool,
         exc_raised: bool,
+        pre_holding: Optional[bool] = None,
+        pre_arms_holding: Optional[Mapping[str, Optional[bool]]] = None,
+        released_arms: Optional[Set[str]] = None,
+        origin_hard_epoch: Optional[int] = None,
+        forced_abort_reason: str = "",
     ) -> None:
         if cag is None:
             return
         t_end = time.monotonic()
         if not exc_raised and not _is_session_over(self._session):
             self._sample_live_slot(None, arm=arm, motion_seq=m_seq, is_in_motion=False)
+        exec_status = "ok"
         if exc_raised or early_stopped:
+            self._cag_cell_aborted_turn_seq = -1
+            self._cag_cell_abort_reason = ""
+            exec_status = "early_stop" if early_stopped else ("episode_end" if _is_session_over(self._session) else "motion_exception")
             try:
-                cag.on_motion_exception("early_stop" if early_stopped else ("episode_end" if _is_session_over(self._session) else "motion_exception"))
+                cag.on_motion_exception(exec_status)
             except Exception:
                 pass
-        elif _is_recoverable_partial_move(res, early_stopped=early_stopped, exc_raised=exc_raised):
+        elif (not forced_abort_reason) and _is_recoverable_partial_move(res, early_stopped=early_stopped, exc_raised=exc_raised):
+            exec_status = "partial_move"
             try:
                 cag.on_partial_move()
             except Exception:
@@ -529,8 +909,71 @@ class PreemptibleSessionProxy:
             reached = getattr(res, "reached", None) if res is not None else None
             blocked = getattr(res, "blocked", None) if res is not None else None
             holding_after = getattr(res, "holding", None) if res is not None else None
-            if holding_after is None and not exc_raised and not _is_session_over(self._session):
-                holding_after = self._read_holding_and_arms(arm=arm)[0]
+            post_arms_holding: Optional[Dict[str, Optional[bool]]] = None
+            if not exc_raised and not _is_session_over(self._session):
+                rh, rah, _rat = self._read_holding_and_arms(arm=arm)
+                if holding_after is None:
+                    holding_after = rh
+                post_arms_holding = rah
+
+            # Hyper-Fluid Mid-Motion Fail-Fast Abort (`CAG_MID_PREEMPT=1`, 0-line hexashell diff!):
+            # If a step in a multi-call cell hits NotExecuted or arm-specific unexpected holding drop, abort tail calls!
+            if (
+                getattr(getattr(cag, "config", None), "mid_preempt_enabled", False)
+                and (not exc_raised)
+                and (not early_stopped)
+                and (not _is_session_over(self._session))
+            ):
+                eff_rel = set(released_arms or ())
+                # P1-B3-R2: Honor chunk-loop forced_abort_reason so contradictory final res.holding can NEVER erase the latch!
+                abort_reason = str(forced_abort_reason or "").strip()
+                if not abort_reason:
+                    if self._is_not_executed_result(res):
+                        abort_reason = "not_executed"
+                    elif self._has_unexpected_holding_drop(
+                        pre_holding,
+                        holding_after,
+                        pre_arms_holding,
+                        post_arms_holding,
+                        eff_rel,
+                    ):
+                        abort_reason = "unexpected_holding_drop"
+                if abort_reason:
+                    eff_abort_tseq = int(getattr(cag, "_current_turn_seq", m_turn_seq))
+                    if eff_abort_tseq <= 0:
+                        eff_abort_tseq = int(m_turn_seq)
+                    self._cag_cell_aborted_turn_seq = eff_abort_tseq
+                    self._cag_cell_abort_reason = abort_reason
+                    exec_status = "mid_preempt"
+                    if hasattr(cag, "record_mid_preempt"):
+                        cag.record_mid_preempt(reason=abort_reason, turn_seq=eff_abort_tseq)
+
+            if hasattr(cag.scheduler, "record_motion_outcome"):
+                cag.scheduler.record_motion_outcome(
+                    motion_seq=m_seq,
+                    duration_s=max(0.0, t_end - t_start),
+                    exec_status=exec_status,
+                    reached=(reached if isinstance(reached, bool) else None),
+                    blocked=(blocked if isinstance(blocked, bool) else None),
+                    origin_hard_epoch=origin_hard_epoch,
+                )
+            steps_left_val = getattr(res, "steps_left", None) if res is not None else None
+            snap_ledger = self._progress_ledger.record_motion(
+                turn=int(m_turn_seq or getattr(cag, "_current_turn_seq", 0) or 0),
+                steps_delta=steps,
+                steps_left=(int(steps_left_val) if isinstance(steps_left_val, int) and not isinstance(steps_left_val, bool) else None),
+                op=op,
+                holding_after=(holding_after if isinstance(holding_after, bool) else None),
+                arms_holding=post_arms_holding,
+                pre_holding=pre_holding,
+                pre_arms_holding=pre_arms_holding,
+                released_arms=set(released_arms or ()),
+                reached=(reached if isinstance(reached, bool) else None),
+                blocked=(blocked if isinstance(blocked, bool) else None),
+                cag_source=m_source,
+                exec_status=exec_status,
+            )
+            self._push_progress_ledger(cag, snap_ledger)
             cag.timeline.log_s0(
                 event="motion",
                 cell_idx=m_cell_idx,
@@ -803,8 +1246,18 @@ class PreemptibleSessionProxy:
         arm: Optional[str],
         *,
         can_switch_fn: Optional[Callable[[], bool]] = None,
+        cag: Any = None,
+        pre_holding: Optional[bool] = None,
+        pre_arms_holding: Optional[Mapping[str, Optional[bool]]] = None,
+        released_arms: Optional[Set[str]] = None,
+        planned_release_arms: Optional[Set[str]] = None,
+        start_tcp: Optional[Tuple[float, float, float]] = None,
+        target_xyz: Optional[Tuple[float, float, float]] = None,
+        motion_start_ts: Optional[float] = None,
+        motion_turn_seq: int = 0,
+        drop_latch_out: Optional[List[bool]] = None,
     ) -> Iterator[None]:
-        """Hook `RoboDojoSession.host.driver.transmit` (0-line `hexashell/` diff) for true mid-motion RGB sampling + O(1) preemption."""
+        """Hook `RoboDojoSession.host.driver.transmit` (0-line `hexashell/` diff) for mid-motion RGB sampling, S1 preemption & Mid-Preempt v2."""
         host = getattr(self._session, "host", None)
         driver = getattr(host, "driver", None) if host is not None else None
         orig_transmit = getattr(driver, "transmit", None) if driver is not None else None
@@ -813,16 +1266,122 @@ class PreemptibleSessionProxy:
             return
 
         last_sample_ts = time.monotonic()
+        hook_t0 = last_sample_ts
+        m_t0 = float(motion_start_ts) if motion_start_ts is not None else hook_t0
         steps_taken = 0
+        steps_since_progress = 0
+        last_progress_ts = hook_t0
+        progress_ref_tcp: Optional[Tuple[float, float, float]] = (
+            start_tcp if (start_tcp is not None and all(math.isfinite(v) for v in start_tcp)) else None
+        )
+        best_dist_to_target: Optional[float] = (
+            math.dist(progress_ref_tcp, target_xyz)
+            if (progress_ref_tcp is not None and target_xyz is not None and all(math.isfinite(v) for v in target_xyz))
+            else None
+        )
         eff_arm = arm if arm in ("left", "right") else None
+        eff_rel = set(released_arms or ())
+        planned_rel = set(planned_release_arms or ())
+        rolling_h: Optional[bool] = pre_holding
+        rolling_ah: Optional[Dict[str, Optional[bool]]] = dict(pre_arms_holding) if pre_arms_holding else None
+        pending_unexpected_drop: bool = False
+
+        def _lock_driver_pose() -> None:
+            try:
+                if eff_arm is not None and eff_arm in driver.now.arms:
+                    driver.command[eff_arm] = driver.now.arms[eff_arm].joints.copy()
+                else:
+                    for ak in driver.rig.arms:
+                        if ak in driver.now.arms:
+                            driver.command[ak] = driver.now.arms[ak].joints.copy()
+            except Exception:
+                pass
 
         def _wrapped_transmit(joints: Any = None) -> Any:
-            nonlocal last_sample_ts, steps_taken
+            nonlocal last_sample_ts, steps_taken, steps_since_progress, last_progress_ts, progress_ref_tcp, best_dist_to_target, rolling_h, rolling_ah, pending_unexpected_drop
             snap = orig_transmit(joints)
             steps_taken += 1
+            steps_since_progress += 1
             now = time.monotonic()
             if (now - last_sample_ts) >= self._inflight_sample_period_s:
                 last_sample_ts = self._publish_in_step_robodojo_obs(streamer, host, driver, eff_arm)
+                # Mid-Preempt v2 (Wave-3): Deterministic mid-carry holding drop OR continuous >= 1.5s zero-progress stall,
+                # preserving any ready `deep_recovery_branch` in the pool for immediate `prefer_recovery=True` handoff!
+                cag_live = cag if cag is not None else self._get_cag()
+                if (
+                    cag_live is not None
+                    and getattr(getattr(cag_live, "config", None), "mid_preempt_enabled", False)
+                    and not _is_session_over(self._session)
+                ):
+                    mp_reason = ""
+                    cur_h, cur_ah, _cur_at = self._read_holding_and_arms(arm=eff_arm)
+                    cur_tcp_live = self._read_tcp_xyz(arm=eff_arm)
+                    # P0-1: Capture fresh monotonic timestamp AFTER obs publish + state/TCP reads!
+                    obs_now = time.monotonic()
+                    elapsed = max(0.0, obs_now - m_t0)
+                    has_valid_tcp = cur_tcp_live is not None and all(math.isfinite(v) for v in cur_tcp_live)
+                    has_valid_target = target_xyz is not None and all(math.isfinite(v) for v in target_xyz)
+                    # P1-2: Exempt planned terminal grip='open' ONLY once TCP has reached the destination (< 2cm)!
+                    at_terminal_target = bool(
+                        has_valid_tcp and has_valid_target and math.dist(cur_tcp_live, target_xyz) < 0.02  # type: ignore[arg-type]
+                    )
+                    active_rel = (eff_rel | planned_rel) if at_terminal_target else eff_rel
+                    # R-P1-4: Latch early/mid-transport drops; ONLY genuine re-acquisition clears the latch
+                    # (never retroactively clear on arriving <2cm at target with grip='open' while empty!).
+                    drop_now = (
+                        self._has_unexpected_holding_drop(rolling_h, cur_h, rolling_ah, cur_ah, active_rel)
+                        or self._has_unexpected_holding_drop(pre_holding, cur_h, pre_arms_holding, cur_ah, active_rel)
+                    )
+                    if drop_now:
+                        pending_unexpected_drop = True
+                    elif cur_h is True:
+                        pending_unexpected_drop = False
+                    if cur_h is not None:
+                        rolling_h = cur_h
+                    if cur_ah:
+                        rolling_ah = dict(cur_ah)
+                    if elapsed >= self._mid_preempt_drop_min_s and pending_unexpected_drop:
+                        mp_reason = "unexpected_holding_drop"
+                    if not mp_reason and has_valid_target:
+                        if not has_valid_tcp:
+                            # P0-1: Missing/invalid TCP breaks continuous zero-progress evidence -> invalidate ref & reset counters!
+                            progress_ref_tcp = None
+                            best_dist_to_target = None
+                            last_progress_ts = obs_now
+                            steps_since_progress = 0
+                        else:
+                            cur_dist_to_target = math.dist(cur_tcp_live, target_xyz)  # type: ignore[arg-type]
+                            if progress_ref_tcp is None:
+                                progress_ref_tcp = cur_tcp_live
+                                best_dist_to_target = cur_dist_to_target
+                                last_progress_ts = obs_now
+                                steps_since_progress = 0
+                            elif (
+                                math.dist(progress_ref_tcp, cur_tcp_live) >= 0.003  # type: ignore[arg-type]
+                                or (best_dist_to_target is not None and (best_dist_to_target - cur_dist_to_target) >= 0.0005)
+                            ):
+                                # R-P1-1: Rebase BOTH progress_ref_tcp AND best_dist_to_target on >= 3mm displacement or >= 0.5mm approach!
+                                progress_ref_tcp = cur_tcp_live
+                                best_dist_to_target = cur_dist_to_target
+                                last_progress_ts = obs_now
+                                steps_since_progress = 0
+                            elif (
+                                (obs_now - last_progress_ts) >= self._mid_preempt_stall_min_s
+                                and steps_since_progress >= 15
+                                and cur_dist_to_target >= 0.02
+                            ):
+                                mp_reason = "motion_stall"
+                    if mp_reason:
+                        has_rec_fn = getattr(cag_live, "has_ready_recovery", None)
+                        has_rec = bool(callable(has_rec_fn) and has_rec_fn())
+                        full_reason = f"{mp_reason}_recovery_ready" if has_rec else mp_reason
+                        _lock_driver_pose()
+                        raise _InFlightPreempt(
+                            types.SimpleNamespace(action="early_stop", reason=full_reason),
+                            steps_taken=steps_taken,
+                            is_cag_mid_preempt=True,
+                            mid_preempt_reason=full_reason,
+                        )
             if streamer is not None and hasattr(streamer, "poll_preemption"):
                 preempt = streamer.poll_preemption(clear=True)
                 p_act = str(getattr(preempt, "action", "continue_active")) if preempt is not None else "continue_active"
@@ -834,16 +1393,7 @@ class PreemptibleSessionProxy:
                         new_pt, new_ang, _new_ts = self._extract_switch_pose(preempt)
                         if new_pt is None or not self._validate_switch_ik(new_pt, new_ang, eff_arm):
                             return snap
-                    # Lock command to current live joint angles so the arm holds pose cleanly instead of pushing on
-                    try:
-                        if eff_arm is not None and eff_arm in driver.now.arms:
-                            driver.command[eff_arm] = driver.now.arms[eff_arm].joints.copy()
-                        else:
-                            for ak in driver.rig.arms:
-                                if ak in driver.now.arms:
-                                    driver.command[ak] = driver.now.arms[ak].joints.copy()
-                    except Exception:
-                        pass
+                    _lock_driver_pose()
                     raise _InFlightPreempt(preempt, steps_taken=steps_taken)
             return snap
 
@@ -852,6 +1402,8 @@ class PreemptibleSessionProxy:
             yield
         finally:
             driver.transmit = orig_transmit
+            if drop_latch_out is not None and pending_unexpected_drop:
+                drop_latch_out[0] = True
 
     def _extract_op_arm(self, op: str, args: tuple, kwargs: Mapping[str, Any]) -> Optional[str]:
         if not self._is_dual:
@@ -1245,8 +1797,20 @@ class PreemptibleSessionProxy:
         m_t0 = time.monotonic()
         m_seq = m_cell_idx = m_turn_seq = 0
         m_source = ""
+        m_hard_epoch: Optional[int] = None
+        pre_h: Optional[bool] = None
+        pre_ah: Optional[Dict[str, Optional[bool]]] = None
+        rel_arms = self._released_arms_for_op(op, args, kwargs, arm)
         if cag is not None:
+            cur_cag_tseq = int(getattr(cag, "_current_turn_seq", 0))
+            if self._cag_cell_aborted_turn_seq != cur_cag_tseq:
+                self._cag_cell_aborted_turn_seq = -1
+                self._cag_cell_abort_reason = ""
+            m_hard_epoch = cag.scheduler.latest_snapshot().hard_epoch
             m_seq, m_cell_idx, m_turn_seq, m_source = cag.next_motion_seq()
+            self._cag_motion_start_ts = m_t0
+            self._cag_active_motion_seq = m_seq
+            pre_h, pre_ah, _ = self._read_holding_and_arms(arm=arm)
         obs_ts, slot = self._sample_live_slot(
             streamer,
             arm=arm,
@@ -1316,6 +1880,10 @@ class PreemptibleSessionProxy:
                 res=res,
                 early_stopped=early_stopped,
                 exc_raised=exc_raised,
+                pre_holding=pre_h,
+                pre_arms_holding=pre_ah,
+                released_arms=rel_arms,
+                origin_hard_epoch=m_hard_epoch,
             )
             self._finalize_contingency_motion(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
             if streamer is not None:
@@ -1369,6 +1937,11 @@ class PreemptibleSessionProxy:
             if op not in _PASSIVE_READONLY_OPS:
                 self._cell_motion_idx = 0
                 self._partial_move_turn_seq = -1
+                # P1-B1: NEVER clear same-cell abort latch on intervening non-motion ops in the SAME committed turn!
+                cur_cag_tseq = int(getattr(cag, "_current_turn_seq", -2)) if cag is not None else -2
+                if self._cag_cell_aborted_turn_seq != cur_cag_tseq:
+                    self._cag_cell_aborted_turn_seq = -1
+                    self._cag_cell_abort_reason = ""
                 if streamer is not None:
                     self._stop_motion_safe(streamer, keep_fresh=False, drain_inflight=False)
                 if prep is not None:
@@ -1376,11 +1949,32 @@ class PreemptibleSessionProxy:
                 if cag is not None:
                     cag.on_non_motion_op(op)
             try:
-                return self._session.dispatch(name, args, kwargs)
+                res_non_motion = self._session.dispatch(name, args, kwargs)
             except BaseException:
                 if cag is not None:
                     cag.on_motion_exception("passive_op_exc")
                 raise
+            if op in _PERCEPTION_OPS and op not in _PASSIVE_READONLY_OPS:
+                cur_tseq_p = int(getattr(cag, "_current_turn_seq", 0) or 0) if cag is not None else 0
+                snap_p = self._progress_ledger.record_perception(turn=cur_tseq_p, op=op)
+                self._push_progress_ledger(cag, snap_p)
+            return res_non_motion
+
+        # Hyper-Fluid Mid-Motion Fail-Fast Abort (`CAG_MID_PREEMPT=1`, P1-B1):
+        # Strictly bound to committed `turn_seq` (no `_cell_motion_idx > 0` bypass, survives intervening non-motion ops)!
+        if (
+            cag is not None
+            and getattr(getattr(cag, "config", None), "mid_preempt_enabled", False)
+            and self._cag_cell_aborted_turn_seq > 0
+            and self._cag_cell_aborted_turn_seq == int(getattr(cag, "_current_turn_seq", -2))
+        ):
+            if hasattr(cag, "record_mid_preempt_tail_skip"):
+                cag.record_mid_preempt_tail_skip()
+            ab_arm = self._extract_op_arm(op, args, kwargs)
+            if op == "gripper":
+                return self._make_early_stop_grip(ab_arm, args, kwargs)
+            ab_tcp = self._read_tcp_xyz(arm=ab_arm) or (0.0, 0.0, 0.0)
+            return self._make_early_stop_move(ab_arm, ab_tcp, None, ab_tcp, steps=0)
 
         if op != "goto":
             return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep, cag=cag)
@@ -1448,13 +2042,27 @@ class PreemptibleSessionProxy:
 
             early_stopped = False
             exc_raised = False
+            mid_preempt_abort_g = ""
+            drop_latch_g = [False]
             res = None
             act_summary = self._build_op_summary("goto", eff_args, eff_kw, arm, eff_target)
             m_t0 = time.monotonic()
             m_seq = m_cell_idx = m_turn_seq = 0
             m_source = ""
+            m_hard_epoch_g: Optional[int] = None
+            pre_h_g: Optional[bool] = None
+            pre_ah_g: Optional[Dict[str, Optional[bool]]] = None
+            rel_arms_g = self._released_arms_for_op("goto", eff_args, eff_kw, arm)
             if cag is not None:
+                cur_cag_tseq = int(getattr(cag, "_current_turn_seq", 0))
+                if self._cag_cell_aborted_turn_seq != cur_cag_tseq:
+                    self._cag_cell_aborted_turn_seq = -1
+                    self._cag_cell_abort_reason = ""
+                m_hard_epoch_g = cag.scheduler.latest_snapshot().hard_epoch
                 m_seq, m_cell_idx, m_turn_seq, m_source = cag.next_motion_seq()
+                self._cag_motion_start_ts = m_t0
+                self._cag_active_motion_seq = m_seq
+                pre_h_g, pre_ah_g, _ = self._read_holding_and_arms(arm=arm)
                 self._sample_live_slot(None, arm=arm, motion_seq=m_seq, active_summary=act_summary, is_in_motion=True)
             if prep is not None:
                 self._start_contingency_wave(
@@ -1484,6 +2092,17 @@ class PreemptibleSessionProxy:
                                 streamer,
                                 arm,
                                 can_switch_fn=lambda: switches_done < self._max_switches,
+                                cag=cag,
+                                pre_holding=pre_h_g,
+                                pre_arms_holding=pre_ah_g,
+                                # P1-2: Never exempt planned grip='open' during mid-motion transport; exempt ONLY at destination (<2cm)!
+                                released_arms=set(),
+                                planned_release_arms=rel_arms_g,
+                                start_tcp=tcp,
+                                target_xyz=eff_target,
+                                motion_start_ts=m_t0,
+                                motion_turn_seq=m_turn_seq,
+                                drop_latch_out=drop_latch_g,
                             ):
                                 res = self._session.dispatch("goto", eff_args, eff_kw)
                         else:
@@ -1542,6 +2161,16 @@ class PreemptibleSessionProxy:
                                         )
                                     continue
                             continue
+                        if pre.is_cag_mid_preempt:
+                            mid_preempt_abort_g = pre.mid_preempt_reason or "mid_preempt"
+                            res = self._make_early_stop_move(
+                                arm,
+                                cur_tcp_now,
+                                cur_angles,
+                                eff_target,
+                                steps=pre.steps_taken,
+                            )
+                            return res
                         self._confirm_preempt_safe(streamer, pre.decision)
                         early_stopped = True
                         rem_m = math.dist(cur_tcp_now, eff_target)
@@ -1562,6 +2191,19 @@ class PreemptibleSessionProxy:
                 exc_raised = True
                 raise
             finally:
+                # R-P1-4: Once an un-reacquired mid-transport drop latched, preserve it through finalization (even if target reached with grip='open'!)
+                if (not mid_preempt_abort_g) and drop_latch_g[0]:
+                    mid_preempt_abort_g = "unexpected_holding_drop"
+                g_completed_clean = (
+                    (not mid_preempt_abort_g)
+                    and (not early_stopped)
+                    and (not exc_raised)
+                    and (not bool(getattr(res, "blocked", False)))
+                    and (not bool(getattr(res, "dropped", False)))
+                    and (getattr(res, "reached", None) is True)
+                    and self._is_at_terminal_target(res, arm, eff_target)
+                )
+                eff_rel_g = rel_arms_g if g_completed_clean else set()
                 self._finalize_cag_motion(
                     cag,
                     op="goto",
@@ -1574,6 +2216,11 @@ class PreemptibleSessionProxy:
                     res=res,
                     early_stopped=early_stopped,
                     exc_raised=exc_raised,
+                    pre_holding=pre_h_g,
+                    pre_arms_holding=pre_ah_g,
+                    released_arms=eff_rel_g,
+                    origin_hard_epoch=m_hard_epoch_g,
+                    forced_abort_reason=mid_preempt_abort_g,
                 )
                 self._finalize_contingency_motion(prep, res, early_stopped=early_stopped, exc_raised=exc_raised)
                 if streamer is not None:
@@ -1645,12 +2292,28 @@ class PreemptibleSessionProxy:
         m_t0 = time.monotonic()
         m_seq = m_cell_idx = m_turn_seq = 0
         m_source = ""
+        m_hard_epoch_c: Optional[int] = None
+        pre_h_c: Optional[bool] = None
+        pre_ah_c: Optional[Dict[str, Optional[bool]]] = None
+        executed_rel_arms_c: Set[str] = set()
+        chunk_abort_reason = ""
         if cag is not None:
+            cur_cag_tseq = int(getattr(cag, "_current_turn_seq", 0))
+            if self._cag_cell_aborted_turn_seq != cur_cag_tseq:
+                self._cag_cell_aborted_turn_seq = -1
+                self._cag_cell_abort_reason = ""
+            m_hard_epoch_c = cag.scheduler.latest_snapshot().hard_epoch
             m_seq, m_cell_idx, m_turn_seq, m_source = cag.next_motion_seq()
+            self._cag_motion_start_ts = m_t0
+            self._cag_active_motion_seq = m_seq
+            pre_h_c, pre_ah_c, _ = self._read_holding_and_arms(arm=arm)
             self._sample_live_slot(None, arm=arm, motion_seq=m_seq, active_summary=chunk_summary, is_in_motion=True)
         last_move: Any = None
         early_stopped = False
         exc_raised = False
+        # P1-B3-R1: Rolling per-chunk holding state catches mid-chunk False -> True -> False drops!
+        chunk_prev_h: Optional[bool] = pre_h_c
+        chunk_prev_ah: Optional[Dict[str, Optional[bool]]] = dict(pre_ah_c) if pre_ah_c else None
         try:
             cur_tcp = tcp
             cur_target = target_xyz
@@ -1671,13 +2334,26 @@ class PreemptibleSessionProxy:
                         chunk_kw["pitch"], chunk_kw["yaw"], chunk_kw["roll"] = cur_angles
                     if step_i == n_chunks and final_grip is not None:
                         chunk_kw["grip"] = final_grip
+                    chunk_rel_arms = self._released_arms_for_op("goto", (), chunk_kw, arm)
                     chunk_args: tuple = (arm, wp) if (self._is_dual and arm is not None) else (wp,)
+                    chunk_drop_latch = [False]
                     try:
                         if streamer is not None or cag is not None:
                             with self._mid_motion_step_hook(
                                 streamer,
                                 arm,
                                 can_switch_fn=lambda: switches_done < self._max_switches,
+                                cag=cag,
+                                pre_holding=chunk_prev_h,
+                                pre_arms_holding=chunk_prev_ah,
+                                # P1-2: Never exempt planned grip='open' during mid-motion chunk transport; exempt ONLY at destination!
+                                released_arms=set(),
+                                planned_release_arms=chunk_rel_arms,
+                                start_tcp=cur_tcp,
+                                target_xyz=tuple(wp),
+                                motion_start_ts=m_t0,
+                                motion_turn_seq=m_turn_seq,
+                                drop_latch_out=chunk_drop_latch,
                             ):
                                 last_move = self._session.dispatch("goto", chunk_args, chunk_kw)
                         else:
@@ -1724,6 +2400,17 @@ class PreemptibleSessionProxy:
                             cur_tcp = cur_tcp_now
                             switched = True
                             break
+                        if pre.is_cag_mid_preempt:
+                            chunk_abort_reason = pre.mid_preempt_reason or "mid_preempt"
+                            stopped = True
+                            last_move = self._make_early_stop_move(
+                                arm,
+                                cur_tcp_now,
+                                cur_angles,
+                                cur_target,
+                                steps=pre.steps_taken,
+                            )
+                            break
                         self._confirm_preempt_safe(streamer, pre.decision)
                         stopped = True
                         early_stopped = True
@@ -1744,10 +2431,50 @@ class PreemptibleSessionProxy:
 
                     if streamer is not None and hasattr(streamer, "record_micro_chunk"):
                         streamer.record_micro_chunk()
-                    if _is_session_over(self._session) or bool(getattr(last_move, "dropped", False)) or bool(getattr(last_move, "blocked", False)):
+                    # P1-B2-R1, P1-B3-R1/R2, P1-B5: Compute blocked/dropped FIRST so a failed release chunk NEVER suppresses holding-drop detection!
+                    ch_blocked = bool(getattr(last_move, "blocked", False))
+                    ch_dropped = bool(getattr(last_move, "dropped", False))
+                    # R-P1-4 & P1-B2-R1: Preserve latched mid-transport drop unconditionally; require positive `reached=True` + terminal TCP < 2cm for release!
+                    ch_at_target = self._is_at_terminal_target(last_move, arm, tuple(wp))
+                    ch_clean_release = bool(
+                        chunk_rel_arms
+                        and (not chunk_drop_latch[0])
+                        and (not ch_blocked)
+                        and (not ch_dropped)
+                        and getattr(last_move, "reached", None) is True
+                        and ch_at_target
+                    )
+                    effective_chunk_rel = chunk_rel_arms if ch_clean_release else set()
+                    if (
+                        cag is not None
+                        and getattr(getattr(cag, "config", None), "mid_preempt_enabled", False)
+                        and not _is_session_over(self._session)
+                    ):
+                        if self._is_not_executed_result(last_move):
+                            chunk_abort_reason = "not_executed"
+                            stopped = True
+                            break
+                        if chunk_drop_latch[0]:
+                            chunk_abort_reason = "unexpected_holding_drop"
+                            stopped = True
+                            break
+                        ch_h, ch_ah, _ = self._read_holding_and_arms(arm=arm)
+                        if (
+                            self._has_unexpected_holding_drop(chunk_prev_h, ch_h, chunk_prev_ah, ch_ah, effective_chunk_rel)
+                            or self._has_unexpected_holding_drop(pre_h_c, ch_h, pre_ah_c, ch_ah, effective_chunk_rel)
+                        ):
+                            chunk_abort_reason = "unexpected_holding_drop"
+                            stopped = True
+                            break
+                        chunk_prev_h = ch_h
+                        chunk_prev_ah = dict(ch_ah) if ch_ah else None
+                    if _is_session_over(self._session) or ch_dropped or ch_blocked:
                         stopped = True
                         break
-                    if streamer is not None:
+                    # P1-B2-R1 & R-P1-2: Record release exemption ONLY after chunk completes cleanly with `reached=True` + terminal TCP < 2cm!
+                    if ch_clean_release:
+                        executed_rel_arms_c.update(chunk_rel_arms)
+                    if streamer is not None or cag is not None:
                         self._publish_live_obs(streamer, arm=arm)
                     if step_i < n_chunks and streamer is not None:
                         decision = streamer.poll_preemption(clear=True) if hasattr(streamer, "poll_preemption") else None
@@ -1843,6 +2570,11 @@ class PreemptibleSessionProxy:
                 res=last_move,
                 early_stopped=early_stopped,
                 exc_raised=exc_raised,
+                pre_holding=pre_h_c,
+                pre_arms_holding=pre_ah_c,
+                released_arms=executed_rel_arms_c,
+                origin_hard_epoch=m_hard_epoch_c,
+                forced_abort_reason=chunk_abort_reason,
             )
             self._finalize_contingency_motion(prep, last_move, early_stopped=early_stopped, exc_raised=exc_raised)
             if streamer is not None:
@@ -2104,8 +2836,10 @@ def run_episode(
                 if use_cag
                 else None
             ),
+            gateway_getter=(lambda: (created_gateways[-1] if created_gateways else None)),
             ik_check_fn=ik_check_fn,
             in_motion_overlay_fn=in_motion_overlay_fn,
+            step_limit=int(getattr(settings, "max_steps", 0) or 0),
         )
         if (use_async_rtc or use_contingency or use_cag)
         else session
@@ -2367,6 +3101,7 @@ if __name__ == "__main__":
 
 __all__ = [
     "PreemptibleSessionProxy",
+    "RoboticProgressLedger",
     "build_arg_parser",
     "local_vllm_parity_context",
     "patch_episode_gateway",
