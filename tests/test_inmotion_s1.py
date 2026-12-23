@@ -994,3 +994,65 @@ def test_w81b_relative_by_goto_pre_s1_and_fail_closed_parsing() -> None:
     assert proxy_sa._parse_goto_relative_by((None,), {"arm": None, "by": (0.0, 0.0, 0.15)}) is None
     assert proxy_sa._parse_goto_relative_by((None,), {"xyz": (0.1, 0.2, 0.3), "by": (0.0, 0.0, 0.15)}) is None
     assert proxy_sa._parse_goto_relative_by((None,), {"xyz": None, "by": (0.0, 0.0, 0.15)}) is None
+
+
+def test_inmotion_pre_s1_lead_scaled_distance_gate() -> None:
+    """Pre-Arrival S1: Pre-Arrival S1 launch distance scales cleanly with `pre_s1_lead` (`max(0.055, min(0.14, 0.10*lead))`):
+    - `LEAD_S=1.2` fires at `rem_d=0.10m` (>0.055m) while rejecting `rem_d=0.15m`;
+    - `LEAD_S=0.6` stays bounded at `0.06m` (rejects `rem_d=0.10m`);
+    - Early Live-S2 remains strictly bounded at `<= 0.055m`!"""
+    # 1) Direct helper scaling checks
+    cag_06 = _Wave8FakeCag(pre_s1_enabled=True, pre_s1_lead_s=0.6)
+    cag_12 = _Wave8FakeCag(pre_s1_enabled=True, pre_s1_lead_s=1.2)
+    cag_20 = _Wave8FakeCag(pre_s1_enabled=True, pre_s1_lead_s=2.0)
+    sess_stub = _MockRoboDojoSession([(0.0, 0.0, 0.0)], step_sleep_s=0.0)
+    p_chk = PreemptibleSessionProxy(sess_stub, streamer_getter=lambda: None)
+    assert p_chk._get_inmotion_pre_s1_max_rem_d(cag_06) == pytest.approx(0.06, abs=1e-9)
+    assert p_chk._get_inmotion_pre_s1_max_rem_d(cag_12) == pytest.approx(0.12, abs=1e-9)
+    assert p_chk._get_inmotion_pre_s1_max_rem_d(cag_20) == pytest.approx(0.14, abs=1e-9)
+
+    # 2) End-to-end single-shot dispatch at 0.10m distance (eta=0.9s):
+    #    - LEAD_S=1.2 -> Pre-Arrival S1 FIRES at 0.10m, while Early-S2 does NOT fire (>0.055m)!
+    #    - LEAD_S=0.6 -> Pre-Arrival S1 does NOT fire at 0.10m (>0.06m)!
+    #    - LEAD_S=1.2 at 0.15m -> Pre-Arrival S1 does NOT fire (>0.12m)!
+    for lead_s, dist_m, expect_launch in (
+        (1.2, 0.10, 1),
+        (1.2, 0.15, 0),
+        (0.6, 0.10, 0),
+    ):
+        # Single-step motion starting at x=0.0 moving to x=dist_m with eta_fn returning 0.9s (or 0.4s for lead 0.6)
+        eta_val = 0.9 if lead_s >= 1.0 else 0.4
+        cag = _Wave8FakeCag(
+            pre_s1_enabled=True,
+            pre_s1_lead_s=lead_s,
+            active_code=f"robot.goto('right', ({dist_m:.2f}, 0.20, 0.30))",
+            eta_fn=lambda rem_d, el, mv, _ev=eta_val: _ev,
+        )
+        # Keep steps strictly >= dist_m away until final arrival so step-hook doesn't mask pre-goto distance gate!
+        sess = _MockRoboDojoSession([(0.0, 0.20, 0.30)], step_sleep_s=0.0)
+        gw_early_calls: List[Any] = []
+
+        class _GwEarlySpy:
+            def prelaunch_early_live_s2(self, *a: Any, **kw: Any) -> bool:
+                gw_early_calls.append((a, kw))
+                return True
+
+            def cancel_early_live_s2(self, *a: Any, **kw: Any) -> bool:
+                return False
+
+            @property
+            def early_live_s2_enabled(self) -> bool:
+                return True
+
+        proxy = PreemptibleSessionProxy(
+            sess,
+            streamer_getter=lambda: None,
+            cag_getter=lambda: cag,
+            gateway_getter=lambda: _GwEarlySpy(),
+            inflight_sample_period_s=0.05,
+        )
+        proxy.dispatch("goto", ("right", (dist_m, 0.20, 0.30)), {"dry_run": False})
+        assert len(cag.pre_s1_launches) == expect_launch, (
+            f"lead_s={lead_s}, dist_m={dist_m}: expected {expect_launch} launches, got {len(cag.pre_s1_launches)}"
+        )
+        assert len(gw_early_calls) == 0, "Early Live-S2 MUST stay strictly bounded <= 0.055m!"

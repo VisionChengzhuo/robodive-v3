@@ -2498,5 +2498,47 @@ def test_w5_lean_bok_and_wave1_cag_prompt_modes(monkeypatch) -> None:
     assert v_rej.choice == "none_replan" and v_rej.reason == "recovery_s1_gate_rejected"
 
 
+def test_inmotion_decision2_total_mass_1ulp_ieee754_tolerance() -> None:
+    """Pre-Arrival S1: `_enforce_recovery_gate_on_verdict` accepts IEEE-754 1-ULP softmax rounding (`total_mass = 1.0 + 2e-16`)
+    while still strictly rejecting over-unit probability sums (`1.0000009` and `1.01 > 1.0 + 1e-12`)!"""
+    import math
+    from robodive_v3.decision2 import SelectionVerdict, _enforce_recovery_gate_on_verdict
+
+    validated_opts = [
+        ("A", "opt_a", {"branch_type": "live_fresh_fast", "source_type": "live_fresh_fast", "is_fresh": True}),
+        ("B", "opt_b", {"branch_type": "contingency_nominal"}),
+    ]
+    # Construct exact 1-ULP > 1.0 distribution (`math.fsum == 1.0000000000000002`)
+    probs_1ulp = {"opt_a": 0.90, "opt_b": 0.05, "none_replan": 0.05 + 2.22e-16}
+    assert math.fsum(probs_1ulp.values()) > 1.0
+    assert math.fsum(probs_1ulp.values()) <= 1.0 + 1e-12
+
+    v_ok = SelectionVerdict(choice="opt_a", probs=dict(probs_1ulp), confidence=0.90, reason="ok_local_vlm")
+    res_ok = _enforce_recovery_gate_on_verdict(
+        v_ok,
+        validated_opts,
+        delta_telemetry=None,
+        raw_probs=probs_1ulp,
+        include_none_replan=True,
+    )
+    assert res_ok.choice == "opt_a"
+
+    # Over-unit sums (`1.0000009` and `1.01`) MUST still be rejected fail-closed!
+    for bad_sum in (
+        {"opt_a": 0.90, "opt_b": 0.05, "none_replan": 0.0500009},
+        {"opt_a": 0.91, "opt_b": 0.05, "none_replan": 0.05},
+    ):
+        v_bad = SelectionVerdict(choice="opt_a", probs=dict(bad_sum), confidence=0.90, reason="ok_local_vlm")
+        res_bad = _enforce_recovery_gate_on_verdict(
+            v_bad,
+            validated_opts,
+            delta_telemetry=None,
+            raw_probs=bad_sum,
+            include_none_replan=True,
+        )
+        assert res_bad.choice == "none_replan"
+        assert res_bad.reason == "live_fresh_s1_gate_rejected"
+
+
 
 

@@ -2020,7 +2020,8 @@ def _enforce_tier_gate_on_verdict(
             return _reject(_reason_for_tier(resolved_tier))
         parsed_probs[k] = fv
     total_mass = math.fsum(parsed_probs.values())
-    if not math.isfinite(total_mass) or total_mass > 1.0:
+    # Pre-Arrival S1: Allow <= 1e-12 IEEE-754 softmax rounding slack (e.g. 1.0 + 2.2e-16 on 3+ options) while strictly rejecting > 1.0 + 1e-12 (incl. 1.0000009)!
+    if not math.isfinite(total_mass) or total_mass > (1.0 + 1e-12):
         return _reject(_reason_for_tier(resolved_tier))
 
     conf_val = parsed_probs[verdict.choice]

@@ -865,6 +865,13 @@ class PreemptibleSessionProxy:
         except Exception:
             return float(self._inmotion_pre_s1_lead_s)
 
+    def _get_inmotion_pre_s1_max_rem_d(self, cag: Any = None, *, lead_s: Optional[float] = None) -> float:
+        """Pre-Arrival S1: Scale Pre-Arrival S1 launch distance gate cleanly with `pre_s1_lead` (clamped `[0.055, 0.14]`m)."""
+        eff_lead = self._get_inmotion_pre_s1_lead_s(cag) if lead_s is None else float(lead_s)
+        if not math.isfinite(eff_lead):
+            return 0.055
+        return max(0.055, min(0.14, 0.10 * max(0.1, min(2.0, float(eff_lead)))))
+
     def _is_inmotion_visual_preempt_enabled(self, cag: Any = None) -> bool:
         try:
             c = cag if cag is not None else self._get_cag()
@@ -2508,9 +2515,10 @@ class PreemptibleSessionProxy:
                                         )
                                     except Exception:
                                         self._cancel_early_s2(reason="early_s2_error")
-                            if pre_s1_on and eta_w7 is not None and rem_d_w7 <= 0.055 and (elapsed_w7 >= 0.30 or moved_w7 >= 0.01):
+                            if pre_s1_on and eta_w7 is not None and (elapsed_w7 >= 0.30 or moved_w7 >= 0.01):
                                 pre_s1_lead = self._get_inmotion_pre_s1_lead_s(cag_live)
-                                if 0.0 <= eta_w7 <= pre_s1_lead:
+                                pre_s1_max_rem_d = self._get_inmotion_pre_s1_max_rem_d(cag_live, lead_s=pre_s1_lead)
+                                if rem_d_w7 <= pre_s1_max_rem_d and 0.0 <= eta_w7 <= pre_s1_lead:
                                     try:
                                         self._maybe_launch_pre_arrival_s1(
                                             cag_live,
@@ -3495,9 +3503,14 @@ class PreemptibleSessionProxy:
                 if _early_on_g or _pre_s1_on_g:
                     move_dist_m = math.inf
                     eta_g: Optional[float] = None
+                    pre_s1_lead_g = self._get_inmotion_pre_s1_lead_s(cag) if _pre_s1_on_g else 0.0
+                    pre_s1_max_rem_g = (
+                        self._get_inmotion_pre_s1_max_rem_d(cag, lead_s=pre_s1_lead_g) if _pre_s1_on_g else 0.055
+                    )
+                    max_gate_g = max(0.055, pre_s1_max_rem_g)
                     try:
                         move_dist_m = math.dist(tcp, eff_target)
-                        if math.isfinite(move_dist_m) and move_dist_m <= 0.055:
+                        if math.isfinite(move_dist_m) and move_dist_m <= max_gate_g:
                             est_fn = getattr(cag, "estimate_motion_eta_rem_s", None)
                             if callable(est_fn):
                                 raw_eta = est_fn(move_dist_m, 0.0, 0.0)
@@ -3509,8 +3522,8 @@ class PreemptibleSessionProxy:
                                     eta_g = float(raw_eta)
                     except Exception:
                         eta_g = None
-                    if math.isfinite(move_dist_m) and move_dist_m <= 0.055:
-                        if _early_on_g and eta_g is not None and 0.0 <= eta_g <= 0.8:
+                    if math.isfinite(move_dist_m) and eta_g is not None:
+                        if _early_on_g and move_dist_m <= 0.055 and 0.0 <= eta_g <= 0.8:
                             try:
                                 early_s2_launched_g = bool(
                                     self._maybe_prelaunch_early_s2(
@@ -3519,7 +3532,7 @@ class PreemptibleSessionProxy:
                                 )
                             except Exception:
                                 self._cancel_early_s2(reason="early_s2_error")
-                        if _pre_s1_on_g and eta_g is not None and 0.0 <= eta_g <= self._get_inmotion_pre_s1_lead_s(cag):
+                        if _pre_s1_on_g and move_dist_m <= pre_s1_max_rem_g and 0.0 <= eta_g <= pre_s1_lead_g:
                             try:
                                 pre_s1_launched_g = bool(
                                     self._maybe_launch_pre_arrival_s1(
@@ -3830,8 +3843,8 @@ class PreemptibleSessionProxy:
                     )
                     chunk_args: tuple = (arm, wp) if (self._is_dual and arm is not None) else (wp,)
                     chunk_drop_latch = [False]
-                    # CAG module (Early Live-S2) + CAG module (Pre-Arrival In-Motion S1) pre-final-chunk triggers
-                    # (strictly `<= 0.055m` to keep 5mm safety margin below `gateway.py`'s `0.06m` `consume_drift` cap!).
+                    # Early Live-S2 (strictly `<= 0.055m`, 5mm below `0.06m` `consume_drift` cap)
+                    # + Pre-Arrival S1 (Pre-Arrival In-Motion S1: lead-scaled `[0.055, 0.14]m` pre-final-chunk trigger!).
                     _early_on_ch = self._is_early_live_s2_enabled()
                     _pre_s1_on_ch = self._is_inmotion_pre_s1_enabled(cag)
                     if (
@@ -3843,7 +3856,13 @@ class PreemptibleSessionProxy:
                     ):
                         live_tcp_ch = None
                         now_ch = 0.0
+                        rem_d_ch = math.inf
                         eta_ch: Optional[float] = None
+                        pre_s1_lead_ch = self._get_inmotion_pre_s1_lead_s(cag) if _pre_s1_on_ch else 0.0
+                        pre_s1_max_rem_ch = (
+                            self._get_inmotion_pre_s1_max_rem_d(cag, lead_s=pre_s1_lead_ch) if _pre_s1_on_ch else 0.055
+                        )
+                        max_gate_ch = max(0.055, pre_s1_max_rem_ch)
                         try:
                             live_tcp_ch = self._read_tcp_xyz(arm=arm)
                             if (
@@ -3852,7 +3871,7 @@ class PreemptibleSessionProxy:
                                 and all(math.isfinite(v) for v in cur_target)
                             ):
                                 rem_d_ch = math.dist(live_tcp_ch, cur_target)
-                                if math.isfinite(rem_d_ch) and rem_d_ch <= 0.055:
+                                if math.isfinite(rem_d_ch) and rem_d_ch <= max_gate_ch:
                                     now_ch = time.monotonic()
                                     el_ch = max(0.0, now_ch - m_t0) if step_i > 1 else 0.0
                                     mv_ch = (
@@ -3871,8 +3890,8 @@ class PreemptibleSessionProxy:
                                             eta_ch = float(raw_eta_ch)
                         except Exception:
                             eta_ch = None
-                        if live_tcp_ch is not None and eta_ch is not None:
-                            if _early_on_ch and 0.0 <= eta_ch <= 0.8:
+                        if live_tcp_ch is not None and eta_ch is not None and math.isfinite(rem_d_ch):
+                            if _early_on_ch and rem_d_ch <= 0.055 and 0.0 <= eta_ch <= 0.8:
                                 try:
                                     self._maybe_prelaunch_early_s2(
                                         cag,
@@ -3884,7 +3903,7 @@ class PreemptibleSessionProxy:
                                     )
                                 except Exception:
                                     self._cancel_early_s2(reason="early_s2_error")
-                            if _pre_s1_on_ch and 0.0 <= eta_ch <= self._get_inmotion_pre_s1_lead_s(cag):
+                            if _pre_s1_on_ch and rem_d_ch <= pre_s1_max_rem_ch and 0.0 <= eta_ch <= pre_s1_lead_ch:
                                 try:
                                     self._maybe_launch_pre_arrival_s1(
                                         cag,
