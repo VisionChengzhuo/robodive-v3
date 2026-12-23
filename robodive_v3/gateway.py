@@ -1893,10 +1893,10 @@ class AgenticRtcGateway(Gateway):
             self._early_live_s2_max_tcp_drift_m = max(0.01, min(0.06, raw_dr)) if math.isfinite(raw_dr) else 0.06
         if early_live_s2_drain_s is not None and not isinstance(early_live_s2_drain_s, bool):
             raw_dn = _as_finite_float(early_live_s2_drain_s)
-            self._early_live_s2_drain_s = max(0.0, min(5.0, raw_dn)) if raw_dn is not None else 1.2
+            self._early_live_s2_drain_s = max(0.0, min(15.0, raw_dn)) if raw_dn is not None else 10.0
         else:
-            raw_dn = _env_float("RTC_CAG_EARLY_LIVE_S2_DRAIN_S", 1.2, minimum=0.0)
-            self._early_live_s2_drain_s = max(0.0, min(5.0, raw_dn)) if math.isfinite(raw_dn) else 1.2
+            raw_dn = _env_float("RTC_CAG_EARLY_LIVE_S2_DRAIN_S", 10.0, minimum=0.0)
+            self._early_live_s2_drain_s = max(0.0, min(15.0, raw_dn)) if math.isfinite(raw_dn) else 10.0
         self._early_s2_transport_factory = early_s2_transport_factory
 
         # Wave-6 Track A: Multi-Effort + Diverse-Strategy Parallel BoK (default OFF -> 0 drift to Wave-5 dd2b07a!)
@@ -4491,7 +4491,13 @@ class AgenticRtcGateway(Gateway):
                 client_kwargs["verify"] = (
                     ssl.create_default_context(cafile=str(Path(self._ca_file).expanduser())) if self._ca_file else True
                 )
-            req_to = min(float(self.request_timeout_s), 12.0)
+            req_to = min(float(self.request_timeout_s), max(12.0, self._early_live_s2_drain_s + 4.0))
+            target_action_cands = 2
+            worker_cancel = False
+
+            def _task_stopped() -> bool:
+                return worker_cancel or _stopped()
+
             results: List[_ClassifiedReply] = []
             async with httpx.AsyncClient(**client_kwargs) as client:
                 pending: set[asyncio.Task[Tuple[int, Optional[_ClassifiedReply], Optional[str]]]] = set()
@@ -4503,7 +4509,7 @@ class AgenticRtcGateway(Gateway):
                             ep_url,
                             pl,
                             req_to,
-                            _stopped,
+                            _task_stopped,
                             history_env,
                             racer_effort=eff,
                             effort_tier=tier,
@@ -4526,7 +4532,13 @@ class AgenticRtcGateway(Gateway):
                                 cls.event["early_live_s2"] = True
                                 cls.event["early_launch_id"] = handle.launch_id
                                 results.append(cls)
+                        # Wave-7.4: 2-of-K early action return — as soon as >= 2 valid action candidates
+                        # finish (when K > 2), immediately signal cancel on stragglers and return without blocking!
+                        if len(payloads_meta) > target_action_cands and len(results) >= target_action_cands:
+                            worker_cancel = True
+                            break
                 finally:
+                    worker_cancel = True
                     for t in list(pending):
                         if not t.done():
                             t.cancel()
@@ -4535,6 +4547,8 @@ class AgenticRtcGateway(Gateway):
                             await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=0.5)
                         except Exception:
                             pass
+            if _stopped():
+                return []
             results.sort(key=lambda c: (c.arrived_at, c.racer_idx))
             return results
 
@@ -4611,7 +4625,8 @@ class AgenticRtcGateway(Gateway):
             # (with a hard outer ceiling + post-drain/pre-commit state parity guards!).
             if (consume_entry_ts - handle.launched_ts) > self._early_live_s2_max_age_s:
                 return _val_fail("consume_max_age")
-            if (now_v - handle.launched_ts) > max(15.0, self._early_live_s2_max_age_s + 10.0):
+            outer_max_age_s = max(25.0, self._early_live_s2_max_age_s + self._early_live_s2_drain_s + 10.0)
+            if (now_v - handle.launched_ts) > outer_max_age_s:
                 return _val_fail("consume_max_age")
             if now_v >= (deadline - 0.5):
                 return _val_fail("consume_closed_or_stopped")
@@ -4990,7 +5005,8 @@ class AgenticRtcGateway(Gateway):
                 if _xyz_dist_3(post_at[ak], final_at[ak]) > max_drift_final:
                     return _reject_stale("consume_precommit_drift")
 
-            saved_s = min(15.0, max(0.0, t_before_s1 - handle.launched_ts))
+            # Honest pre-consume overlap saved: exclude serial drain wait after `consume_entry_ts`!
+            saved_s = min(15.0, max(0.0, min(consume_entry_ts, t_before_s1) - handle.launched_ts))
             with self._early_s2_lock:
                 if (
                     self._early_s2_closed
