@@ -1708,3 +1708,290 @@ def test_w731_ast_print_goto_r_var_and_look_tile_parity() -> None:
         assert cancels == ["non_plain_look"]
     finally:
         eng.close()
+
+
+def test_w75b_look_7key_kwargs_and_owner_parity() -> None:
+    """Wave-7.5 Track 7.5B (#1441/#1442/#1445):
+    - `hexashell/robot/proxy.py:look()` ALWAYS dispatches all 7 kwargs (`grid`, `marks`, `masks`, `crop`, `zoom`, `tile`, `note`).
+      Plain `look('head')` / `look('all', tile=True)` with default inactive values MUST preserve Early Live-S2 (0 cancels!).
+    - `grid=True`, `note='x'`, `crop=...` MUST cancel Early Live-S2 (`in_cell_op:look`) & reset `_cell_motion_idx = 0`.
+    - Non-bool `tile=1`, non-bool `grid=0`, non-None falsy `crop=()` / `marks=[]` / `zoom=0` / `note=""`, or unknown kwargs MUST cancel (`non_plain_look`).
+    - `owner` parity: when `unified_inmotion_bridge=True` and a legacy `streamer` has stale `_current_turn_seq=0` while `cag._current_turn_seq=5`,
+      trailing plain `look()` matches `cag._current_turn_seq` (matching `L2449`/`L2662`) and preserves Early Live-S2!"""
+    cfg = CAGConfig(enabled=True, unified_inmotion_bridge=True)
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:18400/v1"],
+        model="m",
+        api_key="EMPTY",
+        ik_check_fn=lambda *a, **k: {"ok": True},
+    )
+    try:
+        cancels: List[str] = []
+
+        class _Gw:
+            _early_live_s2_enabled = True
+
+            def cancel_early_live_s2(self, reason: str = "") -> bool:
+                cancels.append(reason)
+                return True
+
+        class _StaleStreamer:
+            _current_turn_seq = 0
+
+            def stop_motion(self, *a: Any, **k: Any) -> None:
+                pass
+
+            def update_live_obs(self, *a: Any, **k: Any) -> None:
+                pass
+
+        class _Sess:
+            over = False
+
+            def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+                if name == "state":
+                    return SimpleNamespace(at=(0.1, 0.2, 0.3), holding=False)
+                if name == "image":
+                    return np.zeros((16, 16, 3), dtype=np.uint8)
+                return "[picture attached: head]"
+
+        proxy = PreemptibleSessionProxy(
+            _Sess(),
+            streamer_getter=lambda: _StaleStreamer(),
+            cag_getter=lambda: eng,
+            gateway_getter=lambda: _Gw(),
+            ik_check_fn=lambda *a, **k: {"ok": True},
+            chunk_m=0.0,
+            max_chunks=1,
+        )
+        eng.scheduler.update_conversation_context(
+            _make_conv(), _make_tools(), turn_seq=5, active_code="robot.goto((0.12,0.2,0.3))", committed=True
+        )
+        proxy._cell_turn_seq = 5
+        proxy._cell_motion_idx = 1
+
+        # Exact 7-key dict dispatched by hexashell/robot/proxy.py:look()
+        hex_plain_false = dict(grid=False, marks=None, masks=None, crop=None, zoom=None, tile=False, note=None)
+        hex_plain_true = dict(grid=False, marks=None, masks=None, crop=None, zoom=None, tile=True, note=None)
+        proxy.dispatch("look", ("head",), hex_plain_false)
+        proxy.dispatch("look", ("all",), hex_plain_true)
+        assert cancels == [], f"Plain 7-key hexashell look() falsely cancelled: {cancels}"
+        assert proxy._cell_motion_idx == 1
+
+        # Fail-closed non-plain look kwargs that enter outer look branch -> `non_plain_look` cancel
+        for bad_kw in (
+            dict(hex_plain_false, tile=1),
+            dict(hex_plain_false, crop=False),
+            dict(hex_plain_false, note=False),
+            dict(hex_plain_false, extra_flag=False),
+        ):
+            cancels.clear()
+            proxy._cell_turn_seq = 5
+            proxy._cell_motion_idx = 1
+            proxy.dispatch("look", ("head",), bad_kw)
+            assert cancels == ["non_plain_look"], f"Expected non_plain_look for {bad_kw}, got {cancels}"
+
+        # Annotated / perception / non-default / NumPy-array looks MUST NOT raise ValueError on truthiness;
+        # all fail closed with `in_cell_op:look` & reset `_cell_motion_idx = 0`!
+        for perc_kw in (
+            dict(hex_plain_false, grid=True),
+            dict(hex_plain_false, grid=0),
+            dict(hex_plain_false, crop=()),
+            dict(hex_plain_false, marks=[]),
+            dict(hex_plain_false, zoom=0),
+            dict(hex_plain_false, note=""),
+            dict(hex_plain_false, note="check alignment"),
+            dict(hex_plain_false, crop=(10, 10, 80, 80)),
+            dict(hex_plain_false, note=np.array([1, 2])),
+            dict(hex_plain_false, marks=np.array([1, 2])),
+        ):
+            cancels.clear()
+            proxy._cell_turn_seq = 5
+            proxy._cell_motion_idx = 1
+            proxy.dispatch("look", ("head",), perc_kw)
+            assert cancels == ["in_cell_op:look"], f"Expected in_cell_op:look for {perc_kw}, got {cancels}"
+            assert proxy._cell_motion_idx == 0
+    finally:
+        eng.close()
+
+
+def test_w75b_ast_terminal_if_state_attrs_and_fail_closed() -> None:
+    """Wave-7.5 Track 7.5B (#1441/#1442/#1445):
+    - Unlocks real LIBERO & RoboDojo perception-free terminal-branch `if` grasp-then-lift cells,
+      safe `robot.state().left`/`.holding` reads, and explicit default `look(..., grid=False)`.
+    - Strictly fails closed on `grid=True`, `robot.things`, unknown object attrs, reassigned result vars,
+      ambiguous diamond branches, perception in any branch, post-`call_idx` `if`, `in`/`not in`, depth > 3, paths > 8."""
+    fn = PreemptibleSessionProxy._is_final_early_s2_motion_in_cell
+
+    # 1. Real A800 LIBERO single-if grasp-then-lift
+    libero_if1 = (
+        "m=robot.goto((0.629,0.011,0.088),pitch=90,yaw=-41,grip='open',speed=0.15)\n"
+        "print(m)\n"
+        "g=robot.gripper('close')\n"
+        "print(g)\n"
+        "if g.holding:\n"
+        "    m=robot.goto((0.629,0.011,0.30),pitch=90,yaw=-41,grip='close',speed=0.2)\n"
+        "    print(m)\n"
+        "    robot.look('all',tile=True)\n"
+    )
+    assert fn(libero_if1, 0) is False
+    assert fn(libero_if1, 1) is False
+    assert fn(libero_if1, 2) is True
+
+    # 2. Real A800 LIBERO nested `if m.ok: ... if g.holding:` + `robot.state().holding`
+    libero_if2 = (
+        "m=robot.goto((0.532,0.171,0.09), pitch=90, yaw=-40, grip='open', speed=0.15)\n"
+        "print(m)\n"
+        "if m.ok:\n"
+        "    g=robot.gripper('close')\n"
+        "    print(g)\n"
+        "    if g.holding:\n"
+        "        m2=robot.goto(by=(0,0,0.15), grip='close', speed=0.2)\n"
+        "        print(m2)\n"
+        "        print('held after lift', robot.state().holding)\n"
+        "        robot.look('all', tile=True)\n"
+    )
+    assert fn(libero_if2, 0) is False
+    assert fn(libero_if2, 1) is False
+    assert fn(libero_if2, 2) is True
+
+    # 3. Real 5kpro RoboDojo dual-arm `if g1.holding and g2.holding:` & `g.width_m < 0.05`
+    rd_dual = (
+        "g1=robot.gripper('left','close'); g2=robot.gripper('right','close')\n"
+        "print(g1); print(g2)\n"
+        "if g1.holding and g2.holding:\n"
+        "    robot.goto('left',by=(0,0,0.09),grip='close')\n"
+        "    robot.goto('right',by=(0,0,0.09),grip='close')\n"
+        "    robot.look('all',tile=True)\n"
+    )
+    assert fn(rd_dual, 2) is False
+    assert fn(rd_dual, 3) is True
+
+    rd_width = (
+        "robot.goto('right',(0.044,-0.059,0.776),pitch=90,yaw=-73,grip='open')\n"
+        "g=robot.gripper('right','close'); print('w', g.width_m, 'h', g.holding)\n"
+        "if g.holding and g.width_m < 0.05:\n"
+        "    robot.goto('right',by=(0,0,0.09),grip='close')\n"
+        "    robot.look('right_wrist')\n"
+    )
+    assert fn(rd_width, 0) is False
+    assert fn(rd_width, 1) is False
+    assert fn(rd_width, 2) is True
+
+    # 4. Read-only `robot.state().left` / `s.left.holding` and explicit default `grid=False`
+    assert fn("robot.goto('left',(-0.075,-0.221,0.94),pitch=90,yaw=133)\nprint(robot.state().left)", 0) is True
+    assert fn("s = robot.state()\nrobot.goto((0.1,0.2,0.3))\nprint(s.left.holding)", 0) is True
+    assert fn("robot.goto((0.1,0.2,0.3))\nrobot.look('head', grid=False)", 0) is True
+
+    # 5. Strict fail-closed negative guards
+    assert fn("robot.goto((0.1,0.2,0.3))\nrobot.look('head', grid=True)", 0) is False
+    assert fn("robot.goto((0.1,0.2,0.3))\nprint(robot.state().evil_prop)", 0) is False
+    assert fn("t = robot.things[8]\nrobot.goto((0.1,0.2,0.3))", 0) is False
+    assert fn("if unknown_obj.holding:\n    robot.goto((0.1,0.2,0.3))", 0) is False
+    assert fn("g = robot.gripper('close')\ng = unknown_obj\nif g.holding:\n    robot.goto((0.1,0.2,0.3))", 1) is False
+    assert fn("m = robot.goto((0.1,0.2,0.3))\nif m.ok:\n    print(robot.gripper('open'))", 0) is False
+    assert fn("m = robot.goto((0.1,0.2,0.3))\nif m.ok:\n    print('ok')", 0) is False
+    assert fn("g = robot.gripper('close')\nif g.holding:\n    robot.goto((0.1,0.2,0.3))\nelse:\n    robot.find('cup')", 1) is False
+    assert fn("if flag in items:\n    robot.goto((0.1,0.2,0.3))", 0) is False
+    # Ambiguous diamond CFG: call_idx=0 has both len=2 and len=1 -> MUST fail closed at 0, allow at 1!
+    diamond = "if flag:\n    robot.goto((0.1,0.2,0.3))\n    robot.goto((0.2,0.2,0.3))\nelse:\n    robot.goto((0.3,0.2,0.3))\n"
+    assert fn(diamond, 0) is False
+    assert fn(diamond, 1) is True
+    # Nesting depth > 3 rejected
+    deep_if = "if a:\n  if b:\n    if c:\n      if d:\n        robot.goto((0.1,0.2,0.3))\n"
+    assert fn(deep_if, 0) is False
+    # Path count > 8 (4 sequential ifs = 16 paths) rejected
+    many_ifs = "if a:\n  x=1\nif b:\n  x=2\nif c:\n  x=3\nif d:\n  robot.goto((0.1,0.2,0.3))\n"
+    assert fn(many_ifs, 0) is False
+
+
+def test_w75b_macro_chunk_prefinal_early_s2() -> None:
+    """Wave-7.5 Track 7.5B (#1442/#1444):
+    When `CAG_MACRO_CHUNK=1` (chunk_m > 0, max_chunks >= 2) and no `driver.transmit` step hook exists:
+    - Does NOT prelaunch on non-final chunk (`step_i < n_chunks`).
+    - DOES prelaunch cleanly right before final chunk (`step_i == n_chunks`) when live remaining distance <= 0.055m.
+    - Does NOT prelaunch when live remaining distance > 0.055m (protects `gateway.py`'s `0.06m` `consume_drift` cap!).
+    - Does NOT prelaunch when final chunk changes holding (`grip='close'` while `holding=False`)."""
+    cfg = CAGConfig(enabled=True, unified_inmotion_bridge=True)
+    eng = CAGEngine(
+        cfg,
+        endpoints=["http://127.0.0.1:18400/v1"],
+        model="m",
+        api_key="EMPTY",
+        ik_check_fn=lambda *a, **k: {"ok": True},
+    )
+    try:
+        launches: List[Tuple[float, Any]] = []
+
+        class _Gw:
+            _early_live_s2_enabled = True
+
+            def maybe_prelaunch_early_live_s2(self, eta: float, **kw: Any) -> bool:
+                launches.append((eta, kw.get("obs_state", {}).get("tcp_xyz")))
+                return True
+
+            def cancel_early_live_s2(self, reason: str = "") -> bool:
+                return True
+
+        class _ChunkSess:
+            over = False
+
+            def __init__(self) -> None:
+                self.tcp = (0.10, 0.20, 0.30)
+                self.holding = False
+                self.chunk_calls: List[Tuple[Any, Any]] = []
+
+            def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+                if name == "state":
+                    return SimpleNamespace(at=self.tcp, holding=self.holding)
+                if name == "image":
+                    return np.zeros((16, 16, 3), dtype=np.uint8)
+                if name == "goto":
+                    self.chunk_calls.append((args, kwargs))
+                    pt = tuple(float(v) for v in args[0])
+                    self.tcp = pt
+                    return SimpleNamespace(ok=True, reached=True, blocked=False, dropped=False, at=pt, steps=5, holding=self.holding)
+                return {"ok": True}
+
+        sess = _ChunkSess()
+        proxy = PreemptibleSessionProxy(
+            sess,
+            streamer_getter=lambda: None,
+            cag_getter=lambda: eng,
+            gateway_getter=lambda: _Gw(),
+            ik_check_fn=lambda *a, **k: {"ok": True},
+            chunk_m=0.05,
+            max_chunks=2,
+        )
+        with eng.scheduler._state_lock:
+            eng.scheduler._armed = True
+
+        # Case 1: 0.09m move split into 2 chunks of 0.045m each -> prelaunches ONCE right before final chunk (tcp at 0.145)!
+        eng.scheduler.update_conversation_context(
+            _make_conv(), _make_tools(), turn_seq=1, active_code="robot.goto((0.19,0.2,0.3))", committed=True
+        )
+        proxy.dispatch("goto", ([0.19, 0.20, 0.30],), {})
+        assert len(sess.chunk_calls) == 2
+        assert len(launches) == 1
+        assert abs(launches[0][1][0] - 0.145) < 1e-3, f"Expected prelaunch at midpoint 0.145, got {launches[0]}"
+
+        # Case 2: 0.14m move split into 2 chunks of 0.070m each (> 0.055m cap!) -> MUST NOT prelaunch!
+        launches.clear()
+        sess.tcp = (0.10, 0.20, 0.30)
+        eng.scheduler.update_conversation_context(
+            _make_conv(), _make_tools(), turn_seq=2, active_code="robot.goto((0.24,0.2,0.3))", committed=True
+        )
+        proxy.dispatch("goto", ([0.24, 0.20, 0.30],), {})
+        assert launches == [], f"Expected 0 launches when final chunk > 0.055m, got {launches}"
+
+        # Case 3: 0.09m move with grip='close' while holding=False -> will_change_grip_chunk=True -> MUST NOT prelaunch!
+        launches.clear()
+        sess.tcp = (0.10, 0.20, 0.30)
+        sess.holding = False
+        eng.scheduler.update_conversation_context(
+            _make_conv(), _make_tools(), turn_seq=3, active_code="robot.goto((0.19,0.2,0.3), grip='close')", committed=True
+        )
+        proxy.dispatch("goto", ([0.19, 0.20, 0.30],), {"grip": "close"})
+        assert launches == [], f"Expected 0 launches on holding-changing final chunk, got {launches}"
+    finally:
+        eng.close()

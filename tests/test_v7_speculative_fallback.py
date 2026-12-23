@@ -2984,7 +2984,7 @@ def test_w74_drain_default_and_slow_2racer_thinking_commits() -> None:
     )
     try:
         assert gw_def._early_live_s2_drain_s == 10.0
-        assert gw_hi._early_live_s2_drain_s == 15.0
+        assert gw_hi._early_live_s2_drain_s == 20.0
         assert gw_lo._early_live_s2_drain_s == 0.0
     finally:
         gw_def.close()
@@ -3195,12 +3195,7 @@ def test_w74_drain_expiry_with_lt2_actions_fails_closed() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         if "Motion nearing completion" in json.dumps(body):
-            idx = req_counter[0]
-            req_counter[0] += 1
-            if idx == 0:
-                await asyncio.sleep(0.02)
-                return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.56, 0.12, 0.24))"))
-            await asyncio.sleep(5.0)  # Exceeds 0.35s drain -> only 1 cand ready!
+            await asyncio.sleep(5.0)  # Exceeds 0.35s drain -> 0 cands ready!
             return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.57, 0.12, 0.24))"))
         return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.91, 0.20, 0.30))"))
 
@@ -3381,5 +3376,929 @@ def test_w74_state_mutation_during_drain_fails_closed(mutation: str, expected_ke
         assert tel["early_live_s2_hits"] == 0
         assert tel["early_live_s2_rejected_stale"] == 1
         assert tel["early_live_s2_reject_hist"].get(expected_key, 0) == 1
+    finally:
+        gw.close()
+
+
+@pytest.mark.parametrize(
+    "case_name,tool_out,allow_neutral,expected",
+    [
+        # Positive benign kinematic note cases on reached `Move: at (...)`
+        (
+            "closest_reachable_pose_with_tilt",
+            "Move left: at (-0.279, 0.037, 0.873) pitch 86 yaw 43 roll 0  ±4 mm 4°  16 steps (line)  [1022 steps left]\n"
+            "  note: exact pose out of reach; going to the closest reachable pose (4 mm, 4° off); it tilts what it holds by 4°\n"
+            "— step 178 of 1200 · reply 12 of 80",
+            False,
+            True,
+        ),
+        (
+            "closest_reachable_pose_no_tilt",
+            "Move left: at (-0.538, -0.101, 1.146) pitch 41 yaw 3 roll 2  ±5 mm 4°  11 steps (line)  [567 steps left]\n"
+            "  note: exact pose out of reach; going to the closest reachable pose (5 mm, 4° off)\n"
+            "— step 633 of 1200 · reply 22 of 80",
+            False,
+            True,
+        ),
+        (
+            "kept_fingers_heading",
+            "Move left: at (-0.094, -0.240, 0.788) pitch 90 yaw 157 roll 0  ±1 mm 0°  4 steps (line)  [831 steps left]\n"
+            "  note: kept the fingers' heading, yaw 157: yaw -23 names the same grasp half a turn round, and turning there would take what it holds half a turn round (with roll=0 too, it turns)\n"
+            "— step 369 of 1200 · reply 19 of 80",
+            False,
+            True,
+        ),
+        (
+            "fingers_turned_half_turn_plus_pic",
+            "Move right: at (0.247, -0.132, 0.940) pitch 90 yaw 180 roll 0  ±0 mm 0°  12 steps (line)  [168 steps left]\n"
+            "  note: fingers turned half a turn (the same grasp for an empty gripper), so the wrist camera sees upside down: pass yaw=180 from now on - once the gripper closes, yaw=0 is taken as yaw=180 (with roll=0 too, it turns the wrist half a turn)\n"
+            "[picture attached: right_wrist]\n"
+            "— step 532 of 700 · reply 30 of 80",
+            False,
+            True,
+        ),
+        # Positive read-only `robot.state()` + plain pic + `, side by side`
+        (
+            "move_plus_robot_state_plus_tile_pic",
+            "Move: at (0.503, 0.346, 0.232) pitch 89 yaw 39 roll 0  ±3 mm 1°  40 steps  [480 steps left]\n"
+            "step 40 of 520 (480 left)\n"
+            "arm: grasp point (0.503, 0.346, 0.232) pitch 89 yaw 39 roll 0  gripper open 1.00  (34 cm / 39° from home)\n"
+            "[picture attached: agentview, wrist, side by side]\n"
+            "— step 40 of 520 · reply 2 of 40",
+            False,
+            True,
+        ),
+        (
+            "host_verified_state_plus_plain_pic",
+            "left: grasp point (-0.075, -0.221, 0.939) pitch 90 yaw 133 roll 0  gripper closed, holding  (23 cm / 147° from home)\n"
+            "[picture attached: left_wrist]\n"
+            "— step 239 of 1200 · reply 26 of 80",
+            True,
+            True,
+        ),
+        (
+            "host_verified_side_by_side_plain",
+            "[picture attached: head, left_wrist, right_wrist, side by side]\n"
+            "— step 88 of 1200 · reply 9 of 80",
+            True,
+            True,
+        ),
+        (
+            "host_verified_state_only_with_pos_footer",
+            "step 40 of 520 (480 left)\n"
+            "left: grasp point (-0.075, -0.221, 0.939) pitch 90 yaw 133 roll 0  gripper closed, holding  (23 cm / 147° from home)\n"
+            "— step 40 of 520 · reply 4 of 40",
+            True,
+            True,
+        ),
+        # Strict NEGATIVE fail-closed cases!
+        (
+            "grid_pic_stays_strictly_rejected",
+            "left: grasp point (-0.075, -0.221, 0.939) pitch 90 yaw 133 roll 0  gripper closed, holding  (23 cm / 147° from home)\n"
+            "[picture attached: left_wrist (grid)]\n"
+            "— step 239 of 1200 · reply 26 of 80",
+            True,
+            False,
+        ),
+        (
+            "state_plus_plain_pic_without_host_verification_rejected",
+            "left: grasp point (-0.075, -0.221, 0.939) pitch 90 yaw 133 roll 0  gripper closed, holding  (23 cm / 147° from home)\n"
+            "[picture attached: left_wrist]\n"
+            "— step 239 of 1200 · reply 26 of 80",
+            False,
+            False,
+        ),
+        (
+            "arbitrary_print_string_rejected_even_host_verified",
+            "left cleared\n"
+            "— step 573 of 1200 · reply 48 of 80",
+            True,
+            False,
+        ),
+        (
+            "shifted_in_fingers_note_rejected",
+            "Move left: at (-0.094, -0.240, 0.788) pitch 90 yaw 157 roll 0  ±1 mm 0°  4 steps (line)  [831 steps left]\n"
+            "  note: kept the fingers' heading, yaw 157: yaw -23 names the same grasp half a turn round, and turning there would take what it holds half a turn round (with roll=0 too, it turns)\n"
+            "  note: what it holds has shifted in the fingers (grip 5.3 cm wide)\n"
+            "— step 369 of 1200 · reply 19 of 80",
+            True,
+            False,
+        ),
+        (
+            "short_of_target_with_closest_pose_note_rejected",
+            "Move right: short of target — at (0.255, -0.158, 1.014) pitch 83 yaw 0 roll 0, 6 mm / 7° from (0.255, -0.158, 1.020) pitch 90 yaw 0 roll 0  15 steps  [650 steps left]\n"
+            "  note: exact pose out of reach; going to the closest reachable pose (6 mm, 7° off)\n"
+            "[picture attached: head, left_wrist, right_wrist, side by side]\n"
+            "— step 50 of 700 · reply 8 of 80",
+            True,
+            False,
+        ),
+        (
+            "blocked_move_rejected",
+            "Move: BLOCKED - at (0.383, -0.107, 0.238) pitch 90 yaw 0 roll 0, 47 mm / 0° from (0.370, -0.095, 0.195) pitch 90 yaw 0 roll 0  22 steps  [284 steps left]\n"
+            "  note: the hand stopped behind its plan: it is pressing on something - look before going on\n"
+            "[picture attached: agentview, wrist, side by side]",
+            True,
+            False,
+        ),
+        (
+            "dropped_and_slipped_rejected",
+            "Traceback (cell lines):\n"
+            "  line 1: robot.goto('right',(0.0,-0.24,1.04),pitch=60,yaw=0,grip='open')\n"
+            "Dropped: Move right: BLOCKED — at (0.009, -0.262, 0.959) pitch 61 yaw 2 roll -11\n"
+            "  note: stopped after 25 of 28 actions: what the left arm held slipped out",
+            True,
+            False,
+        ),
+        (
+            "slipped_pitch_warning_note_rejected",
+            "Move left: at (-0.094, -0.240, 0.788) pitch 20 yaw 0 roll 0  ±1 mm 0°  4 steps (line)  [831 steps left]\n"
+            "  note: holding at pitch 20: held things slipped 1 time in 3 at pitch 15-30 - tilt this low only right over the target",
+            True,
+            False,
+        ),
+        (
+            "kinematic_note_without_preceding_move_rejected",
+            "Grip left: open 1.00 (gap ~8.9 cm)  5 steps  [864 steps left]\n"
+            "  note: exact pose out of reach; going to the closest reachable pose (4 mm, 4° off)",
+            True,
+            False,
+        ),
+        (
+            "state_blocked_gripper_rejected",
+            "left: grasp point (-0.075, -0.221, 0.939) pitch 90 yaw 133 roll 0  gripper closed, but the fingers stayed about fully open (blocked?)  (23 cm / 147° from home)\n"
+            "[picture attached: left_wrist (grid)]\n"
+            "— step 239 of 1200 · reply 26 of 80",
+            True,
+            False,
+        ),
+        (
+            "pic_with_marks_overlay_rejected",
+            "[picture attached: left_wrist (grid, marks)]\n"
+            "— step 239 of 1200 · reply 26 of 80",
+            True,
+            False,
+        ),
+        (
+            "pic_bare_side_by_side_without_cam_rejected",
+            "[picture attached: side by side]\n"
+            "— step 239 of 1200 · reply 26 of 80",
+            True,
+            False,
+        ),
+        # Wave-7.5A R2 P1-1: Unbounded IK deviation in closest-reachable-pose note MUST fail closed!
+        (
+            "closest_pose_excessive_mm_500_rejected",
+            "Move left: at (-0.279, 0.037, 0.873) pitch 86 yaw 43 roll 0  ±4 mm 4°  16 steps (line)  [1022 steps left]\n"
+            "  note: exact pose out of reach; going to the closest reachable pose (500 mm, 4° off)\n"
+            "— step 178 of 1200 · reply 12 of 80",
+            True,
+            False,
+        ),
+        (
+            "closest_pose_excessive_deg_45_rejected",
+            "Move left: at (-0.279, 0.037, 0.873) pitch 86 yaw 43 roll 0  ±4 mm 4°  16 steps (line)  [1022 steps left]\n"
+            "  note: exact pose out of reach; going to the closest reachable pose (5 mm, 45° off)\n"
+            "— step 178 of 1200 · reply 12 of 80",
+            True,
+            False,
+        ),
+        # Wave-7.5A R2 P1-2: Contradictory holding between Move and robot.state() MUST fail closed!
+        (
+            "contradictory_move_holding_true_vs_state_open_rejected",
+            "Move left: at (0,0,0) reached=True blocked=False holding=True\n"
+            "left: TCP (0,0,0) pitch 0 yaw 0 roll 0  gripper open 1  (home)",
+            True,
+            False,
+        ),
+        (
+            "contradictory_state_holding_vs_move_open_rejected",
+            "left: grasp point (0,0,0) pitch 0 yaw 0 roll 0  gripper closed, holding  (home)\n"
+            "Move left: at (0,0,0) reached=True blocked=False holding=False",
+            True,
+            False,
+        ),
+        (
+            "contradictory_moveresult_holding_true_vs_state_open_rejected",
+            "MoveResult(reached=True, blocked=False, arm='left', holding=True)\n"
+            "left: TCP (0,0,0) pitch 0 yaw 0 roll 0  gripper open 1  (home)",
+            True,
+            False,
+        ),
+        (
+            "legitimate_grip_open_transition_then_state_open_allowed",
+            "Move left: at (0,0,0) reached=True blocked=False holding=True\n"
+            "Grip left: open 1.00 (gap ~8.9 cm)  5 steps  [864 steps left]\n"
+            "left: grasp point (0,0,0) pitch 0 yaw 0 roll 0  gripper open 1.00  (home)",
+            False,
+            True,
+        ),
+        # Wave-7.5A R3 P1-2: Unnamed Move holding=True contradicted by named arms all open -> MUST fail closed!
+        (
+            "unnamed_move_holding_true_vs_named_arms_both_open_rejected",
+            "Move: at (0,0,0) reached=True blocked=False holding=True\n"
+            "left: TCP (0,0,0) pitch 0 yaw 0 roll 0  gripper open 1  (home)\n"
+            "right: TCP (0,0,0) pitch 0 yaw 0 roll 0  gripper open 1  (home)",
+            True,
+            False,
+        ),
+        # Wave-7.5A R4 P1-2: Trailing Grip MUST NOT erase prior pre-grip unnamed-vs-named contradiction!
+        (
+            "pre_grip_unnamed_vs_named_contradiction_not_erased_by_grip_rejected",
+            "Move: at (0,0,0) reached=True blocked=False holding=True\n"
+            "left: TCP (0,0,0) pitch 0 yaw 0 roll 0  gripper open 1  (home)\n"
+            "right: TCP (0,0,0) pitch 0 yaw 0 roll 0  gripper open 1  (home)\n"
+            "Grip left: opened",
+            True,
+            False,
+        ),
+        (
+            "unnamed_move_holding_true_with_one_named_arm_holding_allowed",
+            "Move: at (0,0,0) reached=True blocked=False holding=True\n"
+            "left: TCP (0,0,0) pitch 0 yaw 0 roll 0  gripper open 1  (home)\n"
+            "right: TCP (0,0,0) pitch 0 yaw 0 roll 0  gripper closed, holding  (home)",
+            False,
+            True,
+        ),
+    ],
+)
+def test_w75a_tool_completion_allowlist_and_fail_closed(
+    case_name: str, tool_out: str, allow_neutral: bool, expected: bool
+) -> None:
+    """Wave-7.5A: Benign anchored kinematic notes, plain/side-by-side pics, and read-only `robot.state()` pass cleanly,
+    while `(grid)`, BLOCKED/short/Dropped/slipped/shifted/Traceback/arbitrary print/out-of-order notes ALWAYS fail closed."""
+    gw = AgenticRtcGateway("http://127.0.0.1:18400/v1", "EMPTY", "SenseNova-RoboRSI-27B", stream=False)
+    try:
+        msgs = _turn2_messages(tool_output=tool_out)
+        assert (
+            gw._has_positive_post_motion_tool_completion(msgs, allow_host_verified_neutral_only=allow_neutral)
+            is expected
+        ), f"case {case_name} mismatch"
+    finally:
+        gw.close()
+
+
+def test_w75a_r3_p1_2_cross_message_holding_contradiction_rejected() -> None:
+    """Wave-7.5A R3 P1-2: Holding contradiction split across two trailing tool messages in the same turn MUST fail closed,
+    while a chronological Grip transition across messages passes cleanly."""
+    gw = AgenticRtcGateway("http://127.0.0.1:18400/v1", "EMPTY", "SenseNova-RoboRSI-27B", stream=False)
+    try:
+        base = _turn2_messages()[:-2]  # up through assistant tool_call
+        # Contradiction across msg #1 -> msg #2 -> MUST reject!
+        msgs_bad = base + [
+            {"role": "tool", "tool_call_id": "call_1", "content": "Move left: at (0,0,0) reached=True blocked=False holding=True"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "left: TCP (0,0,0) pitch 0 yaw 0 roll 0  gripper open 1  (home)"},
+        ]
+        assert gw._has_positive_post_motion_tool_completion(msgs_bad, allow_host_verified_neutral_only=True) is False
+
+        # Contradiction across full-JSON msg #1 -> state msg #2 -> MUST reject!
+        msgs_bad_json = base + [
+            {"role": "tool", "tool_call_id": "call_1", "content": '{"reached": true, "blocked": false, "arm": "left", "holding": true}'},
+            {"role": "tool", "tool_call_id": "call_2", "content": "left: TCP (0,0,0) pitch 0 yaw 0 roll 0  gripper open 1  (home)"},
+        ]
+        assert gw._has_positive_post_motion_tool_completion(msgs_bad_json, allow_host_verified_neutral_only=True) is False
+
+        # Legitimate chronological transition across msg #1 (Move + Grip open) -> msg #2 (state open) -> MUST pass!
+        msgs_ok = base + [
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": (
+                    "Move left: at (0,0,0) reached=True blocked=False holding=True\n"
+                    "Grip left: open 1.00 (gap ~8.9 cm)  5 steps  [864 steps left]"
+                ),
+            },
+            {"role": "tool", "tool_call_id": "call_2", "content": "left: grasp point (0,0,0) pitch 0 yaw 0 roll 0  gripper open 1.00  (home)"},
+        ]
+        assert gw._has_positive_post_motion_tool_completion(msgs_ok, allow_host_verified_neutral_only=False) is True
+    finally:
+        gw.close()
+
+
+def test_w76_fast_low_default_off_vs_opt_in_and_drain_20s_clamp() -> None:
+    """Wave-7.6: `early_live_s2_fast_low` defaults False (0 drift), opt-in True disables thinking on slot 0 (`low`) ONLY,
+    and `early_live_s2_drain_s` clamps strictly to `[0.0, 20.0]` with `10.0` default."""
+    gw_def = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        multi_effort_enabled=True,
+        bok_low_enable_thinking=True,
+        stream=False,
+    )
+    gw_fast = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        multi_effort_enabled=True,
+        bok_low_enable_thinking=True,
+        early_live_s2_fast_low=True,
+        early_live_s2_drain_s=30.0,
+        stream=False,
+    )
+    try:
+        assert gw_def._early_live_s2_fast_low is False
+        assert gw_def.telemetry()["early_live_s2_fast_low"] is False
+        assert gw_def._early_live_s2_drain_s == 10.0
+        assert gw_fast._early_live_s2_fast_low is True
+        assert gw_fast.telemetry()["early_live_s2_fast_low"] is True
+        assert gw_fast._early_live_s2_drain_s == 20.0
+
+        base_body = {"model": "SenseNova-RoboRSI-27B", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8192}
+        # Default FAST_LOW=0: slot 0 stays Thinking
+        pl0_def, eff0_def, tier0_def, _ = gw_def._build_racer_payload_with_meta(base_body, 0, 3)
+        b0_def = json.loads(pl0_def.decode("utf-8"))
+        assert tier0_def == "low" and eff0_def == "low"
+        assert b0_def["chat_template_kwargs"]["enable_thinking"] is True
+
+        # Opt-in FAST_LOW=1: slot 0 (`low`) disables thinking; slots 1 (`medium`) & 2 (`high`) stay full Thinking!
+        pl0_f, eff0_f, tier0_f, _ = gw_fast._build_racer_payload_with_meta(
+            base_body, 0, 3, low_enable_thinking_override=False
+        )
+        pl1_f, eff1_f, tier1_f, _ = gw_fast._build_racer_payload_with_meta(
+            base_body, 1, 3, low_enable_thinking_override=False
+        )
+        pl2_f, eff2_f, tier2_f, _ = gw_fast._build_racer_payload_with_meta(
+            base_body, 2, 3, low_enable_thinking_override=False
+        )
+        b0_f, b1_f, b2_f = (json.loads(p.decode("utf-8")) for p in (pl0_f, pl1_f, pl2_f))
+        assert tier0_f == "low" and b0_f["chat_template_kwargs"]["enable_thinking"] is False
+        assert "reasoning_effort" not in b0_f
+        assert tier1_f == "medium" and eff1_f == "medium" and b1_f["chat_template_kwargs"]["enable_thinking"] is True
+        assert tier2_f == "high" and eff2_f == "xhigh" and b2_f["chat_template_kwargs"]["enable_thinking"] is True
+    finally:
+        gw_def.close()
+        gw_fast.close()
+
+
+@pytest.mark.parametrize(
+    "fast_tier,expected_live_tiers",
+    [
+        ("low", {"medium", "high"}),
+        ("medium", {"low", "high"}),
+    ],
+)
+def test_w76_partial_1cand_headstart_merge_preserves_tier_diversity_and_cancels_stragglers(
+    fast_tier: str, expected_live_tiers: set[str]
+) -> None:
+    """Wave-7.6: When drain expires with 1 verified safe action cand in `handle.ready_cands`,
+    MUST harvest it (NEVER discard, NEVER commit raw), cancel remaining slow Early-S2 stragglers cleanly,
+    launch ONLY the `K-1` missing live BoK tiers, and pass the merged pool to live Visual S1!"""
+    snap_holder: Dict[str, Any] = {
+        "snap": _make_live_obs_snap_like(
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=(0.50, 0.10, 0.20),
+            holding=False,
+            is_in_motion=True,
+            last_motion_reached=None,
+            last_motion_blocked=None,
+            motion_seq=21,
+            last_motion_outcome_seq=0,
+        )
+    }
+    early_payloads: List[Dict[str, Any]] = []
+    live_payloads: List[Dict[str, Any]] = []
+    stragglers_cancelled = [0]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "Motion nearing completion" in json.dumps(body):
+            early_payloads.append(body)
+            ctk = body.get("chat_template_kwargs") or {}
+            eff = body.get("reasoning_effort")
+            is_low = ctk.get("enable_thinking") is False or eff == "low"
+            is_med = eff == "medium"
+            if (fast_tier == "low" and is_low) or (fast_tier == "medium" and is_med):
+                await asyncio.sleep(0.03)
+                return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.58, 0.14, 0.26))"))
+            try:
+                await asyncio.sleep(10.0)  # Exceeds 0.35s drain -> must be cancelled cleanly!
+            except asyncio.CancelledError:
+                stragglers_cancelled[0] += 1
+                raise
+            return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.77, 0.14, 0.26))"))
+        live_payloads.append(body)
+        await asyncio.sleep(0.02)
+        return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.92, 0.20, 0.30))"))
+
+    class _PickHeadStartS1(_FakeS1Client):
+        async def select_best_idle(self, task_desc, candidates, **kwargs):
+            self.calls.append({"task": task_desc, "candidates": list(candidates), **kwargs})
+            hs_id = next((c["candidate_id"] for c in candidates if "0.58" in str(c.get("code", ""))), "cand_0")
+            probs = {c["candidate_id"]: (0.91 if c["candidate_id"] == hs_id else 0.04) for c in candidates}
+            return SelectionVerdict(choice=hs_id, probs=probs, confidence=0.91)
+
+    s1 = _PickHeadStartS1()
+    post_state: Dict[str, Any] = {"tcp_xyz": (0.505, 0.100, 0.200), "holding": False}
+    gw = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        k=3,
+        action_m=2,
+        multi_effort_enabled=True,
+        bok_low_enable_thinking=True,
+        early_live_s2_enabled=True,
+        early_live_s2_k=3,
+        early_live_s2_drain_s=0.35,
+        early_live_s2_fast_low=True,
+        cag_engine=_SnapBackedCAG(snap_holder),
+        decision2_client=s1,
+        render_overlay_fn=_dummy_overlay,
+        state_reader_fn=lambda: dict(post_state),
+        async_transport=httpx.MockTransport(handler),
+        early_s2_transport_factory=lambda: httpx.MockTransport(handler),
+        stream=False,
+        smart_k1_enabled=False,
+        turn1_deep_anchor=False,
+    )
+    gw._native_rtc_turns = 1
+    gw._turn_seq = 1
+    gw._last_messages = tuple(_turn2_messages())
+    gw._last_tools = tuple(_DUMMY_TOOLS)
+    try:
+        t0 = time.monotonic()
+        assert (
+            gw.maybe_prelaunch_early_live_s2(
+                0.4,
+                obs_rgb={"primary_rgb": np.full((32, 32, 3), 120, dtype=np.uint8)},
+                obs_state={"tcp_xyz": (0.50, 0.10, 0.20), "holding": False},
+            )
+            is True
+        )
+        time.sleep(0.08)
+        snap_holder["snap"] = _make_live_obs_snap_like(
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=(0.505, 0.100, 0.200),
+            holding=False,
+            is_in_motion=False,
+            last_motion_reached=True,
+            last_motion_blocked=False,
+            motion_seq=21,
+            last_motion_outcome_seq=21,
+        )
+        rep = gw.ask(
+            _turn2_messages(
+                tool_output=(
+                    "Move: at (0.505, 0.100, 0.200) pitch 90 yaw 0 roll 0  ±1 mm 0°  10 steps  [510 steps left]\n"
+                    "— step 10 of 520 · reply 4 of 40"
+                )
+            ),
+            tools=_DUMMY_TOOLS,
+            deadline=time.monotonic() + 15.0,
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.5, f"Expected prompt head-start merge without waiting 10s stragglers, got {elapsed:.2f}s"
+        # Wait briefly for background worker cancellation to settle
+        time.sleep(0.10)
+        assert stragglers_cancelled[0] == 2, f"Expected both slow stragglers cancelled, got {stragglers_cancelled[0]}"
+
+        # Verify FAST_LOW=1 shaped Early-S2 slot 0 cleanly (enable_thinking=False)
+        assert len(early_payloads) == 3
+        assert any(
+            (p.get("chat_template_kwargs") or {}).get("enable_thinking") is False and "reasoning_effort" not in p
+            for p in early_payloads
+        )
+
+        # Verify live BoK launched ONLY K-1=2 fresh racers covering the exact missing tiers!
+        assert len(live_payloads) == 2
+        got_live_tiers = {
+            ("high" if p.get("reasoning_effort") == "xhigh" else str(p.get("reasoning_effort") or "low"))
+            for p in live_payloads
+        }
+        assert got_live_tiers == expected_live_tiers
+
+        # Verify Visual S1 judged the merged pool (>= 2 candidates incl. the head-start cand!)
+        assert len(s1.calls) == 1
+        s1_codes = [c.get("code", "") for c in s1.calls[0]["candidates"]]
+        assert len(s1_codes) >= 2
+        assert any("0.58" in cd for cd in s1_codes)
+        assert "0.58" in json.dumps(rep.calls)
+
+        tel = gw.telemetry()
+        assert tel["early_live_s2_hits"] == 0
+        assert tel["early_live_s2_headstart_merges"] == 1
+        assert tel["early_live_s2_rejected_stale"] == 0
+        assert tel["early_live_s2_reject_hist"] == {}
+        assert 0.04 <= tel["early_live_s2_wall_saved_s"] < 0.30
+    finally:
+        gw.close()
+
+
+@pytest.mark.parametrize(
+    "fail_case,expected_key",
+    [
+        ("tcp_drift", "consume_drift"),
+        ("holding_flip", "consume_holding"),
+        ("hard_epoch_bump", "consume_epoch_or_turn_mismatch"),
+        ("stale_replay_cand", "consume_insufficient_cands"),
+        ("ik_invalid_cand", "consume_insufficient_cands"),
+        ("k_eq_2_no_headstart_slot", "consume_insufficient_cands"),
+    ],
+)
+def test_w76_headstart_safety_gate_failures_reject_fail_closed(fail_case: str, expected_key: str) -> None:
+    """Wave-7.6: Even when 1 Early-S2 candidate finished before drain expiry, ANY state/epoch/replay/IK failure
+    or insufficient K (k==2) MUST fail closed with `early_live_s2_headstart_merges == 0`."""
+    snap_holder: Dict[str, Any] = {
+        "snap": _make_live_obs_snap_like(
+            hard_epoch=0,
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=(0.50, 0.10, 0.20),
+            holding=False,
+            is_in_motion=True,
+            last_motion_reached=None,
+            last_motion_blocked=None,
+            motion_seq=22,
+            last_motion_outcome_seq=0,
+        )
+    }
+    post_state: Dict[str, Any] = {"tcp_xyz": (0.505, 0.100, 0.200), "holding": False}
+    req_idx = [0]
+    cand_code = "robot.goto((0.50, 0.10, 0.20))" if fail_case == "stale_replay_cand" else "robot.goto((0.58, 0.14, 0.26))"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "Motion nearing completion" in json.dumps(body):
+            idx = req_idx[0]
+            req_idx[0] += 1
+            if idx == 0:
+                await asyncio.sleep(0.03)
+                return httpx.Response(200, json=_make_tool_response_json(cand_code))
+            await asyncio.sleep(5.0)
+            return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.77, 0.14, 0.26))"))
+        return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.93, 0.20, 0.30))"))
+
+    s1 = _FakeS1Client(verdict=SelectionVerdict(choice="cand_0", probs={"cand_0": 0.91, "cand_1": 0.09}, confidence=0.91))
+    gw = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        k=(2 if fail_case == "k_eq_2_no_headstart_slot" else 3),
+        action_m=2,
+        early_live_s2_enabled=True,
+        early_live_s2_k=2,
+        early_live_s2_drain_s=0.30,
+        cag_engine=_SnapBackedCAG(snap_holder),
+        decision2_client=s1,
+        render_overlay_fn=_dummy_overlay,
+        state_reader_fn=lambda: dict(post_state),
+        ik_check_fn=(
+            (lambda *_a, **_kw: {"ok": False, "reason": "unreachable"})
+            if fail_case == "ik_invalid_cand"
+            else None
+        ),
+        ik_prescreen_enabled=(fail_case == "ik_invalid_cand"),
+        async_transport=httpx.MockTransport(handler),
+        early_s2_transport_factory=lambda: httpx.MockTransport(handler),
+        stream=False,
+        smart_k1_enabled=False,
+        turn1_deep_anchor=False,
+    )
+    gw._native_rtc_turns = 1
+    gw._turn_seq = 1
+    gw._last_messages = tuple(_turn2_messages())
+    gw._last_tools = tuple(_DUMMY_TOOLS)
+    try:
+        assert (
+            gw.maybe_prelaunch_early_live_s2(
+                0.4,
+                obs_rgb={"primary_rgb": np.full((32, 32, 3), 120, dtype=np.uint8)},
+                obs_state={"tcp_xyz": (0.50, 0.10, 0.20), "holding": False},
+            )
+            is True
+        )
+        time.sleep(0.08)
+        if fail_case == "tcp_drift":
+            post_state["tcp_xyz"] = (0.59, 0.10, 0.20)
+        elif fail_case == "holding_flip":
+            post_state["holding"] = True
+        snap_holder["snap"] = _make_live_obs_snap_like(
+            hard_epoch=(1 if fail_case == "hard_epoch_bump" else 0),
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=post_state["tcp_xyz"],
+            holding=post_state["holding"],
+            is_in_motion=False,
+            last_motion_reached=True,
+            last_motion_blocked=False,
+            motion_seq=22,
+            last_motion_outcome_seq=22,
+        )
+        rep = gw.ask(
+            _turn2_messages(
+                tool_output=(
+                    "Move: at (0.505, 0.100, 0.200) pitch 90 yaw 0 roll 0  ±1 mm 0°  10 steps  [510 steps left]\n"
+                    "— step 10 of 520 · reply 4 of 40"
+                )
+            ),
+            tools=_DUMMY_TOOLS,
+            deadline=time.monotonic() + 10.0,
+        )
+        assert "0.93" in json.dumps(rep.calls)
+        tel = gw.telemetry()
+        assert tel["early_live_s2_hits"] == 0
+        assert tel["early_live_s2_headstart_merges"] == 0
+        assert tel["early_live_s2_rejected_stale"] == 1
+        assert tel["early_live_s2_reject_hist"].get(expected_key, 0) == 1
+    finally:
+        gw.close()
+
+
+@pytest.mark.parametrize(
+    "trigger_case,expected_key",
+    [
+        ("hard_epoch_mid_bok", "consume_epoch_or_turn_mismatch"),
+        ("cancel_mid_bok", "consume_closed_or_stopped"),
+        ("tcp_drift_mid_bok", "consume_drift"),
+        ("tcp_drift_during_s1_precommit", "consume_drift"),
+    ],
+)
+def test_w76_p0_01_headstart_invalidated_during_live_bok_falls_back_to_fresh_only(
+    trigger_case: str, expected_key: str
+) -> None:
+    """Wave-7.6 P0-01: Head-start candidate keeps `_early_live_s2_consuming` ownership and revalidates BOTH
+    pre-merge AND atomically pre-commit; ANY mid-BoK/mid-S1 epoch bump, external cancel, or TCP drift MUST
+    discard `hs_cand` and fall back cleanly to fresh-only live candidates."""
+    snap_holder: Dict[str, Any] = {
+        "snap": _make_live_obs_snap_like(
+            hard_epoch=0,
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=(0.50, 0.10, 0.20),
+            holding=False,
+            is_in_motion=True,
+            last_motion_reached=None,
+            last_motion_blocked=None,
+            motion_seq=31,
+            last_motion_outcome_seq=0,
+        )
+    }
+    post_state: Dict[str, Any] = {"tcp_xyz": (0.505, 0.100, 0.200), "holding": False}
+    early_idx = [0]
+    live_idx = [0]
+    gw_ref: List[AgenticRtcGateway] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "Motion nearing completion" in json.dumps(body):
+            idx = early_idx[0]
+            early_idx[0] += 1
+            if idx == 0:
+                await asyncio.sleep(0.03)
+                return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.58, 0.14, 0.26))"))
+            await asyncio.sleep(5.0)
+            return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.77, 0.14, 0.26))"))
+        lidx = live_idx[0]
+        live_idx[0] += 1
+        if lidx == 0:
+            if trigger_case == "hard_epoch_mid_bok":
+                snap_holder["snap"] = _make_live_obs_snap_like(
+                    hard_epoch=1,
+                    active_code="robot.goto((0.50, 0.10, 0.20))",
+                    tcp_xyz=(0.505, 0.100, 0.200),
+                    holding=False,
+                    is_in_motion=False,
+                    last_motion_reached=True,
+                    last_motion_blocked=False,
+                    motion_seq=31,
+                    last_motion_outcome_seq=31,
+                )
+            elif trigger_case == "cancel_mid_bok":
+                assert gw_ref[0].cancel_early_live_s2("external_preempt") is True
+            elif trigger_case == "tcp_drift_mid_bok":
+                post_state["tcp_xyz"] = (0.61, 0.10, 0.20)
+                snap_holder["snap"] = _make_live_obs_snap_like(
+                    hard_epoch=0,
+                    active_code="robot.goto((0.50, 0.10, 0.20))",
+                    tcp_xyz=(0.61, 0.10, 0.20),
+                    holding=False,
+                    is_in_motion=False,
+                    last_motion_reached=True,
+                    last_motion_blocked=False,
+                    motion_seq=31,
+                    last_motion_outcome_seq=31,
+                )
+            await asyncio.sleep(0.04)
+            return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.94, 0.20, 0.30))"))
+        await asyncio.sleep(0.08)
+        return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.95, 0.20, 0.30))"))
+
+    class _DriftDuringS1(_FakeS1Client):
+        async def select_best_idle(self, task_desc, candidates, **kwargs):
+            self.calls.append({"task": task_desc, "candidates": list(candidates), **kwargs})
+            hs_id = next((c["candidate_id"] for c in candidates if "0.58" in str(c.get("code", ""))), None)
+            if trigger_case == "tcp_drift_during_s1_precommit" and hs_id is not None:
+                post_state["tcp_xyz"] = (0.62, 0.10, 0.20)
+                snap_holder["snap"] = _make_live_obs_snap_like(
+                    hard_epoch=0,
+                    active_code="robot.goto((0.50, 0.10, 0.20))",
+                    tcp_xyz=(0.62, 0.10, 0.20),
+                    holding=False,
+                    is_in_motion=False,
+                    last_motion_reached=True,
+                    last_motion_blocked=False,
+                    motion_seq=31,
+                    last_motion_outcome_seq=31,
+                )
+                probs = {c["candidate_id"]: (0.91 if c["candidate_id"] == hs_id else 0.04) for c in candidates}
+                return SelectionVerdict(choice=hs_id, probs=probs, confidence=0.91)
+            choice_id = candidates[0]["candidate_id"]
+            probs = {c["candidate_id"]: (0.91 if c["candidate_id"] == choice_id else 0.04) for c in candidates}
+            return SelectionVerdict(choice=choice_id, probs=probs, confidence=0.91)
+
+    s1 = _DriftDuringS1()
+    gw = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        k=3,
+        action_m=2,
+        early_live_s2_enabled=True,
+        early_live_s2_k=3,
+        early_live_s2_drain_s=0.30,
+        cag_engine=_SnapBackedCAG(snap_holder),
+        decision2_client=s1,
+        render_overlay_fn=_dummy_overlay,
+        state_reader_fn=lambda: dict(post_state),
+        async_transport=httpx.MockTransport(handler),
+        early_s2_transport_factory=lambda: httpx.MockTransport(handler),
+        stream=False,
+        smart_k1_enabled=False,
+        turn1_deep_anchor=False,
+    )
+    gw_ref.append(gw)
+    gw._native_rtc_turns = 1
+    gw._turn_seq = 1
+    gw._last_messages = tuple(_turn2_messages())
+    gw._last_tools = tuple(_DUMMY_TOOLS)
+    try:
+        assert (
+            gw.maybe_prelaunch_early_live_s2(
+                0.4,
+                obs_rgb={"primary_rgb": np.full((32, 32, 3), 120, dtype=np.uint8)},
+                obs_state={"tcp_xyz": (0.50, 0.10, 0.20), "holding": False},
+            )
+            is True
+        )
+        time.sleep(0.08)
+        snap_holder["snap"] = _make_live_obs_snap_like(
+            hard_epoch=0,
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=(0.505, 0.100, 0.200),
+            holding=False,
+            is_in_motion=False,
+            last_motion_reached=True,
+            last_motion_blocked=False,
+            motion_seq=31,
+            last_motion_outcome_seq=31,
+        )
+        rep = gw.ask(
+            _turn2_messages(
+                tool_output=(
+                    "Move: at (0.505, 0.100, 0.200) pitch 90 yaw 0 roll 0  ±1 mm 0°  10 steps  [510 steps left]\n"
+                    "— step 10 of 520 · reply 4 of 40"
+                )
+            ),
+            tools=_DUMMY_TOOLS,
+            deadline=time.monotonic() + 10.0,
+        )
+        out_s = json.dumps(rep.calls)
+        assert "0.58" not in out_s, f"Stale head-start cand leaked into commit: {out_s}"
+        assert ("0.94" in out_s) or ("0.95" in out_s)
+        assert gw._early_live_s2_consuming is None
+        tel = gw.telemetry()
+        assert tel["early_live_s2_hits"] == 0
+        assert tel["early_live_s2_headstart_merges"] == 0
+        assert tel["early_live_s2_rejected_stale"] == 1
+        assert tel["early_live_s2_wall_saved_s"] == 0.0
+        assert tel["early_live_s2_reject_hist"].get(expected_key, 0) == 1
+        if trigger_case != "tcp_drift_during_s1_precommit":
+            assert len(s1.calls) == 1
+            s1_codes = [c.get("code", "") for c in s1.calls[0]["candidates"]]
+            assert all("0.58" not in cd for cd in s1_codes)
+            assert len(s1_codes) == 2
+        else:
+            assert len(s1.calls) >= 1
+    finally:
+        gw.close()
+
+
+@pytest.mark.parametrize(
+    "ik_mode,expect_merge",
+    [
+        ("returns_none", False),
+        ("returns_empty_dict", False),
+        ("raises_exc", False),
+        ("returns_ok_true", True),
+    ],
+)
+def test_w76_p1_01_headstart_requires_affirmative_ik_ok_when_ik_active(
+    ik_mode: str, expect_merge: bool
+) -> None:
+    """Wave-7.6 P1-01: When IK prescreen is active (`ik_check_fn is not None`), head-start merge MUST require
+    affirmative `ik_result['ok'] is True` and reject `None` / `{}` / exceptions fail-closed."""
+    snap_holder: Dict[str, Any] = {
+        "snap": _make_live_obs_snap_like(
+            hard_epoch=0,
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=(0.50, 0.10, 0.20),
+            holding=False,
+            is_in_motion=True,
+            last_motion_reached=None,
+            last_motion_blocked=None,
+            motion_seq=33,
+            last_motion_outcome_seq=0,
+        )
+    }
+    post_state: Dict[str, Any] = {"tcp_xyz": (0.505, 0.100, 0.200), "holding": False}
+    early_idx = [0]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "Motion nearing completion" in json.dumps(body):
+            idx = early_idx[0]
+            early_idx[0] += 1
+            if idx == 0:
+                await asyncio.sleep(0.03)
+                return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.58, 0.14, 0.26))"))
+            await asyncio.sleep(5.0)
+            return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.77, 0.14, 0.26))"))
+        await asyncio.sleep(0.02)
+        return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.96, 0.20, 0.30))"))
+
+    def _ik_fn(target_xyz, angles_deg=None, arm=None):
+        if abs(float(target_xyz[0]) - 0.58) < 0.02:
+            if ik_mode == "returns_none":
+                return None
+            if ik_mode == "returns_empty_dict":
+                return {}
+            if ik_mode == "raises_exc":
+                raise RuntimeError("ik_solver_unavailable")
+            return {"ok": True}
+        return {"ok": True}
+
+    s1 = _FakeS1Client(verdict=SelectionVerdict(choice="cand_0", probs={"cand_0": 0.91, "cand_1": 0.09}, confidence=0.91))
+    gw = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        k=3,
+        action_m=2,
+        early_live_s2_enabled=True,
+        early_live_s2_k=3,
+        early_live_s2_drain_s=0.30,
+        cag_engine=_SnapBackedCAG(snap_holder),
+        decision2_client=s1,
+        render_overlay_fn=_dummy_overlay,
+        ik_check_fn=_ik_fn,
+        ik_prescreen_enabled=True,
+        state_reader_fn=lambda: dict(post_state),
+        async_transport=httpx.MockTransport(handler),
+        early_s2_transport_factory=lambda: httpx.MockTransport(handler),
+        stream=False,
+        smart_k1_enabled=False,
+        turn1_deep_anchor=False,
+    )
+    gw._native_rtc_turns = 1
+    gw._turn_seq = 1
+    gw._last_messages = tuple(_turn2_messages())
+    gw._last_tools = tuple(_DUMMY_TOOLS)
+    try:
+        assert (
+            gw.maybe_prelaunch_early_live_s2(
+                0.4,
+                obs_rgb={"primary_rgb": np.full((32, 32, 3), 120, dtype=np.uint8)},
+                obs_state={"tcp_xyz": (0.50, 0.10, 0.20), "holding": False},
+            )
+            is True
+        )
+        time.sleep(0.08)
+        snap_holder["snap"] = _make_live_obs_snap_like(
+            hard_epoch=0,
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=(0.505, 0.100, 0.200),
+            holding=False,
+            is_in_motion=False,
+            last_motion_reached=True,
+            last_motion_blocked=False,
+            motion_seq=33,
+            last_motion_outcome_seq=33,
+        )
+        _rep = gw.ask(
+            _turn2_messages(
+                tool_output=(
+                    "Move: at (0.505, 0.100, 0.200) pitch 90 yaw 0 roll 0  ±1 mm 0°  10 steps  [510 steps left]\n"
+                    "— step 10 of 520 · reply 4 of 40"
+                )
+            ),
+            tools=_DUMMY_TOOLS,
+            deadline=time.monotonic() + 10.0,
+        )
+        tel = gw.telemetry()
+        if expect_merge:
+            assert tel["early_live_s2_headstart_merges"] == 1
+            assert tel["early_live_s2_rejected_stale"] == 0
+        else:
+            assert tel["early_live_s2_headstart_merges"] == 0
+            assert tel["early_live_s2_rejected_stale"] == 1
+            assert tel["early_live_s2_reject_hist"].get("consume_insufficient_cands", 0) == 1
     finally:
         gw.close()

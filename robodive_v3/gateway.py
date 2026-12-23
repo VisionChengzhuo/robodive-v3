@@ -1517,7 +1517,7 @@ def _extract_task(messages: Sequence[Mapping[str, Any]]) -> str:
 
 @dataclass
 class _EarlyLiveS2Handle:
-    """In-flight speculative Early Live-S2 BoK pre-launch handle (Wave-7 Track 7A P0-2)."""
+    """In-flight speculative Early Live-S2 BoK pre-launch handle (Track 7A P0-2)."""
 
     launch_id: int
     turn_seq: int
@@ -1532,7 +1532,24 @@ class _EarlyLiveS2Handle:
     arms_holding: Dict[str, Optional[bool]]
     has_fresh_rgb: bool
     stop_event: threading.Event
+    early_k: int = 1
+    drain_done_event: threading.Event = field(default_factory=threading.Event)
+    ready_lock: threading.Lock = field(default_factory=threading.Lock)
+    ready_cands: List["_ClassifiedReply"] = field(default_factory=list)
     future: Optional[concurrent.futures.Future[List["_ClassifiedReply"]]] = None
+
+
+@dataclass
+class _EarlyHeadStartContext:
+    """Freshness & cancellation ownership across live BoK for a verified Early-S2 head-start candidate."""
+
+    handle: _EarlyLiveS2Handle
+    cand: "_ClassifiedReply"
+    saved_s: float
+    expected_turn_seq: int
+    validate_fn: Callable[[], Optional[str]]
+    released: bool = False
+    rejected_recorded: bool = False
 
 
 _EARLY_RGB_KEYS: Tuple[str, ...] = (
@@ -1547,7 +1564,7 @@ _EARLY_RGB_KEYS: Tuple[str, ...] = (
     "left_wrist_rgb",
 )
 
-# Wave-7.2/7.3 Track 7.3A: Strictly closed key set for Early Live-S2 rejection telemetry (bounded cardinality <= 15).
+# /7.3 Strictly closed key set for Early Live-S2 rejection telemetry (bounded cardinality <= 15).
 _EARLY_S2_REJECT_REASONS: frozenset[str] = frozenset(
     {
         "launch_disabled",
@@ -1634,7 +1651,7 @@ def _parse_strict_arm_holding_map(
     *,
     allow_none_values: bool = False,
 ) -> Tuple[bool, Dict[str, Optional[bool]]]:
-    """P0-03 / Wave-7.1 BUG-2B: Strictly parse `{'left'|'right': bool | None}` rejecting non-str/unknown/duplicate keys or invalid values."""
+    """P0-03 / B: Strictly parse `{'left'|'right': bool | None}` rejecting non-str/unknown/duplicate keys or invalid values."""
     if raw is None:
         return True, {}
     if not isinstance(raw, Mapping):
@@ -1688,6 +1705,7 @@ class AgenticRtcGateway(Gateway):
         early_live_s2_k: Optional[int] = None,
         early_live_s2_max_tcp_drift_m: Optional[float] = None,
         early_live_s2_drain_s: Optional[float] = None,
+        early_live_s2_fast_low: Optional[bool] = None,
         early_s2_transport_factory: Optional[Callable[[], httpx.AsyncBaseTransport]] = None,
         multi_effort_enabled: Optional[bool] = None,
         bok_low_enable_thinking: Optional[bool] = None,
@@ -1848,7 +1866,7 @@ class AgenticRtcGateway(Gateway):
         self._idle_margin = max(0.0, float(idle_margin)) if idle_margin is not None else _env_float("RTC_BEST_OF_K_IDLE_MARGIN", 0.25, minimum=0.0)
         self._idle_min_prob = max(0.0, float(idle_min_prob)) if idle_min_prob is not None else _env_float("RTC_BEST_OF_K_IDLE_MIN_PROB", 0.60, minimum=0.0)
         self._bok_timeout_s = max(0.5, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 10.0, minimum=0.5)
-        # Wave-7 Track 7A P0-5 (P1-01): Default OFF (0.0) for strict zero-regression parity; opt-in via RTC_BOK_FALLBACK_BUDGET_S=2.0
+        # Track 7A P0-5 (P1-01): Default OFF (0.0) for strict zero-regression parity; opt-in via RTC_BOK_FALLBACK_BUDGET_S=2.0
         if bok_fallback_budget_s is not None and not isinstance(bok_fallback_budget_s, bool):
             raw_fb_b = _as_finite_float(bok_fallback_budget_s)
             self._bok_fallback_budget_s = max(0.0, min(5.0, raw_fb_b)) if raw_fb_b is not None else 0.0
@@ -1862,7 +1880,7 @@ class AgenticRtcGateway(Gateway):
             raw_grace = _env_float("CAG_BOK_SOLO_GRACE_S", 1.5, minimum=0.0)
             self._bok_solo_grace_s = max(0.0, min(5.0, raw_grace)) if math.isfinite(raw_grace) else 1.5
 
-        # Wave-7 Track 7A P0-2: Speculative Early Live-S2 Pre-Launch (default OFF -> 0 drift to Wave-6.1!)
+        # Track 7A P0-2: Speculative Early Live-S2 Pre-Launch (default OFF -> 0 drift to Wave-6.1!)
         self._early_live_s2_enabled = (
             bool(early_live_s2_enabled)
             if early_live_s2_enabled is not None
@@ -1893,10 +1911,15 @@ class AgenticRtcGateway(Gateway):
             self._early_live_s2_max_tcp_drift_m = max(0.01, min(0.06, raw_dr)) if math.isfinite(raw_dr) else 0.06
         if early_live_s2_drain_s is not None and not isinstance(early_live_s2_drain_s, bool):
             raw_dn = _as_finite_float(early_live_s2_drain_s)
-            self._early_live_s2_drain_s = max(0.0, min(15.0, raw_dn)) if raw_dn is not None else 10.0
+            self._early_live_s2_drain_s = max(0.0, min(20.0, raw_dn)) if raw_dn is not None else 10.0
         else:
             raw_dn = _env_float("RTC_CAG_EARLY_LIVE_S2_DRAIN_S", 10.0, minimum=0.0)
-            self._early_live_s2_drain_s = max(0.0, min(15.0, raw_dn)) if math.isfinite(raw_dn) else 10.0
+            self._early_live_s2_drain_s = max(0.0, min(20.0, raw_dn)) if math.isfinite(raw_dn) else 10.0
+        self._early_live_s2_fast_low = (
+            bool(early_live_s2_fast_low)
+            if early_live_s2_fast_low is not None
+            else _env_bool("RTC_CAG_EARLY_LIVE_S2_FAST_LOW", False)
+        )
         self._early_s2_transport_factory = early_s2_transport_factory
 
         # Wave-6 Track A: Multi-Effort + Diverse-Strategy Parallel BoK (default OFF -> 0 drift to Wave-5 dd2b07a!)
@@ -2232,6 +2255,7 @@ class AgenticRtcGateway(Gateway):
             "bok_fallback_budget_s": round(self._bok_fallback_budget_s, 3),
             "action_bok_last_fallback_reason": self._action_bok_last_fallback_reason,
             "early_live_s2_enabled": self._early_live_s2_enabled,
+            "early_live_s2_fast_low": self._early_live_s2_fast_low,
             "early_live_s2_lead_s": round(self._early_live_s2_lead_s, 3),
             "early_live_s2_launches": early_launches_snap,
             "early_live_s2_hits": early_hits_snap,
@@ -3768,7 +3792,7 @@ class AgenticRtcGateway(Gateway):
         return True
 
     def _read_cag_hard_epoch(self) -> Optional[int]:
-        """P0-02 / Wave-7.2.1: Fail-closed read of CAG scheduler hard_epoch via `latest_snapshot()` (fallback legacy `sched.hard_epoch`)."""
+        """P0-02 / Fail-closed read of CAG scheduler hard_epoch via `latest_snapshot()` (fallback legacy `sched.hard_epoch`)."""
         cag = self._cag_engine
         if cag is None or not getattr(cag, "enabled", False):
             return 0
@@ -3789,7 +3813,7 @@ class AgenticRtcGateway(Gateway):
         return raw if (type(raw) is int and raw >= 0) else None
 
     def _read_cag_epoch_and_motion_seq(self) -> Optional[Tuple[int, int]]:
-        """Wave-7.3 Track 7.3A / P1-02: Atomic fail-closed read of `(hard_epoch, motion_seq)` strictly from `latest_snapshot()`."""
+        """/ P1-02: Atomic fail-closed read of `(hard_epoch, motion_seq)` strictly from `latest_snapshot()`."""
         cag = self._cag_engine
         if cag is None or not getattr(cag, "enabled", False):
             return (0, 0)
@@ -3854,7 +3878,7 @@ class AgenticRtcGateway(Gateway):
         *,
         allow_host_verified_neutral_only: bool = False,
     ) -> bool:
-        """P0-02a / Wave-7.3: Strict positive-allowlist JSON + AST MoveResult + full-line anchored completion check (fail-closed)."""
+        """P0-02a / Strict positive-allowlist JSON + AST MoveResult + full-line anchored completion check (fail-closed)."""
         if self._classify_trailing_tool_status(messages, allow_partial_move=True, allow_mid_preempt=False) != "":
             return False
 
@@ -3874,7 +3898,7 @@ class AgenticRtcGateway(Gateway):
             r"\bshort\s+of\s+target\b|\bunreached\b|\bqueued\b|\bpending\b|\bcancel(?:led|ed)?\b|"
             r"\bin[\s_]progress\b|\bunknown\b|\bremove\s*\(|\berror\b|\babort|\bfail|\btimeout\b|\btimed_out\b|"
             r"\bdry[\s_-]?run\b|\bnot\s+(?:executed|closed|opened|reached)\b|\bdid\s+not\s+close\b|"
-            r"\bdropped\b|\bslipped\s+out\b|\brefused\b"
+            r"\bdropped\b|\bslipped\b|\bshifted\b|\btraceback\b|\brefused\b"
             r")",
             re.IGNORECASE,
         )
@@ -3886,39 +3910,74 @@ class AgenticRtcGateway(Gateway):
         _vec3 = rf"\(\s*{_num}\s*,\s*{_num}\s*,\s*{_num}\s*\)"
         _arm_opt = r"(?:\s+(?:left|right))?"
         _steps_left_opt = rf"(?:\s+\[{_nonneg_i}\s+steps?\s+left\])?"
-        pos_move_at_hdr_re = re.compile(rf"^\s*Move{_arm_opt}:\s+at\s+{_vec3}(?P<tail>.*)$")
+        pos_move_at_hdr_re = re.compile(rf"^\s*Move(?:\s+(?P<arm>left|right))?:\s+at\s+{_vec3}(?P<tail>.*)$")
         pos_move_at_sep_re = re.compile(r"^(?:\s*,\s*|\s+)([A-Za-z_]+=[^,\s]+)(.*)$")
         pos_move_at_kv_re = re.compile(r"^(?:reached=True|blocked=False|holding=(?:True|False))$")
         pos_move_reached_re = re.compile(
             rf"^\s*Move{_arm_opt}:\s+reached(?:\s+target|\s+at\s+{_vec3})?\s*$"
         )
-        # Wave-7.1 BUG-4 / P0-01: Exact anchored HexaShell `Move.__repr__` (`self.ok == True`) with closed positive annotation allowlist
+        # / P0-01: Exact anchored HexaShell `Move.__repr__` (`self.ok == True`) with closed positive annotation allowlist
         pos_hex_move_re = re.compile(
-            rf"^\s*Move{_arm_opt}:\s+at\s+{_vec3}\s+pitch\s+{_int_s}\s+yaw\s+{_int_s}\s+roll\s+{_int_s}"
+            rf"^\s*Move(?:\s+(?P<arm>left|right))?:\s+at\s+{_vec3}\s+pitch\s+{_int_s}\s+yaw\s+{_int_s}\s+roll\s+{_int_s}"
             rf"\s+±{_nonneg_f}\s*mm\s+{_nonneg_f}°\s+{_nonneg_i}\s+steps?"
-            rf"(?:\s+\((?:line|swing|arc|straight|direct|joint|auto|holding|open|opened|closed|reached)\))?{_steps_left_opt}\s*$"
+            rf"(?:\s+\((?P<tag>line|swing|arc|straight|direct|joint|auto|holding|open|opened|closed|reached)\))?{_steps_left_opt}\s*$"
         )
         pos_grip_re = re.compile(
-            rf"^\s*Grip{_arm_opt}:\s+(?:opened|closed(?:\s+\(holding\))?|holding=(?:True|False))\s*$"
+            rf"^\s*Grip(?:\s+(?P<arm>left|right))?:\s+(?P<gstate>opened|closed(?:\s+\(holding\))?|holding=(?:True|False))\s*$"
         )
-        # Wave-7.1 BUG-4: Exact anchored HexaShell `Grip.__repr__` (positive completed open/close; rejects NOT closed / did not close / closing)
+        # Exact anchored HexaShell `Grip.__repr__` (positive completed open/close; rejects NOT closed / did not close / closing)
         pos_hex_grip_re = re.compile(
-            rf"^\s*Grip{_arm_opt}:\s+(?:"
+            rf"^\s*Grip(?:\s+(?P<arm>left|right))?:\s+(?P<gstate>"
             rf"open\s+{_nonneg_f}\s+\(gap\s+~{_nonneg_f}\s*cm\)|"
             rf"closed\s+on\s+something\s+~{_nonneg_f}\s*cm\s+wide\s+\(holding\)|"
             rf"closed\s+fully\s+\(empty\s*-\s*unless\s+it\s+is\s+something\s+thin\s+like\s+cloth\s+or\s+paper:\s+check\s+a\s+picture\)"
             rf")\s+{_nonneg_i}\s+steps?{_steps_left_opt}\s*$"
         )
         # Neutral HexaShell metadata lines (never satisfy `found_positive` alone; strictly closed camera-label allowlist!)
-        _cam_tok = r"(?:primary|head|agentview|wrist|left_wrist|right_wrist|front|side|top|overhead|eye_in_hand|camera(?:_[0-9]{1,2}|[0-9]{1,2})?|side\s+by\s+side)"
+        _cam_tok = r"(?:primary|head|agentview|wrist|left_wrist|right_wrist|front|side|top|overhead|eye_in_hand|camera(?:_[0-9]{1,2}|[0-9]{1,2})?)"
         neutral_hex_both_re = re.compile(rf"^\s*Both:\s+{_nonneg_i}\s+steps?\s+together{_steps_left_opt}\s*$")
+        # Strictly closed camera allowlist + optional `(WxH)` + trailing `, side by side` (keep `(grid)`/`marks`/`outlines`/`crop` fail-closed!)
         neutral_hex_pic_re = re.compile(
-            rf"^\s*\[picture\s+attached:\s+{_cam_tok}(?:\s*,\s*{_cam_tok})*(?:\s+\(\d+x\d+\))?\]\s*$"
+            rf"^\s*\[picture\s+attached:\s+{_cam_tok}(?:\s*,\s*{_cam_tok})*"
+            rf"(?:\s+\(\d+x\d+\))?"
+            rf"(?:,\s+side\s+by\s+side)?"
+            rf"\]\s*$"
+        )
+        # Strictly anchored read-only `robot.state()` lines (`hexashell/robot/results.py`; rejects `(blocked?)`)
+        neutral_hex_state_step_re = re.compile(
+            rf"^\s*step\s+[1-9]\d*\s+of\s+[1-9]\d*\s+\({_nonneg_i}\s+left\)\s*$"
+        )
+        neutral_hex_arm_state_re = re.compile(
+            rf"^\s*(?P<arm>left|right|arm):\s+(?:grasp\s+point|TCP)\s+{_vec3}\s+pitch\s+{_int_s}\s+yaw\s+{_int_s}\s+roll\s+{_int_s}"
+            rf"\s+gripper\s+(?P<gstate>closed,\s+holding|closed\s+fully\s+\(empty,\s+or\s+something\s+thin\)|open\s+{_nonneg_f})"
+            rf"\s+\((?:home|{_nonneg_i}\s+cm\s+/\s+{_nonneg_i}°\s+from\s+home)\)\s*$"
+        )
+        # Strictly anchored harmless kinematic `note:` lines with bounded IK deviation (<= 60mm, <= 30°),
+        # ONLY valid immediately after a positive `Move`!
+        _small_mm = r"(?:[0-9]|[1-5][0-9]|60)"
+        _small_deg = r"(?:[0-9]|[12][0-9]|30)"
+        benign_move_note_res = (
+            re.compile(
+                rf"^\s*note:\s+exact\s+pose\s+out\s+of\s+reach;\s+going\s+to\s+the\s+closest\s+reachable\s+pose\s+"
+                rf"\({_small_mm}\s+mm,\s+{_small_deg}°\s+off\)"
+                rf"(?:;\s+it\s+tilts\s+what\s+it\s+holds\s+by\s+{_small_deg}°)?\s*$"
+            ),
+            re.compile(
+                rf"^\s*note:\s+kept\s+the\s+fingers'\s+heading,\s+yaw\s+{_int_s}:\s+yaw\s+{_int_s}\s+names\s+the\s+same\s+grasp\s+"
+                rf"half\s+a\s+turn\s+round,\s+and\s+turning\s+there\s+would\s+take\s+what\s+it\s+holds\s+half\s+a\s+turn\s+round\s+"
+                rf"\(with\s+roll=0\s+too,\s+it\s+turns\)\s*$"
+            ),
+            re.compile(
+                rf"^\s*note:\s+fingers\s+turned\s+half\s+a\s+turn\s+\(the\s+same\s+grasp\s+for\s+an\s+empty\s+gripper\),\s+"
+                rf"so\s+the\s+wrist\s+camera\s+sees\s+upside\s+down:\s+pass\s+yaw={_int_s}\s+from\s+now\s+on\s+-\s+"
+                rf"once\s+the\s+gripper\s+closes,\s+yaw={_int_s}\s+is\s+taken\s+as\s+yaw={_int_s}\s+"
+                rf"\(with\s+roll=0\s+too,\s+it\s+turns\s+the\s+wrist\s+half\s+a\s+turn\)\s*$"
+            ),
         )
         neutral_hex_footer_re = re.compile(
             rf"^\s*[—-]\s+step\s+{_nonneg_i}\s+of\s+{_nonneg_i}\s*·\s*reply\s+{_nonneg_i}\s+of\s+{_nonneg_i}\s*$"
         )
-        # Wave-7.3: For host-verified silent `goto(); look()` completion, require at least 1 executed physics step (`step >= 1`).
+        # For host-verified silent `goto(); look()` completion, require at least 1 executed physics step (`step >= 1`).
         pos_step_hex_footer_re = re.compile(
             r"^\s*[—-]\s+step\s+[1-9]\d*\s+of\s+[1-9]\d*\s*·\s*reply\s+[1-9]\d*\s+of\s+[1-9]\d*\s*$"
         )
@@ -3936,24 +3995,28 @@ class AgenticRtcGateway(Gateway):
                 out[k] = v
             return out
 
-        def _match_move_at_line(ls: str) -> bool:
+        def _match_move_at_line(ls: str) -> Tuple[bool, str, Optional[bool]]:
             m_hdr = pos_move_at_hdr_re.fullmatch(ls)
             if m_hdr is None:
-                return False
+                return False, "arm", None
+            arm_k = (m_hdr.group("arm") or "arm").strip().lower()
             tail = m_hdr.group("tail")
             seen_keys: set[str] = set()
+            hold_v: Optional[bool] = None
             while tail.strip():
                 m_kv = pos_move_at_sep_re.match(tail)
                 if m_kv is None:
-                    return False
+                    return False, "arm", None
                 tok, tail = m_kv.group(1), m_kv.group(2)
                 if pos_move_at_kv_re.fullmatch(tok) is None:
-                    return False
-                k_name = tok.split("=", 1)[0]
+                    return False, "arm", None
+                k_name, k_val = tok.split("=", 1)
                 if k_name in seen_keys:
-                    return False
+                    return False, "arm", None
                 seen_keys.add(k_name)
-            return True
+                if k_name == "holding":
+                    hold_v = k_val == "True"
+            return True, arm_k, hold_v
 
         def _validate_completion_fields(obj: Any, *, require_blocked_false: bool) -> bool:
             """Strictly type-check every allowlisted completion field (rejects unknown/nested dicts like 'arms')."""
@@ -4018,131 +4081,254 @@ class AgenticRtcGateway(Gateway):
                     seen_at.add(nk)
             return True
 
-        def _parse_moveresult_line(ls: str) -> bool:
+        def _parse_moveresult_line(ls: str) -> Optional[Dict[str, Any]]:
             """Strictly parse `MoveResult(kw=literal, ...)` via AST with zero positional args and exact field types."""
             if not (ls.startswith("MoveResult(") and ls.endswith(")")) or len(ls) > 512:
-                return False
+                return None
             try:
                 node = ast.parse(ls, mode="eval").body
             except (SyntaxError, ValueError, RecursionError):
-                return False
+                return None
             if not isinstance(node, ast.Call):
-                return False
+                return None
             if not (isinstance(node.func, ast.Name) and node.func.id == "MoveResult"):
-                return False
+                return None
             if node.args or not node.keywords:
-                return False
+                return None
             # Reject non-str keys, duplicate normalized keys, or dict unpacking in any nested AST Dict literal
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Dict):
                     seen_dk: set[str] = set()
                     for dk in sub.keys:
                         if dk is None:
-                            return False
+                            return None
                         try:
                             dk_val = ast.literal_eval(dk)
                         except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-                            return False
+                            return None
                         if type(dk_val) is not str:
-                            return False
+                            return None
                         nk = dk_val.strip().lower()
                         if nk in seen_dk:
-                            return False
+                            return None
                         seen_dk.add(nk)
             parsed_kw: Dict[str, Any] = {}
             for kw in node.keywords:
                 if kw.arg is None or kw.arg in parsed_kw:
-                    return False
+                    return None
                 try:
                     val = ast.literal_eval(kw.value)
                 except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-                    return False
+                    return None
                 parsed_kw[kw.arg] = val
-            return _validate_completion_fields(parsed_kw, require_blocked_false=False)
+            return parsed_kw if _validate_completion_fields(parsed_kw, require_blocked_false=False) else None
 
-        found_tool = False
-        found_positive = False
-        found_host_verified_neutral = False
-        saw_disallowed_neutral = False
+        # Collect contiguous trailing tool messages in chronological order so cross-message holding/grip tracking is exact!
+        trailing_tool_msgs: List[Mapping[str, Any]] = []
         for m in reversed(messages):
             if not isinstance(m, Mapping):
                 continue
             role = str(m.get("role") or "").strip().lower()
             if role == "tool":
-                found_tool = True
-                msg_has_positive = False
-                msg_has_pic = False
-                msg_has_pos_step_footer = False
-                msg_has_other_neutral = False
-                content = m.get("content")
-                if isinstance(content, str):
-                    txt = content
-                elif isinstance(content, list):
-                    txt = "\n".join(
-                        str(p.get("text") or "") for p in content if isinstance(p, Mapping) and p.get("type") == "text"
-                    )
-                else:
-                    txt = ""
-                stripped = txt.strip()
-                if not stripped:
-                    return False
-                # P0-01: Whole-message negative guard BEFORE any JSON/positive/neutral matching!
-                if neg_text_re.search(stripped) is not None or bare_blocked_re.search(stripped) is not None:
-                    return False
-                if stripped.startswith("{") and stripped.endswith("}"):
-                    try:
-                        parsed_full = json.loads(stripped, object_pairs_hook=_no_dup_pairs)
-                    except Exception:
-                        return False
-                    if not _validate_completion_fields(parsed_full, require_blocked_false=True):
-                        return False
-                    found_positive = True
-                    continue
-                for line in stripped.splitlines():
-                    ls = line.strip()
-                    if not ls:
-                        continue
-                    if ls.startswith("{") and ls.endswith("}"):
-                        try:
-                            parsed_ln = json.loads(ls, object_pairs_hook=_no_dup_pairs)
-                        except Exception:
-                            return False
-                        if not _validate_completion_fields(parsed_ln, require_blocked_false=True):
-                            return False
-                        msg_has_positive = True
-                        continue
-                    if neg_text_re.search(ls) is not None or bare_blocked_re.search(ls) is not None:
-                        return False
-                    if (
-                        pos_hex_move_re.fullmatch(ls) is not None
-                        or pos_hex_grip_re.fullmatch(ls) is not None
-                        or _match_move_at_line(ls)
-                        or pos_move_reached_re.fullmatch(ls) is not None
-                        or pos_grip_re.fullmatch(ls) is not None
-                        or _parse_moveresult_line(ls)
-                    ):
-                        msg_has_positive = True
-                    elif neutral_hex_pic_re.fullmatch(ls) is not None:
-                        msg_has_pic = True
-                    elif neutral_hex_footer_re.fullmatch(ls) is not None:
-                        if pos_step_hex_footer_re.fullmatch(ls) is not None:
-                            msg_has_pos_step_footer = True
-                        else:
-                            msg_has_other_neutral = True
-                    elif neutral_hex_both_re.fullmatch(ls) is not None:
-                        msg_has_other_neutral = True
-                    else:
-                        # Fail closed on ANY unrecognized/malformed non-empty line!
-                        return False
-                if msg_has_positive:
-                    found_positive = True
-                else:
-                    if msg_has_other_neutral:
-                        saw_disallowed_neutral = True
-                    elif allow_host_verified_neutral_only and msg_has_pic and msg_has_pos_step_footer:
-                        found_host_verified_neutral = True
+                trailing_tool_msgs.append(m)
             elif role == "assistant":
                 break
+        trailing_tool_msgs.reverse()
+
+        found_tool = False
+        found_positive = False
+        found_host_verified_neutral = False
+        saw_disallowed_neutral = False
+        # Persist explicit per-arm holding across all trailing tool messages in the turn
+        # and enforce symmetric unnamed ("arm") vs named ("left"/"right") consistency!
+        turn_arm_holding: Dict[str, bool] = {}
+
+        def _check_or_record_holding(arm_k: str, h_val: Optional[bool], *, is_grip_transition: bool = False) -> bool:
+            if is_grip_transition:
+                if not _check_unnamed_vs_named():
+                    return False
+                if h_val is None:
+                    return True
+                turn_arm_holding[arm_k] = h_val
+                if arm_k in ("left", "right") and "arm" in turn_arm_holding:
+                    turn_arm_holding.pop("arm", None)
+                return True
+            if h_val is None:
+                return True
+            if arm_k in turn_arm_holding and turn_arm_holding[arm_k] != h_val:
+                return False
+            if arm_k in ("left", "right") and turn_arm_holding.get("arm") is False and h_val is True:
+                return False
+            if arm_k == "arm" and h_val is False and any(v is True for v in turn_arm_holding.values()):
+                return False
+            turn_arm_holding[arm_k] = h_val
+            return True
+
+        def _check_unnamed_vs_named() -> bool:
+            named_vals = [v for k, v in turn_arm_holding.items() if k in ("left", "right")]
+            if not named_vals:
+                return True
+            if turn_arm_holding.get("arm") is True and not any(v is True for v in named_vals):
+                return False
+            if turn_arm_holding.get("arm") is False and any(v is True for v in named_vals):
+                return False
+            return True
+
+        for m in trailing_tool_msgs:
+            found_tool = True
+            msg_has_positive = False
+            last_was_positive_move = False
+            msg_has_pic = False
+            msg_has_state = False
+            msg_has_pos_step_footer = False
+            msg_has_other_neutral = False
+            content = m.get("content")
+            if isinstance(content, str):
+                txt = content
+            elif isinstance(content, list):
+                txt = "\n".join(
+                    str(p.get("text") or "") for p in content if isinstance(p, Mapping) and p.get("type") == "text"
+                )
+            else:
+                txt = ""
+            stripped = txt.strip()
+            if not stripped:
+                return False
+            # P0-01: Whole-message negative guard BEFORE any JSON/positive/neutral matching!
+            if neg_text_re.search(stripped) is not None or bare_blocked_re.search(stripped) is not None:
+                return False
+            if stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    parsed_full = json.loads(stripped, object_pairs_hook=_no_dup_pairs)
+                except Exception:
+                    return False
+                if not _validate_completion_fields(parsed_full, require_blocked_false=True):
+                    return False
+                pf_arm = str(parsed_full.get("arm") or "arm").strip().lower()
+                if type(parsed_full.get("holding")) is bool:
+                    if not _check_or_record_holding(pf_arm, bool(parsed_full["holding"])):
+                        return False
+                if isinstance(parsed_full.get("arms_holding"), Mapping):
+                    for ak_f, av_f in parsed_full["arms_holding"].items():
+                        if not _check_or_record_holding(str(ak_f).strip().lower(), bool(av_f)):
+                            return False
+                if not _check_unnamed_vs_named():
+                    return False
+                found_positive = True
+                continue
+            for line in stripped.splitlines():
+                ls = line.strip()
+                if not ls:
+                    continue
+                if ls.startswith("{") and ls.endswith("}"):
+                    try:
+                        parsed_ln = json.loads(ls, object_pairs_hook=_no_dup_pairs)
+                    except Exception:
+                        return False
+                    if not _validate_completion_fields(parsed_ln, require_blocked_false=True):
+                        return False
+                    ln_arm = str(parsed_ln.get("arm") or "arm").strip().lower()
+                    if type(parsed_ln.get("holding")) is bool:
+                        if not _check_or_record_holding(ln_arm, bool(parsed_ln["holding"])):
+                            return False
+                    if isinstance(parsed_ln.get("arms_holding"), Mapping):
+                        for ak_j, av_j in parsed_ln["arms_holding"].items():
+                            if not _check_or_record_holding(str(ak_j).strip().lower(), bool(av_j)):
+                                return False
+                    msg_has_positive = True
+                    last_was_positive_move = False
+                    continue
+                if neg_text_re.search(ls) is not None or bare_blocked_re.search(ls) is not None:
+                    return False
+                m_hex_move = pos_hex_move_re.fullmatch(ls)
+                m_move_at_ok, m_move_at_arm, m_move_at_h = (
+                    _match_move_at_line(ls) if m_hex_move is None else (False, "arm", None)
+                )
+                if m_hex_move is not None:
+                    hm_arm = (m_hex_move.group("arm") or "arm").strip().lower()
+                    hm_tag = m_hex_move.group("tag")
+                    hm_h = True if hm_tag == "holding" else (False if hm_tag in ("open", "opened") else None)
+                    if not _check_or_record_holding(hm_arm, hm_h):
+                        return False
+                    msg_has_positive = True
+                    last_was_positive_move = True
+                elif m_move_at_ok:
+                    if not _check_or_record_holding(m_move_at_arm, m_move_at_h):
+                        return False
+                    msg_has_positive = True
+                    last_was_positive_move = True
+                elif pos_move_reached_re.fullmatch(ls) is not None:
+                    msg_has_positive = True
+                    last_was_positive_move = True
+                elif (m_hex_grip := pos_hex_grip_re.fullmatch(ls)) is not None:
+                    hg_arm = (m_hex_grip.group("arm") or "arm").strip().lower()
+                    hg_st = m_hex_grip.group("gstate")
+                    hg_h = "(holding)" in hg_st
+                    if not _check_or_record_holding(hg_arm, hg_h, is_grip_transition=True):
+                        return False
+                    msg_has_positive = True
+                    last_was_positive_move = False
+                elif (m_grip := pos_grip_re.fullmatch(ls)) is not None:
+                    g_arm = (m_grip.group("arm") or "arm").strip().lower()
+                    g_st = m_grip.group("gstate")
+                    g_h: Optional[bool] = (
+                        True
+                        if ("(holding)" in g_st or g_st == "holding=True")
+                        else (False if (g_st == "opened" or g_st == "holding=False") else None)
+                    )
+                    if not _check_or_record_holding(g_arm, g_h, is_grip_transition=True):
+                        return False
+                    msg_has_positive = True
+                    last_was_positive_move = False
+                elif (mr_kw := _parse_moveresult_line(ls)) is not None:
+                    mr_arm = str(mr_kw.get("arm") or "arm").strip().lower()
+                    if type(mr_kw.get("holding")) is bool:
+                        if not _check_or_record_holding(mr_arm, bool(mr_kw["holding"])):
+                            return False
+                    if isinstance(mr_kw.get("arms_holding"), Mapping):
+                        for ak_m, av_m in mr_kw["arms_holding"].items():
+                            if not _check_or_record_holding(str(ak_m).strip().lower(), bool(av_m)):
+                                return False
+                    msg_has_positive = True
+                    last_was_positive_move = False
+                elif last_was_positive_move and any(rx.fullmatch(ls) is not None for rx in benign_move_note_res):
+                    # Harmless HexaShell kinematic note directly attached to a positive `Move` line (keep flag True for multi-note moves)
+                    pass
+                elif neutral_hex_pic_re.fullmatch(ls) is not None:
+                    msg_has_pic = True
+                    last_was_positive_move = False
+                elif (m_arm_st := neutral_hex_arm_state_re.fullmatch(ls)) is not None:
+                    st_arm = m_arm_st.group("arm").strip().lower()
+                    st_h = m_arm_st.group("gstate").startswith("closed,")
+                    if not _check_or_record_holding(st_arm, st_h):
+                        return False
+                    msg_has_state = True
+                    last_was_positive_move = False
+                elif neutral_hex_state_step_re.fullmatch(ls) is not None:
+                    last_was_positive_move = False
+                elif neutral_hex_footer_re.fullmatch(ls) is not None:
+                    last_was_positive_move = False
+                    if pos_step_hex_footer_re.fullmatch(ls) is not None:
+                        msg_has_pos_step_footer = True
+                    else:
+                        msg_has_other_neutral = True
+                elif neutral_hex_both_re.fullmatch(ls) is not None:
+                    msg_has_other_neutral = True
+                    last_was_positive_move = False
+                else:
+                    # Fail closed on ANY unrecognized/malformed non-empty line!
+                    return False
+            if not _check_unnamed_vs_named():
+                return False
+            if msg_has_positive:
+                found_positive = True
+            else:
+                if msg_has_other_neutral:
+                    saw_disallowed_neutral = True
+                elif allow_host_verified_neutral_only and (msg_has_pic or msg_has_state) and msg_has_pos_step_footer:
+                    found_host_verified_neutral = True
+        if not _check_unnamed_vs_named():
+            return False
         return found_tool and (found_positive or (found_host_verified_neutral and not saw_disallowed_neutral))
 
     def _extract_early_obs_rgb_urls(self, obs_rgb: Optional[Mapping[str, Any]]) -> List[str]:
@@ -4174,7 +4360,7 @@ class AgenticRtcGateway(Gateway):
         self,
         obs_state: Optional[Mapping[str, Any]],
     ) -> Tuple[bool, Optional[Tuple[float, float, float]], Dict[str, Tuple[float, float, float]], Optional[bool], Dict[str, Optional[bool]]]:
-        """P0-02/P0-03/Wave-7.1 BUG-2B: Extract strictly validated `(blocked_or_invalid, tcp_xyz, arms_tcp, holding, arms_holding)`."""
+        """P0-02/P0-03/B: Extract strictly validated `(blocked_or_invalid, tcp_xyz, arms_tcp, holding, arms_holding)`."""
         blocked = False
         tcp_xyz: Optional[Tuple[float, float, float]] = None
         arms_tcp: Dict[str, Tuple[float, float, float]] = {}
@@ -4264,7 +4450,7 @@ class AgenticRtcGateway(Gateway):
         return True
 
     def _record_early_s2_reject(self, reason: str, *, _locked: bool = False) -> None:
-        """Wave-7.2 Track 7.2A: Thread-safe bounded-key rejection counter for Early Live-S2 diagnostics."""
+        """Thread-safe bounded-key rejection counter for Early Live-S2 diagnostics."""
         if reason not in _EARLY_S2_REJECT_REASONS:
             return
         if _locked:
@@ -4280,7 +4466,7 @@ class AgenticRtcGateway(Gateway):
         obs_rgb: Optional[Mapping[str, Any]] = None,
         obs_state: Optional[Mapping[str, Any]] = None,
     ) -> bool:
-        """Wave-7 Track 7A P0-2: Speculatively pre-launch Live-S2 BoK when motion nears completion (`eta_rem_s <= lead_s`)
+        """Track 7A P0-2: Speculatively pre-launch Live-S2 BoK when motion nears completion (`eta_rem_s <= lead_s`)
         and CAG predicts a likely miss (`predict_likely_miss()`). Thread-safe, deduped per `(turn_seq, hard_epoch)`, Pure RGB."""
         if (not self._early_live_s2_enabled) or self._k < 2 or self._native_rtc_turns < 1:
             self._record_early_s2_reject("launch_disabled")
@@ -4314,7 +4500,7 @@ class AgenticRtcGateway(Gateway):
             self._record_early_s2_reject("launch_dedup_or_epoch")
             return False
 
-        # P0-02 / Wave-7.3: Fail closed if CAG `(hard_epoch, motion_seq)` cannot be authoritatively read!
+        # P0-02 / Fail closed if CAG `(hard_epoch, motion_seq)` cannot be authoritatively read!
         ep_mseq = self._read_cag_epoch_and_motion_seq()
         if ep_mseq is None:
             self._record_early_s2_reject("launch_dedup_or_epoch")
@@ -4396,8 +4582,12 @@ class AgenticRtcGateway(Gateway):
         early_k = max(1, min(self._k, self._early_live_s2_k))
         with self._early_s2_lock:
             race_eps = self._pick_race_endpoints(early_k)
+        early_low_think_ov: Optional[bool] = False if self._early_live_s2_fast_low else None
         payloads_meta: List[Tuple[bytes, str, str, str]] = [
-            self._build_racer_payload_with_meta(early_body, i, early_k) for i in range(early_k)
+            self._build_racer_payload_with_meta(
+                early_body, i, early_k, low_enable_thinking_override=early_low_think_ov
+            )
+            for i in range(early_k)
         ]
         history_env = _extract_history_bindings(early_messages)
 
@@ -4431,6 +4621,7 @@ class AgenticRtcGateway(Gateway):
                 arms_holding=dict(arms_holding),
                 has_fresh_rgb=True,
                 stop_event=threading.Event(),
+                early_k=early_k,
             )
             if self._early_s2_executor is None:
                 self._early_s2_executor = concurrent.futures.ThreadPoolExecutor(
@@ -4496,7 +4687,7 @@ class AgenticRtcGateway(Gateway):
             worker_cancel = False
 
             def _task_stopped() -> bool:
-                return worker_cancel or _stopped()
+                return worker_cancel or handle.drain_done_event.is_set() or _stopped()
 
             results: List[_ClassifiedReply] = []
             async with httpx.AsyncClient(**client_kwargs) as client:
@@ -4520,7 +4711,7 @@ class AgenticRtcGateway(Gateway):
                 dl = time.monotonic() + req_to
                 try:
                     while pending:
-                        if _stopped() or time.monotonic() >= dl:
+                        if _stopped() or handle.drain_done_event.is_set() or time.monotonic() >= dl:
                             break
                         done_set, pending = await asyncio.wait(pending, timeout=0.05, return_when=asyncio.FIRST_COMPLETED)
                         for dt in done_set:
@@ -4528,11 +4719,14 @@ class AgenticRtcGateway(Gateway):
                                 _st, cls, _err = dt.result()
                             except (asyncio.CancelledError, Exception):
                                 continue
-                            if cls is not None and cls.kind == "action":
+                            if cls is not None and cls.kind == "action" and not _stopped():
                                 cls.event["early_live_s2"] = True
                                 cls.event["early_launch_id"] = handle.launch_id
                                 results.append(cls)
-                        # Wave-7.4: 2-of-K early action return — as soon as >= 2 valid action candidates
+                                with handle.ready_lock:
+                                    if not handle.drain_done_event.is_set():
+                                        handle.ready_cands.append(cls)
+                        # 2-of-K early action return — as soon as >= 2 valid action candidates
                         # finish (when K > 2), immediately signal cancel on stragglers and return without blocking!
                         if len(payloads_meta) > target_action_cands and len(results) >= target_action_cands:
                             worker_cancel = True
@@ -4557,24 +4751,56 @@ class AgenticRtcGateway(Gateway):
         except Exception:
             return []
 
+    def _release_early_headstart_ctx(self, ctx: Optional[_EarlyHeadStartContext]) -> None:
+        """Idempotently release consuming-handle ownership after live BoK finishes or aborts."""
+        if ctx is None:
+            return
+        try:
+            ctx.handle.drain_done_event.set()
+        except Exception:
+            pass
+        try:
+            ctx.handle.stop_event.set()
+        except Exception:
+            pass
+        with self._early_s2_lock:
+            if self._early_live_s2_consuming is ctx.handle:
+                self._early_live_s2_consuming = None
+        ctx.released = True
+
     def _try_consume_early_live_s2(
         self,
         messages: list[dict],
         deadline: float,
         stop: Callable[[], bool] = lambda: False,
-    ) -> Optional[Reply]:
-        """P0-01/P0-02/P1-03: Strict fail-closed speculative Early Live-S2 consumption requiring affirmative live post-motion RGB S1 approval."""
+        *,
+        allow_headstart: bool = False,
+    ) -> Tuple[Optional[Reply], List[_ClassifiedReply], Optional[_EarlyHeadStartContext]]:
+        """P0-01/P0-02/P1-03/Strict fail-closed speculative Early Live-S2 consumption.
+
+        - `>= 2` verified safe action candidates -> affirmative live post-motion RGB S1 commit `(Reply, [], None)`.
+        - `1` verified safe IK-ok action candidate (when `allow_headstart=True` and `early_k >= 2`) -> NEVER commit raw;
+          return `(None, [cand], hs_ctx)` keeping `_early_live_s2_consuming` ownership & freshness validation live across
+          the `K-1` live BoK race (while cancelling remaining slow Early-S2 stragglers via `drain_done_event`).
+        - `0` verified safe action candidates (or any state/epoch/safety/IK failure) -> fail closed `(None, [], None)`.
+        """
         with self._early_s2_lock:
             if self._early_s2_closed:
-                return None
+                return None, [], None
             handle = self._early_live_s2_handle
             self._early_live_s2_handle = None
             if handle is None:
-                return None
+                return None, [], None
             # P1-03: Keep handle registered while draining & verifying so cancel_early_live_s2() / shutdown can always cancel it!
             self._early_live_s2_consuming = handle
 
-        def _reject_stale(reason: str = "") -> Optional[Reply]:
+        handed_off_ctx = False
+
+        def _reject_stale(reason: str = "") -> Tuple[Optional[Reply], List[_ClassifiedReply], Optional[_EarlyHeadStartContext]]:
+            try:
+                handle.drain_done_event.set()
+            except Exception:
+                pass
             try:
                 handle.stop_event.set()
             except Exception:
@@ -4588,7 +4814,7 @@ class AgenticRtcGateway(Gateway):
                 self._early_live_s2_rejected_stale += 1
                 if reason:
                     self._record_early_s2_reject(reason, _locked=True)
-            return None
+            return None, [], None
 
         consume_entry_ts = time.monotonic()
         last_val_reason: List[str] = [""]
@@ -4597,7 +4823,7 @@ class AgenticRtcGateway(Gateway):
             last_val_reason[0] = reason
             return None
 
-        def _validate_fresh_now() -> Optional[
+        def _validate_fresh_now(expected_turn_seq: Optional[int] = None) -> Optional[
             Tuple[
                 Dict[str, Any],
                 str,
@@ -4615,13 +4841,14 @@ class AgenticRtcGateway(Gateway):
                     return _val_fail("consume_closed_or_stopped")
             if stop() or handle.stop_event.is_set():
                 return _val_fail("consume_closed_or_stopped")
-            if handle.turn_seq != self._turn_seq:
+            exp_tseq = handle.turn_seq if expected_turn_seq is None else expected_turn_seq
+            if self._turn_seq != exp_tseq:
                 return _val_fail("consume_epoch_or_turn_mismatch")
             cur_hard_epoch = self._read_cag_hard_epoch()
             if cur_hard_epoch is None or cur_hard_epoch != handle.hard_epoch:
                 return _val_fail("consume_epoch_or_turn_mismatch")
             now_v = time.monotonic()
-            # Wave-7.3: Pin `max_age_s` to consume-entry so stationary drain/S1 time does not spuriously expire fresh handles
+            # Pin `max_age_s` to consume-entry so stationary drain/S1 time does not spuriously expire fresh handles
             # (with a hard outer ceiling + post-drain/pre-commit state parity guards!).
             if (consume_entry_ts - handle.launched_ts) > self._early_live_s2_max_age_s:
                 return _val_fail("consume_max_age")
@@ -4683,7 +4910,7 @@ class AgenticRtcGateway(Gateway):
                     break
                 if msg_code and msg_code != handle.active_code:
                     return _val_fail("consume_outcome_seq")
-                # Wave-7.1 BUG-1 / Wave-7.3: Read authoritative `last_motion_blocked`/`last_motion_reached` (fallback legacy `blocked`/`reached`)
+                # / Read authoritative `last_motion_blocked`/`last_motion_reached` (fallback legacy `blocked`/`reached`)
                 # from ONE single atomic `sched_snap_v`; enforce strict causal binding to `handle.motion_seq`!
                 raw_lm_blocked = getattr(sched_snap_v, "last_motion_blocked", _missing)
                 raw_lm_reached = getattr(sched_snap_v, "last_motion_reached", _missing)
@@ -4706,7 +4933,7 @@ class AgenticRtcGateway(Gateway):
                     else getattr(sched_snap_v, "last_motion_seq", _missing)
                 )
                 raw_m_seq = getattr(sched_snap_v, "motion_seq", _missing)
-                # P0-02 / P1-01 / Wave-7.3: Unconditionally enforce strict positive int sequence parity whenever
+                # P0-02 / P1-01 / Unconditionally enforce strict positive int sequence parity whenever
                 # `handle.motion_seq > 0` (every CAG-backed handle!) OR any sequence/outcome attr is present!
                 if (
                     handle.motion_seq > 0
@@ -4742,7 +4969,7 @@ class AgenticRtcGateway(Gateway):
                     and raw_exact_outcome_seq == handle.motion_seq
                 )
             else:
-                # Wave-7.3 R2 P1-01: A CAG-launched handle (`handle.motion_seq > 0`) MUST fail closed if CAG becomes disabled/unavailable before consume!
+                # A CAG-launched handle (`handle.motion_seq > 0`) MUST fail closed if CAG becomes disabled/unavailable before consume!
                 if handle.motion_seq > 0:
                     return _val_fail("consume_outcome_seq")
                 sched_ah_v: Dict[str, Optional[bool]] = {}
@@ -4781,7 +5008,7 @@ class AgenticRtcGateway(Gateway):
             if not (snap_reached is True or post_info.get("reached") is True or pl_reached_true):
                 return _val_fail("consume_outcome_seq")
             max_drift = min(0.06, self._early_live_s2_max_tcp_drift_m)
-            # P0-02/P0-03/Wave-7.1 BUG-2B: Strict comparable proprioception allowing `Optional[bool]` (None = idle/unmeasured arm),
+            # P0-02/P0-03/B: Strict comparable proprioception allowing `Optional[bool]` (None = idle/unmeasured arm),
             # failing closed on any measured-arm holding flip, unexpected `None -> True` grasp, unknown/dup arm keys, or snapshot contradiction!
             post_holding = post_info.get("holding") if type(post_info.get("holding")) is bool else None
             post_tcp = _parse_finite_xyz_3(post_info.get("tcp_xyz"))
@@ -4837,7 +5064,7 @@ class AgenticRtcGateway(Gateway):
             elif not any(hv is True for hv in handle.arms_holding.values()) and post_holding is True:
                 return _val_fail("consume_holding")
             if handle.tcp_xyz is not None:
-                # Wave-7.3.2: On dual-arm setups, `handle.tcp_xyz` records the moving arm (e.g. `left`) while
+                # On dual-arm setups, `handle.tcp_xyz` records the moving arm (e.g. `left`) while
                 # `post_tcp` always aliases the default arm (`right`). Skip scalar comparison ONLY when
                 # `handle.tcp_xyz` is an exact arm-copy alias (`<= 1e-4m`) of an arm `ak` in `handle.arms_tcp`
                 # that stayed within `max_drift`, AND `post_tcp` (if present) is an exact arm-copy alias of `post_at`.
@@ -4866,7 +5093,7 @@ class AgenticRtcGateway(Gateway):
             if pre_val is None:
                 return _reject_stale(last_val_reason[0] or "consume_closed_or_stopped")
 
-            # 2) Collect completed candidates (or bounded cooperative drain)
+            # 2) Collect completed candidates (or bounded cooperative drain) + incremental partial harvest!
             fut = handle.future
             if fut is None:
                 return _reject_stale("consume_insufficient_cands")
@@ -4891,10 +5118,20 @@ class AgenticRtcGateway(Gateway):
                     except Exception:
                         raw_cands = None
                         break
+            # Stop any remaining slow in-flight Early-S2 stragglers cleanly without tripping external `stop_event`!
+            with handle.ready_lock:
+                handle.drain_done_event.set()
+                if not raw_cands and not handle.stop_event.is_set() and not self._early_s2_closed:
+                    partial_snap = list(handle.ready_cands)
+                else:
+                    partial_snap = []
+            if partial_snap:
+                partial_snap.sort(key=lambda c: (c.arrived_at, c.racer_idx))
+                raw_cands = partial_snap
             if not raw_cands:
                 return _reject_stale("consume_insufficient_cands")
 
-            # 3) Post-drain revalidation (P1-03) BEFORE safety filtering & S1!
+            # 3) Post-drain revalidation (P1-03) BEFORE safety filtering, head-start merge, or S1!
             post_drain_val = _validate_fresh_now()
             if post_drain_val is None:
                 return _reject_stale(last_val_reason[0] or "consume_closed_or_stopped")
@@ -4902,7 +5139,7 @@ class AgenticRtcGateway(Gateway):
             post_holding, post_tcp, post_ah, post_at = post_norm
 
             actions = [c for c in raw_cands if c.kind == "action"]
-            if len(actions) < 2:
+            if not actions:
                 return _reject_stale("consume_insufficient_cands")
 
             # Anti-Replay & Holding Safety Gate
@@ -4951,16 +5188,76 @@ class AgenticRtcGateway(Gateway):
                     continue
                 safe_actions.append(c)
             actions = safe_actions
-            if len(actions) < 2:
+            if not actions:
                 return _reject_stale("consume_insufficient_cands")
 
             actions = self._run_ik_prescreen(actions)
-            if len(actions) < 2 or all(isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False for c in actions):
+            if not actions or all(isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False for c in actions):
                 return _reject_stale("consume_insufficient_cands")
 
             # P0-01: Require affirmative LIVE post-motion RGB S1 verification (NEVER commit blind / NEVER merge unverified!)
             if (self._decision2_client is None and self._bok_fallback_client is None) or self._render_overlay_fn is None:
                 return _reject_stale("consume_insufficient_cands")
+
+            # Zero-bypass Head-Start Merge when exactly 1 verified safe action candidate is ready at drain expiry!
+            # Preserve fail-closed invariant when launched with `early_k < 2` (`early_live_s2_k=1`),
+            # AND affirmative IK requirement whenever IK prescreen is active!
+            if len(actions) < 2:
+                hs_cand = actions[0]
+                hs_ik_active = bool(self._ik_prescreen_enabled and self._ik_check_fn is not None)
+                hs_ik_ok = (
+                    (isinstance(hs_cand.ik_result, Mapping) and hs_cand.ik_result.get("ok") is True)
+                    if hs_ik_active
+                    else not (isinstance(hs_cand.ik_result, Mapping) and hs_cand.ik_result.get("ok") is False)
+                )
+                if not allow_headstart or handle.early_k < 2 or not hs_ik_ok:
+                    return _reject_stale("consume_insufficient_cands")
+                hs_saved_s = min(15.0, max(0.0, consume_entry_ts - handle.launched_ts))
+                with self._early_s2_lock:
+                    if (
+                        self._early_s2_closed
+                        or self._early_live_s2_consuming is not handle
+                        or handle.stop_event.is_set()
+                    ):
+                        self._early_live_s2_rejected_stale += 1
+                        self._record_early_s2_reject("consume_closed_or_stopped", _locked=True)
+                        return None, [], None
+                expected_live_turn_seq = handle.turn_seq + 1
+                max_drift_hs = min(0.06, self._early_live_s2_max_tcp_drift_m)
+
+                def _validate_hs_still_fresh() -> Optional[str]:
+                    val_now = _validate_fresh_now(expected_turn_seq=expected_live_turn_seq)
+                    if val_now is None:
+                        return last_val_reason[0] or "consume_precommit_drift"
+                    _fi, _fc, f_norm = val_now
+                    f_holding, f_tcp, f_ah, f_at = f_norm
+                    if f_holding != post_holding or f_ah != post_ah:
+                        return "consume_precommit_drift"
+                    if (f_tcp is None) != (post_tcp is None):
+                        return "consume_precommit_drift"
+                    if f_tcp is not None and post_tcp is not None and _xyz_dist_3(post_tcp, f_tcp) > max_drift_hs:
+                        return "consume_precommit_drift"
+                    if set(f_at.keys()) != set(post_at.keys()):
+                        return "consume_precommit_drift"
+                    for ak in post_at:
+                        if _xyz_dist_3(post_at[ak], f_at[ak]) > max_drift_hs:
+                            return "consume_precommit_drift"
+                    return None
+
+                hs_usage = hs_cand.reply.usage or {}
+                self._total_prompt_tokens += int(hs_usage.get("prompt", 0) or 0)
+                self._total_completion_tokens += int(hs_usage.get("completion", 0) or 0)
+                hs_cand.event["early_live_s2_headstart"] = True
+                hs_cand.event["early_live_s2_saved_s"] = round(hs_saved_s, 3)
+                hs_ctx = _EarlyHeadStartContext(
+                    handle=handle,
+                    cand=hs_cand,
+                    saved_s=hs_saved_s,
+                    expected_turn_seq=expected_live_turn_seq,
+                    validate_fn=_validate_hs_still_fresh,
+                )
+                handed_off_ctx = True
+                return None, [hs_cand], hs_ctx
 
             t_before_s1 = time.monotonic()
             if self._fallback_strategy == "deepest_reas":
@@ -4984,7 +5281,7 @@ class AgenticRtcGateway(Gateway):
                 with self._early_s2_lock:
                     self._early_live_s2_s1_rejected += 1
                     self._record_early_s2_reject("consume_s1_replan", _locked=True)
-                return None
+                return None, [], None
 
             # 4) Final pre-commit revalidation + P0-04 post-drain vs pre-commit state drift guard + atomic cancel-vs-commit!
             final_val = _validate_fresh_now()
@@ -5015,7 +5312,7 @@ class AgenticRtcGateway(Gateway):
                 ):
                     self._early_live_s2_rejected_stale += 1
                     self._record_early_s2_reject("consume_closed_or_stopped", _locked=True)
-                    return None
+                    return None, [], None
                 self._early_live_s2_consuming = None
                 self._early_live_s2_hits += 1
                 self._early_live_s2_wall_saved_s += saved_s
@@ -5030,15 +5327,20 @@ class AgenticRtcGateway(Gateway):
             ev["early_live_s2_hit"] = True
             ev["early_live_s2_saved_s"] = round(saved_s, 3)
             self.log(ev)
-            return chosen.reply
+            return chosen.reply, [], None
         finally:
             try:
-                handle.stop_event.set()
+                handle.drain_done_event.set()
             except Exception:
                 pass
-            with self._early_s2_lock:
-                if self._early_live_s2_consuming is handle:
-                    self._early_live_s2_consuming = None
+            if not handed_off_ctx:
+                try:
+                    handle.stop_event.set()
+                except Exception:
+                    pass
+                with self._early_s2_lock:
+                    if self._early_live_s2_consuming is handle:
+                        self._early_live_s2_consuming = None
 
     def ask(
         self,
@@ -5263,26 +5565,198 @@ class AgenticRtcGateway(Gateway):
             if pf_head_start:
                 head_start_actions.extend(pf_head_start)
 
-        if self._early_live_s2_enabled and tools and tool_choice != "none" and not stop():
-            early_reply = self._try_consume_early_live_s2(messages, deadline, stop=stop)
-            if early_reply is not None:
-                self._turn_seq += 1
-                cls_early = classify_reply(early_reply, history_env=_extract_history_bindings(messages))
-                if self._cag_engine is not None:
-                    self._sync_cag_after_live_turn(
-                        last_msgs_snap,
-                        last_tools_snap,
-                        task_txt=task_txt,
-                        cls_reply=cls_early,
-                        el_s=0.0,
-                    )
+        early_hs_ctx: Optional[_EarlyHeadStartContext] = None
+        try:
+            if self._early_live_s2_enabled and tools and tool_choice != "none" and not stop():
+                eff_hs_k = self._k
+                if self._admission is not None:
+                    try:
+                        eff_hs_k = max(1, min(self._k, int(self._admission.target_k())))
+                    except Exception:
+                        eff_hs_k = self._k
+                can_early_hs = len(head_start_actions) < max(0, eff_hs_k - 2)
+                early_reply, early_head_start, early_hs_ctx = self._try_consume_early_live_s2(
+                    messages, deadline, stop=stop, allow_headstart=can_early_hs
+                )
+                if early_reply is not None:
+                    self._turn_seq += 1
+                    cls_early = classify_reply(early_reply, history_env=_extract_history_bindings(messages))
+                    if self._cag_engine is not None:
+                        self._sync_cag_after_live_turn(
+                            last_msgs_snap,
+                            last_tools_snap,
+                            task_txt=task_txt,
+                            cls_reply=cls_early,
+                            el_s=0.0,
+                        )
+                    if self._contingency_preparer is not None:
+                        self._contingency_preparer.update_context(
+                            last_msgs_snap,
+                            last_tools_snap,
+                            task_description=task_txt,
+                            turn_seq=self._turn_seq,
+                            active_reply_code=cls_early.code,
+                        )
+                    if self._streamer is not None:
+                        self._streamer.update_context(
+                            last_msgs_snap,
+                            last_tools_snap,
+                            task_description=task_txt,
+                            turn_seq=self._turn_seq,
+                            active_reply_code=cls_early.code,
+                        )
+                    return early_reply
+                if early_head_start:
+                    head_start_actions.extend(early_head_start)
+            else:
+                self.cancel_early_live_s2("non_action_turn")
+
+            self._turn_seq += 1
+            if self._contingency_preparer is not None:
+                self._contingency_preparer.update_context(
+                    last_msgs_snap,
+                    last_tools_snap,
+                    task_description=task_txt,
+                    turn_seq=self._turn_seq,
+                    active_reply_code="",
+                )
+            if self._streamer is not None:
+                # BUG-V3.2-1: Immediately push conv_wire/tools + new turn_seq into streamer so bg thread fires!
+                self._streamer.cancel_draining()
+                self._streamer.clear_pool()
+                self._streamer.update_context(
+                    last_msgs_snap,
+                    last_tools_snap,
+                    task_description=task_txt,
+                    turn_seq=self._turn_seq,
+                    active_reply_code="",
+                )
+
+            if self._k <= 1 or not tools or tool_choice == "none":
+                is_compaction = (not tools) or (tool_choice == "none")
+                t0 = time.monotonic()
+                prev_override = getattr(self._thread_local, "compaction_override", None)
+                prev_ctx_ov = getattr(self._thread_local, "ctx_max_tokens_override", None)
+                _cag_paused_single = self._cag_engine is not None and getattr(self._cag_engine, "enabled", False)
+                if _cag_paused_single:
+                    self._cag_engine.scheduler.pause_for_live_s2()
+                try:
+                    if is_compaction:
+                        # #71/#72/#74/#79/#119/#120 Compaction Guard: disable thinking tokens + cap <=2048 so compaction
+                        # completes in ~2s with real summary text (never 2048/2048 empty reasoning truncation)!
+                        self._compaction_guard_applied += 1
+                        self._thread_local.compaction_override = {
+                            "reasoning_effort": self._compaction_effort,
+                            "max_tokens": self._compaction_max_tokens,
+                            "enable_thinking": False,
+                        }
+                    try:
+                        reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+                    except GatewayError as exc:
+                        try:
+                            eff_base = int(self.max_tokens) if (self.max_tokens is not None and int(self.max_tokens) > 0) else 0
+                        except (TypeError, ValueError):
+                            eff_base = 0
+                        if is_compaction:
+                            cur_mt_val = min(eff_base, self._compaction_max_tokens) if eff_base > 0 else self._compaction_max_tokens
+                        elif self._max_tokens_cap > 0 and self._k > 1 and eff_base > 0:
+                            cur_mt_val = min(eff_base, self._max_tokens_cap)
+                        else:
+                            cur_mt_val = eff_base or 8192
+                        shrunk = _parse_ctx_overflow_max_tokens(str(exc), cur_mt_val)
+                        if shrunk is not None and not stop() and (deadline - time.monotonic()) > 1.5:
+                            self._ctx_overflow_retries += 1
+                            self._thread_local.ctx_max_tokens_override = shrunk
+                            reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+                        else:
+                            raise
+                finally:
+                    self._thread_local.compaction_override = prev_override
+                    self._thread_local.ctx_max_tokens_override = prev_ctx_ov
+                    if _cag_paused_single and self._cag_engine is not None:
+                        self._cag_engine.scheduler.resume_after_live_s2()
+                el_s = max(0.0, time.monotonic() - t0)
+                self._native_rtc_turns += 1
+                self._llm_race_wall_s += el_s
+                self._total_prompt_tokens += int((reply.usage or {}).get("prompt", 0) or 0)
+                self._total_completion_tokens += int((reply.usage or {}).get("completion", 0) or 0)
+                cls_single = classify_reply(reply, history_env=_extract_history_bindings(messages))
+                reply_code = cls_single.code
                 if self._contingency_preparer is not None:
+                    if not is_compaction and hasattr(self._contingency_preparer, "reset_consec_hits"):
+                        self._contingency_preparer.reset_consec_hits()
                     self._contingency_preparer.update_context(
                         last_msgs_snap,
                         last_tools_snap,
                         task_description=task_txt,
                         turn_seq=self._turn_seq,
-                        active_reply_code=cls_early.code,
+                        active_reply_code=reply_code,
+                        s2_latency_s=el_s,
+                    )
+                    if not is_compaction:
+                        self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_single, stop=stop)
+                if self._cag_engine is not None and not is_compaction:
+                    self._sync_cag_after_live_turn(
+                        last_msgs_snap,
+                        last_tools_snap,
+                        task_txt=task_txt,
+                        cls_reply=cls_single,
+                        el_s=el_s,
+                    )
+                if self._streamer is not None and not is_compaction:
+                    self._streamer.update_context(
+                        last_msgs_snap,
+                        last_tools_snap,
+                        task_description=task_txt,
+                        turn_seq=self._turn_seq,
+                        active_reply_code=reply_code,
+                    )
+                return reply
+
+            t0 = time.monotonic()
+            base_body = dict(self.body(messages, tools, tool_choice))
+            try:
+                _cag_paused_par = self._cag_engine is not None and getattr(self._cag_engine, "enabled", False)
+                if _cag_paused_par:
+                    self._cag_engine.scheduler.pause_for_live_s2()
+                try:
+                    reply = self._run_on_persistent_loop(
+                        self._ask_parallel_async(
+                            messages,
+                            tools,
+                            base_body,
+                            deadline,
+                            stop,
+                            tool_choice,
+                            head_start_actions=head_start_actions,
+                            early_hs_ctx=early_hs_ctx,
+                        )
+                    )
+                finally:
+                    if _cag_paused_par and self._cag_engine is not None:
+                        self._cag_engine.scheduler.resume_after_live_s2()
+                el_s = max(0.0, time.monotonic() - t0)
+                cls_live = classify_reply(reply, history_env=_extract_history_bindings(messages))
+                reply_code = cls_live.code
+                if self._contingency_preparer is not None:
+                    if hasattr(self._contingency_preparer, "reset_consec_hits"):
+                        self._contingency_preparer.reset_consec_hits()
+                    self._contingency_preparer.update_context(
+                        last_msgs_snap,
+                        last_tools_snap,
+                        task_description=task_txt,
+                        turn_seq=self._turn_seq,
+                        active_reply_code=reply_code,
+                        s2_latency_s=el_s,
+                    )
+                    self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_live, stop=stop)
+                if self._cag_engine is not None:
+                    self._sync_cag_after_live_turn(
+                        last_msgs_snap,
+                        last_tools_snap,
+                        task_txt=task_txt,
+                        cls_reply=cls_live,
+                        el_s=el_s,
                     )
                 if self._streamer is not None:
                     self._streamer.update_context(
@@ -5290,169 +5764,13 @@ class AgenticRtcGateway(Gateway):
                         last_tools_snap,
                         task_description=task_txt,
                         turn_seq=self._turn_seq,
-                        active_reply_code=cls_early.code,
+                        active_reply_code=reply_code,
                     )
-                return early_reply
-        else:
-            self.cancel_early_live_s2("non_action_turn")
-
-        self._turn_seq += 1
-        if self._contingency_preparer is not None:
-            self._contingency_preparer.update_context(
-                last_msgs_snap,
-                last_tools_snap,
-                task_description=task_txt,
-                turn_seq=self._turn_seq,
-                active_reply_code="",
-            )
-        if self._streamer is not None:
-            # BUG-V3.2-1: Immediately push conv_wire/tools + new turn_seq into streamer so bg thread fires!
-            self._streamer.cancel_draining()
-            self._streamer.clear_pool()
-            self._streamer.update_context(
-                last_msgs_snap,
-                last_tools_snap,
-                task_description=task_txt,
-                turn_seq=self._turn_seq,
-                active_reply_code="",
-            )
-
-        if self._k <= 1 or not tools or tool_choice == "none":
-            is_compaction = (not tools) or (tool_choice == "none")
-            t0 = time.monotonic()
-            prev_override = getattr(self._thread_local, "compaction_override", None)
-            prev_ctx_ov = getattr(self._thread_local, "ctx_max_tokens_override", None)
-            _cag_paused_single = self._cag_engine is not None and getattr(self._cag_engine, "enabled", False)
-            if _cag_paused_single:
-                self._cag_engine.scheduler.pause_for_live_s2()
-            try:
-                if is_compaction:
-                    # #71/#72/#74/#79/#119/#120 Compaction Guard: disable thinking tokens + cap <=2048 so compaction
-                    # completes in ~2s with real summary text (never 2048/2048 empty reasoning truncation)!
-                    self._compaction_guard_applied += 1
-                    self._thread_local.compaction_override = {
-                        "reasoning_effort": self._compaction_effort,
-                        "max_tokens": self._compaction_max_tokens,
-                        "enable_thinking": False,
-                    }
-                try:
-                    reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
-                except GatewayError as exc:
-                    try:
-                        eff_base = int(self.max_tokens) if (self.max_tokens is not None and int(self.max_tokens) > 0) else 0
-                    except (TypeError, ValueError):
-                        eff_base = 0
-                    if is_compaction:
-                        cur_mt_val = min(eff_base, self._compaction_max_tokens) if eff_base > 0 else self._compaction_max_tokens
-                    elif self._max_tokens_cap > 0 and self._k > 1 and eff_base > 0:
-                        cur_mt_val = min(eff_base, self._max_tokens_cap)
-                    else:
-                        cur_mt_val = eff_base or 8192
-                    shrunk = _parse_ctx_overflow_max_tokens(str(exc), cur_mt_val)
-                    if shrunk is not None and not stop() and (deadline - time.monotonic()) > 1.5:
-                        self._ctx_overflow_retries += 1
-                        self._thread_local.ctx_max_tokens_override = shrunk
-                        reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
-                    else:
-                        raise
+                return reply
             finally:
-                self._thread_local.compaction_override = prev_override
-                self._thread_local.ctx_max_tokens_override = prev_ctx_ov
-                if _cag_paused_single and self._cag_engine is not None:
-                    self._cag_engine.scheduler.resume_after_live_s2()
-            el_s = max(0.0, time.monotonic() - t0)
-            self._native_rtc_turns += 1
-            self._llm_race_wall_s += el_s
-            self._total_prompt_tokens += int((reply.usage or {}).get("prompt", 0) or 0)
-            self._total_completion_tokens += int((reply.usage or {}).get("completion", 0) or 0)
-            cls_single = classify_reply(reply, history_env=_extract_history_bindings(messages))
-            reply_code = cls_single.code
-            if self._contingency_preparer is not None:
-                if not is_compaction and hasattr(self._contingency_preparer, "reset_consec_hits"):
-                    self._contingency_preparer.reset_consec_hits()
-                self._contingency_preparer.update_context(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_description=task_txt,
-                    turn_seq=self._turn_seq,
-                    active_reply_code=reply_code,
-                    s2_latency_s=el_s,
-                )
-                if not is_compaction:
-                    self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_single, stop=stop)
-            if self._cag_engine is not None and not is_compaction:
-                self._sync_cag_after_live_turn(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_txt=task_txt,
-                    cls_reply=cls_single,
-                    el_s=el_s,
-                )
-            if self._streamer is not None and not is_compaction:
-                self._streamer.update_context(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_description=task_txt,
-                    turn_seq=self._turn_seq,
-                    active_reply_code=reply_code,
-                )
-            return reply
-
-        t0 = time.monotonic()
-        base_body = dict(self.body(messages, tools, tool_choice))
-        try:
-            _cag_paused_par = self._cag_engine is not None and getattr(self._cag_engine, "enabled", False)
-            if _cag_paused_par:
-                self._cag_engine.scheduler.pause_for_live_s2()
-            try:
-                reply = self._run_on_persistent_loop(
-                    self._ask_parallel_async(
-                        messages,
-                        tools,
-                        base_body,
-                        deadline,
-                        stop,
-                        tool_choice,
-                        head_start_actions=head_start_actions,
-                    )
-                )
-            finally:
-                if _cag_paused_par and self._cag_engine is not None:
-                    self._cag_engine.scheduler.resume_after_live_s2()
-            el_s = max(0.0, time.monotonic() - t0)
-            cls_live = classify_reply(reply, history_env=_extract_history_bindings(messages))
-            reply_code = cls_live.code
-            if self._contingency_preparer is not None:
-                if hasattr(self._contingency_preparer, "reset_consec_hits"):
-                    self._contingency_preparer.reset_consec_hits()
-                self._contingency_preparer.update_context(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_description=task_txt,
-                    turn_seq=self._turn_seq,
-                    active_reply_code=reply_code,
-                    s2_latency_s=el_s,
-                )
-                self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_live, stop=stop)
-            if self._cag_engine is not None:
-                self._sync_cag_after_live_turn(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_txt=task_txt,
-                    cls_reply=cls_live,
-                    el_s=el_s,
-                )
-            if self._streamer is not None:
-                self._streamer.update_context(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_description=task_txt,
-                    turn_seq=self._turn_seq,
-                    active_reply_code=reply_code,
-                )
-            return reply
+                self._llm_race_wall_s += max(0.0, time.monotonic() - t0)
         finally:
-            self._llm_race_wall_s += max(0.0, time.monotonic() - t0)
+            self._release_early_headstart_ctx(early_hs_ctx)
 
     def _is_post_failure_turn(self) -> bool:
         """True if verified progress ledger indicates a recent failure/block/drop/unreached motion."""
@@ -5471,6 +5789,8 @@ class AgenticRtcGateway(Gateway):
         base_body: Mapping[str, Any],
         racer_idx: int,
         live_k: int,
+        *,
+        low_enable_thinking_override: Optional[bool] = None,
     ) -> Tuple[bytes, str, str, str]:
         """Build per-racer JSON payload with `(payload_bytes, wire_effort, effort_tier, strategy_label)`.
 
@@ -5482,10 +5802,15 @@ class AgenticRtcGateway(Gateway):
         body_i = dict(base_body)
         base_eff = str(body_i.get("reasoning_effort") or getattr(self, "reasoning_effort", None) or "").strip().lower()
         if self._multi_effort_enabled and live_k >= 2:
+            eff_low_think = (
+                bool(low_enable_thinking_override)
+                if low_enable_thinking_override is not None
+                else self._bok_low_enable_thinking
+            )
             spec = _resolve_multi_effort_slot(
                 racer_idx,
                 live_k,
-                low_enable_thinking=self._bok_low_enable_thinking,
+                low_enable_thinking=eff_low_think,
                 low_max_tokens=self._bok_low_max_tokens,
                 med_max_tokens=self._bok_med_max_tokens,
                 high_max_tokens=self._bok_high_max_tokens,
@@ -5925,7 +6250,7 @@ class AgenticRtcGateway(Gateway):
                     raise
 
             min_attempt_rem = min(0.5, self._bok_timeout_s * 0.5)
-            # Wave-7 Track 7A P0-5 (P1-02): Carve dedicated Local S1 fallback budget right before dispatch,
+            # Track 7A P0-5 (P1-02): Carve dedicated Local S1 fallback budget right before dispatch,
             # requiring distinct clients, usable reserve (>= max(min_attempt_rem, 0.5) + 0.05), and remaining >= reserve + 0.5s.
             now_pre = time.monotonic()
             remaining = max(0.0, budget_end - now_pre)
@@ -6147,6 +6472,7 @@ class AgenticRtcGateway(Gateway):
         tool_choice: str,
         *,
         head_start_actions: Optional[List[_ClassifiedReply]] = None,
+        early_hs_ctx: Optional[_EarlyHeadStartContext] = None,
     ) -> Reply:
         if stop():
             raise GatewayError("stopped while waiting for the model", "stopped")
@@ -6222,8 +6548,40 @@ class AgenticRtcGateway(Gateway):
             tasks: set[asyncio.Task[Tuple[int, Optional[_ClassifiedReply], Optional[str]]]] = set()
             task_eps: Dict[asyncio.Task[Any], str] = {}
             task_tiers: Dict[asyncio.Task[Any], str] = {}
+            # Preserve `low/medium/high` tier diversity when merging verified head-start action(s)!
+            slot_total = live_k
+            slot_indices = list(range(live_k))
+            if self._multi_effort_enabled and hs_actions and eff_k >= 3:
+                covered_tiers = [str(c.event.get("effort_tier") or "").strip().lower() for c in hs_actions]
+                all_specs = [
+                    _resolve_multi_effort_slot(
+                        si,
+                        eff_k,
+                        low_enable_thinking=self._bok_low_enable_thinking,
+                        low_max_tokens=self._bok_low_max_tokens,
+                        med_max_tokens=self._bok_med_max_tokens,
+                        high_max_tokens=self._bok_high_max_tokens,
+                        strategy_diversity=self._bok_strategy_diversity,
+                    )
+                    for si in range(eff_k)
+                ]
+                rem_cov = list(covered_tiers)
+                chosen_slots: List[int] = []
+                skipped_slots: List[int] = []
+                for si, sp in enumerate(all_specs):
+                    if sp.tier in rem_cov:
+                        rem_cov.remove(sp.tier)
+                        skipped_slots.append(si)
+                    else:
+                        chosen_slots.append(si)
+                if len(chosen_slots) < live_k:
+                    chosen_slots.extend(skipped_slots[: live_k - len(chosen_slots)])
+                slot_indices = chosen_slots[:live_k]
+                slot_total = eff_k
             for i, ep_url in enumerate(race_eps):
-                racer_payload, racer_eff, racer_tier, racer_strat = self._build_racer_payload_with_meta(base_body, i, live_k)
+                racer_payload, racer_eff, racer_tier, racer_strat = self._build_racer_payload_with_meta(
+                    base_body, slot_indices[i], slot_total
+                )
                 t = asyncio.create_task(
                     self._stream_one(
                         client,
@@ -6260,11 +6618,38 @@ class AgenticRtcGateway(Gateway):
             consensus_exit_recorded = False
             post_failure_turn = self._is_post_failure_turn()
 
+            def _record_early_hs_stale(reason: str) -> None:
+                if early_hs_ctx is None:
+                    return
+                with self._early_s2_lock:
+                    if not early_hs_ctx.rejected_recorded:
+                        early_hs_ctx.rejected_recorded = True
+                        self._early_live_s2_rejected_stale += 1
+                        self._record_early_s2_reject(reason, _locked=True)
+                    if self._early_live_s2_consuming is early_hs_ctx.handle:
+                        self._early_live_s2_consuming = None
+
+            def _revalidate_hs_actions_in_place(*, full: bool = False) -> List[_ClassifiedReply]:
+                nonlocal hs_actions
+                if early_hs_ctx is None or not any(c is early_hs_ctx.cand for c in hs_actions):
+                    return hs_actions
+                if self._early_s2_closed or early_hs_ctx.handle.stop_event.is_set():
+                    hs_actions = [c for c in hs_actions if c is not early_hs_ctx.cand]
+                    _record_early_hs_stale("consume_closed_or_stopped")
+                    return hs_actions
+                if full:
+                    hs_err = early_hs_ctx.validate_fn()
+                    if hs_err is not None:
+                        hs_actions = [c for c in hs_actions if c is not early_hs_ctx.cand]
+                        _record_early_hs_stale(hs_err)
+                return hs_actions
+
             def _should_wait_for_deep_grace(now_ts: float) -> Tuple[bool, float]:
                 nonlocal deep_grace_start_ts, deep_grace_counted, consensus_exit_recorded
                 if (not self._multi_effort_enabled) or self._bok_deep_grace_s <= 0.0 or not live_action_cands:
                     return False, 0.0
-                if any(c.event.get("effort_tier") == "high" for c in live_action_cands):
+                combined_acts = _revalidate_hs_actions_in_place() + live_action_cands
+                if any(c.event.get("effort_tier") == "high" for c in combined_acts):
                     return False, 0.0
                 if not any(task_tiers.get(t) == "high" for t in tasks):
                     return False, 0.0
@@ -6272,9 +6657,9 @@ class AgenticRtcGateway(Gateway):
                     is_critical = bool(
                         is_turn1_anchor
                         or post_failure_turn
-                        or any(_candidate_has_contact_transition(c) for c in live_action_cands)
+                        or any(_candidate_has_contact_transition(c) for c in combined_acts)
                     )
-                    if (not is_critical) and _has_tight_spatial_consensus(live_action_cands, self._bok_consensus_m):
+                    if (not is_critical) and _has_tight_spatial_consensus(combined_acts, self._bok_consensus_m):
                         if not consensus_exit_recorded:
                             consensus_exit_recorded = True
                             with self._tier_stats_lock:
@@ -6326,7 +6711,7 @@ class AgenticRtcGateway(Gateway):
                             break
                         wait_to = min(wait_to, rem_d_armed)
                     elif action_priority_active and first_valid_ts is not None:
-                        cur_total_act = len(hs_actions) + len(live_action_cands)
+                        cur_total_act = len(_revalidate_hs_actions_in_place()) + len(live_action_cands)
                         eff_harv = self._action_harvest_s
                         if (
                             self._action_m >= 2
@@ -6350,7 +6735,7 @@ class AgenticRtcGateway(Gateway):
                         else:
                             wait_to = min(wait_to, max(0.01, rem))
                     elif act_first_ts is not None:
-                        cur_total_act = len(hs_actions) + len(live_action_cands)
+                        cur_total_act = len(_revalidate_hs_actions_in_place()) + len(live_action_cands)
                         eff_harv = self._action_harvest_s
                         if (
                             self._action_m >= 2
@@ -6393,7 +6778,7 @@ class AgenticRtcGateway(Gateway):
                             if wait_d_to:
                                 continue
                             break
-                        cur_total_act_to = len(hs_actions) + len(live_action_cands)
+                        cur_total_act_to = len(_revalidate_hs_actions_in_place(full=True)) + len(live_action_cands)
                         if (
                             (not solo_grace_counted)
                             and self._action_m >= 2
@@ -6468,6 +6853,10 @@ class AgenticRtcGateway(Gateway):
                     elif b_fin and (perception_cands or live_action_cands):
                         self._finish_overruled += 1
 
+                    if live_action_cands and len(live_action_cands) < self._action_m:
+                        _revalidate_hs_actions_in_place(full=True)
+                    else:
+                        _revalidate_hs_actions_in_place(full=False)
                     total_actions = len(hs_actions) + len(live_action_cands)
 
                     # Unified Harvest Pool exit logic (v3.3: head-start actions never stall live perception turns!)
@@ -6570,12 +6959,68 @@ class AgenticRtcGateway(Gateway):
                 not (isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False)
                 for c in live_surv
             )
+            # Full pre-merge freshness & cancellation revalidation BEFORE building merged pool!
+            _revalidate_hs_actions_in_place(full=True)
             merged_actions = (list(live_surv) + list(hs_actions)) if (live_surv and live_has_reachable) else list(live_surv)
+
+            async def _select_action_verified(cands_for_s1: List[_ClassifiedReply]) -> Optional[_ClassifiedReply]:
+                if any(bool(c.event.get("mc_bok_reused")) for c in cands_for_s1):
+                    self._mc_bok_reuse_merges += 1
+                sel = await self._select_action(messages, cands_for_s1, deadline=deadline)
+                has_early_hs = early_hs_ctx is not None and any(c is early_hs_ctx.cand for c in cands_for_s1)
+                if has_early_hs and early_hs_ctx is not None and len(cands_for_s1) >= 2:
+                    if sel is early_hs_ctx.cand:
+                        hs_commit_err = early_hs_ctx.validate_fn()
+                        if hs_commit_err is None:
+                            with self._early_s2_lock:
+                                locked_ep_mseq = self._read_cag_epoch_and_motion_seq()
+                                if (
+                                    self._early_s2_closed
+                                    or self._early_live_s2_consuming is not early_hs_ctx.handle
+                                    or early_hs_ctx.handle.stop_event.is_set()
+                                ):
+                                    hs_commit_err = "consume_closed_or_stopped"
+                                elif (
+                                    int(getattr(self, "_turn_seq", -1)) != early_hs_ctx.expected_turn_seq
+                                    or locked_ep_mseq is None
+                                    or locked_ep_mseq[0] != early_hs_ctx.handle.hard_epoch
+                                    or locked_ep_mseq[1] != early_hs_ctx.handle.motion_seq
+                                ):
+                                    hs_commit_err = "consume_epoch_or_turn_mismatch"
+                                else:
+                                    self._early_live_s2_consuming = None
+                                    early_hs_ctx.released = True
+                                    self._early_live_s2_headstart_merges += 1
+                                    self._early_live_s2_wall_saved_s += early_hs_ctx.saved_s
+                        if hs_commit_err is not None:
+                            _record_early_hs_stale(hs_commit_err)
+                            # Atomic discard -> fall back cleanly to fresh-only live candidates!
+                            if len(live_surv) >= 2:
+                                return await self._select_action(messages, list(live_surv), deadline=deadline)
+                            return live_surv[0] if live_surv else None
+                    else:
+                        # Fresh live candidate won Visual S1 BoK; credit head-start merge only if still valid
+                        if early_hs_ctx.validate_fn() is None:
+                            with self._early_s2_lock:
+                                locked_ep_mseq = self._read_cag_epoch_and_motion_seq()
+                                if (
+                                    not self._early_s2_closed
+                                    and self._early_live_s2_consuming is early_hs_ctx.handle
+                                    and not early_hs_ctx.handle.stop_event.is_set()
+                                    and int(getattr(self, "_turn_seq", -1)) == early_hs_ctx.expected_turn_seq
+                                    and locked_ep_mseq is not None
+                                    and locked_ep_mseq[0] == early_hs_ctx.handle.hard_epoch
+                                    and locked_ep_mseq[1] == early_hs_ctx.handle.motion_seq
+                                ):
+                                    self._early_live_s2_consuming = None
+                                    early_hs_ctx.released = True
+                                    self._early_live_s2_headstart_merges += 1
+                                    self._early_live_s2_wall_saved_s += early_hs_ctx.saved_s
+                return sel
+
             if winner is None:
                 if live_action_cands and (len(merged_actions) >= 2 or action_priority_active or not perception_cands):
-                    if any(bool(c.event.get("mc_bok_reused")) for c in merged_actions):
-                        self._mc_bok_reuse_merges += 1
-                    winner = await self._select_action(messages, merged_actions, deadline=deadline)
+                    winner = await _select_action_verified(merged_actions)
                 elif perception_cands:
                     self._perception_fast_returns += 1
                     if use_fast_perc:
@@ -6583,9 +7028,7 @@ class AgenticRtcGateway(Gateway):
                     perc_fb_strat = "deepest_reas" if is_turn1_anchor else self._fallback_strategy
                     winner = _select_fallback(perception_cands, perc_fb_strat)[1]
                 elif live_action_cands:
-                    if any(bool(c.event.get("mc_bok_reused")) for c in merged_actions):
-                        self._mc_bok_reuse_merges += 1
-                    winner = await self._select_action(messages, merged_actions, deadline=deadline)
+                    winner = await _select_action_verified(merged_actions)
                 elif wait_cands:
                     winner = wait_cands[0]
                 elif finish_cands:
