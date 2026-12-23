@@ -1104,17 +1104,22 @@ class ContinuousS2Scheduler:
         self._mirror_motion_seq: int = 0
         self._mirror_outcome_ver: int = 0
         self._mirror_outcome: Optional[Tuple[Optional[bool], Optional[bool], int, int]] = None
-        # CAG safety: Bounded identity ring mapping scheduler-published RGB arrays to their C-level immutable
-        # `(bytes, (H, W, 3))` snapshots taken BEFORE exposure (immune even to `arr.setflags(write=True)`!).
-        self._owned_frozen_rgbs: "collections.deque[Tuple[np.ndarray, bytes, Tuple[int, int, int]]]" = collections.deque(
-            maxlen=12
+        # CAG safety: Bounded identity ring + per-camera latest map linking scheduler-published RGB
+        # arrays to their C-level immutable `(bytes, (H, W, 3))` snapshots taken BEFORE exposure (immune to `setflags(write=True)`
+        # AND never evicting a carried-over wrist camera during primary-only updates!).
+        self._owned_frozen_rgbs: "collections.deque[Tuple[Any, bytes, Tuple[int, int, int]]]" = collections.deque(
+            maxlen=24
         )
+        self._latest_cam_immut_bytes: Dict[str, Tuple[Any, bytes, Tuple[int, int, int]]] = {}
 
     def lookup_owned_frozen_rgb_bytes(self, raw: Any) -> Optional[Tuple[bytes, Tuple[int, int, int]]]:
-        """CAG safety: O(1) lookup returning a C-immutable `(bytes, (H, W, 3))` snapshot for a published RGB array."""
-        if not isinstance(raw, np.ndarray):
+        """CAG safety: O(1) lookup returning a C-immutable `(bytes, (H, W, 3))` snapshot for a published RGB image."""
+        if not isinstance(raw, (np.ndarray, Image.Image)):
             return None
         with self._meta_mirror_lock:
+            for arr, immut_bytes, shape in self._latest_cam_immut_bytes.values():
+                if raw is arr:
+                    return immut_bytes, shape
             for arr, immut_bytes, shape in self._owned_frozen_rgbs:
                 if raw is arr:
                     return immut_bytes, shape
@@ -1696,11 +1701,12 @@ class ContinuousS2Scheduler:
     ) -> LiveObsSnapshot:
         """Main-thread-only immutable LiveObsSnapshot publication. Deep-copies RGB & dicts; tracks per-camera RGB timestamps."""
         now = float(obs_ts if obs_ts is not None else time.monotonic())
-        # CAG safety: Allocate a fresh owned copy, freeze it BEFORE exposure, AND capture a C-level immutable
-        # `bytes` snapshot in `_owned_frozen_rgbs` so even `arr.setflags(write=True)` can NEVER mutate worker bytes!
-        newly_frozen: List[Tuple[np.ndarray, bytes, Tuple[int, int, int]]] = []
+        # CAG safety: Allocate a fresh owned copy, freeze it BEFORE exposure, AND capture a C-level
+        # immutable `bytes` snapshot in `_owned_frozen_rgbs` + `_latest_cam_immut_bytes` so even `arr.setflags(write=True)`
+        # can NEVER mutate worker bytes and carried-over cameras never get evicted!
+        newly_frozen: List[Tuple[str, Any, bytes, Tuple[int, int, int]]] = []
 
-        def _freeze_owned_rgb(img: Any) -> Any:
+        def _freeze_owned_rgb(cam_key: str, img: Any) -> Any:
             if isinstance(img, np.ndarray):
                 arr = np.array(img, copy=True)
                 arr.setflags(write=False)
@@ -1713,17 +1719,32 @@ class ContinuousS2Scheduler:
                     and (int(arr.shape[0]) * int(arr.shape[1])) <= 4_194_304
                     and arr.nbytes <= (16 * 1024 * 1024)
                 ):
-                    newly_frozen.append((arr, arr.tobytes(), (int(arr.shape[0]), int(arr.shape[1]), 3)))
+                    newly_frozen.append((cam_key, arr, arr.tobytes(), (int(arr.shape[0]), int(arr.shape[1]), 3)))
                 return arr
+            if isinstance(img, Image.Image):
+                try:
+                    w, h = img.size
+                    if img.mode == "RGB" and w > 0 and h > 0 and (int(w) * int(h)) <= 4_194_304:
+                        pil_c = img.copy()
+                        pil_c.load()
+                        if getattr(pil_c, "im", None) is not None:
+                            raw_b = pil_c.tobytes()
+                            if len(raw_b) == (int(h) * int(w) * 3) <= (16 * 1024 * 1024):
+                                newly_frozen.append((cam_key, pil_c, raw_b, (int(h), int(w), 3)))
+                                return pil_c
+                except Exception:
+                    return img
             return img
 
-        c_primary = _freeze_owned_rgb(_copy_rgb(primary_rgb)) if primary_rgb is not None else None
-        c_wrist = _freeze_owned_rgb(_copy_rgb(wrist_rgb)) if wrist_rgb is not None else None
-        c_left_wrist = _freeze_owned_rgb(_copy_rgb(left_wrist_rgb)) if left_wrist_rgb is not None else None
+        c_primary = _freeze_owned_rgb("primary", _copy_rgb(primary_rgb)) if primary_rgb is not None else None
+        c_wrist = _freeze_owned_rgb("wrist", _copy_rgb(wrist_rgb)) if wrist_rgb is not None else None
+        c_left_wrist = _freeze_owned_rgb("left_wrist", _copy_rgb(left_wrist_rgb)) if left_wrist_rgb is not None else None
         if newly_frozen:
             with self._meta_mirror_lock:
-                for _entry in newly_frozen:
+                for _ck, _arr, _raw_b, _shp in newly_frozen:
+                    _entry = (_arr, _raw_b, _shp)
                     self._owned_frozen_rgbs.append(_entry)
+                    self._latest_cam_immut_bytes[_ck] = _entry
         c_proj = copy.deepcopy(dict(projectors)) if projectors is not None else None
         c_arms_tcp = (
             {str(k): (float(v[0]), float(v[1]), float(v[2])) for k, v in arms_tcp.items() if len(v) >= 3}
@@ -3431,6 +3452,8 @@ class ContinuousS1Consumer:
         self,
         shown: Sequence[CAGCandidate],
         snap: LiveObsSnapshot,
+        *,
+        allow_live_renderer: bool = True,
     ) -> Tuple[Dict[str, CAGCandidate], List[Dict[str, Any]], Any]:
         """Build S1 option dicts (with `branch_type`/`source_type`/`is_fresh`/`candidate_age_s`) + overlay RGB on main thread."""
         letters = ["A", "B", "C", "D"]
@@ -3491,7 +3514,7 @@ class ContinuousS1Consumer:
             d2_options.append(opt_entry)
 
         overlay_rgb: Any = None
-        if self._render_overlay_fn is not None:
+        if allow_live_renderer and self._render_overlay_fn is not None:
             try:
                 overlay_rgb = self._render_overlay_fn(overlay_metas)
             except Exception:
@@ -4466,6 +4489,7 @@ _INMOTION_PRE_S1_REJECT_REASONS: frozenset[str] = frozenset(
         "pre_s1_cancelled",
         "pre_s1_timeout",
         "pre_s1_empty_pool",
+        "pre_s1_invalid_overlay",
         "pre_s1_replan_or_low_conf",
         "pre_s1_epoch_or_seq",
         "pre_s1_motion_outcome",
@@ -4579,7 +4603,8 @@ def _normalize_inmotion_watchdog_rgb(raw: Any) -> Any:
 
 
 def _has_strict_uint8_rgb_overlay(overlay_rgb: Any) -> bool:
-    """CAG guard: Strict 8-bit 3-channel pure RGB overlay gate for A1 (rejects float arrays & depth images!)."""
+    """CAG/8.2 guard: Strict 8-bit 3-channel pure RGB overlay gate for A1 (accepts uint8 RGB ndarray,
+    `PIL.Image.Image(mode="RGB")`, and 8-bit RGB PNG/JPEG `bytes`; rejects float/depth/RGBA/L/I;16/F/P/mutable!)."""
     if overlay_rgb is None:
         return False
     items: List[Any] = list(overlay_rgb.values()) if isinstance(overlay_rgb, Mapping) else [overlay_rgb]
@@ -4588,10 +4613,29 @@ def _has_strict_uint8_rgb_overlay(overlay_rgb: Any) -> bool:
         if v is None:
             continue
         if isinstance(v, np.ndarray):
-            if v.dtype != np.uint8 or v.ndim != 3 or v.shape[2] != 3 or v.shape[0] <= 0 or v.shape[1] <= 0:
+            if (
+                v.dtype != np.uint8
+                or v.ndim != 3
+                or v.shape[2] != 3
+                or v.shape[0] <= 0
+                or v.shape[1] <= 0
+                or (int(v.shape[0]) * int(v.shape[1])) > 4_194_304
+                or v.nbytes > (16 * 1024 * 1024)
+            ):
                 return False
             found_valid = True
-        elif isinstance(v, (bytes, bytearray, memoryview)):
+        elif isinstance(v, Image.Image):
+            try:
+                w, h = v.size
+                if v.mode != "RGB" or w <= 0 or h <= 0 or (int(w) * int(h)) > 4_194_304:
+                    return False
+                v.load()
+                if getattr(v, "im", None) is None:
+                    return False
+            except Exception:
+                return False
+            found_valid = True
+        elif type(v) is bytes:
             if _normalize_inmotion_watchdog_rgb(v) is None:
                 return False
             found_valid = True
@@ -5633,6 +5677,19 @@ class CAGEngine:
         if not self.pool.has_ready_candidate_fast(expected_hard_epoch=int(snap.hard_epoch)):
             return False
 
+        # Pre-Arrival S1: Capture O(1) C-level immutable `(bytes, shape)` snapshots for `snap` RGB views on the caller thread
+        # so the background `_run_pre_s1` thread NEVER races with mutable caller buffers or main-thread `session.dispatch`!
+        snap_immut_rgb: Dict[str, Tuple[bytes, Tuple[int, int, int]]] = {}
+        for _ck, _cimg in (
+            ("primary", snap.primary_rgb),
+            ("wrist", snap.wrist_rgb),
+            ("left_wrist", snap.left_wrist_rgb),
+        ):
+            if isinstance(_cimg, (np.ndarray, Image.Image)):
+                _immut = self.scheduler.lookup_owned_frozen_rgb_bytes(_cimg)
+                if _immut is not None:
+                    snap_immut_rgb[_ck] = _immut
+
         stale_handle: Optional[_PreArrivalS1Handle] = None
         prev_hwm: Optional[Tuple[int, int]] = None
         with self._inmotion_lock:
@@ -5714,8 +5771,30 @@ class CAGEngine:
                         return
 
                     shown = tuple(cands[:4])
-                    opt_by_key, d2_options, overlay_rgb = self.consumer._build_s1_options_and_overlay(shown, snap)
-                    # guard: Strict 8-bit 3-channel pure RGB overlay check (rejects float/depth arrays!)
+                    # Pre-Arrival S1: NEVER invoke main-thread `self._render_overlay_fn` (`session.dispatch`) from the
+                    # background Pre-Arrival S1 thread! Build strictly from `snap`'s frozen Pure RGB frames, replacing
+                    # scheduler-owned arrays with zero-copy read-only views backed by C-immutable `bytes`!
+                    opt_by_key, d2_options, overlay_rgb = self.consumer._build_s1_options_and_overlay(
+                        shown, snap, allow_live_renderer=False
+                    )
+                    if isinstance(overlay_rgb, Mapping):
+                        safe_overlay: Dict[str, Any] = {}
+                        for _ok, _ov in overlay_rgb.items():
+                            if _ok in snap_immut_rgb:
+                                _rb, _rshp = snap_immut_rgb[_ok]
+                                _norm_arr = _normalize_inmotion_watchdog_rgb((_rb, _rshp))
+                                if _norm_arr is None:
+                                    safe_overlay = {}
+                                    break
+                                safe_overlay[_ok] = _norm_arr
+                            elif isinstance(_ov, (np.ndarray, Image.Image)):
+                                # Fail closed on any non-scheduler-owned ndarray or PIL Image in background Pre-Arrival S1!
+                                safe_overlay = {}
+                                break
+                            else:
+                                safe_overlay[_ok] = _ov
+                        overlay_rgb = safe_overlay if safe_overlay else None
+                    # Strict RGB check: Strict 8-bit 3-channel pure RGB overlay check (accepts RGB PIL/ndarray/bytes!)
                     if not _has_strict_uint8_rgb_overlay(overlay_rgb):
                         with self._inmotion_lock:
                             handle.s1_start_ts = t_s
@@ -5984,6 +6063,8 @@ class CAGEngine:
                 return _fail("pre_s1_timeout")
             if err == "empty_pool":
                 return _fail("pre_s1_empty_pool")
+            if err == "invalid_rgb_overlay":
+                return _fail("pre_s1_invalid_overlay")
             if err is not None or chosen is None:
                 return _fail("pre_s1_replan_or_low_conf")
 

@@ -18,6 +18,7 @@ from hexashell.runtime.llm import Reply
 from robodive_v3.cag_engine import (
     CAGConfig,
     CAGEngine,
+    _has_strict_uint8_rgb_overlay,
     _normalize_inmotion_watchdog_rgb,
 )
 from robodive_v3.cag_pool import CAGCandidate
@@ -1152,5 +1153,153 @@ def test_w81_visual_watchdog_calibration_telemetry() -> None:
         assert tel["inmotion_visual_errors"] == 2  # missing_required_logprobs + corrupt base64 decode
         assert tel["inmotion_visual_max_p_anom"] == pytest.approx(0.91, abs=1e-4)
         assert tel["inmotion_visual_p_anom_ge_50"] == 2
+    finally:
+        eng.close()
+
+
+def test_inmotion_strict_rgb_overlay_accepts_pil_rgb_and_rejects_non_rgb() -> None:
+    """Pre-Arrival S1: `_has_strict_uint8_rgb_overlay` accepts strict 8-bit `PIL.Image.Image(mode='RGB')`,
+    bounded uint8 RGB `np.ndarray`, and 8-bit RGB PNG/JPEG `bytes`; rejects RGBA/L/I;16/I/F/P/depth/mutable!"""
+    pil_rgb = Image.fromarray(np.full((32, 32, 3), 120, dtype=np.uint8), mode="RGB")
+    pil_rgb2 = Image.fromarray(np.full((24, 24, 3), 90, dtype=np.uint8), mode="RGB")
+    assert _has_strict_uint8_rgb_overlay(pil_rgb) is True
+    assert _has_strict_uint8_rgb_overlay({"primary": pil_rgb, "wrist": pil_rgb2}) is True
+    assert _has_strict_uint8_rgb_overlay({"primary": _dummy_rgb(100)}) is True
+    valid_jpg = _dummy_jpeg_bytes(115)
+    assert _has_strict_uint8_rgb_overlay({"primary": valid_jpg}) is True
+
+    # Fail-closed rejections: non-RGB PIL modes, mixed invalid view, mutable buffers, depth arrays, empty dict
+    for bad_mode in ("RGBA", "L", "I;16", "F", "P"):
+        bad_pil = Image.new(bad_mode, (16, 16))
+        assert _has_strict_uint8_rgb_overlay(bad_pil) is False, f"Expected reject for PIL mode={bad_mode}"
+        assert _has_strict_uint8_rgb_overlay({"primary": pil_rgb, "wrist": bad_pil}) is False
+    # Closed PIL Image must fail closed (guard)
+    closed_pil = Image.new("RGB", (16, 16))
+    closed_pil.close()
+    assert _has_strict_uint8_rgb_overlay(closed_pil) is False
+    assert _has_strict_uint8_rgb_overlay({"primary": closed_pil}) is False
+    assert _has_strict_uint8_rgb_overlay({"primary": bytearray(valid_jpg)}) is False
+    assert _has_strict_uint8_rgb_overlay({"primary": memoryview(valid_jpg)}) is False
+    assert _has_strict_uint8_rgb_overlay({"primary": np.zeros((16, 16, 3), dtype=np.float32)}) is False
+    assert _has_strict_uint8_rgb_overlay({}) is False
+    assert _has_strict_uint8_rgb_overlay(None) is False
+
+
+def test_inmotion_pre_s1_skips_main_thread_pil_renderer_and_commits_e2e() -> None:
+    """Pre-Arrival S1: With a real `PIL.Image.Image(mode='RGB')`-returning `render_overlay_fn` (like RoboDojo's
+    `build_session_contingency_overlay_renderer`), background `_run_pre_s1` MUST NOT call `render_overlay_fn`
+    from the background thread, MUST use `snap`'s frozen multi-view RGB frames (surviving >24 primary-only
+    updates), and MUST achieve a real <1ms Pre-Arrival S1 commit end-to-end!"""
+    import threading
+
+    main_tid = threading.get_ident()
+    renderer_calls: List[int] = []
+
+    def _pil_overlay_renderer(metas: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        renderer_calls.append(threading.get_ident())
+        assert threading.get_ident() == main_tid, "Main-thread overlay renderer MUST NEVER be called off main thread!"
+        return {"primary": Image.fromarray(np.full((32, 32, 3), 150, dtype=np.uint8), mode="RGB")}
+
+    local_s1 = _FakeLocalS1(pre_s1_delay_s=0.03)
+    eng = _make_engine(local_s1, pre_s1=True, pre_s1_max_drift_m=0.035)
+    eng.consumer._render_overlay_fn = _pil_overlay_renderer
+    try:
+        _prime_engine_motion_and_pool(eng, motion_seq=61, turn_seq=1)
+        # Publish 26 primary-only updates to prove carried-over `wrist_rgb` stays registered in `_latest_cam_immut_bytes`!
+        snap = None
+        for step_i in range(26):
+            snap = eng.scheduler.publish_live_obs(
+                primary_rgb=_dummy_rgb(100 + (step_i % 50)),
+                tcp_xyz=(0.48, 0.10, 0.20),
+                holding=False,
+                motion_seq=61,
+                is_in_motion=True,
+            )
+        assert snap is not None and snap.wrist_rgb is not None
+        assert eng.scheduler.lookup_owned_frozen_rgb_bytes(snap.wrist_rgb) is not None
+
+        assert eng.launch_pre_arrival_s1(snap, (0.50, 0.10, 0.20), 61, False, 1, eta_rem_s=0.35) is True
+        t_dl = time.monotonic() + 1.5
+        while eng._pre_s1_handle is not None and not eng._pre_s1_handle.done_event.is_set() and time.monotonic() < t_dl:
+            time.sleep(0.005)
+        assert len(renderer_calls) == 0, "Background Pre-Arrival S1 MUST NOT call main-thread render_overlay_fn!"
+        assert len(local_s1.select_calls) == 1
+        sent_ov = local_s1.select_calls[0]["overlay_rgb"]
+        assert isinstance(sent_ov, Mapping) and "primary" in sent_ov and "wrist" in sent_ov
+        assert sent_ov["primary"].flags.writeable is False and sent_ov["wrist"].flags.writeable is False
+
+        eng.scheduler.record_motion_outcome(
+            motion_seq=61, duration_s=0.6, reached=True, blocked=False, origin_hard_epoch=snap.hard_epoch
+        )
+        eng.scheduler.publish_live_obs(
+            primary_rgb=_dummy_rgb(145),
+            tcp_xyz=(0.502, 0.100, 0.200),
+            holding=False,
+            motion_seq=61,
+            is_in_motion=False,
+        )
+        t_c0 = time.monotonic()
+        res = eng.consume_best(
+            turn_seq=2,
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            post_state_info={"tcp_xyz": (0.502, 0.100, 0.200), "holding": False},
+            estimated_live_s2_s=5.0,
+            tool_completion_ok=True,
+        )
+        assert (time.monotonic() - t_c0) < 0.05
+        assert res.hit is True
+        assert res.source == "cag_inmotion_pre_s1"
+        assert len(renderer_calls) == 0
+        tel = eng.telemetry()
+        assert tel["inmotion_pre_s1_launches"] == 1
+        assert tel["inmotion_pre_s1_hits"] == 1
+        assert tel["inmotion_pre_s1_reject_hist"] == {}
+    finally:
+        eng.close()
+
+
+def test_inmotion_pre_s1_invalid_overlay_explicit_reject_bucket() -> None:
+    """Pre-Arrival S1: Invalid/missing RGB overlay in background Pre-Arrival S1 MUST record explicit
+    `pre_s1_invalid_overlay` (NEVER misattributed to `pre_s1_replan_or_low_conf`!)."""
+    import dataclasses
+
+    local_s1 = _FakeLocalS1(pre_s1_delay_s=0.02)
+    eng = _make_engine(local_s1, pre_s1=True)
+    try:
+        _prime_engine_motion_and_pool(eng, motion_seq=65, turn_seq=1)
+        snap = eng.scheduler.latest_snapshot()
+        assert snap is not None
+        # Craft a snapshot carrying a non-scheduler-owned writable ndarray -> must fail closed as `pre_s1_invalid_overlay`!
+        bad_arr = np.full((32, 32, 3), 77, dtype=np.uint8)
+        bad_snap = dataclasses.replace(snap, primary_rgb=bad_arr, wrist_rgb=None, left_wrist_rgb=None)
+
+        assert eng.launch_pre_arrival_s1(bad_snap, (0.50, 0.10, 0.20), 65, False, 1, eta_rem_s=0.35) is True
+        t_dl = time.monotonic() + 1.5
+        while eng._pre_s1_handle is not None and not eng._pre_s1_handle.done_event.is_set() and time.monotonic() < t_dl:
+            time.sleep(0.005)
+        assert len(local_s1.select_calls) == 0  # Fail-closed BEFORE calling Local-S1!
+
+        eng.scheduler.record_motion_outcome(
+            motion_seq=65, duration_s=0.5, reached=True, blocked=False, origin_hard_epoch=snap.hard_epoch
+        )
+        eng.scheduler.publish_live_obs(
+            primary_rgb=_dummy_rgb(130),
+            tcp_xyz=(0.501, 0.100, 0.200),
+            holding=False,
+            motion_seq=65,
+            is_in_motion=False,
+        )
+        res = eng.consume_best(
+            turn_seq=2,
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            post_state_info={"tcp_xyz": (0.501, 0.100, 0.200), "holding": False},
+            estimated_live_s2_s=5.0,
+            tool_completion_ok=True,
+        )
+        tel = eng.telemetry()
+        assert tel["inmotion_pre_s1_launches"] == 1
+        assert tel["inmotion_pre_s1_hits"] == 0
+        assert tel["inmotion_pre_s1_reject_hist"] == {"pre_s1_invalid_overlay": 1}
+        assert "pre_s1_replan_or_low_conf" not in tel["inmotion_pre_s1_reject_hist"]
     finally:
         eng.close()
