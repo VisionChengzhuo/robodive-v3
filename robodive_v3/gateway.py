@@ -4785,8 +4785,10 @@ class AgenticRtcGateway(Gateway):
                     return _val_fail("consume_holding")
 
             if handle.arms_tcp or handle.arms_holding:
-                if not post_ah or not post_at:
+                if not post_ah:
                     return _val_fail("consume_holding")
+                if not post_at:
+                    return _val_fail("consume_drift" if handle.arms_tcp else "consume_holding")
                 for ak, hv in handle.arms_holding.items():
                     pv = post_ah.get(ak)
                     if hv is True:
@@ -4802,10 +4804,13 @@ class AgenticRtcGateway(Gateway):
                 for ak, av in post_ah.items():
                     if ak not in handle.arms_holding and av is True:
                         return _val_fail("consume_holding")
-                for ak, hpt in handle.arms_tcp.items():
-                    ppt = _parse_finite_xyz_3(post_at.get(ak))
-                    if ppt is None or _xyz_dist_3(hpt, ppt) > max_drift:
+                if handle.arms_tcp:
+                    if set(post_at.keys()) != set(handle.arms_tcp.keys()):
                         return _val_fail("consume_drift")
+                    for ak, hpt in handle.arms_tcp.items():
+                        ppt = _parse_finite_xyz_3(post_at.get(ak))
+                        if ppt is None or _xyz_dist_3(hpt, ppt) > max_drift:
+                            return _val_fail("consume_drift")
             # P0-03: Decouple scalar `handle.holding` from `handle.tcp_xyz` so `holding=None -> post_holding=True` NEVER slips past when `tcp_xyz` is set!
             if handle.holding is not None:
                 if post_holding is None or post_holding != handle.holding:
@@ -4817,8 +4822,27 @@ class AgenticRtcGateway(Gateway):
             elif not any(hv is True for hv in handle.arms_holding.values()) and post_holding is True:
                 return _val_fail("consume_holding")
             if handle.tcp_xyz is not None:
-                if post_tcp is None or _xyz_dist_3(handle.tcp_xyz, post_tcp) > max_drift:
-                    return _val_fail("consume_drift")
+                # Wave-7.3.2: On dual-arm setups, `handle.tcp_xyz` records the moving arm (e.g. `left`) while
+                # `post_tcp` always aliases the default arm (`right`). Skip scalar comparison ONLY when
+                # `handle.tcp_xyz` is an exact arm-copy alias (`<= 1e-4m`) of an arm `ak` in `handle.arms_tcp`
+                # that stayed within `max_drift`, AND `post_tcp` (if present) is an exact arm-copy alias of `post_at`.
+                alias_eps = 1e-4
+                scalar_covered_by_arms = (
+                    bool(handle.arms_tcp)
+                    and any(
+                        _xyz_dist_3(handle.tcp_xyz, hpt) <= alias_eps
+                        and (ak in post_at)
+                        and _xyz_dist_3(handle.tcp_xyz, post_at[ak]) <= max_drift
+                        for ak, hpt in handle.arms_tcp.items()
+                    )
+                    and (
+                        post_tcp is None
+                        or any(_xyz_dist_3(post_tcp, ppt) <= alias_eps for ppt in post_at.values())
+                    )
+                )
+                if not scalar_covered_by_arms:
+                    if post_tcp is None or _xyz_dist_3(handle.tcp_xyz, post_tcp) > max_drift:
+                        return _val_fail("consume_drift")
             return post_info, active_code_now, (post_holding, post_tcp, dict(post_ah), dict(post_at))
 
         try:

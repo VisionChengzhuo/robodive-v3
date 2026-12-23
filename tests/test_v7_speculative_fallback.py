@@ -2595,3 +2595,378 @@ def test_w73_r2_p1_01_cag_disabled_mid_flight_rejects_motion_seq_handle() -> Non
         assert tel["early_live_s2_reject_hist"].get("consume_outcome_seq", 0) == 1
     finally:
         gw.close()
+
+
+def test_w732_dual_arm_left_launch_commits_when_post_tcp_aliases_right() -> None:
+    """Wave-7.3.2: Dual-arm left-arm launch (`tcp_xyz=left_pos`, `arms_tcp={left, right}` 45cm apart)
+    with consume `post_tcp=right_pos` and `left` within +3cm MUST commit `early_live_s2_hits == 1`."""
+    left_launch = (-0.225, -0.100, 0.950)
+    right_launch = (0.225, -0.100, 0.950)  # 45cm from left_launch
+    left_post = (-0.225, -0.070, 0.950)  # +3cm (< 6cm)
+    right_post = (0.225, -0.100, 0.950)
+
+    snap_holder: Dict[str, Any] = {
+        "snap": _make_live_obs_snap_like(
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=left_launch,
+            arms_tcp={"left": left_launch, "right": right_launch},
+            holding=False,
+            arms_holding={"left": False, "right": False},
+            is_in_motion=True,
+            last_motion_reached=None,
+            last_motion_blocked=None,
+            motion_seq=5,
+            last_motion_outcome_seq=0,
+        )
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "Motion nearing completion" in json.dumps(body):
+            return httpx.Response(200, json=_make_tool_response_json("robot.goto((-0.225, -0.070, 0.860), arm='left')"))
+        return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.300, -0.200, 0.950), arm='right')"))
+
+    s1 = _FakeS1Client(verdict=SelectionVerdict(choice="cand_0", probs={"cand_0": 0.93, "cand_1": 0.07}, confidence=0.93))
+
+    def _state_reader() -> Dict[str, Any]:
+        # Mirror `_build_session_state_reader`: scalar `tcp_xyz` consistently aliases `right` arm on dual-arm
+        return {
+            "tcp_xyz": right_post,
+            "arms_tcp": {"left": left_post, "right": right_post},
+            "holding": False,
+            "arms_holding": {"left": False, "right": False},
+        }
+
+    gw = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        k=3,
+        action_m=2,
+        early_live_s2_enabled=True,
+        early_live_s2_k=2,
+        cag_engine=_SnapBackedCAG(snap_holder),
+        decision2_client=s1,
+        render_overlay_fn=_dummy_overlay,
+        state_reader_fn=_state_reader,
+        async_transport=httpx.MockTransport(handler),
+        early_s2_transport_factory=lambda: httpx.MockTransport(handler),
+        stream=False,
+        smart_k1_enabled=False,
+        turn1_deep_anchor=False,
+    )
+    gw._native_rtc_turns = 1
+    gw._turn_seq = 1
+    gw._last_messages = tuple(_turn2_messages())
+    gw._last_tools = tuple(_DUMMY_TOOLS)
+    try:
+        assert (
+            gw.maybe_prelaunch_early_live_s2(
+                0.4,
+                obs_rgb={"primary_rgb": np.full((32, 32, 3), 120, dtype=np.uint8)},
+                obs_state={
+                    "tcp_xyz": left_launch,
+                    "arms_tcp": {"left": left_launch, "right": right_launch},
+                    "holding": False,
+                    "arms_holding": {"left": False, "right": False},
+                },
+            )
+            is True
+        )
+        time.sleep(0.08)
+        snap_holder["snap"] = _make_live_obs_snap_like(
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=left_post,
+            arms_tcp={"left": left_post, "right": right_post},
+            holding=False,
+            arms_holding={"left": False, "right": False},
+            is_in_motion=False,
+            last_motion_reached=True,
+            last_motion_blocked=False,
+            motion_seq=5,
+            last_motion_outcome_seq=5,
+        )
+        rep = gw.ask(
+            _turn2_messages(
+                tool_output=(
+                    "Move left: at (-0.225, -0.070, 0.950) pitch 60 yaw 0 roll 0  ±1 mm 0°  10 steps  [510 steps left]\n"
+                    "— step 10 of 520 · reply 4 of 40"
+                ),
+            ),
+            tools=_DUMMY_TOOLS,
+            deadline=time.monotonic() + 10.0,
+        )
+        assert "0.86" in json.dumps(rep.calls)
+        tel = gw.telemetry()
+        assert tel["early_live_s2_hits"] == 1
+        assert tel["early_live_s2_rejected_stale"] == 0
+        assert tel["early_live_s2_reject_hist"] == {}
+    finally:
+        gw.close()
+
+
+@pytest.mark.parametrize(
+    "case_name,expected_key",
+    [
+        ("left_drifts_gt_6cm", "consume_drift"),
+        ("right_drifts_gt_6cm", "consume_drift"),
+        ("post_omits_left_arm", "consume_drift"),
+        ("post_omits_all_arms", "consume_drift"),
+        ("scalar_tcp_uncovered_drifts", "consume_drift"),
+        ("precommit_left_arm_drifts", "consume_precommit_drift"),
+        ("precommit_cross_arm_scalar_flip", "consume_precommit_drift"),
+    ],
+)
+def test_w732_dual_arm_drift_and_missing_arm_fail_closed(case_name: str, expected_key: str) -> None:
+    """Wave-7.3.2: Dual-arm drift >6cm on either arm, missing arm in post_arms_tcp, uncovered scalar tcp_xyz,
+    pre-commit per-arm drift, or pre-commit cross-arm scalar flip MUST fail closed."""
+    left_launch = (-0.225, -0.100, 0.950)
+    right_launch = (0.225, -0.100, 0.950)
+    launch_scalar = (0.000, -0.100, 0.950) if case_name == "scalar_tcp_uncovered_drifts" else left_launch
+
+    snap_holder: Dict[str, Any] = {
+        "snap": _make_live_obs_snap_like(
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=launch_scalar,
+            arms_tcp={"left": left_launch, "right": right_launch},
+            holding=False,
+            arms_holding={"left": False, "right": False},
+            is_in_motion=True,
+            last_motion_reached=None,
+            last_motion_blocked=None,
+            motion_seq=6,
+            last_motion_outcome_seq=0,
+        )
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "Motion nearing completion" in json.dumps(body):
+            return httpx.Response(200, json=_make_tool_response_json("robot.goto((-0.225, -0.070, 0.860), arm='left')"))
+        return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.300, -0.200, 0.950), arm='right')"))
+
+    s1_shifted = [False]
+
+    def _on_s1_call() -> None:
+        if case_name in ("precommit_left_arm_drifts", "precommit_cross_arm_scalar_flip"):
+            s1_shifted[0] = True
+
+    s1 = _FakeS1Client(
+        verdict=SelectionVerdict(choice="cand_0", probs={"cand_0": 0.92, "cand_1": 0.08}, confidence=0.92),
+        on_call=_on_s1_call,
+    )
+
+    def _state_reader() -> Dict[str, Any]:
+        scalar_out = right_launch
+        if case_name == "left_drifts_gt_6cm":
+            at = {"left": (-0.225, -0.025, 0.950), "right": right_launch}  # +7.5cm on left
+        elif case_name == "right_drifts_gt_6cm":
+            at = {"left": left_launch, "right": (0.225, -0.025, 0.950)}  # +7.5cm on right
+        elif case_name == "post_omits_left_arm":
+            at = {"right": right_launch}
+        elif case_name == "post_omits_all_arms":
+            at = {}
+        elif case_name == "precommit_left_arm_drifts":
+            # Post-drain: left is -0.145 (-4.5cm from launch); during S1 -> pre-commit: +4.5cm from launch -> 9cm from post_at!
+            left_now = (-0.225, -0.055, 0.950) if s1_shifted[0] else (-0.225, -0.145, 0.950)
+            at = {"left": left_now, "right": right_launch}
+        elif case_name == "precommit_cross_arm_scalar_flip":
+            # Stationary arms, but scalar `post_tcp` (right) flips to `final_tcp` (left) 45cm away -> MUST reject!
+            at = {"left": left_launch, "right": right_launch}
+            scalar_out = left_launch if s1_shifted[0] else right_launch
+        else:
+            # scalar_tcp_uncovered_drifts: arms stayed static, but uncovered launch_scalar (0.0) vs post_tcp (right=0.225) is 22.5cm!
+            at = {"left": left_launch, "right": right_launch}
+        return {
+            "tcp_xyz": scalar_out,
+            "arms_tcp": at,
+            "holding": False,
+            "arms_holding": {"left": False, "right": False},
+        }
+
+    gw = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        k=3,
+        action_m=2,
+        early_live_s2_enabled=True,
+        early_live_s2_k=2,
+        cag_engine=_SnapBackedCAG(snap_holder),
+        decision2_client=s1,
+        render_overlay_fn=_dummy_overlay,
+        state_reader_fn=_state_reader,
+        async_transport=httpx.MockTransport(handler),
+        early_s2_transport_factory=lambda: httpx.MockTransport(handler),
+        stream=False,
+        smart_k1_enabled=False,
+        turn1_deep_anchor=False,
+    )
+    gw._native_rtc_turns = 1
+    gw._turn_seq = 1
+    gw._last_messages = tuple(_turn2_messages())
+    gw._last_tools = tuple(_DUMMY_TOOLS)
+    try:
+        assert (
+            gw.maybe_prelaunch_early_live_s2(
+                0.4,
+                obs_rgb={"primary_rgb": np.full((32, 32, 3), 120, dtype=np.uint8)},
+                obs_state={
+                    "tcp_xyz": launch_scalar,
+                    "arms_tcp": {"left": left_launch, "right": right_launch},
+                    "holding": False,
+                    "arms_holding": {"left": False, "right": False},
+                },
+            )
+            is True
+        )
+        time.sleep(0.08)
+        snap_holder["snap"] = _make_live_obs_snap_like(
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=right_launch,
+            arms_tcp={"left": left_launch, "right": right_launch},
+            holding=False,
+            arms_holding={"left": False, "right": False},
+            is_in_motion=False,
+            last_motion_reached=True,
+            last_motion_blocked=False,
+            motion_seq=6,
+            last_motion_outcome_seq=6,
+        )
+        rep = gw.ask(
+            _turn2_messages(
+                tool_output=(
+                    "Move left: at (-0.225, -0.070, 0.950) pitch 60 yaw 0 roll 0  ±1 mm 0°  10 steps  [510 steps left]\n"
+                    "— step 10 of 520 · reply 4 of 40"
+                ),
+            ),
+            tools=_DUMMY_TOOLS,
+            deadline=time.monotonic() + 10.0,
+        )
+        assert "0.3" in json.dumps(rep.calls)
+        tel = gw.telemetry()
+        assert tel["early_live_s2_hits"] == 0
+        assert tel["early_live_s2_rejected_stale"] == 1
+        assert tel["early_live_s2_reject_hist"].get(expected_key, 0) == 1
+    finally:
+        gw.close()
+
+
+@pytest.mark.parametrize(
+    "case_mode",
+    ["no_launch_arms", "far_launch_arm", "same_origin_arm_within_6cm"],
+)
+def test_w732_r2_p1_01_precommit_uncovered_scalar_drift_fails_closed(case_mode: str) -> None:
+    """Wave-7.3.2 R2/R3 P1-01: Astra counterexamples — even when `post_at == final_at` is non-empty
+    (including the R2 exact-origin case where all 3 arm maps equal `launch_tcp = (0,0,0)` so both
+    `post_tcp=(+0.05,0,0)` and `final_tcp=(-0.05,0,0)` are within 6cm of the arm!), a 10cm scalar drift
+    that is NOT an exact arm-copy alias (`<= 1e-4m`) MUST fail closed with `consume_precommit_drift`."""
+    launch_tcp = (0.00, 0.00, 0.20)
+    arm_pt = launch_tcp if case_mode == "same_origin_arm_within_6cm" else (1.00, 0.00, 0.20)
+    launch_at = {} if case_mode == "no_launch_arms" else {"right": arm_pt}
+    launch_ah = {} if case_mode == "no_launch_arms" else {"right": False}
+
+    snap_holder: Dict[str, Any] = {
+        "snap": _make_live_obs_snap_like(
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=launch_tcp,
+            arms_tcp=launch_at,
+            holding=False,
+            arms_holding=launch_ah,
+            is_in_motion=True,
+            last_motion_reached=None,
+            last_motion_blocked=None,
+            motion_seq=9,
+            last_motion_outcome_seq=0,
+        )
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "Motion nearing completion" in json.dumps(body):
+            return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.55, 0.10, 0.25))"))
+        return httpx.Response(200, json=_make_tool_response_json("robot.goto((0.88, 0.20, 0.30))"))
+
+    s1_called = [False]
+    s1 = _FakeS1Client(
+        verdict=SelectionVerdict(choice="cand_0", probs={"cand_0": 0.92, "cand_1": 0.08}, confidence=0.92),
+        on_call=lambda: s1_called.__setitem__(0, True),
+    )
+
+    def _state_reader() -> Dict[str, Any]:
+        # Both +0.05 and -0.05 are within 0.06m of launch_tcp (0.00), so `_validate_fresh_now()` passes,
+        # while `post_at == final_at == {'right': arm_pt}` stays stationary — yet scalar drifted 0.10m!
+        cur_scalar = (-0.05, 0.00, 0.20) if s1_called[0] else (0.05, 0.00, 0.20)
+        return {
+            "tcp_xyz": cur_scalar,
+            "arms_tcp": {"right": arm_pt},
+            "holding": False,
+            "arms_holding": {"right": False},
+        }
+
+    gw = AgenticRtcGateway(
+        "http://127.0.0.1:18400/v1",
+        "EMPTY",
+        "SenseNova-RoboRSI-27B",
+        k=3,
+        action_m=2,
+        early_live_s2_enabled=True,
+        early_live_s2_k=2,
+        cag_engine=_SnapBackedCAG(snap_holder),
+        decision2_client=s1,
+        render_overlay_fn=_dummy_overlay,
+        state_reader_fn=_state_reader,
+        async_transport=httpx.MockTransport(handler),
+        early_s2_transport_factory=lambda: httpx.MockTransport(handler),
+        stream=False,
+        smart_k1_enabled=False,
+        turn1_deep_anchor=False,
+    )
+    gw._native_rtc_turns = 1
+    gw._turn_seq = 1
+    gw._last_messages = tuple(_turn2_messages())
+    gw._last_tools = tuple(_DUMMY_TOOLS)
+    try:
+        assert (
+            gw.maybe_prelaunch_early_live_s2(
+                0.4,
+                obs_rgb={"primary_rgb": np.full((32, 32, 3), 120, dtype=np.uint8)},
+                obs_state={
+                    "tcp_xyz": launch_tcp,
+                    "arms_tcp": launch_at,
+                    "holding": False,
+                    "arms_holding": launch_ah,
+                },
+            )
+            is True
+        )
+        time.sleep(0.08)
+        snap_holder["snap"] = _make_live_obs_snap_like(
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            tcp_xyz=launch_tcp,
+            arms_tcp={"right": arm_pt},
+            holding=False,
+            arms_holding={"right": False},
+            is_in_motion=False,
+            last_motion_reached=True,
+            last_motion_blocked=False,
+            motion_seq=9,
+            last_motion_outcome_seq=9,
+        )
+        rep = gw.ask(
+            _turn2_messages(
+                tool_output=(
+                    "Move: at (0.050, 0.000, 0.200) pitch 90 yaw 0 roll 0  ±1 mm 0°  10 steps  [510 steps left]\n"
+                    "— step 10 of 520 · reply 4 of 40"
+                )
+            ),
+            tools=_DUMMY_TOOLS,
+            deadline=time.monotonic() + 10.0,
+        )
+        assert "0.88" in json.dumps(rep.calls)
+        tel = gw.telemetry()
+        assert tel["early_live_s2_hits"] == 0
+        assert tel["early_live_s2_rejected_stale"] == 1
+        assert tel["early_live_s2_reject_hist"].get("consume_precommit_drift", 0) == 1
+    finally:
+        gw.close()
