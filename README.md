@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_Upstream-0_Lines_Diff-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/Observation-Pure_RGB_(No_Depth)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/Tests-338_Passing-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-388_Passing-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -105,6 +105,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 | **Official 96-Ep Stratified** (A800, 8 GPUs) | **RoboDive v3 (CAG Baseline, 4-Slot + FastJoin, `$0` Cloud)** | **25.0% (24/96)** | -2.1pp (`object 50.0%`, `BASE 50.0%`) | **183.3s `[124.3s]`** | **1.59× / 1.76×** | `coverage_ratio 1.63×` (`0.73s < 1.20s`); `60` hits; `39.4% <2.0s`; `0` anomalies (`3,945` slots) |
 | **Official 96-Ep Stratified** (A800, 8 GPUs) | RoboDive v3 (Hybrid Dual-Backend S1: Cloud BoK + Local 27B CAG) | 22.9% (22/96) | -4.2pp (`goal 33.3%`, `object 33.3%`) | 198.6s `[137.2s]` | 1.47× / 1.59× | `557/558` (99.8%) Cloud S1 OK; `78` local CAG hits (`HITS>0: 24.0% > HITS==0: 21.7%`); `0` anomalies |
 | **Official 96-Ep Stratified** (A800, 8 GPUs) | **RoboDive v3 (Multi-Effort Thinking BoK + Hybrid Dual-Backend S1 + Dedicated Fallback Budget)** | **29.2% (28/96)** | **+2.1pp (+2 wins)** | **245.0s `[186.0s]`** | **1.19× / 1.18×** | **All-time Official 96-ep SR record (`+2.1pp` vs. Native, `+4.2pp` vs. prior records!)**; `libero_goal 37.5%`, `object 33.3%`, **`libero_10 20.8%` (`2.5×`)**, **`Dynamic 35.9%`**; `587/587` (100%) BoK OK (`24/24` fallback rescues); `0` anomalies |
+| **Official 96-Ep Stratified** (A800, 8 GPUs) | **RoboDive v3 (Multi-Effort BoK + Head-Start Early Live-S2 + Hybrid S1)** | 24.0% (23/96) | -3.1pp (`object 37.5%` tied best) | **236.3s `[157.1s]`** | **1.23× / 1.39×** | **Fastest Multi-Effort A800 wall clock (`-28.9s` SuccMean vs. prior)**; first LIBERO head-start merges (`3`, `8.7s` honest overlap), `5.5×` fewer non-plain-look cancels, `578/578` (100%) BoK OK, `0` anomalies |
 | **Paired 24-Ep** (A800) | HexaShell (Native Serial Baseline) | 20.8% (5/24) | — | 217.9s `[165.3s]` | 1.00× / 1.00× | Same-hardware paired baseline |
 | **Paired 24-Ep** (A800) | **RoboDive v3 (Hybrid Fast-MC + Local 27B S1)** | **33.3% (8/24)** | **+12.5pp** | 187.4s `[127.2s]` | 1.16× / 1.30× | `227/227` S1; `10` hits (`74.7s`); `$0` cloud |
 | **Paired 24-Ep** (A800) | **RoboDive v3 (Unstarved BoK CAG, Local 27B S1)** | **25.0% (6/24)** | **+4.2pp** (`BASE 50.0%`) | **179.9s `[133.9s]`** | **1.21× / 1.23×** | `bok_skip` halved to `11.5%`; `supply_p50 = 0.416s`; `0` anomalies |
@@ -124,6 +125,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 | **RoboDive v3 (Cloud S1, Fast-Profile)** | **20.6% (7/34)** | **+3.0pp** | **740.9s `[535.5s]`** | **1.51× / 2.09×** | `187` hits (`806.0s` saved) |
 | **RoboDive v3 (Multi-Effort Thinking BoK + Streaming-Join CAG, Local 27B S1, `$0` Cloud)** | **23.5% (8/34)** | **+5.9pp (+2 wins)** | **940.7s `[495.8s]`** | **1.19× / 2.25×** | **All-time `$0`-cloud RoboDojo SR record (`+5.9pp` vs. Native, `+2.9pp` vs. prior `$0` record!)**; `738/738` (100%) local S1 (`423 ms`); `HITS>0: 27.8%` vs. `HITS==0: 18.8%` (`+9.0pp`, **`JOIN>0: 36.4%`**); `58.1% <2.0s`; `0` anomalies |
 | **RoboDive v3 (Multi-Effort Thinking BoK + Hybrid Dual-Backend S1 + Dedicated Fallback Budget)** | **26.5% (9/34)** | **+8.9pp (+3 wins)** | 1,044.8s `[707.7s]` | 1.07× / 1.58× | **All-time official RoboDojo SR record (`+8.9pp` vs. Native, `+5.9pp` vs. all prior records; 4 first-time solved tasks!)**; `852/853` (99.9%) BoK OK (`58` reserved local fallback rescues); `HITS>0: 33.3%` vs. `HITS==0: 24.0%` (`+9.3pp` causal CAG lift); `intra_p50 = 2.2 ms` (`gap_p50 = 4 ms`, `53.9% <2.0s`, honest `cross_turn_p50 = 22.04s`); `0` anomalies |
+| **RoboDive v3 (Multi-Effort BoK + Head-Start Early Live-S2 + Hybrid S1)** | **20.6% (7/34)** | **+3.0pp** | 1,057.3s `[699.0s]` | 1.06× / 1.60× | **`11×` Early Live-S2 commit/merge surge (`6` hits + `5` head-start merges, `22.3s` honest overlap, `+10.1pp` causal lift)**; `32×` lower spurious cancels (`1.9%`), `822/822` (100%) BoK OK, `0` anomalies |
 
 ### 4. Serving Latency Profile & Empirical Design Findings
 
@@ -158,7 +160,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 │   ├── async_rtc.py                            # Async RTC runtime & candidate lifecycle management
 │   ├── vision_ik.py                            # Multi-view pure-RGB 3D trajectory overlay projection & IK checks
 │   └── admission.py                            # Request admission & budget controls
-├── tests/                                      # Unit & regression test suite (298 RoboDive v3 tests passing, 100% offline)
+├── tests/                                      # Unit & regression test suite (388 RoboDive v3 tests passing, 100% offline)
 ├── hexashell/                                  # Unmodified upstream HexaShell (Apache-2.0, 0 diff)
 ├── robodive_v2/                                # Preserved RoboDive v2 baseline modules
 ├── README.md                                   # English README (this file)
