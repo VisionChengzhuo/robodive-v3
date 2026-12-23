@@ -937,3 +937,220 @@ def test_w8_r2_astra_hardening_guards() -> None:
             await cli.close()
 
     asyncio.run(_run_d_harden())
+
+
+def test_w81_empty_pool_fast_precheck_and_late_retry() -> None:
+    """CAG.1A: Empty pool returns False in O(1) without locking HWM or incrementing launches;
+    once a candidate lands in pool, retry succeeds and commits <1ms post-arrival!"""
+    local_s1 = _FakeLocalS1(pre_s1_delay_s=0.05)
+    eng = _make_engine(local_s1, pre_s1=True, pre_s1_max_drift_m=0.035)
+    try:
+        eng.scheduler.arm()
+        eng.scheduler.update_conversation_context(
+            [{"role": "user", "content": "pick"}],
+            [{"type": "function", "function": {"name": "python"}}],
+            task_description="pick",
+            turn_seq=1,
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            active_summary="goto(0.50,0.10,0.20)",
+            committed=True,
+        )
+        snap = eng.scheduler.publish_live_obs(
+            primary_rgb=_dummy_rgb(120),
+            wrist_rgb=_dummy_rgb(140),
+            tcp_xyz=(0.48, 0.10, 0.20),
+            holding=False,
+            motion_seq=41,
+            is_in_motion=True,
+        )
+        # 1) Pool empty -> O(1) lock-free pre-check returns False; launches stays 0!
+        assert eng.pool.has_ready_candidate_fast() is False
+        assert eng.pool.has_ready_candidate_fast(expected_hard_epoch=snap.hard_epoch) is False
+        assert eng.pool.has_ready_candidate_fast(expected_hard_epoch=True) is False  # type: ignore[arg-type]
+        assert eng.launch_pre_arrival_s1(snap, (0.50, 0.10, 0.20), 41, False, 1, eta_rem_s=0.45) is False
+        assert eng.telemetry()["inmotion_pre_s1_launches"] == 0
+
+        # 2) Stale-epoch candidate -> has_ready_candidate_fast(expected_hard_epoch=snap.hard_epoch) still False!
+        stale_cand = _make_cand(
+            "cag-w81-stale",
+            code="robot.goto((0.55, 0.10, 0.30))",
+            hard_epoch=max(0, snap.hard_epoch - 1),
+            obs_epoch=snap.obs_epoch,
+            turn_seq=1,
+            motion_seq=41,
+            tcp_at_spawn=(0.48, 0.10, 0.20),
+            holding_at_spawn=False,
+        )
+        if snap.hard_epoch > 0:
+            ok_st, _ = eng.pool.admit(stale_cand)
+            assert ok_st is True
+            assert eng.pool.has_ready_candidate_fast() is True
+            assert eng.pool.has_ready_candidate_fast(expected_hard_epoch=snap.hard_epoch) is False
+            assert eng.launch_pre_arrival_s1(snap, (0.50, 0.10, 0.20), 41, False, 1, eta_rem_s=0.35) is False
+            assert eng.telemetry()["inmotion_pre_s1_launches"] == 0
+            eng.pool.drain_below_hard_epoch(snap.hard_epoch)
+            assert eng.pool.has_ready_candidate_fast() is False
+
+        # 3) Candidate lands 0.15s later -> retry succeeds and hits <1ms post-arrival!
+        fresh_cand = _make_cand(
+            "cag-w81-ready",
+            code="robot.goto((0.58, 0.10, 0.32))",
+            hard_epoch=snap.hard_epoch,
+            obs_epoch=snap.obs_epoch,
+            turn_seq=1,
+            motion_seq=41,
+            tcp_at_spawn=(0.48, 0.10, 0.20),
+            holding_at_spawn=False,
+        )
+        ok_f, _ = eng.pool.admit(fresh_cand)
+        assert ok_f is True
+        assert eng.pool.has_ready_candidate_fast(expected_hard_epoch=snap.hard_epoch) is True
+        assert eng.launch_pre_arrival_s1(snap, (0.50, 0.10, 0.20), 41, False, 1, eta_rem_s=0.30) is True
+        t_dl = time.monotonic() + 1.0
+        while eng._pre_s1_handle is not None and not eng._pre_s1_handle.done_event.is_set() and time.monotonic() < t_dl:
+            time.sleep(0.005)
+
+        eng.scheduler.record_motion_outcome(
+            motion_seq=41, duration_s=0.5, reached=True, blocked=False, origin_hard_epoch=snap.hard_epoch
+        )
+        eng.scheduler.publish_live_obs(
+            primary_rgb=_dummy_rgb(140),
+            tcp_xyz=(0.502, 0.100, 0.200),
+            holding=False,
+            motion_seq=41,
+            is_in_motion=False,
+        )
+        res = eng.consume_best(
+            turn_seq=2,
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            post_state_info={"tcp_xyz": (0.502, 0.100, 0.200), "holding": False},
+            estimated_live_s2_s=5.0,
+            tool_completion_ok=True,
+        )
+        assert res.hit is True
+        assert res.source == "cag_inmotion_pre_s1"
+        assert res.chosen is not None and res.chosen.req_id == "cag-w81-ready"
+        assert eng.pool.has_ready_candidate_fast() is False  # Consumed -> fast meta synced to 0!
+        tel = eng.telemetry()
+        assert tel["inmotion_pre_s1_launches"] == 1
+        assert tel["inmotion_pre_s1_hits"] == 1
+        assert tel["inmotion_pre_s1_reject_hist"] == {}
+    finally:
+        eng.close()
+
+
+def test_w81_pre_s1_empty_pool_worker_reject_accounting() -> None:
+    """CAG.1A: If pool has an entry that fails worker `select_eligible()` (e.g. IK reject), worker records
+    `pre_s1_empty_pool` in `inmotion_pre_s1_reject_hist` (zero unaccounted launches!) and rolls back HWM for retry."""
+    allow_ik = [False]
+    local_s1 = _FakeLocalS1(pre_s1_delay_s=0.02)
+    eng = _make_engine(
+        local_s1,
+        pre_s1=True,
+        ik_check_fn=lambda target_xyz, angles_deg=None, arm=None: {"ok": bool(allow_ik[0])},
+    )
+    try:
+        _prime_engine_motion_and_pool(eng, motion_seq=45, turn_seq=1)
+        snap = eng.scheduler.latest_snapshot()
+        assert snap is not None
+        assert eng.pool.has_ready_candidate_fast(expected_hard_epoch=snap.hard_epoch) is True
+        assert eng.launch_pre_arrival_s1(snap, (0.50, 0.10, 0.20), 45, False, 1, eta_rem_s=0.40) is True
+        # Wait for worker to find 0 IK-valid cands, detach handle, roll back HWM, and record `pre_s1_empty_pool`!
+        t_dl = time.monotonic() + 1.5
+        while eng._pre_s1_handle is not None and time.monotonic() < t_dl:
+            time.sleep(0.005)
+        assert eng._pre_s1_handle is None
+        tel1 = eng.telemetry()
+        assert tel1["inmotion_pre_s1_launches"] == 1
+        assert tel1["inmotion_pre_s1_hits"] == 0
+        assert tel1["inmotion_pre_s1_reject_hist"] == {"pre_s1_empty_pool": 1}
+
+        # Now add an IK-valid candidate and retry on the SAME `(hard_epoch, motion_seq)` (HWM was rolled back!)
+        allow_ik[0] = True
+        good_cand = _make_cand(
+            "cag-w81-retry-ok",
+            code="robot.goto((0.56, 0.12, 0.30))",
+            hard_epoch=snap.hard_epoch,
+            obs_epoch=snap.obs_epoch,
+            turn_seq=1,
+            motion_seq=45,
+            tcp_at_spawn=(0.48, 0.10, 0.20),
+            holding_at_spawn=False,
+        )
+        ok_g, _ = eng.pool.admit(good_cand)
+        assert ok_g is True
+        assert eng.launch_pre_arrival_s1(snap, (0.50, 0.10, 0.20), 45, False, 1, eta_rem_s=0.25) is True
+        t_dl2 = time.monotonic() + 1.5
+        while eng._pre_s1_handle is not None and not eng._pre_s1_handle.done_event.is_set() and time.monotonic() < t_dl2:
+            time.sleep(0.005)
+        eng.scheduler.record_motion_outcome(
+            motion_seq=45, duration_s=0.5, reached=True, blocked=False, origin_hard_epoch=snap.hard_epoch
+        )
+        eng.scheduler.publish_live_obs(
+            primary_rgb=_dummy_rgb(130),
+            tcp_xyz=(0.501, 0.100, 0.200),
+            holding=False,
+            motion_seq=45,
+            is_in_motion=False,
+        )
+        res = eng.consume_best(
+            turn_seq=2,
+            active_code="robot.goto((0.50, 0.10, 0.20))",
+            post_state_info={"tcp_xyz": (0.501, 0.100, 0.200), "holding": False},
+            estimated_live_s2_s=5.0,
+            tool_completion_ok=True,
+        )
+        assert res.hit is True
+        tel2 = eng.telemetry()
+        assert tel2["inmotion_pre_s1_launches"] == 2
+        assert tel2["inmotion_pre_s1_hits"] == 1
+        assert tel2["inmotion_pre_s1_reject_hist"] == {"pre_s1_empty_pool": 1}
+        assert tel2["inmotion_pre_s1_launches"] == tel2["inmotion_pre_s1_hits"] + sum(
+            tel2["inmotion_pre_s1_reject_hist"].values()
+        )
+    finally:
+        eng.close()
+
+
+def test_w81_visual_watchdog_calibration_telemetry() -> None:
+    """CAG.1A: Verify A2 Visual Watchdog exports exact `ok / timeouts / errors / max_p_anom / p_anom_ge_50`
+    calibration metrics with ZERO preemption behavior change!"""
+    verdicts = [
+        # 1) Genuine ok (p_anom = 0.12) -> ok += 1, max = 0.12, ge_50 = 0
+        SelectionVerdict(choice="ok", probs={"ok": 0.88, "anomaly": 0.12}, confidence=0.88, reason="ok_local_vlm"),
+        # 2) Genuine anomaly below 0.85 threshold (p_anom = 0.62) -> ok += 1, max = 0.62, ge_50 += 1, preempts = 0!
+        SelectionVerdict(choice="anomaly", probs={"ok": 0.38, "anomaly": 0.62}, confidence=0.62, reason="ok_local_vlm"),
+        # 3) Timed-out verdict -> timeouts += 1 (NOT ok!)
+        SelectionVerdict(choice="ok", probs={"ok": 1.0, "anomaly": 0.0}, confidence=1.0, timed_out=True, reason="TimeoutError"),
+        # 4) Fail-safe missing_required_logprobs verdict -> errors += 1 (NOT ok!)
+        SelectionVerdict(choice="ok", probs={"ok": 1.0, "anomaly": 0.0}, confidence=1.0, timed_out=False, reason="missing_required_logprobs"),
+        # 5) Custom non-error reason ("visual_anomaly") -> MUST still count as ok & advance streak (zero preemption change!)
+        SelectionVerdict(choice="anomaly", probs={"ok": 0.09, "anomaly": 0.91}, confidence=0.91, reason="visual_anomaly"),
+    ]
+    local_s1 = _FakeLocalS1(watchdog_verdicts=verdicts, watchdog_delay_s=0.01)
+    eng = _make_engine(local_s1, pre_s1=False, visual_preempt=True, preempt_conf=0.85, preempt_streak=2)
+    try:
+        _prime_engine_motion_and_pool(eng, motion_seq=51, turn_seq=1)
+        snap = eng.scheduler.latest_snapshot()
+        assert snap is not None and snap.primary_rgb is not None
+        jpeg_b = _dummy_jpeg_bytes(115)
+
+        for inp in (snap.primary_rgb, jpeg_b, jpeg_b, snap.primary_rgb, "not-valid-base64!!!", snap.primary_rgb):
+            assert eng.submit_inmotion_visual_check(inp, "pick block", {"holding": True}, 51) is True
+            t_dl = time.monotonic() + 1.5
+            while eng._watchdog_inflight and time.monotonic() < t_dl:
+                time.sleep(0.005)
+            assert not eng._watchdog_inflight
+
+        assert eng.poll_inmotion_visual_preempt(51) == (False, "", 0.0)
+        assert eng._watchdog_streak == 1  # Non-error reason "visual_anomaly" preserved streak=1!
+        tel = eng.telemetry()
+        assert tel["inmotion_visual_checks"] == 6
+        assert tel["inmotion_visual_preempts"] == 0
+        assert tel["inmotion_visual_ok"] == 3
+        assert tel["inmotion_visual_timeouts"] == 1
+        assert tel["inmotion_visual_errors"] == 2  # missing_required_logprobs + corrupt base64 decode
+        assert tel["inmotion_visual_max_p_anom"] == pytest.approx(0.91, abs=1e-4)
+        assert tel["inmotion_visual_p_anom_ge_50"] == 2
+    finally:
+        eng.close()

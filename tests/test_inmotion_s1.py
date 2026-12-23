@@ -811,3 +811,186 @@ def test_w8b_r2_p1_2_to_p1_5_floor_chunk_throttle_partial_and_containment(monkey
     res_p15b = proxy_p15b.dispatch("goto", ("right", [0.14, 0.20, 0.30]), {})
     assert eta_boom_n[0] >= 1, "Expected speculative ETA exception to fire and be contained"
     assert getattr(res_p15b, "reached", False) is True
+
+
+def test_w81b_ast_gate_guarded_if_state_test_and_prior_perception() -> None:
+    """CAG.1B : Verify guarded `if` AST extensions & strict fail-closed bounds:
+    - Real RoboDojo `if robot.state().right.holding:` test allowed (zero-arg allowlisted state attrs only).
+    - Depth-4/5 linear `if m.ok:` / `if g.holding:` chains allowed under capped Pre-S1 budget (`max_if_depth=5, max_paths=16`)
+      while preserving default CAG `max_if_depth=3, max_paths=8` parity.
+    - Leading top-level prior perception (`look`/`find`/`measure`) BEFORE first motion allowed ONLY when
+      `allow_prior_perception=True` (Pre-Arrival S1), NEVER for Early Live-S2 (`False`), and NEVER after any motion."""
+    fn = PreemptibleSessionProxy._is_final_early_s2_motion_in_cell
+
+    # 1. Real 5kpro play_stacking_toy t=76: `if robot.state().right.holding:`
+    state_if = (
+        "if robot.state().right.holding:\n"
+        "    robot.goto('right', (0.033, -0.217, 0.90), pitch=90, yaw=90, gentle=True)\n"
+        "    robot.goto('right', (0.033, -0.217, 0.840), pitch=90, yaw=90, contact=True)\n"
+        "    robot.gripper('right', 'open')\n"
+        "    robot.goto('right', (0.247, -0.056, 0.87), pitch=90, yaw=0, grip='open')\n"
+        "else:\n"
+        "    print('star not held')\n"
+    )
+    assert fn(state_if, 2) is False
+    assert fn(state_if, 3) is True
+    assert fn("if not robot.state().left.holding and robot.state().holding:\n    robot.goto((0.1, 0.2, 0.3))\n", 0) is True
+    # Fail-closed state tests (args, unknown attr, shadowed `state`, `robot.things`)
+    assert fn("if robot.state('bad').holding:\n    robot.goto((0.1, 0.2, 0.3))\n", 0) is False
+    assert fn("if robot.state().evil_prop:\n    robot.goto((0.1, 0.2, 0.3))\n", 0) is False
+    assert fn("state = evil\nif state().holding:\n    robot.goto((0.1, 0.2, 0.3))\n", 0) is False
+    assert fn("if robot.things:\n    robot.goto((0.1, 0.2, 0.3))\n", 0) is False
+
+    # 2. Real 5kpro3 put_bottles t=27: depth-4 linear `if m.ok:` / `if g.holding:` chain
+    depth4_chain = (
+        "m=robot.goto('left',(-0.066,-0.299,0.95),pitch=90,yaw=16,grip='open'); print(m)\n"
+        "if m.ok:\n"
+        "    m=robot.goto('left',(-0.066,-0.299,0.792),pitch=90,yaw=16,grip='open'); print(m)\n"
+        "    if m.ok:\n"
+        "        g=robot.gripper('left','close'); print(g)\n"
+        "        if g.holding:\n"
+        "            m=robot.goto('left',(-0.066,-0.299,0.95),pitch=90,yaw=16); print(m)\n"
+        "            if m.ok:\n"
+        "                m=robot.goto('left',(-0.2,-0.25,1.0),pitch=60,yaw=0); print(m)\n"
+    )
+    assert fn(depth4_chain, 4) is False  # Default CAG depth=3 parity preserved!
+    assert fn(depth4_chain, 4, max_if_depth=5, max_paths=16) is True
+    assert fn(depth4_chain, 3, max_if_depth=5, max_paths=16) is False  # Non-final goto rejected!
+    # Hard caps & strict type validation
+    assert fn(depth4_chain, 4, max_if_depth=6, max_paths=16) is False
+    assert fn(depth4_chain, 4, max_if_depth=5, max_paths=17) is False
+    assert fn(depth4_chain, 4, max_if_depth=True, max_paths=16) is False  # type: ignore[arg-type]
+    assert fn(depth4_chain, 4, allow_prior_perception=1) is False  # type: ignore[arg-type]
+
+    # 3. Real 5kpro classify_objects t=40 & play_stacking_toy t=45: leading prior perception BEFORE motions
+    leading_look = (
+        "robot.look('head')\n"
+        "robot.goto('right',(0.148,-0.184,0.89),pitch=90,yaw=6,grip='open')\n"
+        "robot.goto('right',(0.148,-0.184,0.779),pitch=90,yaw=6,grip='open')\n"
+        "g=robot.gripper('right','close'); print(g)\n"
+        "if g.holding: robot.goto('right',by=(0,0,0.11),grip='close')\n"
+    )
+    assert fn(leading_look, 3) is False  # Early-S2 keeps strict whole-cell perception-free!
+    assert fn(leading_look, 3, allow_prior_perception=True) is True
+    assert fn(leading_look, 2, allow_prior_perception=True) is False
+
+    leading_find_measure = (
+        "t=robot.find('head','yellow square')[1]; robot.measure(t)\n"
+        "robot.goto('left',(-0.419,-0.064,0.779),pitch=90,yaw=-13,grip='open')\n"
+        "g=robot.gripper('left','close'); print(g)\n"
+        "if g.holding: robot.goto('left',(-0.419,-0.064,0.89),pitch=90,yaw=-13)\n"
+    )
+    assert fn(leading_find_measure, 2) is False
+    assert fn(leading_find_measure, 2, allow_prior_perception=True) is True
+    assert fn(leading_find_measure, 1, allow_prior_perception=True) is False
+
+    # Strict fail-closed rejection EVEN when `allow_prior_perception=True`:
+    # (a) Trailing perception after final goto
+    assert fn("robot.goto('left',(-0.1,-0.2,0.9))\nprint(robot.measure('doll'))\n", 0, allow_prior_perception=True) is False
+    assert fn("robot.goto('left',(-0.1,-0.2,0.9))\nrobot.find('head','doll')\n", 0, allow_prior_perception=True) is False
+    assert fn("robot.goto('left',(-0.1,-0.2,0.9))\nrobot.look('head', grid=True)\n", 0, allow_prior_perception=True) is False
+    # [guard]: Leading `look(..., grid=True/crop=...)` MUST stay fail-closed even with `allow_prior_perception=True`!
+    assert fn("robot.look('head', grid=True)\nrobot.goto('left',(-0.1,-0.2,0.9))\n", 0, allow_prior_perception=True) is False
+    assert fn("robot.look('head', crop=(0,0,10,10))\nrobot.goto('left',(-0.1,-0.2,0.9))\n", 0, allow_prior_perception=True) is False
+    # (b) Interleaved perception between motions
+    assert fn("robot.goto('left',(-0.1,-0.2,0.9))\nrobot.measure('doll')\nrobot.goto('left',(-0.1,-0.2,0.8))\n", 1, allow_prior_perception=True) is False
+    # (c) Conditional perception inside `if`
+    assert fn("if flag:\n    robot.find('head','doll')\nrobot.goto('left',(-0.1,-0.2,0.9))\n", 0, allow_prior_perception=True) is False
+    # (d) Motion nested inside perception or untrusted attribute on perception result
+    assert fn("robot.measure(robot.goto('left',(-0.1,-0.2,0.9)))\n", 0, allow_prior_perception=True) is False
+    assert fn("t = robot.find('head','doll')[0]\nif t.ok:\n    robot.goto('left',(-0.1,-0.2,0.9))\n", 0, allow_prior_perception=True) is False
+    # (e) Pure perception cell with zero motions
+    assert fn("t = robot.find('head','doll')[0]\nrobot.measure(t)\n", 0, allow_prior_perception=True) is False
+
+
+def test_w81b_relative_by_goto_pre_s1_and_fail_closed_parsing() -> None:
+    """CAG.1B : Real `hexashell` relative `goto('right', None, by=(0,0,0.10))` post-grasp lifts
+    resolve `expected_target_xyz = tcp + by` (or `base_xyz + by`), stay atomic single-shot (preserving original
+    `(args, kwargs)` verbatim), and trigger Pre-Arrival In-Motion S1 cleanly; malformed `by=` stays fail-closed!"""
+    # 1. Exact real `hexashell/robot/proxy.py:64` dual-arm dispatch: `args=('right', None), kwargs={'by': (0,0,0.10), 'grip': 'close'}`
+    steps = [(0.10, 0.20, 0.30 + 0.02 * i) for i in range(6)]  # 0.30 -> 0.40 (10cm lift!)
+    sess = _MockRoboDojoSession(steps, step_sleep_s=0.04, holding=True)
+    orig_sess_disp = sess.dispatch
+
+    def _dual_state_disp(name: str, args: tuple, kwargs: dict) -> Any:
+        if name == "state":
+            r_arm = SimpleNamespace(at=sess.current_tcp, holding=sess.holding)
+            l_arm = SimpleNamespace(at=(0.0, 0.0, 0.0), holding=False)
+            return SimpleNamespace(
+                at=sess.current_tcp,
+                holding=sess.holding,
+                arms={"right": r_arm, "left": l_arm},
+                right=r_arm,
+                left=l_arm,
+            )
+        return orig_sess_disp(name, args, kwargs)
+
+    sess.dispatch = _dual_state_disp  # type: ignore[method-assign]
+    cag = _Wave8FakeCag(
+        pre_s1_enabled=True,
+        pre_s1_lead_s=0.6,
+        active_code="robot.look('head')\nif robot.state().right.holding: robot.goto('right', by=(0, 0, 0.10), grip='close')",
+    )
+    cag._snap.holding = True
+    cag._snap.arms_holding = {"right": True}
+    # Force chunk_m=0.04, max_chunks=2 to prove `by=` stays strictly atomic single-shot (1 goto dispatch, original args/kw intact)!
+    proxy = PreemptibleSessionProxy(
+        sess,
+        streamer_getter=lambda: None,
+        cag_getter=lambda: cag,
+        inflight_sample_period_s=0.05,
+        chunk_m=0.04,
+        max_chunks=2,
+    )
+    res = proxy.dispatch(
+        "goto",
+        ("right", None),
+        {"by": (0.0, 0.0, 0.10), "pitch": None, "yaw": None, "roll": None, "grip": "close", "dry_run": False},
+    )
+    assert getattr(res, "reached", False) is True
+    goto_calls = [(a, kw) for (nm, a, kw) in sess.dispatched if nm == "goto"]
+    assert len(goto_calls) == 1, f"Relative by= goto must stay atomic single-shot, got {len(goto_calls)}"
+    assert goto_calls[0][0] == ("right", None)
+    assert goto_calls[0][1]["by"] == (0.0, 0.0, 0.10)
+    assert len(cag.pre_s1_launches) == 1, f"Expected Pre-Arrival S1 launch on relative by= lift, got {cag.pre_s1_launches}"
+    tgt = cag.pre_s1_launches[0]["expected_target_xyz"]
+    assert abs(tgt[0] - 0.10) < 1e-6 and abs(tgt[1] - 0.20) < 1e-6 and abs(tgt[2] - 0.40) < 1e-6
+
+    # 2. Direct parser checks: dual-arm base+by, single-arm (None,)+by, and fail-closed invalid forms
+    assert proxy._parse_goto_relative_by(("right", (0.1, 0.2, 0.3)), {"by": (0.0, 0.0, 0.05)}) == (
+        "right",
+        (0.1, 0.2, 0.3),
+        (0.0, 0.0, 0.05),
+    )
+    assert proxy._parse_goto_relative_by(("left",), {"by": [0.0, 0.0, 0.10]}) == ("left", None, (0.0, 0.0, 0.10))
+    assert proxy._parse_goto_relative_by(("both", None), {"by": (0.0, 0.0, 0.10)}) is None
+    assert proxy._parse_goto_relative_by(("right", SimpleNamespace(at=(0.1, 0.2, 0.3))), {"by": (0.0, 0.0, 0.10)}) is None
+    assert proxy._parse_goto_relative_by(("right", (0.1, 0.2, 0.3)), {"xyz": (0.1, 0.2, 0.3), "by": (0.0, 0.0, 0.1)}) is None
+    assert proxy._parse_goto_relative_by(("right", None), {"arm": "right", "by": (0.0, 0.0, 0.1)}) is None
+    # [guard]: Duplicate positional + keyword membership (including explicit None!) rejected fail-closed!
+    assert proxy._parse_goto_relative_by(("right", None), {"xyz": (0.1, 0.2, 0.3), "by": (0.0, 0.0, 0.1)}) is None
+    assert proxy._parse_goto_relative_by(("right", None), {"xyz": None, "by": (0.0, 0.0, 0.1)}) is None
+    assert proxy._parse_goto_relative_by(("right", None), {"arm": None, "by": (0.0, 0.0, 0.1)}) is None
+    assert proxy._parse_goto_relative_by(("right",), {"arm": None, "by": (0.0, 0.0, 0.1)}) is None
+    assert proxy._parse_goto_relative_by(("right", None), {"by": (False, 0.0, 0.1)}) is None
+    assert proxy._parse_goto_relative_by(("right", None), {"by": (float("nan"), 0.0, 0.1)}) is None
+
+    # Single-arm LIBERO session format: `(None,)` or `()`
+    class _SingleArmSess:
+        over = False
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            return SimpleNamespace(ok=True, at=(0.1, 0.2, 0.3), holding=False)
+
+    proxy_sa = PreemptibleSessionProxy(_SingleArmSess(), streamer_getter=lambda: None)
+    assert proxy_sa._is_dual is False
+    assert proxy_sa._parse_goto_relative_by((None,), {"by": (0.0, 0.0, 0.15)}) == (None, None, (0.0, 0.0, 0.15))
+    assert proxy_sa._parse_goto_relative_by((), {"by": (0.0, 0.0, 0.15)}) == (None, None, (0.0, 0.0, 0.15))
+    assert proxy_sa._parse_goto_relative_by(((0.1, 0.2, 0.3),), {"by": (0.0, 0.0, 0.15)}) == (
+        None,
+        (0.1, 0.2, 0.3),
+        (0.0, 0.0, 0.15),
+    )
+    assert proxy_sa._parse_goto_relative_by((None,), {"arm": "left", "by": (0.0, 0.0, 0.15)}) is None
+    assert proxy_sa._parse_goto_relative_by((None,), {"arm": None, "by": (0.0, 0.0, 0.15)}) is None
+    assert proxy_sa._parse_goto_relative_by((None,), {"xyz": (0.1, 0.2, 0.3), "by": (0.0, 0.0, 0.15)}) is None
+    assert proxy_sa._parse_goto_relative_by((None,), {"xyz": None, "by": (0.0, 0.0, 0.15)}) is None

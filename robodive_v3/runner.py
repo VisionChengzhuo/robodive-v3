@@ -426,6 +426,9 @@ _EARLY_S2_AST_MAX_NODES = 256
 _EARLY_S2_AST_MAX_DEPTH = 16
 _EARLY_S2_AST_MAX_IF_DEPTH = 3
 _EARLY_S2_AST_MAX_PATHS = 8
+_EARLY_S2_AST_MAX_IF_DEPTH_HARD_CAP = 5
+_EARLY_S2_AST_MAX_PATHS_HARD_CAP = 16
+_EARLY_S2_AST_PRIOR_PERCEP_OPS = frozenset({"find", "measure", "to_world", "to_pixel"})
 _LEDGER_ALLOWED_OPS = frozenset(
     {"goto", "gripper", "both", "home", "arc", "push_arc", "look", "find", "measure", "look_crop", "to_world", "to_pixel", "things", "wait", "none"}
 )
@@ -970,18 +973,36 @@ class PreemptibleSessionProxy:
         return new_pt, new_ang, obs_ts
 
     @staticmethod
-    def _is_final_early_s2_motion_in_cell(active_code: Any, call_idx: int) -> bool:
-        """CAG module (Strict Bounded Perception-Free Statement & Terminal-Branch Allowlist — Fail-Closed):
+    def _is_final_early_s2_motion_in_cell(
+        active_code: Any,
+        call_idx: int,
+        *,
+        allow_prior_perception: bool = False,
+        max_if_depth: int = _EARLY_S2_AST_MAX_IF_DEPTH,
+        max_paths: int = _EARLY_S2_AST_MAX_PATHS,
+    ) -> bool:
+        """CAG.5B + CAG.1B (Strict Bounded Terminal-Branch Allowlist — Fail-Closed):
         Returns True ONLY when `active_code` consists strictly of allowlisted `ast.Expr` / `ast.Assign` / `ast.Pass`
-        and bounded perception-free `ast.If` statements (<=256 AST nodes, expr depth <=16, if-depth <=3, paths <=8)
-        with zero loops/try/defs/perception, zero callable/receiver rebinding, allowlisted result/state data attrs
-        only (never arbitrary `@property` like `robot.things`), exact-arity scalar `math.*`, at most 1 non-`look`
+        and bounded perception-free `ast.If` statements (<=256 AST nodes, expr depth <=16, default if-depth <=3 &
+        paths <=8; capped <=5 / <=16 for Pre-Arrival S1 linear `if m.ok:` chains) with zero loops/try/defs,
+        zero callable/receiver rebinding, allowlisted result/state data attrs + zero-arg `robot.state()` attrs only
+        (never arbitrary `@property` like `robot.things`), exact-arity scalar `math.*`, at most 1 non-`look`
         robot call inside `print(...)`, trailing-only plain `look()` (`tile=<bool>`, `grid=False` only — `grid=True`
         remains fail-closed!), ZERO `ast.If` branching after `call_idx`, and EVERY path reaching `call_idx` terminates
-        its motion sequence at `call_idx` with `'goto'`."""
+        its motion sequence at `call_idx` with `'goto'`.
+        When `allow_prior_perception=True` (Pre-Arrival S1 ONLY — never Early Live-S2), strictly top-level
+        (`if_depth == 0`) leading perception setup (`look`/`find`/`measure`/`to_world`/`to_pixel`) BEFORE the first
+        physical motion op (`len(motion_ops) == 0`) is permitted while all post-motion/post-`call_idx` perception
+        remains strictly fail-closed."""
         if not isinstance(active_code, str) or not active_code.strip():
             return False
         if type(call_idx) is not int or call_idx < 0:
+            return False
+        if type(allow_prior_perception) is not bool:
+            return False
+        if type(max_if_depth) is not int or max_if_depth < 1 or max_if_depth > _EARLY_S2_AST_MAX_IF_DEPTH_HARD_CAP:
+            return False
+        if type(max_paths) is not int or max_paths < 1 or max_paths > _EARLY_S2_AST_MAX_PATHS_HARD_CAP:
             return False
         try:
             tree = ast.parse(active_code)
@@ -996,53 +1017,74 @@ class PreemptibleSessionProxy:
             if node_count > _EARLY_S2_AST_MAX_NODES:
                 return False
 
-        def _is_pure_value_expr(expr: ast.AST, depth: int, safe_result_vars: Set[str]) -> bool:
+        def _is_zero_arg_state_call(node: ast.AST, assigned_names: Set[str]) -> bool:
+            if not isinstance(node, ast.Call) or node.args or node.keywords:
+                return False
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in _EARLY_S2_AST_ROBOT_RECEIVERS
+                and node.func.attr == "state"
+            ):
+                return True
+            if isinstance(node.func, ast.Name) and node.func.id == "state" and "state" not in assigned_names:
+                return True
+            return False
+
+        def _is_pure_value_expr(
+            expr: ast.AST,
+            depth: int,
+            safe_result_vars: Set[str],
+            assigned_names: Optional[Set[str]] = None,
+        ) -> bool:
             if depth > _EARLY_S2_AST_MAX_DEPTH:
                 return False
             nd = depth + 1
+            anames = assigned_names if assigned_names is not None else set()
             if isinstance(expr, ast.Constant):
                 return True
             if isinstance(expr, ast.Name):
                 return expr.id not in _EARLY_S2_AST_ROBOT_RECEIVERS
             if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
-                return all(_is_pure_value_expr(e, nd, safe_result_vars) for e in expr.elts)
+                return all(_is_pure_value_expr(e, nd, safe_result_vars, anames) for e in expr.elts)
             if isinstance(expr, ast.Dict):
                 return all(
                     (
                         k is not None
-                        and _is_pure_value_expr(k, nd, safe_result_vars)
-                        and _is_pure_value_expr(v, nd, safe_result_vars)
+                        and _is_pure_value_expr(k, nd, safe_result_vars, anames)
+                        and _is_pure_value_expr(v, nd, safe_result_vars, anames)
                     )
                     for k, v in zip(expr.keys, expr.values)
                 )
             if isinstance(expr, ast.UnaryOp):
-                return _is_pure_value_expr(expr.operand, nd, safe_result_vars)
+                return _is_pure_value_expr(expr.operand, nd, safe_result_vars, anames)
             if isinstance(expr, ast.BinOp):
-                return _is_pure_value_expr(expr.left, nd, safe_result_vars) and _is_pure_value_expr(
-                    expr.right, nd, safe_result_vars
+                return _is_pure_value_expr(expr.left, nd, safe_result_vars, anames) and _is_pure_value_expr(
+                    expr.right, nd, safe_result_vars, anames
                 )
             if isinstance(expr, ast.BoolOp):
-                return all(_is_pure_value_expr(v, nd, safe_result_vars) for v in expr.values)
+                return all(_is_pure_value_expr(v, nd, safe_result_vars, anames) for v in expr.values)
             if isinstance(expr, ast.Compare):
                 return (
                     bool(expr.ops)
                     and all(isinstance(op, _EARLY_S2_AST_SAFE_CMP_OPS) for op in expr.ops)
-                    and _is_pure_value_expr(expr.left, nd, safe_result_vars)
-                    and all(_is_pure_value_expr(c, nd, safe_result_vars) for c in expr.comparators)
+                    and _is_pure_value_expr(expr.left, nd, safe_result_vars, anames)
+                    and all(_is_pure_value_expr(c, nd, safe_result_vars, anames) for c in expr.comparators)
                 )
             if isinstance(expr, ast.Subscript):
-                return _is_pure_value_expr(expr.value, nd, safe_result_vars) and _is_pure_value_expr(
-                    expr.slice, nd, safe_result_vars
+                return _is_pure_value_expr(expr.value, nd, safe_result_vars, anames) and _is_pure_value_expr(
+                    expr.slice, nd, safe_result_vars, anames
                 )
             if isinstance(expr, ast.Slice):
                 return (
-                    (expr.lower is None or _is_pure_value_expr(expr.lower, nd, safe_result_vars))
-                    and (expr.upper is None or _is_pure_value_expr(expr.upper, nd, safe_result_vars))
-                    and (expr.step is None or _is_pure_value_expr(expr.step, nd, safe_result_vars))
+                    (expr.lower is None or _is_pure_value_expr(expr.lower, nd, safe_result_vars, anames))
+                    and (expr.upper is None or _is_pure_value_expr(expr.upper, nd, safe_result_vars, anames))
+                    and (expr.step is None or _is_pure_value_expr(expr.step, nd, safe_result_vars, anames))
                 )
             if isinstance(expr, ast.Attribute):
-                # B-02 + CAG.5B: Forbid arbitrary `@property` side-effects (`robot.things`, unknown objs);
-                # allow ONLY `math.pi`/`math.e` OR allowlisted pure data fields on locally-assigned robot result vars!
+                # B-02 + CAG + CAG: Forbid arbitrary `@property` side-effects (`robot.things`, unknown objs);
+                # allow ONLY `math.pi`/`math.e`, allowlisted pure data fields on locally-assigned robot result vars,
+                # OR zero-arg read-only `robot.state().<attr>` / `robot.state().<left|right>.<attr>`!
                 if isinstance(expr.value, ast.Name):
                     if expr.value.id == "math" and expr.attr in _EARLY_S2_AST_MATH_CONSTS:
                         return True
@@ -1062,16 +1104,25 @@ class PreemptibleSessionProxy:
                     and expr.attr in _EARLY_S2_AST_RESULT_ATTRS
                 ):
                     return True
+                if expr.attr in _EARLY_S2_AST_STATE_ATTRS:
+                    if _is_zero_arg_state_call(expr.value, anames):
+                        return True
+                    if (
+                        isinstance(expr.value, ast.Attribute)
+                        and expr.value.attr in ("left", "right")
+                        and _is_zero_arg_state_call(expr.value.value, anames)
+                    ):
+                        return True
                 return False
             if isinstance(expr, ast.JoinedStr):
                 for val in expr.values:
                     if isinstance(val, ast.Constant):
                         continue
                     if isinstance(val, ast.FormattedValue):
-                        if not _is_pure_value_expr(val.value, nd, safe_result_vars):
+                        if not _is_pure_value_expr(val.value, nd, safe_result_vars, anames):
                             return False
                         if val.format_spec is not None and not _is_pure_value_expr(
-                            val.format_spec, nd, safe_result_vars
+                            val.format_spec, nd, safe_result_vars, anames
                         ):
                             return False
                     else:
@@ -1081,7 +1132,7 @@ class PreemptibleSessionProxy:
                 # N-01: Pure side-effect-free builtins or exact-arity scalar `math.*` ONLY (zero kwargs, zero *args, zero np ufuncs!)
                 if expr.keywords:
                     return False
-                if not all(_is_pure_value_expr(a, nd, safe_result_vars) for a in expr.args):
+                if not all(_is_pure_value_expr(a, nd, safe_result_vars, anames) for a in expr.args):
                     return False
                 if isinstance(expr.func, ast.Name):
                     return expr.func.id in _EARLY_S2_AST_PURE_BUILTINS
@@ -1091,6 +1142,45 @@ class PreemptibleSessionProxy:
                     if expr.func.attr in _EARLY_S2_AST_MATH_BINARY:
                         return len(expr.args) == 2
                 return False
+            return False
+
+        def _is_prior_percep_expr(
+            expr: ast.AST,
+            depth: int,
+            assigned_names: Set[str],
+            safe_result_vars: Set[str],
+        ) -> bool:
+            """CAG.1B: Strictly allowlisted top-level pre-motion perception expression
+            (`look`/`find`/`measure`/`to_world`/`to_pixel`, plus pure values / subscripting / nested `measure(find(...)[0])`).
+            NEVER allows motion ops, unknown calls, `*args`/`**kwargs`, or arbitrary `@property`."""
+            if depth > _EARLY_S2_AST_MAX_DEPTH:
+                return False
+            if _is_pure_value_expr(expr, depth, safe_result_vars, assigned_names):
+                return True
+            nd = depth + 1
+            if isinstance(expr, ast.Subscript):
+                return _is_prior_percep_expr(expr.value, nd, assigned_names, safe_result_vars) and _is_pure_value_expr(
+                    expr.slice, nd, safe_result_vars, assigned_names
+                )
+            if isinstance(expr, ast.Call):
+                cname_p: Optional[str] = None
+                if (
+                    isinstance(expr.func, ast.Attribute)
+                    and isinstance(expr.func.value, ast.Name)
+                    and expr.func.value.id in _EARLY_S2_AST_ROBOT_RECEIVERS
+                ):
+                    cname_p = expr.func.attr
+                elif isinstance(expr.func, ast.Name) and expr.func.id not in assigned_names:
+                    cname_p = expr.func.id
+                if cname_p not in _EARLY_S2_AST_PRIOR_PERCEP_OPS:
+                    return False
+                for a in expr.args:
+                    if isinstance(a, ast.Starred) or not _is_prior_percep_expr(a, nd, assigned_names, safe_result_vars):
+                        return False
+                for kw in expr.keywords:
+                    if kw.arg is None or not _is_prior_percep_expr(kw.value, nd, assigned_names, safe_result_vars):
+                        return False
+                return True
             return False
 
         def _parse_robot_call(
@@ -1115,7 +1205,7 @@ class PreemptibleSessionProxy:
             else:
                 return None
             if cname == "look":
-                # B-04 + CAG + CAG.5B: Allow 0–1 str literal positional arg and optional literal bool `tile=<bool>`
+                # B-04 + CAG + CAG: Allow 0–1 str literal positional arg and optional literal bool `tile=<bool>`
                 # or explicit default `grid=False` ONLY (`grid=True`, `crop`, `zoom`, `marks`, `masks`, `note` REJECTED)!
                 if len(call.args) > 1:
                     return None
@@ -1139,11 +1229,11 @@ class PreemptibleSessionProxy:
                 return ("look", False)
             if cname not in _EARLY_S2_AST_MOTION_OPS and cname not in _PASSIVE_READONLY_OPS:
                 return None
-            if not all(_is_pure_value_expr(a, 0, safe_result_vars) for a in call.args):
+            if not all(_is_pure_value_expr(a, 0, safe_result_vars, assigned_names) for a in call.args):
                 return None
             is_dry = False
             for kw in call.keywords:
-                if kw.arg is None or not _is_pure_value_expr(kw.value, 0, safe_result_vars):
+                if kw.arg is None or not _is_pure_value_expr(kw.value, 0, safe_result_vars, assigned_names):
                     return None
                 if cname in _EARLY_S2_AST_MOTION_OPS and kw.arg == "dry_run":
                     if isinstance(kw.value, ast.Constant):
@@ -1166,7 +1256,7 @@ class PreemptibleSessionProxy:
             rc = _parse_robot_call(node, assigned_names, safe_result_vars)
             if rc is not None:
                 return rc
-            # CAG.5B: Allow pure read-only `robot.state().left` / `robot.state().holding` / `robot.state().left.holding`
+            # CAG: Allow pure read-only `robot.state().left` / `robot.state().holding` / `robot.state().left.holding`
             if isinstance(node, ast.Attribute) and node.attr in _EARLY_S2_AST_STATE_ATTRS:
                 inner = node.value
                 rc_in = _parse_robot_call(inner, assigned_names, safe_result_vars)
@@ -1206,23 +1296,31 @@ class PreemptibleSessionProxy:
                 motion_ops.append(cname)
             return True
 
-        def _step_simple_stmt(stmt: ast.stmt, st: List[Any]) -> bool:
+        def _step_simple_stmt(stmt: ast.stmt, st: List[Any], if_depth: int) -> bool:
             assigned_names: Set[str] = st[0]
             safe_result_vars: Set[str] = st[1]
+            prior_percep_ok = bool(allow_prior_perception and if_depth == 0 and len(st[2]) == 0)
             if isinstance(stmt, ast.Assign):
                 lhs_names: List[str] = []
                 if not stmt.targets or not all(_extract_assign_names(t, lhs_names) for t in stmt.targets):
                     return False
                 rc = _parse_robot_call_or_state_attr(stmt.value, assigned_names, safe_result_vars)
                 if rc is not None:
-                    if not _record_robot_call(rc, st):
-                        return False
-                    # Only simple `x = robot.op(...)` bindings produce a typed robot result var
-                    if all(isinstance(t, ast.Name) for t in stmt.targets) and rc[0] != "look":
-                        safe_result_vars.update(lhs_names)
-                    else:
+                    if rc[0] == "look" and prior_percep_ok:
+                        # Leading `look(...)` before any motion op (does not set trailing `seen_look`).
                         safe_result_vars.difference_update(lhs_names)
-                elif _is_pure_value_expr(stmt.value, 0, safe_result_vars):
+                    else:
+                        if not _record_robot_call(rc, st):
+                            return False
+                        # Only simple `x = robot.op(...)` bindings produce a typed robot result var
+                        if all(isinstance(t, ast.Name) for t in stmt.targets) and rc[0] != "look":
+                            safe_result_vars.update(lhs_names)
+                        else:
+                            safe_result_vars.difference_update(lhs_names)
+                elif _is_pure_value_expr(stmt.value, 0, safe_result_vars, assigned_names):
+                    safe_result_vars.difference_update(lhs_names)
+                elif prior_percep_ok and _is_prior_percep_expr(stmt.value, 0, assigned_names, safe_result_vars):
+                    # Untrusted perception result object: never added to `safe_result_vars`.
                     safe_result_vars.difference_update(lhs_names)
                 else:
                     return False
@@ -1234,26 +1332,41 @@ class PreemptibleSessionProxy:
                     for kw in val.keywords:
                         if kw.arg not in ("sep", "end", "flush") or not isinstance(kw.value, ast.Constant):
                             return False
-                    # B-01 + CAG + CAG.5B: Inside `print(...)`, allow AT MOST ONE top-level robot call (motion or passive, NEVER `look`)
-                    # when all other `print` args are pure value exprs and no `seen_look` preceded a motion!
+                    # B-01 + CAG + CAG + CAG: Inside `print(...)`, allow AT MOST ONE top-level robot call
+                    # (motion or passive, NEVER trailing `look`) when all other `print` args are pure value exprs
+                    # (or prior perception exprs strictly before the first motion when `prior_percep_ok`).
                     robot_calls_in_print = 0
                     for arg in val.args:
                         rc_a = _parse_robot_call_or_state_attr(arg, assigned_names, safe_result_vars)
                         if rc_a is not None:
                             if rc_a[0] == "look":
+                                if prior_percep_ok:
+                                    continue
                                 return False
                             robot_calls_in_print += 1
                             if robot_calls_in_print > 1:
                                 return False
                             if not _record_robot_call(rc_a, st):
                                 return False
-                        elif not _is_pure_value_expr(arg, 0, safe_result_vars):
+                            # Once a motion op is recorded inside `print`, disallow prior perception for subsequent args!
+                            prior_percep_ok = bool(allow_prior_perception and if_depth == 0 and len(st[2]) == 0)
+                        elif _is_pure_value_expr(arg, 0, safe_result_vars, assigned_names):
+                            continue
+                        elif prior_percep_ok and _is_prior_percep_expr(arg, 0, assigned_names, safe_result_vars):
+                            continue
+                        else:
                             return False
                     return True
                 rc = _parse_robot_call_or_state_attr(val, assigned_names, safe_result_vars)
                 if rc is not None:
+                    if rc[0] == "look" and prior_percep_ok:
+                        return True
                     return _record_robot_call(rc, st)
-                return _is_pure_value_expr(val, 0, safe_result_vars)
+                if _is_pure_value_expr(val, 0, safe_result_vars, assigned_names):
+                    return True
+                if prior_percep_ok and _is_prior_percep_expr(val, 0, assigned_names, safe_result_vars):
+                    return True
+                return False
             if isinstance(stmt, ast.Pass):
                 return True
             return False
@@ -1268,9 +1381,9 @@ class PreemptibleSessionProxy:
                 for st in cur:
                     if isinstance(stmt, ast.If):
                         # Never allow conditional branching AFTER `call_idx` has already executed, nor unbounded nesting!
-                        if len(st[2]) > call_idx or if_depth >= _EARLY_S2_AST_MAX_IF_DEPTH:
+                        if len(st[2]) > call_idx or if_depth >= max_if_depth:
                             return None
-                        if not _is_pure_value_expr(stmt.test, 0, st[1]):
+                        if not _is_pure_value_expr(stmt.test, 0, st[1], st[0]):
                             return None
                         then_states = _exec_stmts(stmt.body, [_clone_state(st)], if_depth + 1)
                         if then_states is None:
@@ -1283,10 +1396,10 @@ class PreemptibleSessionProxy:
                             else_states = [_clone_state(st)]
                         nxt.extend(then_states)
                         nxt.extend(else_states)
-                        if len(nxt) > _EARLY_S2_AST_MAX_PATHS:
+                        if len(nxt) > max_paths:
                             return None
                     else:
-                        if not _step_simple_stmt(stmt, st):
+                        if not _step_simple_stmt(stmt, st, if_depth):
                             return None
                         nxt.append(st)
                 cur = nxt
@@ -1462,7 +1575,13 @@ class PreemptibleSessionProxy:
                 return False
             active_code = str(getattr(snap, "active_code", "") or "")
             eff_call_idx = call_idx if type(call_idx) is int else max(0, int(self._cell_motion_idx) - 1)
-            if not self._is_final_early_s2_motion_in_cell(active_code, eff_call_idx):
+            if not self._is_final_early_s2_motion_in_cell(
+                active_code,
+                eff_call_idx,
+                allow_prior_perception=True,
+                max_if_depth=_EARLY_S2_AST_MAX_IF_DEPTH_HARD_CAP,
+                max_paths=_EARLY_S2_AST_MAX_PATHS_HARD_CAP,
+            ):
                 return False
             tkey = (int(snap.hard_epoch), int(snap.turn_seq), active_mseq)
         except Exception:
@@ -2768,6 +2887,64 @@ class PreemptibleSessionProxy:
                 return (arm, pt)
         return None
 
+    @staticmethod
+    def _coerce_finite_xyz3(raw: Any) -> Optional[Tuple[float, float, float]]:
+        if hasattr(raw, "tolist") and getattr(raw, "ndim", None) == 1 and getattr(raw, "size", None) == 3:
+            raw = raw.tolist()
+        if (
+            isinstance(raw, (list, tuple))
+            and len(raw) == 3
+            and all(isinstance(v, numbers.Real) and not isinstance(v, bool) for v in raw)
+        ):
+            pt = (float(raw[0]), float(raw[1]), float(raw[2]))
+            if all(math.isfinite(v) for v in pt):
+                return pt
+        return None
+
+    def _parse_goto_relative_by(
+        self,
+        args: tuple,
+        kwargs: Mapping[str, Any],
+    ) -> Optional[Tuple[Optional[str], Optional[Tuple[float, float, float]], Tuple[float, float, float]]]:
+        """CAG.1B: Extract `(arm, base_xyz_or_none, delta_xyz)` for `goto(..., by=(dx, dy, dz))`.
+        Matches BOTH `hexashell/robot/proxy.py` (`args=(arm, None)` or `(arm, base_xyz)`) and direct calls
+        (`args=(arm,)` / `args=()` / `args=(None,)`). Strictly fail-closed on `arm='both'`, duplicate arm/xyz
+        collisions, non-3D/Thing base targets, booleans, or non-finite values."""
+        delta = self._coerce_finite_xyz3(kwargs.get("by"))
+        if delta is None:
+            return None
+        arm: Optional[str] = None
+        base_raw: Any = None
+        if self._is_dual:
+            if len(args) == 2 and isinstance(args[0], str) and ("arm" not in kwargs) and ("xyz" not in kwargs):
+                arm = args[0].strip().lower()
+                base_raw = args[1]
+            elif len(args) == 1 and isinstance(args[0], str) and ("arm" not in kwargs):
+                arm = args[0].strip().lower()
+                base_raw = kwargs.get("xyz")
+            elif len(args) == 0 and isinstance(kwargs.get("arm"), str):
+                arm = kwargs["arm"].strip().lower()
+                base_raw = kwargs.get("xyz")
+            else:
+                return None
+            if arm not in ("left", "right"):
+                return None
+        else:
+            if "arm" in kwargs:
+                return None
+            if len(args) == 0:
+                base_raw = kwargs.get("xyz")
+            elif len(args) == 1 and ("xyz" not in kwargs):
+                base_raw = args[0]
+            else:
+                return None
+        base_xyz: Optional[Tuple[float, float, float]] = None
+        if base_raw is not None:
+            base_xyz = self._coerce_finite_xyz3(base_raw)
+            if base_xyz is None:
+                return None
+        return (arm, base_xyz, delta)
+
     def _confirm_preempt_safe(self, streamer: Any, decision: Any) -> None:
         if streamer is not None and decision is not None and hasattr(streamer, "confirm_preemption"):
             try:
@@ -3153,14 +3330,26 @@ class PreemptibleSessionProxy:
         if op != "goto":
             return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep, cag=cag)
 
+        is_relative_by = False
         parsed = self._parse_goto_target(args, kwargs)
-        if parsed is None:
-            return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep, cag=cag)
-        arm, target_xyz = parsed
-
-        tcp = self._read_tcp_xyz(arm=arm)
-        if tcp is None:
-            return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep, cag=cag)
+        if parsed is not None:
+            arm, target_xyz = parsed
+            tcp = self._read_tcp_xyz(arm=arm)
+            if tcp is None or not all(math.isfinite(v) for v in tcp):
+                return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep, cag=cag)
+        else:
+            parsed_by = self._parse_goto_relative_by(args, kwargs)
+            if parsed_by is None:
+                return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep, cag=cag)
+            arm, base_xyz, delta_xyz = parsed_by
+            tcp = self._read_tcp_xyz(arm=arm)
+            if tcp is None or not all(math.isfinite(v) for v in tcp):
+                return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep, cag=cag)
+            origin_xyz = base_xyz if base_xyz is not None else tcp
+            target_xyz = (origin_xyz[0] + delta_xyz[0], origin_xyz[1] + delta_xyz[1], origin_xyz[2] + delta_xyz[2])
+            if not all(math.isfinite(v) for v in target_xyz):
+                return self._run_tool_with_async_overlap(name, args, kwargs, streamer, prep=prep, cag=cag)
+            is_relative_by = True
 
         call_idx = self._advance_cell_motion_idx(cag if (cag is not None and getattr(getattr(cag, 'config', None), 'unified_inmotion_bridge', False)) else (streamer if streamer is not None else (prep if prep is not None else cag)))
         is_between_call = call_idx >= 1
@@ -3170,7 +3359,7 @@ class PreemptibleSessionProxy:
         dist = math.dist(tcp, target_xyz)
         dz = target_xyz[2] - tcp[2]
 
-        if self._chunk_m <= 0.0 or self._max_chunks <= 1 or dist <= self._chunk_m:
+        if is_relative_by or self._chunk_m <= 0.0 or self._max_chunks <= 1 or dist <= self._chunk_m:
             # Wave-v3.3/v3.4/v3.6: Atomic goto (ZERO extra settle-step tax when chunking disabled or dist <= chunk_m!)
             # + zero-tax between-call switch/stop + fixed-freq in-flight S1 monitoring + S2-Serves-S1 contingency wave!
             cur_angles: Optional[Tuple[float, float, float]] = None
@@ -3236,6 +3425,7 @@ class PreemptibleSessionProxy:
                             eff_target = new_pt
                             eff_kw.pop("grip", None)
                             eff_kw.pop("xyz", None)
+                            eff_kw.pop("by", None)
                             eff_kw.pop("arm", None)
                             if new_ang is not None:
                                 cur_angles = new_ang
@@ -3254,6 +3444,7 @@ class PreemptibleSessionProxy:
                         eff_target = new_pt
                         eff_kw.pop("grip", None)
                         eff_kw.pop("xyz", None)
+                        eff_kw.pop("by", None)
                         eff_kw.pop("arm", None)
                         if new_ang is not None:
                             cur_angles = new_ang
@@ -3421,6 +3612,7 @@ class PreemptibleSessionProxy:
                                     will_change_grip_g = False
                                     rel_arms_g = set()
                                     eff_kw.pop("xyz", None)
+                                    eff_kw.pop("by", None)
                                     eff_kw.pop("arm", None)
                                     if new_ang is not None:
                                         cur_angles = new_ang

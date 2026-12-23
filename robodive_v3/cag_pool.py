@@ -1,6 +1,6 @@
 """CAG Candidate Pool, Safety Guards, Immutable Detachment, Config & Timeline Logger.
 
-Pure CPU, zero-network, zero-asyncio module extracted from `cag_engine.py` for lean modular Wave-3 architecture.
+Pure CPU, zero-network, zero-asyncio module extracted from `cag_engine.py` for lean modular CAG architecture.
 Contains:
   - `CAGConfig`, `LiveObsSnapshot`, `CAGCandidate`, `CAGSelectionResult`, `CandidateEntry` (`_PoolEntry`)
   - `CAGTimelineLogger` (atomic POSIX `dir_fd` `O_DIRECTORY|O_NOFOLLOW` JSONL persistence)
@@ -414,7 +414,7 @@ def _extract_all_codes_from_reply(
                 return [], False
             codes.append(code)
         return codes, True
-    # P1-04: Text fallback (fenced or unfenced) MUST require an authorized Python-code tool name
+    # guard: Text fallback (fenced or unfenced) MUST require an authorized Python-code tool name
     # AND enforce _MAX_TOOL_CALL_ARGS_BYTES BEFORE `.strip()`, `.split()`, or AST parsing!
     if not (eff_allowed & _DEFAULT_ALLOWED_TOOL_NAMES):
         return [], False
@@ -475,7 +475,7 @@ def _grounded_perception_call_op(expr: ast.Call) -> str:
 
 
 def _has_grounded_robot_perception_call(code: str) -> bool:
-    """Wave-3.1 (P1-01 + real HexaShell idioms): Strict positive AST allowlist across ALL top-level statements.
+    """CAG (guard + real HexaShell idioms): Strict positive AST allowlist across ALL top-level statements.
     Returns True ONLY if EVERY statement in `code` is a safe straight-line perception/print/literal-assign
     statement with:
     - Single/chained plain-Name targets (NO tuple/list unpacking, NO protected-name shadowing)
@@ -495,7 +495,7 @@ def _has_grounded_robot_perception_call(code: str) -> bool:
         return False
     try:
         tree = ast.parse(src)
-        # P1-01: Compile check rejects duplicate kwargs (`robot.find("bowl", x=1, x=2)`), top-level `return`, etc.
+        # guard: Compile check rejects duplicate kwargs (`robot.find("bowl", x=1, x=2)`), top-level `return`, etc.
         compile(tree, "<cag>", "exec")
     except (SyntaxError, ValueError, TypeError):
         return False
@@ -618,7 +618,7 @@ def _has_grounded_robot_perception_call(code: str) -> bool:
             if is_perc:
                 has_perc = True
         elif isinstance(stmt, ast.Assign):
-            # P1-01: Single/chained plain `ast.Name` targets ONLY (reject tuple/list unpacking like `a, b = []`!)
+            # guard: Single/chained plain `ast.Name` targets ONLY (reject tuple/list unpacking like `a, b = []`!)
             if not stmt.targets or not all(isinstance(tgt, ast.Name) and tgt.id not in protected for tgt in stmt.targets):
                 return False
             is_direct_indexable_perc = (
@@ -649,7 +649,7 @@ _PHYSICAL_ACTION_OPS: FrozenSet[str] = frozenset(
 
 
 def _classify_code_kind(code: str) -> str:
-    """P1-02: Classify executable cell kind; reject `finish()` anywhere in AST and use an explicit recursive
+    """guard: Classify executable cell kind; reject `finish()` anywhere in AST and use an explicit recursive
     reachability walker (NEVER `ast.walk()`!) that skips Def/Class/Lambda/comprehensions/generators, respects
     constant `If`/`IfExp`/`BoolOp` short-circuits, and stops blocks after terminating statements."""
     src = str(code or "").strip()
@@ -657,7 +657,7 @@ def _classify_code_kind(code: str) -> str:
         return "no_tool"
     try:
         tree = ast.parse(src)
-        # P1-02: Compile check rejects invalid top-level `return`/`break`/`continue`, duplicate kwargs, etc.
+        # guard: Compile check rejects invalid top-level `return`/`break`/`continue`, duplicate kwargs, etc.
         compile(tree, "<cag>", "exec")
     except (SyntaxError, ValueError, TypeError):
         return "syntax_error"
@@ -683,7 +683,7 @@ def _classify_code_kind(code: str) -> str:
             for elt in target.elts:
                 _mark_shadowed(elt)
 
-    # P1-01: Pre-collect ALL `ast.NamedExpr` targets anywhere in the AST (closes lambda/def defaults, decorators,
+    # guard: Pre-collect ALL `ast.NamedExpr` targets anywhere in the AST (closes lambda/def defaults, decorators,
     # class bases, comprehensions, and short-circuits in one airtight pass!).
     for _wn in ast.walk(tree):
         if isinstance(_wn, ast.NamedExpr):
@@ -732,13 +732,13 @@ def _classify_code_kind(code: str) -> str:
             _collect_shadows(expr)
             return False
         if isinstance(expr, ast.IfExp):
-            # P1-02: Inspect ONLY `expr.test` — NEVER credit ternary `body` or `orelse` as a guaranteed reachable action!
+            # guard: Inspect ONLY `expr.test` — NEVER credit ternary `body` or `orelse` as a guaranteed reachable action!
             hit = _expr_has_reachable_action(expr.test)
             _collect_shadows(expr.body)
             _collect_shadows(expr.orelse)
             return hit
         if isinstance(expr, ast.BoolOp):
-            # P1-02 & P1-NEW-01: ONLY `values[0]` is credited for reachability; collect shadows across skipped `values[1:]`!
+            # guard & P1-NEW-01: ONLY `values[0]` is credited for reachability; collect shadows across skipped `values[1:]`!
             hit = bool(expr.values) and _expr_has_reachable_action(expr.values[0])
             for skipped in expr.values[1:]:
                 _collect_shadows(skipped)
@@ -788,7 +788,7 @@ def _classify_code_kind(code: str) -> str:
             r_hit = _expr_has_reachable_action(expr.right)
             return l_hit or r_hit
         if isinstance(expr, ast.Compare):
-            # P1-02 & P1-NEW-01: ONLY `left` and `comparators[0]` are credited; collect shadows across skipped `comparators[1:]`!
+            # guard & P1-NEW-01: ONLY `left` and `comparators[0]` are credited; collect shadows across skipped `comparators[1:]`!
             l_hit = _expr_has_reachable_action(expr.left)
             c0_hit = bool(expr.comparators) and _expr_has_reachable_action(expr.comparators[0])
             for skipped in expr.comparators[1:]:
@@ -896,7 +896,7 @@ def _extract_last_goto_xyz(actions: Sequence[Mapping[str, Any]]) -> Optional[Tup
 
 
 def _extract_last_goto_xyz_by_arm(actions: Sequence[Mapping[str, Any]]) -> Optional[Dict[str, Tuple[float, float, float]]]:
-    """Wave-2 (P1-02): Extract terminal finite absolute `goto` target per explicit dual-arm (`left`/`right`) for
+    """CAG (guard): Extract terminal finite absolute `goto` target per explicit dual-arm (`left`/`right`) for
     non-relative TCP drift relaxation. Any subsequent malformed/NaN/relative/ambiguous move for an arm IMMEDIATELY
     clears any prior recorded target for that arm (fail-closed — never retains a stale earlier target!)."""
     by_arm: Dict[str, Tuple[float, float, float]] = {}
@@ -966,7 +966,7 @@ def _grasp_fail_outcome_matched(
     live_holding: Optional[bool],
     live_arms_holding: Optional[Mapping[str, Optional[bool]]],
 ) -> bool:
-    """Deterministic fail-closed outcome gate for `deep_grasp_fail` / `contingency_grasp_fail` (P0-01):
+    """Deterministic fail-closed outcome gate for `deep_grasp_fail` / `contingency_grasp_fail` (guard):
     Requires BOTH confirmed empty spawn state (`False`) AND confirmed `holding == False` post-motion on every
     target grasp arm (or global `holding_at_spawn is False and live_holding is False` when unqualified) —
     an unexpected `True -> False` drop can NEVER authorize grasp-fail recovery!"""
@@ -982,14 +982,14 @@ def _grasp_fail_outcome_matched(
             if ev is not False:
                 return False
             has_false_target = True
-            # P0-01: Target grasp arm MUST have been confirmed empty (`False`) at spawn!
+            # guard: Target grasp arm MUST have been confirmed empty (`False`) at spawn!
             if spawn_arms.get(ak) is not False:
                 return False
             if live_arms_holding.get(ak) is not False:
                 return False
         return has_false_target
     if exp_h is False:
-        # P0-01: Unqualified grasp-fail MUST have confirmed empty spawn holding (`holding_at_spawn is False`)!
+        # guard: Unqualified grasp-fail MUST have confirmed empty spawn holding (`holding_at_spawn is False`)!
         if spawn_h is not False:
             return False
         return live_holding is False
@@ -999,7 +999,7 @@ def _grasp_fail_outcome_matched(
 def _unpack_authenticated_motion_outcome(
     motion_outcome: Any,
 ) -> Tuple[Optional[bool], Optional[bool], Optional[int], Optional[int]]:
-    """P1-03: Parse authenticated 4-tuple `(blocked, reached, origin_hard_epoch, origin_motion_seq)`.
+    """guard: Parse authenticated 4-tuple `(blocked, reached, origin_hard_epoch, origin_motion_seq)`.
     Fail-closed (`(None, None, None, None)`) on missing/unauthenticated 2-tuples or non-int provenance."""
     if not isinstance(motion_outcome, (tuple, list)) or len(motion_outcome) != 4:
         return None, None, None, None
@@ -1071,7 +1071,7 @@ def _derive_expected_holding(
 ) -> Tuple[Optional[bool], Optional[Dict[str, bool]]]:
     """Derive expected post-cell holding state STRICTLY for monotonic planned grasps (`open* -> close+`).
 
-    Safety invariants (P0-01 / P1-02 / v3.9.2.1):
+    Safety invariants (guard / guard / v3.9.2.1):
     - ONLY enabled for `contingency_nominal` and `live_fresh_*` (NEVER `contingency_recovery`/`misalign`).
     - Allows leading approach `open` (`goto(..., grip='open')` / `gripper('open')`) ONLY when:
       (1) followed monotonically by `close` (`open* -> close+`, NEVER `close -> open` and NEVER ending in `open`), AND
@@ -1081,7 +1081,7 @@ def _derive_expected_holding(
       any `close -> open` transition, any touched arm ending in `open`, or non-False spawn holding on leading `open`.
     """
     if branch_type in _GRASP_FAIL_BRANCH_TYPES:
-        # Wave-2/Wave-3 (P0-01) deterministic grasp-fail expectation: expect `False` strictly on target grasp-close arm(s)
+        # CAG/CAG (guard) deterministic grasp-fail expectation: expect `False` strictly on target grasp-close arm(s)
         # ONLY when spawn holding on EVERY target grasp arm (or global when unqualified) is confirmed `False`
         # (never authorize `grasp_fail` on an unexpected `True -> False` drop!).
         gf_arms: Dict[str, bool] = {}
@@ -1186,7 +1186,7 @@ def _derive_expected_holding(
         if not all(v is True for v in arm_state.values()):
             return None, None
         if arm_saw_open:
-            # P1-01: Require complete known boolean dual-arm telemetry so an untracked arm cannot mask a drop!
+            # guard: Require complete known boolean dual-arm telemetry so an untracked arm cannot mask a drop!
             if (
                 not arms_holding_at_spawn
                 or any(type(arms_holding_at_spawn.get(a)) is not bool for a in ("left", "right"))
@@ -1220,7 +1220,7 @@ def _format_active_steps_summary(
     max_steps: int = 8,
     max_bytes: int = 512,
 ) -> Tuple[str, int]:
-    """Format a bounded, canonical summary of physical steps in Turn-(t-1) (P1-03: canonical arms, max 8 steps / 512B)."""
+    """Format a bounded, canonical summary of physical steps in Turn-(t-1) (guard: canonical arms, max 8 steps / 512B)."""
     step_strs: List[str] = []
     total_phys = 0
     for act in active_actions or ():
@@ -1325,7 +1325,7 @@ def _plain_bool(value: Any) -> Optional[bool]:
 
 
 def _ik_result_is_ok(res: Any) -> bool:
-    """Fail-closed IK verdict check (P0-03): require at least one of `ok`/`reachable` to be True,
+    """Fail-closed IK verdict check (guard): require at least one of `ok`/`reachable` to be True,
     AND reject if EITHER present key is not strictly True (rejects contradictory `{'ok': True, 'reachable': False}`)!"""
     if not isinstance(res, Mapping):
         return False
@@ -1412,7 +1412,7 @@ def _detach_json_value(obj: Any) -> Any:
 
 @dataclass(frozen=True)
 class _FrozenReplyTemplate:
-    """P0-01/P0-02: Immutable canonical reply snapshot stored privately inside `_PoolEntry`."""
+    """guard/guard: Immutable canonical reply snapshot stored privately inside `_PoolEntry`."""
     text: str
     calls: Tuple[Any, ...]
     finish_reason: Optional[str]
@@ -1424,7 +1424,7 @@ class _FrozenReplyTemplate:
 
 
 def _freeze_reply_once(reply: Reply) -> _FrozenReplyTemplate:
-    """P0-01/P0-02: Read `reply` attributes EXACTLY ONCE into an immutable `_FrozenReplyTemplate`."""
+    """guard/guard: Read `reply` attributes EXACTLY ONCE into an immutable `_FrozenReplyTemplate`."""
     raw_calls = getattr(reply, "calls", None) or []
     frozen_calls = tuple(_deep_freeze(tc) for tc in raw_calls)
     raw_usage = getattr(reply, "usage", None)
@@ -1517,7 +1517,7 @@ def _extract_ast_relative_goto_arms(code: str) -> Tuple[str, ...]:
 
 
 def _canonical_actions_from_code(code: str) -> Tuple[Any, ...]:
-    """P0-03: Derive authoritative frozen structured actions STRICTLY from executable `code` (never caller-supplied `actions`)."""
+    """guard: Derive authoritative frozen structured actions STRICTLY from executable `code` (never caller-supplied `actions`)."""
     src = _plain_str(code or "").strip()
     if not src:
         return ()
@@ -1531,7 +1531,7 @@ def _derive_canonical_relative_goto_arms(
     *,
     allowed_tool_names: Optional[Set[str]] = None,
 ) -> Tuple[str, ...]:
-    """P0-02/P0-03: Derive relative-goto arms STRICTLY from executable `code` and `reply` calls (ignoring spoofed caller `actions`!)."""
+    """guard/guard: Derive relative-goto arms STRICTLY from executable `code` and `reply` calls (ignoring spoofed caller `actions`!)."""
     arms: Set[str] = set()
     code_s = _plain_str(code or "").strip()
     if code_s:
@@ -1547,7 +1547,7 @@ def _derive_canonical_relative_goto_arms(
 
 
 def _extract_relative_goto_arms(actions: Sequence[Mapping[str, Any]]) -> Tuple[str, ...]:
-    """P0-02: Return deduplicated tuple of commanded arms (`'left'`/`'right'`/`'__global__'`/`'__invalid__'`) for any relative `goto(by=...)`."""
+    """guard: Return deduplicated tuple of commanded arms (`'left'`/`'right'`/`'__global__'`/`'__invalid__'`) for any relative `goto(by=...)`."""
     arms: Set[str] = set()
     for act in actions:
         if act.get("fn") == "goto" and (bool(act.get("has_by")) or not _is_finite_xyz(act.get("target_xyz"))):
@@ -1640,7 +1640,7 @@ def _clean_ascii_token(val: Any, *, max_len: int = 48) -> str:
 
 
 def _sanitize_progress_ledger(ledger: Optional[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
-    """Wave-3 (P1-03): Strictly sanitize & deep-freeze general robotic `progress_ledger` into an immutable
+    """CAG (guard): Strictly sanitize & deep-freeze general robotic `progress_ledger` into an immutable
     MappingProxyType (closed allowlists for ops/outcomes/sources, zero arbitrary prose injection, bounded milestones)."""
     if not isinstance(ledger, Mapping):
         return None
@@ -1674,7 +1674,7 @@ def _sanitize_progress_ledger(ledger: Optional[Mapping[str, Any]]) -> Optional[M
     raw_ms = ledger.get("milestones")
     if isinstance(raw_ms, (list, tuple)):
         ms_clean: List[Any] = []
-        # P1-03: Slice directly BEFORE copying to prevent unbounded copy overhead on oversized inputs!
+        # guard: Slice directly BEFORE copying to prevent unbounded copy overhead on oversized inputs!
         tail_ms = raw_ms[-8:]
         for item in tail_ms:
             if not isinstance(item, Mapping):
@@ -1813,7 +1813,7 @@ class CAGConfig:
     max_pool_size: int = 12
     image_max_side: int = 448
     image_quality: int = 85
-    # Wave-2 / Wave-3 modular knobs (dead CAG_PRE_SELECT & CAG_FAST_REPLAN removed!)
+    # CAG / CAG modular knobs (dead CAG_PRE_SELECT & CAG_FAST_REPLAN removed!)
     rolling_live_fresh: bool = False
     mid_preempt_enabled: bool = False
     phase_matrix_enabled: bool = False
@@ -1822,35 +1822,35 @@ class CAGConfig:
     recovery_s1_min_margin: float = 0.35
     adaptive_join_enabled: bool = False
     adaptive_join_max_s: float = 3.0
-    # Wave-3 Dual-Speed Async S2 + Multi-Candidate Gather
+    # CAG Dual-Speed Async S2 + Multi-Candidate Gather
     dual_speed_enabled: bool = False
     deep_reasoning_effort: str = "low"
     deep_max_tokens: int = 640
     deep_subgoal_min_prob: float = 0.72
     deep_subgoal_min_margin: float = 0.25
     multi_gather_ms: int = 0
-    # Wave-3.2 Cross-Turn Deep Subgoal Survival
+    # CAG Cross-Turn Deep Subgoal Survival
     deep_max_turn_age: int = 3
     deep_max_obs_age_s: float = 12.0
     deep_max_tcp_drift_m: float = 0.18
-    # Wave-6 Track B (#1128, all default-OFF for strict backward compatibility):
+    # CAG module :
     macro_chunk_libero: bool = False
     bg_effort_mix_enabled: bool = False
     bg_effort_low_max_tokens: int = 256
     bg_effort_med_max_tokens: int = 768
     mid_motion_dispatch_s: float = 0.0
     mid_motion_dispatch_frac: float = 0.45
-    # Wave-7 Track 7B (#1185, all default-OFF for strict backward compatibility):
+    # CAG module :
     unified_inmotion_bridge: bool = False
     phase_diverse_slots: bool = False
 
     def __post_init__(self) -> None:
-        # P1-07: Immutable NomGate floor for non-nominal contingencies
+        # guard: Immutable NomGate floor for non-nominal contingencies
         raw_np = float(self.non_nominal_min_prob) if math.isfinite(float(self.non_nominal_min_prob)) else _NOMGATE_MIN_PROB_FLOOR
         raw_nm = float(self.non_nominal_min_margin) if math.isfinite(float(self.non_nominal_min_margin)) else _NOMGATE_MIN_MARGIN_FLOOR
         object.__setattr__(self, "non_nominal_min_prob", max(_NOMGATE_MIN_PROB_FLOOR, min(1.0, raw_np)))
         object.__setattr__(self, "non_nominal_min_margin", max(_NOMGATE_MIN_MARGIN_FLOOR, min(1.0, raw_nm)))
-        # Wave-2 immutable safety floors for outcome-matched physical recovery & adaptive join cap
+        # CAG immutable safety floors for outcome-matched physical recovery & adaptive join cap
         raw_rp = float(self.recovery_s1_min_prob) if math.isfinite(float(self.recovery_s1_min_prob)) else 0.75
         raw_rm = float(self.recovery_s1_min_margin) if math.isfinite(float(self.recovery_s1_min_margin)) else 0.35
         object.__setattr__(self, "recovery_s1_min_prob", max(_RECOVERY_S1_MIN_PROB_FLOOR, min(1.0, raw_rp)))
@@ -1859,7 +1859,7 @@ class CAGConfig:
         object.__setattr__(self, "adaptive_join_max_s", max(0.2, min(8.0, raw_aj)))
         raw_bg = int(self.bg_max_tokens) if isinstance(self.bg_max_tokens, (int, np.integer)) and not isinstance(self.bg_max_tokens, bool) else 384
         object.__setattr__(self, "bg_max_tokens", max(64, min(1024, raw_bg)))
-        # Wave-3 Dual-Speed immutable safety floors & bounds
+        # CAG Dual-Speed immutable safety floors & bounds
         raw_dp = float(self.deep_subgoal_min_prob) if math.isfinite(float(self.deep_subgoal_min_prob)) else 0.72
         raw_dm = float(self.deep_subgoal_min_margin) if math.isfinite(float(self.deep_subgoal_min_margin)) else 0.25
         object.__setattr__(self, "deep_subgoal_min_prob", max(_DEEP_SUBGOAL_MIN_PROB_FLOOR, min(1.0, raw_dp)))
@@ -1898,7 +1898,7 @@ class CAGConfig:
             else 0.18
         )
         object.__setattr__(self, "deep_max_tcp_drift_m", max(0.02, min(0.50, raw_dtd)))
-        # Wave-6 Track B strict validation (reject bool/NaN/inf, clamp safe domains)
+        # CAG module strict validation (reject bool/NaN/inf, clamp safe domains)
         object.__setattr__(self, "macro_chunk_libero", bool(self.macro_chunk_libero))
         object.__setattr__(self, "bg_effort_mix_enabled", bool(self.bg_effort_mix_enabled))
         raw_low_tok = self.bg_effort_low_max_tokens
@@ -1957,7 +1957,7 @@ class CAGConfig:
             conc = _env_int("CAG_SLOTS", 3, 3, 6) if raw_slots_env else _env_int("CAG_CONCURRENCY", 3, 1, 8)
             bg_max_tok_default = 192
         else:
-            # P1-08: Explicit CAG_SLOTS domain is strictly 4..6 in legacy mode
+            # guard: Explicit CAG_SLOTS domain is strictly 4..6 in legacy mode
             conc = _env_int("CAG_SLOTS", 4, 4, 6) if raw_slots_env else _env_int("CAG_CONCURRENCY", 4, 1, 8)
             bg_max_tok_default = 384
         raw_hb_env = os.environ.get("CAG_HEARTBEAT_S", "").strip()
@@ -2229,14 +2229,14 @@ class LiveObsSnapshot:
     task_description: str = ""
     is_in_motion: bool = False
     progress_ledger: Optional[Mapping[str, Any]] = None
-    # Wave-7.1 BUG-1: Authoritative post-motion outcome fields synchronized atomically by `record_motion_outcome()`
+    # CAG BUG-1: Authoritative post-motion outcome fields synchronized atomically by `record_motion_outcome()`
     # and strictly cleared on new motion start / committed turn / hard or soft invalidation.
     last_motion_reached: Optional[bool] = None
     last_motion_blocked: Optional[bool] = None
     last_motion_outcome_seq: int = 0
 
     def __post_init__(self) -> None:
-        # P1-03: Always sanitize & freeze `progress_ledger` on direct LiveObsSnapshot construction!
+        # guard: Always sanitize & freeze `progress_ledger` on direct LiveObsSnapshot construction!
         object.__setattr__(self, "progress_ledger", _sanitize_progress_ledger(self.progress_ledger))
         object.__setattr__(
             self,
@@ -2297,7 +2297,7 @@ class CAGCandidate:
     _payload_locked: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        # P0-03: Derive authoritative frozen actions STRICTLY from executable `code` (ignore spoofed caller `actions`!)
+        # guard: Derive authoritative frozen actions STRICTLY from executable `code` (ignore spoofed caller `actions`!)
         canon_acts = _canonical_actions_from_code(self.code)
         rel_arms = _derive_canonical_relative_goto_arms(self.code, self.reply)
         object.__setattr__(self, "actions", canon_acts)
@@ -2545,7 +2545,7 @@ class CAGTimelineLogger:
             return list(self._records)
 
     def continuity_metrics(self) -> Dict[str, Any]:
-        """Wave-7 P0-1: Honest cross-turn vs intra-turn fluidity, CAG handoff rate, and in-motion switch count."""
+        """CAG guard: Honest cross-turn vs intra-turn fluidity, CAG handoff rate, and in-motion switch count."""
         with self._lock:
             recs = list(self._records)
         cross_gaps: List[float] = []
@@ -2692,7 +2692,7 @@ class CAGTimelineLogger:
 
 @dataclass(frozen=True)
 class _PoolEntry:
-    """P0-01/P0-02/P0-03: Private immutable pool record materialized with exact built-in primitives & frozen reply template
+    """guard/guard/guard: Private immutable pool record materialized with exact built-in primitives & frozen reply template
     BEFORE lock in `CandidatePool.admit()` — ZERO mutable `CAGCandidate` or `Reply` retained in pool!"""
     admission_seq: int
     req_id: str
@@ -2741,7 +2741,7 @@ CandidateEntry = _PoolEntry
 
 
 def _materialize_candidate(entry: _PoolEntry, *, ik_verified: bool = False) -> CAGCandidate:
-    """P0-01: Reconstruct a fresh detached `CAGCandidate` + fresh `Reply` from an immutable `_PoolEntry`."""
+    """guard: Reconstruct a fresh detached `CAGCandidate` + fresh `Reply` from an immutable `_PoolEntry`."""
     cand = CAGCandidate(
         req_id=entry.req_id,
         slot_id=entry.slot_id,
@@ -2794,6 +2794,9 @@ class CandidatePool:
         self._lock = threading.RLock()
         self._authoritative_outcome_owner: Optional["ContinuousS2Scheduler"] = None
         self._entries: Dict[str, _PoolEntry] = {}
+        # CAG.1A: Immutable `(count, max_hard_epoch)` mirror updated under `self._lock` on every `_entries` mutation
+        # so O(1) motion-thread pre-checks NEVER acquire `self._lock`!
+        self._fast_ready_meta: Tuple[int, int] = (0, -1)
         self._seen_req_ids: Set[str] = set()
         self._admission_seq: int = 0
         self._eviction_hist: Dict[str, int] = {}
@@ -2809,7 +2812,7 @@ class CandidatePool:
         self._deep_survived_perception_op = 0
 
     def _bind_authoritative_outcome_scheduler(self, owner: Any) -> None:
-        """P1-03: Write-once binding strictly to the exact registered `ContinuousS2Scheduler` class (rejects arbitrary callables, subclasses & rebinding)."""
+        """guard: Write-once binding strictly to the exact registered `ContinuousS2Scheduler` class (rejects arbitrary callables, subclasses & rebinding)."""
         if _AUTHORITATIVE_SCHEDULER_CLS is None or type(owner) is not _AUTHORITATIVE_SCHEDULER_CLS:
             raise TypeError("authoritative_outcome_owner must be a ContinuousS2Scheduler instance")
         with self._lock:
@@ -2817,8 +2820,32 @@ class CandidatePool:
                 raise RuntimeError("authoritative_outcome_owner already bound")
             self._authoritative_outcome_owner = owner
 
+    def _sync_fast_ready_meta_locked(self) -> None:
+        """CAG.1A: Caller MUST hold `self._lock`. Publishes an immutable `(count, max_hard_epoch)` tuple for O(1) lock-free reads."""
+        n = len(self._entries)
+        if n <= 0:
+            self._fast_ready_meta = (0, -1)
+        else:
+            self._fast_ready_meta = (n, max(e.hard_epoch for e in self._entries.values()))
+
+    def has_ready_candidate_fast(self, expected_hard_epoch: Optional[int] = None) -> bool:
+        """CAG.1A: O(1) lock-free fast-path pre-check (NEVER acquires `self._lock`!).
+
+        Returns True iff at least one pool entry is present (and, when `expected_hard_epoch` is provided as a strict
+        int, at least one entry has `hard_epoch >= expected_hard_epoch`). Authoritative TTL/epoch/IK/holding/TCP
+        filtering still runs off the motion thread inside `select_eligible()`.
+        """
+        cnt, max_he = self._fast_ready_meta
+        if cnt <= 0:
+            return False
+        if expected_hard_epoch is not None:
+            exp_i = _strict_int(expected_hard_epoch)
+            if exp_i is None or max_he < exp_i:
+                return False
+        return True
+
     def _record_evict(self, target: Any, reason: str) -> None:
-        """P1-01: Log eviction strictly from immutable `_PoolEntry` built-in primitives (zero hostile `cand` reads)."""
+        """guard: Log eviction strictly from immutable `_PoolEntry` built-in primitives (zero hostile `cand` reads)."""
         safe_reason = _sanitize_status_reason(reason)
         with self._lock:
             self._eviction_hist[safe_reason] = self._eviction_hist.get(safe_reason, 0) + 1
@@ -2866,10 +2893,10 @@ class CandidatePool:
     def admit(
         self, cand: CAGCandidate, *, allowed_tool_names: Optional[Set[str]] = None
     ) -> Tuple[bool, str]:
-        """P0-01/P0-02/P0-03/P1-01: Read `cand.reply` & `cand.code` EXACTLY ONCE at entry into an immutable
+        """guard/guard/guard/guard: Read `cand.reply` & `cand.code` EXACTLY ONCE at entry into an immutable
         `_FrozenReplyTemplate`, validate strictly against that single snapshot, derive canonical `actions` strictly
         from validated `code`, reject future timestamps, and store ONLY immutable `_PoolEntry` primitives!"""
-        # P0-02: Single-read snapshot of `cand.reply`, `cand.code`, and `cand.branch_type` BEFORE any check (eliminates TOCTOU!)
+        # guard: Single-read snapshot of `cand.reply`, `cand.code`, and `cand.branch_type` BEFORE any check (eliminates TOCTOU!)
         try:
             reply_tpl = _freeze_reply_once(cand.reply)
             snap_reply = _thaw_reply(reply_tpl)
@@ -2889,7 +2916,7 @@ class CandidatePool:
             return False, "invalid_tool_call"
         if codes:
             reply_code = "\n".join(_plain_str(c).strip() for c in codes if _plain_str(c).strip()).strip()
-            # P0-01: Reject mismatch between `cand.code` and `cand.reply` executable code!
+            # guard: Reject mismatch between `cand.code` and `cand.reply` executable code!
             if raw_code and raw_code != reply_code:
                 with self._lock:
                     self._api_rejected += 1
@@ -2900,7 +2927,7 @@ class CandidatePool:
                 with self._lock:
                     self._non_action_rejected += 1
                 return False, "empty_code"
-            # P1-08: Reject as `code_reply_mismatch` if reply has non-empty text/calls yet yielded zero extracted code!
+            # guard: Reject as `code_reply_mismatch` if reply has non-empty text/calls yet yielded zero extracted code!
             if bool(snap_reply.calls) or bool(_plain_str(snap_reply.text or "").strip()):
                 with self._lock:
                     self._api_rejected += 1
@@ -2928,7 +2955,7 @@ class CandidatePool:
                 with self._lock:
                     self._api_rejected += 1
                 return False, "invalid_robot_api"
-            # P1-02: Require BOTH reachable top-level physical primitive AND non-empty canonical extracted actions!
+            # guard: Require BOTH reachable top-level physical primitive AND non-empty canonical extracted actions!
             if k_part == "action" and bool(_canonical_actions_from_code(c_part)):
                 has_any_action = True
             elif branch_allows_relocalize and _has_grounded_robot_perception_call(c_part):
@@ -2943,7 +2970,7 @@ class CandidatePool:
             return False, "non_action_noop"
         canon_kind = "action" if has_any_action else "perception"
 
-        # P0-01, P0-03, P1-01, P1-03: Strictly validate & detach ALL primitives + reject future timestamps BEFORE `_lock`!
+        # guard, guard, guard, guard: Strictly validate & detach ALL primitives + reject future timestamps BEFORE `_lock`!
         try:
             req_id_s = _plain_str(cand.req_id)
             if not req_id_s:
@@ -2983,7 +3010,7 @@ class CandidatePool:
             syn_b = _plain_bool(cand.used_synthetic_no_rgb)
             if syn_b is None:
                 return False, "invalid_candidate_metadata"
-            # P1-09: Non-synthetic candidates MUST carry strictly positive (> 0.0) obs_ts and rgb_ts!
+            # guard: Non-synthetic candidates MUST carry strictly positive (> 0.0) obs_ts and rgb_ts!
             if (not syn_b) and (obs_f <= 0.0 or rgb_f <= 0.0):
                 return False, "invalid_candidate_metadata"
             p_tok = _strict_int(cand.prompt_tokens)
@@ -2991,7 +3018,7 @@ class CandidatePool:
             r_tok = _strict_int(cand.reasoning_tokens)
             if p_tok is None or c_tok is None or r_tok is None:
                 return False, "invalid_candidate_metadata"
-            # P0-03: Authoritative canonical actions & rel-arms derived STRICTLY from validated `canon_code` & `snap_reply`!
+            # guard: Authoritative canonical actions & rel-arms derived STRICTLY from validated `canon_code` & `snap_reply`!
             canon_acts = _canonical_actions_from_code(canon_code)
             rel_arms_t = _derive_canonical_relative_goto_arms(
                 canon_code, snap_reply, allowed_tool_names=allowed_tool_names
@@ -3067,7 +3094,7 @@ class CandidatePool:
 
         evicted: List[_PoolEntry] = []
         with self._lock:
-            # P0-03: Reject ANY req_id reuse across the entire episode pool lifetime (zero ABA!)
+            # guard: Reject ANY req_id reuse across the entire episode pool lifetime (zero ABA!)
             if req_id_s in self._entries or req_id_s in self._seen_req_ids:
                 return False, "duplicate_req_id"
             self._admission_seq += 1
@@ -3079,6 +3106,7 @@ class CandidatePool:
                 oldest = min(self._entries.values(), key=lambda e: (e.obs_epoch, e.done_ts, e.admission_seq))
                 self._entries.pop(oldest.req_id, None)
                 evicted.append(oldest)
+            self._sync_fast_ready_meta_locked()
         for ev in evicted:
             self._record_evict(ev, "pool_cap")
         return True, "admitted"
@@ -3095,6 +3123,7 @@ class CandidatePool:
                 else:
                     keep_entries[eid] = ent
             self._entries = keep_entries
+            self._sync_fast_ready_meta_locked()
             return removed
 
     def record_deep_survived_cross_turn(self, count: int = 1) -> None:
@@ -3110,7 +3139,7 @@ class CandidatePool:
                 self._deep_survived_perception_op += n
 
     def drain_non_deep(self, *, current_turn_seq: int = 0, deep_max_turn_age: int = 0) -> Tuple[List[_PoolEntry], int]:
-        """Wave-3.2 (POOL-P1-02): Soft zero-motion perception drain — retain `deep_subgoal_next` ONLY when
+        """CAG (POOL-guard): Soft zero-motion perception drain — retain `deep_subgoal_next` ONLY when
         `current_turn_seq > 0`, `deep_max_turn_age >= 0`, `ent.turn_seq > 0`, and `0 <= current_turn_seq - ent.turn_seq <= deep_max_turn_age`."""
         cur_ts = _strict_int(current_turn_seq)
         deep_age = _strict_int(deep_max_turn_age)
@@ -3130,6 +3159,7 @@ class CandidatePool:
                 else:
                     removed.append(ent)
             self._entries = keep_entries
+            self._sync_fast_ready_meta_locked()
             kept = len(keep_entries)
             if kept > 0:
                 self._deep_survived_perception_op += kept
@@ -3158,10 +3188,11 @@ class CandidatePool:
                 else:
                     keep_entries[eid] = ent
             self._entries = keep_entries
+            self._sync_fast_ready_meta_locked()
             return removed
 
     def has_fresh_deep_subgoal(self, live_snap: LiveObsSnapshot, *, max_turn_age: int = 1) -> bool:
-        """Wave-3.2: True iff a non-expired, non-holding-flipped, non-drifted `deep_subgoal_next` (`turn_age <= min(max_turn_age, deep_max_turn_age)`) is ready in pool."""
+        """CAG: True iff a non-expired, non-holding-flipped, non-drifted `deep_subgoal_next` (`turn_age <= min(max_turn_age, deep_max_turn_age)`) is ready in pool."""
         raw_max_age = _strict_int(max_turn_age)
         if raw_max_age is None or raw_max_age < 0:
             return False
@@ -3230,6 +3261,7 @@ class CandidatePool:
         with self._lock:
             old = list(self._entries.values())
             self._entries.clear()
+            self._sync_fast_ready_meta_locked()
         for ent in old:
             self._record_evict(ent, safe_reason)
         return len(old)
@@ -3244,7 +3276,7 @@ class CandidatePool:
         live_holding: Optional[bool],
         live_arms_holding: Optional[Mapping[str, Optional[bool]]],
     ) -> bool:
-        """Arm-aware, fail-closed holding consistency guard (P0-01 / P1-01):
+        """Arm-aware, fail-closed holding consistency guard (guard / guard):
         - Rejects ANY unexpected drop (`True -> False`) FIRST, BEFORE expected-holding overrides!
         - Allows planned grasp transitions (`expected_holding=True` / `expected_arms_holding={arm: True}`),
           while strictly failing closed on missing arm/global observations, failed grasps, and untouched-arm flips."""
@@ -3259,7 +3291,7 @@ class CandidatePool:
                 if cur_v is None:
                     return True
                 prev_v = spawn_arms.get(arm_k)
-                # P0-01: Unexpected True -> False drop ALWAYS fails closed BEFORE expected_arms_holding overrides!
+                # guard: Unexpected True -> False drop ALWAYS fails closed BEFORE expected_arms_holding overrides!
                 if prev_v is True and cur_v is not True:
                     return True
                 if arm_k in exp_arms:
@@ -3267,7 +3299,7 @@ class CandidatePool:
                         return True
                 elif prev_v is not None and cur_v != prev_v:
                     return True
-        # P0-01: Global unexpected True -> False drop ALWAYS fails closed BEFORE expected_holding overrides!
+        # guard: Global unexpected True -> False drop ALWAYS fails closed BEFORE expected_holding overrides!
         if cand.holding_at_spawn is True and live_holding is not True:
             return True
         if cand.expected_holding is not None:
@@ -3296,7 +3328,7 @@ class CandidatePool:
             else tuple(getattr(cand, "relative_goto_arms", ()) or ())
         )
         is_rel = bool(has_relative_goto) if has_relative_goto is not None else bool(getattr(cand, "has_relative_goto", False) or rel_arms)
-        # P0-02: Relative `goto(by=...)` shifts with TCP — enforce strict `< 0.015m` (`>=` rejected!), NO target relaxation,
+        # guard: Relative `goto(by=...)` shifts with TCP — enforce strict `< 0.015m` (`>=` rejected!), NO target relaxation,
         # and require finite spawn & live TCP on EVERY commanded relative arm!
         eff_max_drift = min(float(max_drift_m), _RELATIVE_GOTO_MAX_DRIFT_M) if is_rel else float(max_drift_m)
         if is_rel:
@@ -3333,7 +3365,7 @@ class CandidatePool:
                         return True
                     eff_d = d_spawn
                     # v3.9.1 (#700 §4): During a normal >12cm goto, live_tcp moves toward active_target_tcp!
-                    # Disabled for relative `by=` moves (P0-02) where origin drift shifts the resulting 3D target!
+                    # Disabled for relative `by=` moves (guard) where origin drift shifts the resulting 3D target!
                     if (not is_rel) and cand.active_target_tcp is not None:
                         d_tgt = math.dist(
                             live_pt,
@@ -3350,7 +3382,7 @@ class CandidatePool:
                         return True
                 except Exception:
                     return True
-        # P1-09: Independently validate EVERY arm coord first (fail closed on NaN/Inf or missing spawn arm!)
+        # guard: Independently validate EVERY arm coord first (fail closed on NaN/Inf or missing spawn arm!)
         active_arms_tgt = getattr(cand, "active_arms_target_tcp", None)
         if active_arms_tgt is not None:
             if not isinstance(active_arms_tgt, Mapping):
@@ -3382,7 +3414,7 @@ class CandidatePool:
                     if not math.isfinite(d_spawn):
                         return True
                     eff_d = d_spawn
-                    # Wave-2: Mirror single-arm `active_target_tcp` relaxation onto dual-arm `live_arms_tcp`
+                    # CAG: Mirror single-arm `active_target_tcp` relaxation onto dual-arm `live_arms_tcp`
                     # STRICTLY for non-relative moves (NEVER relaxed for relative `goto(by=...)` where `<1.5cm` holds!).
                     if (not is_rel) and active_arms_tgt and ak in active_arms_tgt:
                         arm_tgt = active_arms_tgt[ak]
@@ -3530,7 +3562,7 @@ class CandidatePool:
                 self._cfg.dual_speed_enabled
                 and ent.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES
             )
-            # POOL-P0-01: Unconditionally fail closed on missing/zero/negative/future/over-age turn_seq for deep_subgoal_next!
+            # POOL-guard: Unconditionally fail closed on missing/zero/negative/future/over-age turn_seq for deep_subgoal_next!
             if is_deep_dual:
                 cur_live_ts = _strict_int(live_snap.turn_seq)
                 if (
@@ -3545,28 +3577,28 @@ class CandidatePool:
             if (not math.isfinite(ent.done_ts)) or ent.done_ts <= 0.0 or ent.done_ts > now or (now - ent.done_ts) > self._cfg.ttl_s:
                 evicted_pairs.append((ent, "ttl_expired"))
                 continue
-            # P1-01: ALWAYS reject future/negative/non-finite timestamps even for synthetic contingencies!
+            # guard: ALWAYS reject future/negative/non-finite timestamps even for synthetic contingencies!
             if (not math.isfinite(ent.rgb_ts)) or ent.rgb_ts < 0.0 or ent.rgb_ts > now:
                 evicted_pairs.append((ent, "obs_too_old"))
                 continue
             if (not math.isfinite(ent.obs_ts)) or ent.obs_ts < 0.0 or ent.obs_ts > now:
                 evicted_pairs.append((ent, "obs_too_old"))
                 continue
-            # v3.9.1 (P1-03): Restrict obs_too_old AGE exemption STRICTLY to synthetic no-RGB active-turn contingency slots!
+            # v3.9.1 (guard): Restrict obs_too_old AGE exemption STRICTLY to synthetic no-RGB active-turn contingency slots!
             active_turn_contingency = (
                 (ent.used_synthetic_no_rgb is True)
                 and (not ent.is_fresh)
                 and ent.turn_seq > 0
                 and (ent.turn_seq == live_snap.turn_seq)
             )
-            # POOL-P1-03: Enforce `deep_max_obs_age_s` directly for `deep_subgoal_next` (NEVER `max(max_obs_age_s, deep_max_obs_age_s)`)!
+            # POOL-guard: Enforce `deep_max_obs_age_s` directly for `deep_subgoal_next` (NEVER `max(max_obs_age_s, deep_max_obs_age_s)`)!
             eff_entry_obs_age = (
                 float(self._cfg.deep_max_obs_age_s)
                 if is_deep_dual
                 else float(self._cfg.max_obs_age_s)
             )
             if not active_turn_contingency:
-                # P1-09: Non-synthetic candidates MUST have strictly positive obs_ts & rgb_ts within max_obs_age_s!
+                # guard: Non-synthetic candidates MUST have strictly positive obs_ts & rgb_ts within max_obs_age_s!
                 if (not ent.used_synthetic_no_rgb) and (ent.rgb_ts <= 0.0 or ent.obs_ts <= 0.0):
                     evicted_pairs.append((ent, "obs_too_old"))
                     continue
@@ -3577,7 +3609,7 @@ class CandidatePool:
                     evicted_pairs.append((ent, "obs_too_old"))
                     continue
 
-            # 2. Holding flip & Wave-2/3 deterministic physical outcome gates (single & dual-arm; checks BOTH live_snap & non-older post_state_info!)
+            # 2. Holding flip & CAG/3 deterministic physical outcome gates (single & dual-arm; checks BOTH live_snap & non-older post_state_info!)
             if ent.is_fresh or ent.branch_type in _FAST_NOMINAL_BRANCH_TYPES or ent.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES:
                 flipped_live = self._holding_flipped(ent, live_holding, live_arms_holding)  # type: ignore[arg-type]
                 flipped_post = (
@@ -3593,7 +3625,7 @@ class CandidatePool:
                     continue
 
             if ent.branch_type in _GRASP_FAIL_BRANCH_TYPES:
-                # P0-01, P1-04 & P1-05: Deterministic hard gate requires exact positive `(hard_epoch, motion_seq)` match,
+                # guard, guard & guard: Deterministic hard gate requires exact positive `(hard_epoch, motion_seq)` match,
                 # terminal grasp completion (`not live_snap.is_in_motion` OR authenticated terminal motion_outcome),
                 # confirmed empty spawn state, confirmed False post-motion holding, and ZERO holding flips!
                 m_blk_gf, m_rch_gf, orig_he_gf, orig_ms_gf = _unpack_authenticated_motion_outcome(motion_outcome)
@@ -3638,7 +3670,7 @@ class CandidatePool:
                     continue
 
             if ent.branch_type in _BLOCKED_RETRACT_BRANCH_TYPES:
-                # P1-03: Deterministic hard gate requires authenticated `(blocked, reached, origin_hard_epoch, origin_motion_seq)`
+                # guard: Deterministic hard gate requires authenticated `(blocked, reached, origin_hard_epoch, origin_motion_seq)`
                 # matching the EXACT `(hard_epoch, motion_seq)` of both `live_snap` and `ent`!
                 m_blk, m_rch, orig_he, orig_ms = _unpack_authenticated_motion_outcome(motion_outcome)
                 same_motion = (
@@ -3694,7 +3726,7 @@ class CandidatePool:
                     evicted_pairs.append((ent, "tcp_drift"))
                     continue
 
-            # P0-01: Materialize a fresh detached `CAGCandidate` copy for selection (zero shared mutable state with `_PoolEntry`!)
+            # guard: Materialize a fresh detached `CAGCandidate` copy for selection (zero shared mutable state with `_PoolEntry`!)
             c = _materialize_candidate(ent, ik_verified=False)
 
             # 4. Replay & holding-safety guards (reuse contingency.py battle-tested filters)
@@ -3741,7 +3773,7 @@ class CandidatePool:
             if (not ent.is_fresh) and not allow_stale_contingency:
                 continue
 
-            # 5. Main-thread-only fail-closed dry_run IK verification using authoritative `ent.canonical_actions` (P0-03)!
+            # 5. Main-thread-only fail-closed dry_run IK verification using authoritative `ent.canonical_actions` (guard)!
             c.ik_verified = False
             total_gotos = _count_goto_calls(ent.code)
             goto_acts = [act for act in ent.canonical_actions if act.get("fn") == "goto"]
@@ -3776,7 +3808,7 @@ class CandidatePool:
                 if _is_finite_xyz(txyz):
                     eff_xyz = (float(txyz[0]), float(txyz[1]), float(txyz[2]))
                 elif act.get("has_by") and _is_finite_xyz(act.get("by_xyz")):
-                    # P1-01: When a_arm is explicitly specified, NEVER fall back to "_default" — fail closed if missing!
+                    # guard: When a_arm is explicitly specified, NEVER fall back to "_default" — fail closed if missing!
                     base_pt = cur_tcp_by_arm.get(a_arm) if a_arm is not None else cur_tcp_by_arm.get("_default")
                     if base_pt is not None:
                         by = act["by_xyz"]
@@ -3787,7 +3819,7 @@ class CandidatePool:
                     targets_valid = False
                     break
                 cur_tcp_by_arm[arm_key] = eff_xyz
-                # P1-02: Fail closed if ANY explicitly provided orientation component is non-numeric or non-finite!
+                # guard: Fail closed if ANY explicitly provided orientation component is non-numeric or non-finite!
                 angles_arg: Optional[Tuple[Optional[float], Optional[float], Optional[float]]] = None
                 if any(act.get(k) is not None for k in ("pitch", "yaw", "roll")):
                     parsed_ang: List[Optional[float]] = []
@@ -3847,7 +3879,7 @@ class CandidatePool:
 
             survivors.append(c)
 
-        # P0-03 & P1-02: Evict strictly by canonical `(ent.req_id, ent.admission_seq)` identity under `_lock` (zero caller-string hashing!)
+        # guard & guard: Evict strictly by canonical `(ent.req_id, ent.admission_seq)` identity under `_lock` (zero caller-string hashing!)
         if evicted_pairs:
             actually_evicted: List[Tuple[_PoolEntry, str]] = []
             with self._lock:
@@ -3856,6 +3888,8 @@ class CandidatePool:
                     if cur_ent is ent and cur_ent.admission_seq == ent.admission_seq:
                         self._entries.pop(ent.req_id, None)
                         actually_evicted.append((ent, reason))
+                if actually_evicted:
+                    self._sync_fast_ready_meta_locked()
             for ent, reason in actually_evicted:
                 self._record_evict(ent, reason)
 
@@ -3878,7 +3912,7 @@ class CandidatePool:
         deduped = self._dedupe_candidates(survivors, live_tcp=live_tcp, live_arms_tcp=live_arms_tcp)
         limit = max(1, int(max_candidates))
         selected = list(deduped[:limit])
-        # Wave-3.2 Top-4 Diversity Reservation: guarantee >=1 `deep_subgoal_next` & >=1 `fast_nominal` in shown[:limit] when eligible!
+        # CAG Top-4 Diversity Reservation: guarantee >=1 `deep_subgoal_next` & >=1 `fast_nominal` in shown[:limit] when eligible!
         if limit >= 2 and len(deduped) > limit:
             if not any(c.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES for c in selected):
                 best_deep = next((c for c in deduped if c.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES), None)
@@ -3912,7 +3946,7 @@ class CandidatePool:
         *,
         motion_outcome: Optional[Tuple[Optional[bool], Optional[bool], int, int]] = None,
     ) -> bool:
-        """Wave-3 (P1-04 / P1-05 / P1-09) Mid-Preempt v2: Strict non-destructive check using the exact same
+        """CAG (guard / guard / guard) Mid-Preempt v2: Strict non-destructive check using the exact same
         deterministic outcome, exact `(hard_epoch, motion_seq)`, `_holding_flipped()`, freshness (`> 0.0` for
         non-synthetic), and relative-TCP-drift gates enforced by `select_eligible()` and `consume()`."""
         now = time.monotonic()
@@ -3962,7 +3996,7 @@ class CandidatePool:
             ):
                 continue
             if ent.branch_type in _GRASP_FAIL_BRANCH_TYPES:
-                # P1-05: Empty gripper while grasp is still in motion (no terminal outcome) is NOT a confirmed failed grasp!
+                # guard: Empty gripper while grasp is still in motion (no terminal outcome) is NOT a confirmed failed grasp!
                 gf_terminal_r = (not live_snap.is_in_motion) or (
                     orig_he is not None
                     and orig_he == live_snap.hard_epoch
@@ -3990,7 +4024,7 @@ class CandidatePool:
         motion_outcome: Optional[Tuple[Optional[bool], Optional[bool], int, int]] = None,
         now_mono: Optional[float] = None,
     ) -> Dict[str, int]:
-        """Wave-7 P0-3: Strictly read-only, non-destructive count of healthy pool candidates eligible
+        """CAG guard: Strictly read-only, non-destructive count of healthy pool candidates eligible
         for `live_snap` (zero mutations, zero evictions, zero external callbacks)."""
         now = (
             float(now_mono)
@@ -4187,10 +4221,10 @@ class CandidatePool:
         max_tcp_drift_m: Optional[float] = None,
         defer_evict_log: Optional[List[Tuple[_PoolEntry, str]]] = None,
     ) -> Optional[CAGCandidate]:
-        """P0-02, P0-03, P1-01, P1-03, P1-04, P1-05, P1-06, P1-07, P1-09:
+        """guard, guard, guard, guard, guard, guard, guard, guard, guard:
         Detach & validate ALL caller flags & telemetry strictly BEFORE acquiring `_lock`, and atomically validate
         STRICTLY against private immutable `_PoolEntry` built-in primitives INSIDE `_lock`!"""
-        # P1-07: Exact built-in `type(...) is bool` check BEFORE acquiring `self._lock`
+        # guard: Exact built-in `type(...) is bool` check BEFORE acquiring `self._lock`
         # (defeats custom `__bool__` AND spoofed `@property def __class__: return bool`!).
         if (
             type(check_holding) is not bool
@@ -4223,7 +4257,7 @@ class CandidatePool:
         eff_obs_age = eff_obs_opt
         eff_tcp_drift = eff_drift_opt
 
-        # P1-07: Detach & validate ALL caller telemetry BEFORE acquiring `self._lock` (fail closed without popping entry!)
+        # guard: Detach & validate ALL caller telemetry BEFORE acquiring `self._lock` (fail closed without popping entry!)
         det_hold: Optional[bool] = None
         if live_holding is not None:
             det_hold = _plain_bool(live_holding)
@@ -4254,6 +4288,7 @@ class CandidatePool:
             entry = self._entries.pop(req_id_s, None)
             if entry is None:
                 return None
+            self._sync_fast_ready_meta_locked()
             active_turn_cont = (
                 (entry.used_synthetic_no_rgb is True)
                 and (not entry.is_fresh)
@@ -4271,7 +4306,7 @@ class CandidatePool:
             )
             is_deep_entry = entry.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES
             is_deep_dual = self._cfg.dual_speed_enabled and is_deep_entry
-            # POOL-P1-03: Use `deep_max_obs_age_s` directly for `deep_subgoal_next`, tightened by any explicit caller ceiling!
+            # POOL-guard: Use `deep_max_obs_age_s` directly for `deep_subgoal_next`, tightened by any explicit caller ceiling!
             if is_deep_dual:
                 eff_entry_obs_age = (
                     float(self._cfg.deep_max_obs_age_s)
@@ -4280,12 +4315,12 @@ class CandidatePool:
                 )
             else:
                 eff_entry_obs_age = eff_obs_age
-            # POOL-P1-01: Unconditionally enforce `expected_hard_epoch` match for `deep_subgoal_next` (reject `None`!)
+            # POOL-guard: Unconditionally enforce `expected_hard_epoch` match for `deep_subgoal_next` (reject `None`!)
             if (is_deep_entry and (exp_he_i is None or entry.hard_epoch != exp_he_i)) or (
                 exp_he_i is not None and entry.hard_epoch != exp_he_i
             ):
                 evicted_reason = "hard_epoch_mismatch"
-            # POOL-P0-01: Unconditionally fail closed on missing/zero/negative/future/over-age `current_turn_seq` for `deep_subgoal_next`!
+            # POOL-guard: Unconditionally fail closed on missing/zero/negative/future/over-age `current_turn_seq` for `deep_subgoal_next`!
             elif is_deep_dual and (
                 cur_ts_i is None
                 or cur_ts_i <= 0
@@ -4296,7 +4331,7 @@ class CandidatePool:
                 evicted_reason = "superseded_turn"
             elif (not math.isfinite(entry.done_ts)) or entry.done_ts <= 0.0 or entry.done_ts > ts or (ts - entry.done_ts) > eff_ttl:
                 evicted_reason = "ttl_expired"
-            # P1-01 & P1-09: ALWAYS reject future/negative/non-finite timestamps, and require > 0.0 for non-synthetic!
+            # guard & guard: ALWAYS reject future/negative/non-finite timestamps, and require > 0.0 for non-synthetic!
             elif (not math.isfinite(entry.rgb_ts)) or entry.rgb_ts < 0.0 or entry.rgb_ts > ts:
                 evicted_reason = "obs_too_old"
             elif (not math.isfinite(entry.obs_ts)) or entry.obs_ts < 0.0 or entry.obs_ts > ts:
@@ -4311,7 +4346,7 @@ class CandidatePool:
                 owner_gf = self._authoritative_outcome_owner
                 auth_gf = owner_gf._prev_motion_outcome_tuple if owner_gf is not None else None
                 m_blk_gf, m_rch_gf, m_he_gf, m_ms_gf = _unpack_authenticated_motion_outcome(auth_gf)
-                # P1-05: Fail closed on unknown `live_in_motion=None` unless an authoritative terminal outcome exists!
+                # guard: Fail closed on unknown `live_in_motion=None` unless an authoritative terminal outcome exists!
                 gf_term_c = (live_in_motion is False) or (
                     exp_he_i is not None
                     and cur_ms_i is not None
@@ -4330,7 +4365,7 @@ class CandidatePool:
                 ):
                     evicted_reason = "outcome_mismatch"
             elif entry.branch_type in _BLOCKED_RETRACT_BRANCH_TYPES:
-                # P1-03: Zero caller-supplied outcome params — read verified owning scheduler's immutable outcome tuple directly!
+                # guard: Zero caller-supplied outcome params — read verified owning scheduler's immutable outcome tuple directly!
                 owner = self._authoritative_outcome_owner
                 auth_raw = owner._prev_motion_outcome_tuple if owner is not None else None
                 m_blk_c, m_rch_c, m_orig_he, m_orig_ms = _unpack_authenticated_motion_outcome(auth_raw)
@@ -4348,7 +4383,7 @@ class CandidatePool:
                 ):
                     evicted_reason = "outcome_mismatch"
 
-            # Unified post-outcome holding & TCP checks (P1-06: ALWAYS enforce 15mm check for `has_relative_goto`!)
+            # Unified post-outcome holding & TCP checks (guard: ALWAYS enforce 15mm check for `has_relative_goto`!)
             if evicted_reason is None:
                 deep_action_cross_turn_c = (
                     is_deep_dual
@@ -4366,7 +4401,7 @@ class CandidatePool:
                     (_is_finite_xyz(det_tcp) and _is_finite_xyz(entry.tcp_at_spawn))
                     or (bool(det_arms_tcp) and bool(entry.arms_tcp_at_spawn))
                 )
-                # POOL-P1-01: Unconditionally require live holding telemetry & enforce holding check on `deep_subgoal_next` (ignoring `check_holding=False`)!
+                # POOL-guard: Unconditionally require live holding telemetry & enforce holding check on `deep_subgoal_next` (ignoring `check_holding=False`)!
                 missing_deep_holding = is_deep_entry and (det_hold is None and det_arms_hold is None)
                 if (do_holding_check or is_deep_entry) and (
                     missing_deep_holding or self._holding_flipped(entry, det_hold, det_arms_hold)  # type: ignore[arg-type]
@@ -4402,7 +4437,7 @@ class CandidatePool:
             else:
                 self._record_evict(entry, evicted_reason)
             return None
-        # P0-01: Reconstruct a fresh detached `CAGCandidate` + fresh `Reply` strictly from `_PoolEntry`'s immutable template!
+        # guard: Reconstruct a fresh detached `CAGCandidate` + fresh `Reply` strictly from `_PoolEntry`'s immutable template!
         return _materialize_candidate(entry)
 
     def stats(self) -> Dict[str, Any]:

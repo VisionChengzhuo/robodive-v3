@@ -4465,6 +4465,7 @@ _INMOTION_PRE_S1_REJECT_REASONS: frozenset[str] = frozenset(
         "cancel_other",
         "pre_s1_cancelled",
         "pre_s1_timeout",
+        "pre_s1_empty_pool",
         "pre_s1_replan_or_low_conf",
         "pre_s1_epoch_or_seq",
         "pre_s1_motion_outcome",
@@ -4869,6 +4870,12 @@ class CAGEngine:
         self._watchdog_future: Optional[concurrent.futures.Future[Any]] = None
         self._inmotion_visual_checks = 0
         self._inmotion_visual_preempts = 0
+        # CAG.1A: O(1) A2 Visual Watchdog calibration telemetry (guarded by leaf `_visual_lock`, zero behavior change!)
+        self._inmotion_visual_ok = 0
+        self._inmotion_visual_timeouts = 0
+        self._inmotion_visual_errors = 0
+        self._inmotion_visual_max_p_anom = 0.0
+        self._inmotion_visual_p_anom_ge_50 = 0
 
         self.consumer._pre_arrival_s1_hook = self._try_consume_pre_arrival_s1
 
@@ -5621,6 +5628,11 @@ class CAGEngine:
         eff_active_code = str(active_code if active_code is not None else snap.active_code or "").strip()
         dedup_key = (int(snap.hard_epoch), eff_mseq)
 
+        # CAG.1A: O(1) lock-free non-empty pool pre-check BEFORE incrementing launches / locking runner trigger!
+        # Returning False when empty lets runner.py retry 0.15s later if a CAG candidate lands before arrival.
+        if not self.pool.has_ready_candidate_fast(expected_hard_epoch=int(snap.hard_epoch)):
+            return False
+
         stale_handle: Optional[_PreArrivalS1Handle] = None
         prev_hwm: Optional[Tuple[int, int]] = None
         with self._inmotion_lock:
@@ -5634,6 +5646,8 @@ class CAGEngine:
                 return False
             prev_hwm = self._pre_s1_hwm
             stale_handle = self._pre_s1_handle
+            if stale_handle is not None:
+                self._record_pre_s1_reject("cancel_other", _locked=True)
             self._pre_s1_seq += 1
             handle = _PreArrivalS1Handle(
                 launch_id=self._pre_s1_seq,
@@ -5696,6 +5710,7 @@ class CAGEngine:
                                 self._pre_s1_hwm = prev_hwm
                             if self._pre_s1_handle is handle:
                                 self._pre_s1_handle = None
+                                self._record_pre_s1_reject("pre_s1_empty_pool", _locked=True)
                         return
 
                     shown = tuple(cands[:4])
@@ -5967,6 +5982,8 @@ class CAGEngine:
                 return _fail("pre_s1_cancelled")
             if timed_out:
                 return _fail("pre_s1_timeout")
+            if err == "empty_pool":
+                return _fail("pre_s1_empty_pool")
             if err is not None or chosen is None:
                 return _fail("pre_s1_replan_or_low_conf")
 
@@ -6393,6 +6410,7 @@ class CAGEngine:
                         norm_primary = _normalize_inmotion_watchdog_rgb(raw_primary_ref)
                         if norm_primary is None:
                             with self._visual_lock:
+                                self._inmotion_visual_errors += 1
                                 if self._watchdog_gen == my_wd_gen and self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
                                     self._watchdog_streak = 0
                             return
@@ -6401,6 +6419,7 @@ class CAGEngine:
                             norm_wrist = _normalize_inmotion_watchdog_rgb(raw_wrist_ref)
                             if norm_wrist is None:
                                 with self._visual_lock:
+                                    self._inmotion_visual_errors += 1
                                     if self._watchdog_gen == my_wd_gen and self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
                                         self._watchdog_streak = 0
                                 return
@@ -6409,6 +6428,7 @@ class CAGEngine:
                         local_s1, must_close = self._resolve_inmotion_local_s1(for_own_loop=for_own_loop)
                         if local_s1 is None:
                             with self._visual_lock:
+                                self._inmotion_visual_errors += 1
                                 if self._watchdog_gen == my_wd_gen and self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
                                     self._watchdog_streak = 0
                             return
@@ -6416,6 +6436,7 @@ class CAGEngine:
                         rem_w = wd_dl - time.monotonic()
                         if rem_w <= 0.02:
                             with self._visual_lock:
+                                self._inmotion_visual_timeouts += 1
                                 if self._watchdog_gen == my_wd_gen and self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
                                     self._watchdog_streak = 0
                             return
@@ -6425,14 +6446,19 @@ class CAGEngine:
                             local_s1.check_in_motion_anomaly(safe_task, arm_summary, overlay, timeout_s=rem_w),
                             timeout=rem_w,
                         )
-                        if time.monotonic() > wd_dl + 0.05:
-                            verdict = None
                         is_high_conf_anomaly = False
                         anom_conf = 0.0
-                        if verdict is not None and not bool(getattr(verdict, "timed_out", False)):
+                        wd_outcome = "error"
+                        wd_p_anom: Optional[float] = None
+                        if verdict is None:
+                            wd_outcome = "error"
+                        elif bool(getattr(verdict, "timed_out", False)) or time.monotonic() > wd_dl + 0.05:
+                            wd_outcome = "timeout"
+                        else:
                             v_choice = str(getattr(verdict, "choice", "") or "").strip().lower()
+                            v_reason = str(getattr(verdict, "reason", "") or "").strip()
                             raw_probs = getattr(verdict, "probs", None)
-                            if v_choice == "anomaly" and isinstance(raw_probs, Mapping):
+                            if isinstance(raw_probs, Mapping):
                                 norm_p: Dict[str, float] = {}
                                 probs_ok = True
                                 for k, v in raw_probs.items():
@@ -6452,13 +6478,33 @@ class CAGEngine:
                                     probs_ok
                                     and set(norm_p.keys()) == {"ok", "anomaly"}
                                     and abs((norm_p["ok"] + norm_p["anomaly"]) - 1.0) <= 0.05
-                                    and norm_p["anomaly"] >= self._inmotion_preempt_conf
                                 ):
-                                    is_high_conf_anomaly = True
-                                    anom_conf = float(norm_p["anomaly"])
-                        # guard & guard: Re-verify active `(hard_epoch, active_motion_seq)` AND `_watchdog_gen == my_wd_gen`!
+                                    p_anom_v = float(norm_p["anomaly"])
+                                    # Keep CAG preemption predicate 100% unchanged (independent of `v_reason`!)
+                                    if v_choice == "anomaly" and p_anom_v >= self._inmotion_preempt_conf:
+                                        is_high_conf_anomaly = True
+                                        anom_conf = p_anom_v
+                                    # Decoupled calibration telemetry: classify known fail-safe error fallbacks as errors
+                                    is_failsafe_err = v_choice == "ok" and (
+                                        v_reason in ("missing_required_logprobs", "no_rgb_images", "no_local_client", "invalid_timeout")
+                                        or v_reason.endswith(("Error", "Exception"))
+                                    )
+                                    if v_choice in ("ok", "anomaly") and not is_failsafe_err:
+                                        wd_outcome = "ok"
+                                        wd_p_anom = p_anom_v
+                        # guard & guard & CAG: Update O(1) calibration metrics and re-verify active `(hard_epoch, motion_seq, gen)`!
                         cur_he_now, cur_ms_now = self.scheduler.fast_motion_meta()
                         with self._visual_lock:
+                            if wd_outcome == "ok" and wd_p_anom is not None:
+                                self._inmotion_visual_ok += 1
+                                if wd_p_anom > self._inmotion_visual_max_p_anom:
+                                    self._inmotion_visual_max_p_anom = wd_p_anom
+                                if wd_p_anom >= 0.50:
+                                    self._inmotion_visual_p_anom_ge_50 += 1
+                            elif wd_outcome == "timeout":
+                                self._inmotion_visual_timeouts += 1
+                            else:
+                                self._inmotion_visual_errors += 1
                             if (
                                 not self._visual_closed
                                 and self._watchdog_gen == my_wd_gen
@@ -6485,8 +6531,14 @@ class CAGEngine:
                                             newly_armed_log = (reason_lbl, round(anom_conf, 4), int(self._last_turn_seq), motion_seq)
                                 else:
                                     self._watchdog_streak = 0
+                    except (asyncio.TimeoutError, httpx.TimeoutException):
+                        with self._visual_lock:
+                            self._inmotion_visual_timeouts += 1
+                            if self._watchdog_gen == my_wd_gen and self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
+                                self._watchdog_streak = 0
                     except Exception:
                         with self._visual_lock:
+                            self._inmotion_visual_errors += 1
                             if self._watchdog_gen == my_wd_gen and self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
                                 self._watchdog_streak = 0
                     finally:
@@ -6788,6 +6840,11 @@ class CAGEngine:
         with self._visual_lock:
             vis_checks = self._inmotion_visual_checks
             vis_preempts = self._inmotion_visual_preempts
+            vis_ok = self._inmotion_visual_ok
+            vis_timeouts = self._inmotion_visual_timeouts
+            vis_errors = self._inmotion_visual_errors
+            vis_max_p_anom = self._inmotion_visual_max_p_anom
+            vis_p_anom_ge_50 = self._inmotion_visual_p_anom_ge_50
         out: Dict[str, Any] = {
             "cag_enabled": bool(self.enabled),
             "cag_unified_inmotion_bridge": bool(self.config.unified_inmotion_bridge),
@@ -6824,6 +6881,11 @@ class CAGEngine:
             "inmotion_visual_preempt_enabled": bool(self.inmotion_visual_preempt_enabled),
             "inmotion_visual_checks": int(vis_checks),
             "inmotion_visual_preempts": int(vis_preempts),
+            "inmotion_visual_ok": int(vis_ok),
+            "inmotion_visual_timeouts": int(vis_timeouts),
+            "inmotion_visual_errors": int(vis_errors),
+            "inmotion_visual_max_p_anom": round(float(vis_max_p_anom), 4),
+            "inmotion_visual_p_anom_ge_50": int(vis_p_anom_ge_50),
         }
         out.update(self.scheduler.stats())
         out.update(self.pool.stats())
