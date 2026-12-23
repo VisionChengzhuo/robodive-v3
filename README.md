@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_Upstream-0_Lines_Diff-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/Observation-Pure_RGB_(No_Depth)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/Tests-388_Passing-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-410_Passing-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -36,6 +36,7 @@ Standard turn-based robot coding agents freeze the robot for `6–16s` on every 
   - **Turn-1 Deep-CoT Anchor**: Prevents shallow reasoning (`<50` tokens) in-context lock-in on the initial planning turn (`92.7–95.8%` deep Turn-1 rate vs. `65.6%` baseline).
   - **Multi-Effort & Diverse-Strategy Parallel DeepBoK (`K=5`, `M=3` harvest)**: Races parallel action candidates stratified across **variable reasoning intensities** (`RTC_BOK_MULTI_EFFORT`: fast low-effort reflex, balanced medium-effort spatial strategies, and deep geometric deliberation with effort-aware harvest grace `RTC_BOK_DEEP_GRACE_S` & spatial-consensus fast exit) and delegates visual trajectory selection to `S1`, while fast-pathing read-only perception turns (`look`/`find`/`measure`).
   - **Speculative Early Live-S2 Pre-Launch (`RTC_CAG_EARLY_LIVE_S2`) & Dedicated Local S1 Fallback Budget (`RTC_BOK_FALLBACK_BUDGET_S`)**: Pre-launches fresh-RGB live `S2` shortly before motion finishes (`<=0.8s`) whenever CAG predicts a pool miss—guarded by strict post-motion completion checks, state-drift parity, and atomic cancel-vs-commit locking—while carving a dedicated fallback budget for local `27B` S1 if cloud S1 nears timeout.
+  - **In-Motion Visual S1 Discrimination (`RTC_CAG_INMOTION_PRE_S1`, `RTC_CAG_INMOTION_VISUAL_PREEMPT`)**: Two opt-in real-time visual discrimination mechanisms built strictly on fast local `27B` S1 (`100–400 ms`, pure RGB, zero cloud latency): (1) **Pre-Arrival In-Motion S1** launches candidate selection in the final `~0.6s` before motion arrival and commits in `<1 ms` after strict post-arrival state/holding/IK parity checks; (2) **High-Confidence Mid-Motion Visual Watchdog** runs throttled (`>=0.45s`), non-blocking visual anomaly checks during long motions (`>=1.5s`) with O(1) `<5 µs` step polling and consecutive high-confidence confirmation (`conf >= 0.85`, `streak >= 2`) to trigger safe mid-motion preemption only on genuine slip/drop/disturbance events.
   - **100% Lossless BF16 + N-Gram Speculative Decoding**: Combines prefix-friendly multimodal LRU caching (`--mm-processor-cache-gb 4`), NVLink custom all-reduce, chunked prefill, and **100% mathematically lossless N-Gram speculative decoding** (`--speculative-config '{"method":"ngram",...}'`) on `SenseNova-RoboRSI-27B`, accelerating Python action code generation by `~1.4–1.6×` with zero accuracy loss.
 - **System 1 — Hybrid Dual-Backend & Local Delta-S1 Visual Discriminator (`robodive_v3/decision2.py`, `robodive_v3/vision_ik.py`)**
   - **Hybrid Dual-Backend S1 Routing**: Routes latency-critical in-flight **CAG continuation selection (`RTC_CAG_S1_BACKEND=local_vllm`)** to an isolated local `27B` VLM (`55–182 ms`, `$0` cloud) while optionally routing high-leverage **idle Best-of-K trajectory selection (`RTC_BOK_S1_BACKEND=decision2`)** to a stronger heterogeneous cloud visual discriminator (with automatic clean fallback to local `27B`).
@@ -160,7 +161,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 │   ├── async_rtc.py                            # Async RTC runtime & candidate lifecycle management
 │   ├── vision_ik.py                            # Multi-view pure-RGB 3D trajectory overlay projection & IK checks
 │   └── admission.py                            # Request admission & budget controls
-├── tests/                                      # Unit & regression test suite (388 RoboDive v3 tests passing, 100% offline)
+├── tests/                                      # Unit & regression test suite (410 RoboDive v3 tests passing, 100% offline)
 ├── hexashell/                                  # Unmodified upstream HexaShell (Apache-2.0, 0 diff)
 ├── robodive_v2/                                # Preserved RoboDive v2 baseline modules
 ├── README.md                                   # English README (this file)
@@ -222,3 +223,5 @@ For upstream simulator setup (MuJoCo / LIBERO-Pro 2.0 / Isaac Sim / RoboDojo), s
 
 - Licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 - Built cleanly on top of [HexaFuture/HexaShell](https://github.com/HexaFuture/HexaShell) with `0` lines modified in upstream `hexashell/`.
+| `RTC_CAG_INMOTION_PRE_S1` | `0` | Set `1` to pre-launch fast local `S1` in the final `~0.6s` of motion for `<1 ms` post-arrival candidate commit |
+| `RTC_CAG_INMOTION_VISUAL_PREEMPT` | `0` | Set `1` to enable throttled high-confidence (`>=0.85`, `streak >= 2`) mid-motion visual anomaly watchdog |

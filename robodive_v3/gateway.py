@@ -816,7 +816,7 @@ def _is_direct_readonly_state_call(call: ast.Call) -> bool:
 def _parse_simple_non_contact_goto(
     code: str,
 ) -> Optional[Tuple[str, Tuple[float, float, float], bool, Optional[Tuple[float, float, float]]]]:
-    """Strict positive-allowlist AST verifier (P1-02 / P1-03).
+    """Strict positive-allowlist AST verifier (guard / guard).
 
     Returns `(canonical_arm, ast_xyz, has_orient_arg, ast_angles)` ONLY when the ENTIRE cell is provably
     straight-line `Expr`/`Assign` code (no `AnnAssign`, no reserved-name shadowing, no unresolved `Name`)
@@ -985,14 +985,14 @@ def _parse_simple_non_contact_goto(
 
 
 def _candidate_has_contact_transition(cand: _ClassifiedReply) -> bool:
-    """Fail-closed positive-allowlist check (P1-02): True unless code is provably a single straight-line non-contact goto."""
+    """Fail-closed positive-allowlist check (guard): True unless code is provably a single straight-line non-contact goto."""
     return _parse_simple_non_contact_goto(cand.code or "") is None
 
 
 def _extract_candidate_consensus_sig(
     cand: _ClassifiedReply,
 ) -> Optional[Tuple[str, str, Tuple[float, float, float], Optional[Tuple[float, float, float]]]]:
-    """Strict single-goto consensus signature (P1-03): returns `('goto', canonical_arm, xyz, angles_deg)` or `None`."""
+    """Strict single-goto consensus signature (guard): returns `('goto', canonical_arm, xyz, angles_deg)` or `None`."""
     parsed = _parse_simple_non_contact_goto(cand.code or "")
     if parsed is None:
         return None
@@ -1203,7 +1203,7 @@ _CANONICAL_ERR_REASONS = frozenset(
 
 
 def _sanitize_err_reason(raw: Any, default: str = "BackendError") -> str:
-    """GW-P1-05: Map arbitrary error/reason strings to a closed allowlist of canonical tokens (zero secret/URL leakage)."""
+    """GW-guard: Map arbitrary error/reason strings to a closed allowlist of canonical tokens (zero secret/URL leakage)."""
     fallback = default if default in _CANONICAL_ERR_REASONS else "BackendError"
     if not isinstance(raw, str):
         return fallback
@@ -1245,7 +1245,7 @@ def _sanitize_err_reason(raw: Any, default: str = "BackendError") -> str:
 
 
 def _summarize_action_ast_calls(code: str, max_len: int = 160) -> str:
-    """GW-P1-04: Pure-AST fallback summary strictly over straight-line top-level statements (`Expr`/`Assign`/`AnnAssign`
+    """GW-guard: Pure-AST fallback summary strictly over straight-line top-level statements (`Expr`/`Assign`/`AnnAssign`
     and direct `print(...)` wrappers). Never descends into `If`/`IfExp`/`BoolOp`/`For`/`While`/`Try`/`With`/
     comprehensions/`GeneratorExp`/`FunctionDef`/`AsyncFunctionDef`/`ClassDef`/`Lambda`, rejects `**kwargs` and
     non-constant `dry_run` conservatively, emits zero raw strings/comments, and avoids mid-call slicing."""
@@ -1281,7 +1281,7 @@ def _summarize_action_ast_calls(code: str, max_len: int = 160) -> str:
         elif isinstance(stmt, ast.AnnAssign):
             expr_val = stmt.value
         else:
-            # GW-P1-04: Stop immediately at any non-straight-line statement (raise/if/for/while/try/return/def/etc.)
+            # GW-guard: Stop immediately at any non-straight-line statement (raise/if/for/while/try/return/def/etc.)
             break
         for call_node in _extract_direct_calls(expr_val):
             if len(parts) >= 3:
@@ -1364,7 +1364,7 @@ def _summarize_action_code_ast(
     history_env: Optional[Mapping[str, Any]] = None,
     max_len: int = 160,
 ) -> str:
-    """Wave-4 (#1038): Extract canonical AST `goto`/`gripper`/`both`/`home` summary (NEVER truncated `# comment` line-0!)."""
+    """CAG : Extract canonical AST `goto`/`gripper`/`both`/`home` summary (NEVER truncated `# comment` line-0!)."""
     src = str(code or "").strip()
     if not src:
         return ""
@@ -1517,7 +1517,7 @@ def _extract_task(messages: Sequence[Mapping[str, Any]]) -> str:
 
 @dataclass
 class _EarlyLiveS2Handle:
-    """In-flight speculative Early Live-S2 BoK pre-launch handle (Track 7A P0-2)."""
+    """In-flight speculative Early Live-S2 BoK pre-launch handle (CAG module guard)."""
 
     launch_id: int
     turn_seq: int
@@ -1541,7 +1541,7 @@ class _EarlyLiveS2Handle:
 
 @dataclass
 class _EarlyHeadStartContext:
-    """Freshness & cancellation ownership across live BoK for a verified Early-S2 head-start candidate."""
+    """CAG guard: Freshness & cancellation ownership across live BoK for a verified Early-S2 head-start candidate."""
 
     handle: _EarlyLiveS2Handle
     cand: "_ClassifiedReply"
@@ -1564,7 +1564,7 @@ _EARLY_RGB_KEYS: Tuple[str, ...] = (
     "left_wrist_rgb",
 )
 
-# /7.3 Strictly closed key set for Early Live-S2 rejection telemetry (bounded cardinality <= 15).
+# CAG/7.3 module: Strictly closed key set for Early Live-S2 rejection telemetry (bounded cardinality <= 15).
 _EARLY_S2_REJECT_REASONS: frozenset[str] = frozenset(
     {
         "launch_disabled",
@@ -1627,7 +1627,7 @@ def _xyz_dist_3(a: Tuple[float, float, float], b: Tuple[float, float, float]) ->
 
 
 def _parse_strict_arm_tcp_map(raw: Any) -> Tuple[bool, Dict[str, Tuple[float, float, float]]]:
-    """P0-03: Strictly parse `{'left'|'right': (x,y,z)}` rejecting non-str/unknown/duplicate normalized keys or bad coords."""
+    """guard: Strictly parse `{'left'|'right': (x,y,z)}` rejecting non-str/unknown/duplicate normalized keys or bad coords."""
     if raw is None:
         return True, {}
     if not isinstance(raw, Mapping):
@@ -1651,7 +1651,7 @@ def _parse_strict_arm_holding_map(
     *,
     allow_none_values: bool = False,
 ) -> Tuple[bool, Dict[str, Optional[bool]]]:
-    """P0-03 / B: Strictly parse `{'left'|'right': bool | None}` rejecting non-str/unknown/duplicate keys or invalid values."""
+    """guard / CAG BUG-2B: Strictly parse `{'left'|'right': bool | None}` rejecting non-str/unknown/duplicate keys or invalid values."""
     if raw is None:
         return True, {}
     if not isinstance(raw, Mapping):
@@ -1866,7 +1866,7 @@ class AgenticRtcGateway(Gateway):
         self._idle_margin = max(0.0, float(idle_margin)) if idle_margin is not None else _env_float("RTC_BEST_OF_K_IDLE_MARGIN", 0.25, minimum=0.0)
         self._idle_min_prob = max(0.0, float(idle_min_prob)) if idle_min_prob is not None else _env_float("RTC_BEST_OF_K_IDLE_MIN_PROB", 0.60, minimum=0.0)
         self._bok_timeout_s = max(0.5, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 10.0, minimum=0.5)
-        # Track 7A P0-5 (P1-01): Default OFF (0.0) for strict zero-regression parity; opt-in via RTC_BOK_FALLBACK_BUDGET_S=2.0
+        # CAG module guard (guard): Default OFF (0.0) for strict zero-regression parity; opt-in via RTC_BOK_FALLBACK_BUDGET_S=2.0
         if bok_fallback_budget_s is not None and not isinstance(bok_fallback_budget_s, bool):
             raw_fb_b = _as_finite_float(bok_fallback_budget_s)
             self._bok_fallback_budget_s = max(0.0, min(5.0, raw_fb_b)) if raw_fb_b is not None else 0.0
@@ -1880,7 +1880,7 @@ class AgenticRtcGateway(Gateway):
             raw_grace = _env_float("CAG_BOK_SOLO_GRACE_S", 1.5, minimum=0.0)
             self._bok_solo_grace_s = max(0.0, min(5.0, raw_grace)) if math.isfinite(raw_grace) else 1.5
 
-        # Track 7A P0-2: Speculative Early Live-S2 Pre-Launch (default OFF -> 0 drift to Wave-6.1!)
+        # CAG module guard: Speculative Early Live-S2 Pre-Launch (default OFF -> 0 drift to CAG!)
         self._early_live_s2_enabled = (
             bool(early_live_s2_enabled)
             if early_live_s2_enabled is not None
@@ -1902,7 +1902,7 @@ class AgenticRtcGateway(Gateway):
             self._early_live_s2_k = max(1, min(4, early_live_s2_k))
         else:
             self._early_live_s2_k = max(1, min(4, _env_int("RTC_CAG_EARLY_LIVE_S2_K", 2, minimum=1)))
-        # P0-02: Strictly clamp TCP drift tolerance to [0.01, 0.06] m
+        # guard: Strictly clamp TCP drift tolerance to [0.01, 0.06] m
         if early_live_s2_max_tcp_drift_m is not None and not isinstance(early_live_s2_max_tcp_drift_m, bool):
             raw_dr = _as_finite_float(early_live_s2_max_tcp_drift_m)
             self._early_live_s2_max_tcp_drift_m = max(0.01, min(0.06, raw_dr)) if raw_dr is not None else 0.06
@@ -1922,7 +1922,7 @@ class AgenticRtcGateway(Gateway):
         )
         self._early_s2_transport_factory = early_s2_transport_factory
 
-        # Wave-6 Track A: Multi-Effort + Diverse-Strategy Parallel BoK (default OFF -> 0 drift to Wave-5 dd2b07a!)
+        # CAG module: Multi-Effort + Diverse-Strategy Parallel BoK (default OFF -> 0 drift to CAG dd2b07a!)
         self._multi_effort_enabled = (
             bool(multi_effort_enabled)
             if multi_effort_enabled is not None
@@ -2403,7 +2403,7 @@ class AgenticRtcGateway(Gateway):
         return self._cag_engine
 
     def set_progress_ledger(self, ledger: Optional[Mapping[str, Any]]) -> None:
-        """Wave-3/Wave-4 (P1-02): Strictly sanitize & freeze episode progress ledger via `_sanitize_progress_ledger` before storing or forwarding."""
+        """CAG/CAG (guard): Strictly sanitize & freeze episode progress ledger via `_sanitize_progress_ledger` before storing or forwarding."""
         sanitized_snap: Optional[Mapping[str, Any]] = None
         sanitized_outcome = ""
         if isinstance(ledger, Mapping):
@@ -2461,7 +2461,7 @@ class AgenticRtcGateway(Gateway):
             return self._event_loop.run_until_complete(coro)
 
     def _shutdown_early_live_s2(self) -> None:
-        """P1-05 / P1-03: Atomically signal stop_event inside _early_s2_lock for active & consuming handles and join worker."""
+        """guard / guard: Atomically signal stop_event inside _early_s2_lock for active & consuming handles and join worker."""
         with self._early_s2_lock:
             self._early_s2_closed = True
             handles = [h for h in (self._early_live_s2_handle, self._early_live_s2_consuming) if h is not None]
@@ -2551,7 +2551,7 @@ class AgenticRtcGateway(Gateway):
         except RuntimeError:
             running_loop = None
 
-        # GW-P1-11 & GW-P1-11a: Initialize loop locals upfront & wait for any in-flight stopped-owner batch!
+        # GW-guard & GW-P1-11a: Initialize loop locals upfront & wait for any in-flight stopped-owner batch!
         loop: Optional[asyncio.AbstractEventLoop] = None
         loop_alive = False
         loop_stopped = False
@@ -2627,7 +2627,7 @@ class AgenticRtcGateway(Gateway):
                     all_owner_closed = False
                     _finish_err(cid, cf, exc)
 
-            # P1-06c & GW-P1-09: Serialize ALL stopped-owner-loop closes in ONE batch & aggregate per-client failures!
+            # P1-06c & GW-guard: Serialize ALL stopped-owner-loop closes in ONE batch & aggregate per-client failures!
             if stopped_owner_batch and loop is not None:
                 batch_ok = [True]
 
@@ -2699,7 +2699,7 @@ class AgenticRtcGateway(Gateway):
         super().close()
 
     async def aclose(self) -> None:
-        """GW-P1-06a/b/c & P1-05: Async cleanup with guaranteed off-loop Early Live-S2 worker termination,
+        """GW-P1-06a/b/c & guard: Async cleanup with guaranteed off-loop Early Live-S2 worker termination,
         atomic cid reservation, serialized stopped-owner-loop batch, and Future-safe asyncio.wait draining."""
         await asyncio.to_thread(self._shutdown_early_live_s2)
         async def _await_res(aw: Any) -> None:
@@ -2725,7 +2725,7 @@ class AgenticRtcGateway(Gateway):
             if not cf.done():
                 cf.set_exception(exc if isinstance(exc, Exception) else RuntimeError(type(exc).__name__))
 
-        # GW-P1-11: Wait for any in-flight stopped-owner batch before inspecting loop.is_running() or claiming clients!
+        # GW-guard: Wait for any in-flight stopped-owner batch before inspecting loop.is_running() or claiming clients!
         batch_gate: Optional[concurrent.futures.Future[None]] = None
         pre_existing: List[concurrent.futures.Future[None]] = []
         claimed: List[Tuple[int, Any, concurrent.futures.Future[None]]] = []
@@ -2781,7 +2781,7 @@ class AgenticRtcGateway(Gateway):
                             started_cids.discard(cid)
                             stopped_owner_batch.append((cid, res, cf))
                         elif loop_running:
-                            # GW-P1-08: Owner-loop cfut completion callback exclusively owns settling (cid, cf);
+                            # GW-guard: Owner-loop cfut completion callback exclusively owns settling (cid, cf);
                             # waiter CancelledError during shield() NEVER pops the reservation while cfut is live!
                             cfut = asyncio.run_coroutine_threadsafe(_await_res(res), loop)
                             owner_driven_cids.add(cid)
@@ -2822,7 +2822,7 @@ class AgenticRtcGateway(Gateway):
                         _finish_err(cid, cf, exc)
                     raise
 
-            # P1-06c & GW-P1-11: Serialize ALL stopped-owner-loop closes in ONE executor batch & release batch_gate strictly on exit!
+            # P1-06c & GW-guard: Serialize ALL stopped-owner-loop closes in ONE executor batch & release batch_gate strictly on exit!
             if stopped_owner_batch and loop is not None:
                 for b_cid, _, _ in stopped_owner_batch:
                     started_cids.add(b_cid)
@@ -2836,7 +2836,7 @@ class AgenticRtcGateway(Gateway):
                         except (Exception, asyncio.CancelledError) as b_exc:
                             _finish_err(b_cid, b_cf, b_exc)
 
-                batch_state = ["queued"]  # GW-P1-12: queued -> running -> done | abandoned (under _loop_lock)
+                batch_state = ["queued"]  # GW-guard: queued -> running -> done | abandoned (under _loop_lock)
 
                 def _run_batch_sync() -> None:
                     with self._loop_lock:
@@ -2903,7 +2903,7 @@ class AgenticRtcGateway(Gateway):
         finally:
             if not gate_handed_off:
                 _release_batch_gate()
-            # GW-P1-07: If aclose() exits early (e.g. CancelledError mid-loop), settle EVERY unstarted reservation!
+            # GW-guard: If aclose() exits early (e.g. CancelledError mid-loop), settle EVERY unstarted reservation!
             for u_cid, _, u_cf in claimed:
                 if u_cid not in started_cids and not u_cf.done():
                     _finish_err(u_cid, u_cf, asyncio.CancelledError())
@@ -2940,7 +2940,7 @@ class AgenticRtcGateway(Gateway):
         return out
 
     def _try_detach_stopped_owner_loop(self, loop: asyncio.AbstractEventLoop) -> bool:
-        """GW-P1-10: Atomically authorize detaching & closing owner loop ONLY when identity matches,
+        """GW-guard: Atomically authorize detaching & closing owner loop ONLY when identity matches,
         zero pending close handles exist, and EVERY unique S1 client is confirmed closed."""
         with self._loop_lock:
             if (
@@ -3192,7 +3192,7 @@ class AgenticRtcGateway(Gateway):
                 continue
             role = str(m.get("role") or "").strip().lower()
             if role == "tool":
-                # GW-P1-02: Fail-closed on structured error flags or non-"text" error blocks before perception inspection!
+                # GW-guard: Fail-closed on structured error flags or non-"text" error blocks before perception inspection!
                 if m.get("is_error") or m.get("error"):
                     return "error"
                 content = m.get("content")
@@ -3201,7 +3201,7 @@ class AgenticRtcGateway(Gateway):
                 elif isinstance(content, Mapping):
                     if str(content.get("type") or "").strip().lower() == "error" or content.get("error"):
                         return "error"
-                    # GW-P1-03: Preserve ALL mapping fields (e.g. sibling `stderr`) so errors are never masked by truthy `text`!
+                    # GW-guard: Preserve ALL mapping fields (e.g. sibling `stderr`) so errors are never masked by truthy `text`!
                     trailing_tools.append(str(content))
                 elif isinstance(content, list):
                     parts: List[str] = []
@@ -3263,7 +3263,7 @@ class AgenticRtcGateway(Gateway):
             "(marks)",
         )
         lows = [txt.lower() for txt in trailing_tools]
-        # GW-P1-01: Fail-closed priority — check ALL trailing tool messages for hard error markers OR standalone
+        # GW-guard: Fail-closed priority — check ALL trailing tool messages for hard error markers OR standalone
         # Python `*Error:` / `*Exception:` lines (even without a `Traceback` header!) BEFORE perception stdout!
         if any(any(tok in low for tok in err_markers) for low in lows) or any(
             re.search(r"\b[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)\s*:", txt) is not None for txt in trailing_tools
@@ -3624,10 +3624,20 @@ class AgenticRtcGateway(Gateway):
             allow_mid_preempt=mid_preempted,
         )
         if trailing_status == "error":
+            if hasattr(cag, "cancel_pre_arrival_s1"):
+                try:
+                    cag.cancel_pre_arrival_s1("cancel_exception")
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("cancel_pre_arrival_s1(error) failed (%s)", type(exc).__name__)
             cag.scheduler.invalidate_hard("trailing_error_or_perception")
             cag.consumer.reset_consec()
             return None, "", "", []
         if trailing_status == "perception":
+            if hasattr(cag, "cancel_pre_arrival_s1"):
+                try:
+                    cag.cancel_pre_arrival_s1("cancel_non_motion")
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("cancel_pre_arrival_s1(perception) failed (%s)", type(exc).__name__)
             if hasattr(cag.scheduler, "invalidate_perception_soft"):
                 cag.scheduler.invalidate_perception_soft("trailing_perception_stdout")
             else:
@@ -3655,16 +3665,49 @@ class AgenticRtcGateway(Gateway):
             "deadline": deadline,
             "stop": stop,
         }
+        _accepts_prefer_rec = False
+        _accepts_tool_ok = False
         try:
             import inspect as _inspect
 
             _sel_sig = _inspect.signature(cag.consumer.select_or_join)
-            if "prefer_recovery" in _sel_sig.parameters or any(
+            _has_varkw = any(
                 p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sel_sig.parameters.values()
-            ):
-                sel_kwargs["prefer_recovery"] = mid_preempted
+            )
+            _accepts_prefer_rec = ("prefer_recovery" in _sel_sig.parameters) or _has_varkw
+            _accepts_tool_ok = ("tool_completion_ok" in _sel_sig.parameters) or _has_varkw
         except Exception:
-            pass
+            _accepts_prefer_rec = False
+            _accepts_tool_ok = False
+            # guard: If signature inspection fails, fail closed by cancelling any pending Pre-Arrival S1 handle
+            # and skipping CAG consumption cleanly so execution falls back to Live BoK!
+            if hasattr(cag, "cancel_pre_arrival_s1"):
+                try:
+                    cag.cancel_pre_arrival_s1("cancel_other")
+                except Exception as exc_c:
+                    logging.getLogger(__name__).warning("cancel_pre_arrival_s1(sig_err) failed (%s)", type(exc_c).__name__)
+            return None, "", "", []
+        if _accepts_prefer_rec:
+            sel_kwargs["prefer_recovery"] = mid_preempted
+        if _accepts_tool_ok:
+            # guard: Fail closed (`tool_completion_ok = False`) on any inspection/parsing error!
+            try:
+                _host_ok = bool(
+                    getattr(snap, "motion_seq", 0) > 0
+                    and getattr(snap, "last_motion_outcome_seq", 0) == getattr(snap, "motion_seq", 0)
+                    and getattr(snap, "is_in_motion", True) is False
+                    and getattr(snap, "last_motion_reached", None) is True
+                    and getattr(snap, "last_motion_blocked", None) is False
+                )
+                sel_kwargs["tool_completion_ok"] = bool(
+                    self._has_positive_post_motion_tool_completion(
+                        messages,
+                        allow_host_verified_neutral_only=_host_ok,
+                    )
+                )
+            except Exception as exc:
+                logging.getLogger(__name__).warning("tool_completion_ok check failed (%s); failing closed", type(exc).__name__)
+                sel_kwargs["tool_completion_ok"] = False
         res = cag.consumer.select_or_join(**sel_kwargs)
         if res.hit and res.chosen is not None:
             ch = res.chosen
@@ -3764,7 +3807,7 @@ class AgenticRtcGateway(Gateway):
             cag.scheduler.arm()
 
     def _check_cag_predict_likely_miss(self, eta_rem_s: float) -> bool:
-        """Consult `cag_engine.predict_likely_miss(eta_rem_s=...)` (Track 7B contract) or fall back to pool readiness."""
+        """Consult `cag_engine.predict_likely_miss(eta_rem_s=...)` (module contract) or fall back to pool readiness."""
         cag = self._cag_engine
         if cag is None or not getattr(cag, "enabled", False):
             return True
@@ -3792,7 +3835,7 @@ class AgenticRtcGateway(Gateway):
         return True
 
     def _read_cag_hard_epoch(self) -> Optional[int]:
-        """P0-02 / Fail-closed read of CAG scheduler hard_epoch via `latest_snapshot()` (fallback legacy `sched.hard_epoch`)."""
+        """guard / CAG: Fail-closed read of CAG scheduler hard_epoch via `latest_snapshot()` (fallback legacy `sched.hard_epoch`)."""
         cag = self._cag_engine
         if cag is None or not getattr(cag, "enabled", False):
             return 0
@@ -3813,7 +3856,7 @@ class AgenticRtcGateway(Gateway):
         return raw if (type(raw) is int and raw >= 0) else None
 
     def _read_cag_epoch_and_motion_seq(self) -> Optional[Tuple[int, int]]:
-        """/ P1-02: Atomic fail-closed read of `(hard_epoch, motion_seq)` strictly from `latest_snapshot()`."""
+        """CAG module / guard: Atomic fail-closed read of `(hard_epoch, motion_seq)` strictly from `latest_snapshot()`."""
         cag = self._cag_engine
         if cag is None or not getattr(cag, "enabled", False):
             return (0, 0)
@@ -3836,7 +3879,7 @@ class AgenticRtcGateway(Gateway):
         return None
 
     def _extract_active_action_code(self, messages: Sequence[Mapping[str, Any]]) -> str:
-        """P0-02: Extract non-empty active action code from CAG snapshot (when enabled) or last assistant python call."""
+        """guard: Extract non-empty active action code from CAG snapshot (when enabled) or last assistant python call."""
         cag = self._cag_engine
         if cag is not None and getattr(cag, "enabled", False):
             sched = getattr(cag, "scheduler", None)
@@ -3878,7 +3921,7 @@ class AgenticRtcGateway(Gateway):
         *,
         allow_host_verified_neutral_only: bool = False,
     ) -> bool:
-        """P0-02a / Strict positive-allowlist JSON + AST MoveResult + full-line anchored completion check (fail-closed)."""
+        """P0-02a / CAG: Strict positive-allowlist JSON + AST MoveResult + full-line anchored completion check (fail-closed)."""
         if self._classify_trailing_tool_status(messages, allow_partial_move=True, allow_mid_preempt=False) != "":
             return False
 
@@ -3916,7 +3959,7 @@ class AgenticRtcGateway(Gateway):
         pos_move_reached_re = re.compile(
             rf"^\s*Move{_arm_opt}:\s+reached(?:\s+target|\s+at\s+{_vec3})?\s*$"
         )
-        # / P0-01: Exact anchored HexaShell `Move.__repr__` (`self.ok == True`) with closed positive annotation allowlist
+        # CAG BUG-4 / guard: Exact anchored HexaShell `Move.__repr__` (`self.ok == True`) with closed positive annotation allowlist
         pos_hex_move_re = re.compile(
             rf"^\s*Move(?:\s+(?P<arm>left|right))?:\s+at\s+{_vec3}\s+pitch\s+{_int_s}\s+yaw\s+{_int_s}\s+roll\s+{_int_s}"
             rf"\s+±{_nonneg_f}\s*mm\s+{_nonneg_f}°\s+{_nonneg_i}\s+steps?"
@@ -3925,7 +3968,7 @@ class AgenticRtcGateway(Gateway):
         pos_grip_re = re.compile(
             rf"^\s*Grip(?:\s+(?P<arm>left|right))?:\s+(?P<gstate>opened|closed(?:\s+\(holding\))?|holding=(?:True|False))\s*$"
         )
-        # Exact anchored HexaShell `Grip.__repr__` (positive completed open/close; rejects NOT closed / did not close / closing)
+        # CAG BUG-4: Exact anchored HexaShell `Grip.__repr__` (positive completed open/close; rejects NOT closed / did not close / closing)
         pos_hex_grip_re = re.compile(
             rf"^\s*Grip(?:\s+(?P<arm>left|right))?:\s+(?P<gstate>"
             rf"open\s+{_nonneg_f}\s+\(gap\s+~{_nonneg_f}\s*cm\)|"
@@ -3936,14 +3979,14 @@ class AgenticRtcGateway(Gateway):
         # Neutral HexaShell metadata lines (never satisfy `found_positive` alone; strictly closed camera-label allowlist!)
         _cam_tok = r"(?:primary|head|agentview|wrist|left_wrist|right_wrist|front|side|top|overhead|eye_in_hand|camera(?:_[0-9]{1,2}|[0-9]{1,2})?)"
         neutral_hex_both_re = re.compile(rf"^\s*Both:\s+{_nonneg_i}\s+steps?\s+together{_steps_left_opt}\s*$")
-        # Strictly closed camera allowlist + optional `(WxH)` + trailing `, side by side` (keep `(grid)`/`marks`/`outlines`/`crop` fail-closed!)
+        # CAG.5A: Strictly closed camera allowlist + optional `(WxH)` + trailing `, side by side` (keep `(grid)`/`marks`/`outlines`/`crop` fail-closed!)
         neutral_hex_pic_re = re.compile(
             rf"^\s*\[picture\s+attached:\s+{_cam_tok}(?:\s*,\s*{_cam_tok})*"
             rf"(?:\s+\(\d+x\d+\))?"
             rf"(?:,\s+side\s+by\s+side)?"
             rf"\]\s*$"
         )
-        # Strictly anchored read-only `robot.state()` lines (`hexashell/robot/results.py`; rejects `(blocked?)`)
+        # CAG.5A: Strictly anchored read-only `robot.state()` lines (`hexashell/robot/results.py`; rejects `(blocked?)`)
         neutral_hex_state_step_re = re.compile(
             rf"^\s*step\s+[1-9]\d*\s+of\s+[1-9]\d*\s+\({_nonneg_i}\s+left\)\s*$"
         )
@@ -3952,7 +3995,7 @@ class AgenticRtcGateway(Gateway):
             rf"\s+gripper\s+(?P<gstate>closed,\s+holding|closed\s+fully\s+\(empty,\s+or\s+something\s+thin\)|open\s+{_nonneg_f})"
             rf"\s+\((?:home|{_nonneg_i}\s+cm\s+/\s+{_nonneg_i}°\s+from\s+home)\)\s*$"
         )
-        # Strictly anchored harmless kinematic `note:` lines with bounded IK deviation (<= 60mm, <= 30°),
+        # CAG.5A R2 guard: Strictly anchored harmless kinematic `note:` lines with bounded IK deviation (<= 60mm, <= 30°),
         # ONLY valid immediately after a positive `Move`!
         _small_mm = r"(?:[0-9]|[1-5][0-9]|60)"
         _small_deg = r"(?:[0-9]|[12][0-9]|30)"
@@ -3977,7 +4020,7 @@ class AgenticRtcGateway(Gateway):
         neutral_hex_footer_re = re.compile(
             rf"^\s*[—-]\s+step\s+{_nonneg_i}\s+of\s+{_nonneg_i}\s*·\s*reply\s+{_nonneg_i}\s+of\s+{_nonneg_i}\s*$"
         )
-        # For host-verified silent `goto(); look()` completion, require at least 1 executed physics step (`step >= 1`).
+        # CAG: For host-verified silent `goto(); look()` completion, require at least 1 executed physics step (`step >= 1`).
         pos_step_hex_footer_re = re.compile(
             r"^\s*[—-]\s+step\s+[1-9]\d*\s+of\s+[1-9]\d*\s*·\s*reply\s+[1-9]\d*\s+of\s+[1-9]\d*\s*$"
         )
@@ -4139,7 +4182,7 @@ class AgenticRtcGateway(Gateway):
         found_positive = False
         found_host_verified_neutral = False
         saw_disallowed_neutral = False
-        # Persist explicit per-arm holding across all trailing tool messages in the turn
+        # CAG.5A R3 guard: Persist explicit per-arm holding across all trailing tool messages in the turn
         # and enforce symmetric unnamed ("arm") vs named ("left"/"right") consistency!
         turn_arm_holding: Dict[str, bool] = {}
 
@@ -4194,7 +4237,7 @@ class AgenticRtcGateway(Gateway):
             stripped = txt.strip()
             if not stripped:
                 return False
-            # P0-01: Whole-message negative guard BEFORE any JSON/positive/neutral matching!
+            # guard: Whole-message negative guard BEFORE any JSON/positive/neutral matching!
             if neg_text_re.search(stripped) is not None or bare_blocked_re.search(stripped) is not None:
                 return False
             if stripped.startswith("{") and stripped.endswith("}"):
@@ -4332,7 +4375,7 @@ class AgenticRtcGateway(Gateway):
         return found_tool and (found_positive or (found_host_verified_neutral and not saw_disallowed_neutral))
 
     def _extract_early_obs_rgb_urls(self, obs_rgb: Optional[Mapping[str, Any]]) -> List[str]:
-        """P0-02: Extract up to 3 strictly uint8 pure-RGB JPEG data URLs using a closed RGB key allowlist."""
+        """guard: Extract up to 3 strictly uint8 pure-RGB JPEG data URLs using a closed RGB key allowlist."""
         raw_frames: List[Any] = []
         if isinstance(obs_rgb, Mapping):
             for key in _EARLY_RGB_KEYS:
@@ -4360,7 +4403,7 @@ class AgenticRtcGateway(Gateway):
         self,
         obs_state: Optional[Mapping[str, Any]],
     ) -> Tuple[bool, Optional[Tuple[float, float, float]], Dict[str, Tuple[float, float, float]], Optional[bool], Dict[str, Optional[bool]]]:
-        """P0-02/P0-03/B: Extract strictly validated `(blocked_or_invalid, tcp_xyz, arms_tcp, holding, arms_holding)`."""
+        """guard/guard/CAG BUG-2B: Extract strictly validated `(blocked_or_invalid, tcp_xyz, arms_tcp, holding, arms_holding)`."""
         blocked = False
         tcp_xyz: Optional[Tuple[float, float, float]] = None
         arms_tcp: Dict[str, Tuple[float, float, float]] = {}
@@ -4420,7 +4463,7 @@ class AgenticRtcGateway(Gateway):
         return blocked, tcp_xyz, arms_tcp, holding, arms_holding
 
     def cancel_early_live_s2(self, reason: str = "") -> bool:
-        """P1-03: Atomically signal stop_event & detach BOTH active & consuming handles inside _early_s2_lock."""
+        """guard: Atomically signal stop_event & detach BOTH active & consuming handles inside _early_s2_lock."""
         with self._early_s2_lock:
             handles: List[_EarlyLiveS2Handle] = []
             if self._early_live_s2_handle is not None:
@@ -4450,7 +4493,7 @@ class AgenticRtcGateway(Gateway):
         return True
 
     def _record_early_s2_reject(self, reason: str, *, _locked: bool = False) -> None:
-        """Thread-safe bounded-key rejection counter for Early Live-S2 diagnostics."""
+        """CAG module: Thread-safe bounded-key rejection counter for Early Live-S2 diagnostics."""
         if reason not in _EARLY_S2_REJECT_REASONS:
             return
         if _locked:
@@ -4466,16 +4509,16 @@ class AgenticRtcGateway(Gateway):
         obs_rgb: Optional[Mapping[str, Any]] = None,
         obs_state: Optional[Mapping[str, Any]] = None,
     ) -> bool:
-        """Track 7A P0-2: Speculatively pre-launch Live-S2 BoK when motion nears completion (`eta_rem_s <= lead_s`)
+        """CAG module guard: Speculatively pre-launch Live-S2 BoK when motion nears completion (`eta_rem_s <= lead_s`)
         and CAG predicts a likely miss (`predict_likely_miss()`). Thread-safe, deduped per `(turn_seq, hard_epoch)`, Pure RGB."""
         if (not self._early_live_s2_enabled) or self._k < 2 or self._native_rtc_turns < 1:
             self._record_early_s2_reject("launch_disabled")
             return False
-        # P1-04: Never touch/close an externally owned loop-bound async_transport on a separate worker loop!
+        # guard: Never touch/close an externally owned loop-bound async_transport on a separate worker loop!
         if self._async_transport is not None and self._early_s2_transport_factory is None:
             self._record_early_s2_reject("launch_disabled")
             return False
-        # P0-01: Never pre-launch if live S1 verification or overlay rendering is unavailable!
+        # guard: Never pre-launch if live S1 verification or overlay rendering is unavailable!
         if (self._decision2_client is None and self._bok_fallback_client is None) or self._render_overlay_fn is None:
             self._record_early_s2_reject("launch_disabled")
             return False
@@ -4500,7 +4543,7 @@ class AgenticRtcGateway(Gateway):
             self._record_early_s2_reject("launch_dedup_or_epoch")
             return False
 
-        # P0-02 / Fail closed if CAG `(hard_epoch, motion_seq)` cannot be authoritatively read!
+        # guard / CAG: Fail closed if CAG `(hard_epoch, motion_seq)` cannot be authoritatively read!
         ep_mseq = self._read_cag_epoch_and_motion_seq()
         if ep_mseq is None:
             self._record_early_s2_reject("launch_dedup_or_epoch")
@@ -4516,7 +4559,7 @@ class AgenticRtcGateway(Gateway):
                 self._record_early_s2_reject("launch_dedup_or_epoch", _locked=True)
                 return False
 
-        # P0-02: Require non-empty active_code, unblocked state, comparable proprioception, and valid pure-RGB uint8 frames!
+        # guard: Require non-empty active_code, unblocked state, comparable proprioception, and valid pure-RGB uint8 frames!
         active_code = self._extract_active_action_code(last_msgs)
         if not active_code:
             self._record_early_s2_reject("launch_obs_invalid")
@@ -4526,7 +4569,7 @@ class AgenticRtcGateway(Gateway):
             self._record_early_s2_reject("launch_obs_invalid")
             return False
         has_single_state = (tcp_xyz is not None) and (holding is not None)
-        # P1-01: Restore exact arm key-set parity while allowing explicit `None` for idle arms (requiring at least one measured arm when scalar `holding is None`)
+        # guard: Restore exact arm key-set parity while allowing explicit `None` for idle arms (requiring at least one measured arm when scalar `holding is None`)
         has_dual_state = (
             bool(arms_tcp)
             and bool(arms_holding)
@@ -4662,7 +4705,7 @@ class AgenticRtcGateway(Gateway):
         payloads_meta: Sequence[Tuple[bytes, str, str, str]],
         history_env: Mapping[str, Any],
     ) -> List[_ClassifiedReply]:
-        """Isolated background worker executing speculative Early Live-S2 racers with worker-owned transport (P1-04)."""
+        """Isolated background worker executing speculative Early Live-S2 racers with worker-owned transport (guard)."""
         def _stopped() -> bool:
             return handle.stop_event.is_set() or self._early_s2_closed
 
@@ -4675,7 +4718,7 @@ class AgenticRtcGateway(Gateway):
                 "timeout": None,
                 "trust_env": False,
             }
-            # P1-04: Always create a fresh worker-owned transport (NEVER share externally owned self._async_transport!)
+            # guard: Always create a fresh worker-owned transport (NEVER share externally owned self._async_transport!)
             if self._early_s2_transport_factory is not None:
                 client_kwargs["transport"] = self._early_s2_transport_factory()
             else:
@@ -4726,7 +4769,7 @@ class AgenticRtcGateway(Gateway):
                                 with handle.ready_lock:
                                     if not handle.drain_done_event.is_set():
                                         handle.ready_cands.append(cls)
-                        # 2-of-K early action return — as soon as >= 2 valid action candidates
+                        # CAG: 2-of-K early action return — as soon as >= 2 valid action candidates
                         # finish (when K > 2), immediately signal cancel on stragglers and return without blocking!
                         if len(payloads_meta) > target_action_cands and len(results) >= target_action_cands:
                             worker_cancel = True
@@ -4752,7 +4795,7 @@ class AgenticRtcGateway(Gateway):
             return []
 
     def _release_early_headstart_ctx(self, ctx: Optional[_EarlyHeadStartContext]) -> None:
-        """Idempotently release consuming-handle ownership after live BoK finishes or aborts."""
+        """CAG guard: Idempotently release consuming-handle ownership after live BoK finishes or aborts."""
         if ctx is None:
             return
         try:
@@ -4776,7 +4819,7 @@ class AgenticRtcGateway(Gateway):
         *,
         allow_headstart: bool = False,
     ) -> Tuple[Optional[Reply], List[_ClassifiedReply], Optional[_EarlyHeadStartContext]]:
-        """P0-01/P0-02/P1-03/Strict fail-closed speculative Early Live-S2 consumption.
+        """guard/guard/guard/CAG: Strict fail-closed speculative Early Live-S2 consumption.
 
         - `>= 2` verified safe action candidates -> affirmative live post-motion RGB S1 commit `(Reply, [], None)`.
         - `1` verified safe IK-ok action candidate (when `allow_headstart=True` and `early_k >= 2`) -> NEVER commit raw;
@@ -4791,7 +4834,7 @@ class AgenticRtcGateway(Gateway):
             self._early_live_s2_handle = None
             if handle is None:
                 return None, [], None
-            # P1-03: Keep handle registered while draining & verifying so cancel_early_live_s2() / shutdown can always cancel it!
+            # guard: Keep handle registered while draining & verifying so cancel_early_live_s2() / shutdown can always cancel it!
             self._early_live_s2_consuming = handle
 
         handed_off_ctx = False
@@ -4848,7 +4891,7 @@ class AgenticRtcGateway(Gateway):
             if cur_hard_epoch is None or cur_hard_epoch != handle.hard_epoch:
                 return _val_fail("consume_epoch_or_turn_mismatch")
             now_v = time.monotonic()
-            # Pin `max_age_s` to consume-entry so stationary drain/S1 time does not spuriously expire fresh handles
+            # CAG: Pin `max_age_s` to consume-entry so stationary drain/S1 time does not spuriously expire fresh handles
             # (with a hard outer ceiling + post-drain/pre-commit state parity guards!).
             if (consume_entry_ts - handle.launched_ts) > self._early_live_s2_max_age_s:
                 return _val_fail("consume_max_age")
@@ -4877,7 +4920,7 @@ class AgenticRtcGateway(Gateway):
                 if sched_snap_v is None:
                     return _val_fail("consume_outcome_seq")
                 snap_ep = getattr(sched_snap_v, "hard_epoch", _missing)
-                # P1-02: Require `hard_epoch` unconditionally on `sched_snap_v` itself (never skip when missing!)
+                # guard: Require `hard_epoch` unconditionally on `sched_snap_v` itself (never skip when missing!)
                 if type(snap_ep) is not int or snap_ep != handle.hard_epoch:
                     return _val_fail("consume_epoch_or_turn_mismatch")
                 active_code_now = str(getattr(sched_snap_v, "active_code", "") or "").strip()
@@ -4910,7 +4953,7 @@ class AgenticRtcGateway(Gateway):
                     break
                 if msg_code and msg_code != handle.active_code:
                     return _val_fail("consume_outcome_seq")
-                # / Read authoritative `last_motion_blocked`/`last_motion_reached` (fallback legacy `blocked`/`reached`)
+                # CAG BUG-1 / CAG: Read authoritative `last_motion_blocked`/`last_motion_reached` (fallback legacy `blocked`/`reached`)
                 # from ONE single atomic `sched_snap_v`; enforce strict causal binding to `handle.motion_seq`!
                 raw_lm_blocked = getattr(sched_snap_v, "last_motion_blocked", _missing)
                 raw_lm_reached = getattr(sched_snap_v, "last_motion_reached", _missing)
@@ -4933,7 +4976,7 @@ class AgenticRtcGateway(Gateway):
                     else getattr(sched_snap_v, "last_motion_seq", _missing)
                 )
                 raw_m_seq = getattr(sched_snap_v, "motion_seq", _missing)
-                # P0-02 / P1-01 / Unconditionally enforce strict positive int sequence parity whenever
+                # guard / guard / CAG: Unconditionally enforce strict positive int sequence parity whenever
                 # `handle.motion_seq > 0` (every CAG-backed handle!) OR any sequence/outcome attr is present!
                 if (
                     handle.motion_seq > 0
@@ -4957,7 +5000,7 @@ class AgenticRtcGateway(Gateway):
                 ok_sat_v, _sched_at_v = _parse_strict_arm_tcp_map(getattr(sched_snap_v, "arms_tcp", None))
                 if not (ok_sah_v and ok_sat_v):
                     return _val_fail("consume_holding")
-                # P0-02: Strictly require exact `last_motion_outcome_seq` (NEVER legacy `last_motion_seq` alias!) for neutral-only completion!
+                # guard: Strictly require exact `last_motion_outcome_seq` (NEVER legacy `last_motion_seq` alias!) for neutral-only completion!
                 host_verified_motion_ok = (
                     raw_lm_reached is True
                     and raw_lm_blocked is False
@@ -4969,7 +5012,7 @@ class AgenticRtcGateway(Gateway):
                     and raw_exact_outcome_seq == handle.motion_seq
                 )
             else:
-                # A CAG-launched handle (`handle.motion_seq > 0`) MUST fail closed if CAG becomes disabled/unavailable before consume!
+                # CAG R2 guard: A CAG-launched handle (`handle.motion_seq > 0`) MUST fail closed if CAG becomes disabled/unavailable before consume!
                 if handle.motion_seq > 0:
                     return _val_fail("consume_outcome_seq")
                 sched_ah_v: Dict[str, Optional[bool]] = {}
@@ -5008,7 +5051,7 @@ class AgenticRtcGateway(Gateway):
             if not (snap_reached is True or post_info.get("reached") is True or pl_reached_true):
                 return _val_fail("consume_outcome_seq")
             max_drift = min(0.06, self._early_live_s2_max_tcp_drift_m)
-            # P0-02/P0-03/B: Strict comparable proprioception allowing `Optional[bool]` (None = idle/unmeasured arm),
+            # guard/guard/CAG BUG-2B: Strict comparable proprioception allowing `Optional[bool]` (None = idle/unmeasured arm),
             # failing closed on any measured-arm holding flip, unexpected `None -> True` grasp, unknown/dup arm keys, or snapshot contradiction!
             post_holding = post_info.get("holding") if type(post_info.get("holding")) is bool else None
             post_tcp = _parse_finite_xyz_3(post_info.get("tcp_xyz"))
@@ -5053,7 +5096,7 @@ class AgenticRtcGateway(Gateway):
                         ppt = _parse_finite_xyz_3(post_at.get(ak))
                         if ppt is None or _xyz_dist_3(hpt, ppt) > max_drift:
                             return _val_fail("consume_drift")
-            # P0-03: Decouple scalar `handle.holding` from `handle.tcp_xyz` so `holding=None -> post_holding=True` NEVER slips past when `tcp_xyz` is set!
+            # guard: Decouple scalar `handle.holding` from `handle.tcp_xyz` so `holding=None -> post_holding=True` NEVER slips past when `tcp_xyz` is set!
             if handle.holding is not None:
                 if post_holding is None or post_holding != handle.holding:
                     return _val_fail("consume_holding")
@@ -5064,7 +5107,7 @@ class AgenticRtcGateway(Gateway):
             elif not any(hv is True for hv in handle.arms_holding.values()) and post_holding is True:
                 return _val_fail("consume_holding")
             if handle.tcp_xyz is not None:
-                # On dual-arm setups, `handle.tcp_xyz` records the moving arm (e.g. `left`) while
+                # CAG: On dual-arm setups, `handle.tcp_xyz` records the moving arm (e.g. `left`) while
                 # `post_tcp` always aliases the default arm (`right`). Skip scalar comparison ONLY when
                 # `handle.tcp_xyz` is an exact arm-copy alias (`<= 1e-4m`) of an arm `ak` in `handle.arms_tcp`
                 # that stayed within `max_drift`, AND `post_tcp` (if present) is an exact arm-copy alias of `post_at`.
@@ -5093,7 +5136,7 @@ class AgenticRtcGateway(Gateway):
             if pre_val is None:
                 return _reject_stale(last_val_reason[0] or "consume_closed_or_stopped")
 
-            # 2) Collect completed candidates (or bounded cooperative drain) + incremental partial harvest!
+            # 2) Collect completed candidates (or bounded cooperative drain) + CAG incremental partial harvest!
             fut = handle.future
             if fut is None:
                 return _reject_stale("consume_insufficient_cands")
@@ -5131,7 +5174,7 @@ class AgenticRtcGateway(Gateway):
             if not raw_cands:
                 return _reject_stale("consume_insufficient_cands")
 
-            # 3) Post-drain revalidation (P1-03) BEFORE safety filtering, head-start merge, or S1!
+            # 3) Post-drain revalidation (guard) BEFORE safety filtering, head-start merge, or S1!
             post_drain_val = _validate_fresh_now()
             if post_drain_val is None:
                 return _reject_stale(last_val_reason[0] or "consume_closed_or_stopped")
@@ -5195,13 +5238,13 @@ class AgenticRtcGateway(Gateway):
             if not actions or all(isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False for c in actions):
                 return _reject_stale("consume_insufficient_cands")
 
-            # P0-01: Require affirmative LIVE post-motion RGB S1 verification (NEVER commit blind / NEVER merge unverified!)
+            # guard: Require affirmative LIVE post-motion RGB S1 verification (NEVER commit blind / NEVER merge unverified!)
             if (self._decision2_client is None and self._bok_fallback_client is None) or self._render_overlay_fn is None:
                 return _reject_stale("consume_insufficient_cands")
 
-            # Zero-bypass Head-Start Merge when exactly 1 verified safe action candidate is ready at drain expiry!
-            # Preserve fail-closed invariant when launched with `early_k < 2` (`early_live_s2_k=1`),
-            # AND affirmative IK requirement whenever IK prescreen is active!
+            # CAG: Zero-bypass Head-Start Merge when exactly 1 verified safe action candidate is ready at drain expiry!
+            # Preserve CAG guard fail-closed invariant when launched with `early_k < 2` (`early_live_s2_k=1`),
+            # AND CAG guard affirmative IK requirement whenever IK prescreen is active!
             if len(actions) < 2:
                 hs_cand = actions[0]
                 hs_ik_active = bool(self._ik_prescreen_enabled and self._ik_check_fn is not None)
@@ -5283,7 +5326,7 @@ class AgenticRtcGateway(Gateway):
                     self._record_early_s2_reject("consume_s1_replan", _locked=True)
                 return None, [], None
 
-            # 4) Final pre-commit revalidation + P0-04 post-drain vs pre-commit state drift guard + atomic cancel-vs-commit!
+            # 4) Final pre-commit revalidation + guard post-drain vs pre-commit state drift guard + atomic cancel-vs-commit!
             final_val = _validate_fresh_now()
             if final_val is None:
                 return _reject_stale(last_val_reason[0] or "consume_precommit_drift")
@@ -5391,6 +5434,11 @@ class AgenticRtcGateway(Gateway):
 
         if slow_thinking_active:
             self.cancel_early_live_s2("slow_thinking")
+            if self._cag_engine is not None and hasattr(self._cag_engine, "cancel_pre_arrival_s1"):
+                try:
+                    self._cag_engine.cancel_pre_arrival_s1("cancel_other")
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("cancel_pre_arrival_s1(slow_thinking) failed (%s)", type(exc).__name__)
             self._turn_seq += 1
             if self._contingency_preparer is not None:
                 self._contingency_preparer.update_context(
@@ -5797,7 +5845,7 @@ class AgenticRtcGateway(Gateway):
         - When `RTC_BOK_MULTI_EFFORT=1` and `live_k >= 2`: stratifies racers across `low` (NoThink or `low`),
           `medium` (`direct_nominal` / `clearance_align`), and `high` (native 27B `xhigh` `deep_geometry` / `deep_alternative`)
           with copy-on-write trailing strategy cues and strict `chat_template.jinja` validity.
-        - When `RTC_BOK_MULTI_EFFORT=0` (default): 100% identical to legacy Wave-5 behavior (incl. `hetero_race`).
+        - When `RTC_BOK_MULTI_EFFORT=0` (default): 100% identical to legacy CAG behavior (incl. `hetero_race`).
         """
         body_i = dict(base_body)
         base_eff = str(body_i.get("reasoning_effort") or getattr(self, "reasoning_effort", None) or "").strip().lower()
@@ -6102,7 +6150,7 @@ class AgenticRtcGateway(Gateway):
                     if om.get("raw_only"):
                         self._overlay_raw_only_count += 1
 
-            # Wave-4 (#1038/#1041): Build verified proprioceptive state_telemetry + AST last_action_summary (zero sim GT, zero raw prose!)
+            # CAG : Build verified proprioceptive state_telemetry + AST last_action_summary (zero sim GT, zero raw prose!)
             post_info = self._collect_post_state_info(messages)
             post_state_summary = str(post_info.get("summary") or "")[:200]
             state_telemetry: Dict[str, Any] = {}
@@ -6185,7 +6233,7 @@ class AgenticRtcGateway(Gateway):
             task_desc = _extract_task(messages)
 
             async def _invoke_bok_once(client: Any, req_timeout_s: float) -> Any:
-                # P1-01: Inspect `select_best_idle` signature upfront and invoke EXACTLY ONCE (never mask internal TypeErrors via retry!)
+                # guard: Inspect `select_best_idle` signature upfront and invoke EXACTLY ONCE (never mask internal TypeErrors via retry!)
                 select_fn = client.select_best_idle
                 select_kwargs: Dict[str, Any] = {
                     "overlay_rgb": overlay_rgb,
@@ -6208,7 +6256,7 @@ class AgenticRtcGateway(Gateway):
                     select_kwargs["state_telemetry"] = (state_telemetry or None)
                 return await select_fn(task_desc, d2_cands, **select_kwargs)
 
-            # GW-P1-02 & GW-P1-03: Single shared deadline budget + centralized logical-call accounting invariant
+            # GW-guard & GW-guard: Single shared deadline budget + centralized logical-call accounting invariant
             call_started = True
             self._action_bok_calls += 1
             bok_outcome = "error"
@@ -6223,7 +6271,7 @@ class AgenticRtcGateway(Gateway):
             fallback_used = False
 
             async def _await_bok_bounded(coro: Any, timeout_s: float, attempt_deadline: float) -> Any:
-                """GW-P1-02: Enforce hard deadline without hanging on uncooperative cancel and reject late verdicts."""
+                """GW-guard: Enforce hard deadline without hanging on uncooperative cancel and reject late verdicts."""
                 task = asyncio.create_task(coro)
 
                 def _consume_exc(t: asyncio.Task[Any]) -> None:
@@ -6250,7 +6298,7 @@ class AgenticRtcGateway(Gateway):
                     raise
 
             min_attempt_rem = min(0.5, self._bok_timeout_s * 0.5)
-            # Track 7A P0-5 (P1-02): Carve dedicated Local S1 fallback budget right before dispatch,
+            # CAG module guard (guard): Carve dedicated Local S1 fallback budget right before dispatch,
             # requiring distinct clients, usable reserve (>= max(min_attempt_rem, 0.5) + 0.05), and remaining >= reserve + 0.5s.
             now_pre = time.monotonic()
             remaining = max(0.0, budget_end - now_pre)
@@ -6502,7 +6550,7 @@ class AgenticRtcGateway(Gateway):
             eff_k = min(max(eff_k, 1), 3)
             smart_k1_eligible = False
         elif self._fast_perc_enabled:
-            # #472 P1-04: NEVER drop `to_world`/`look_only` to K=1 (those precede actions -> must keep full K=5 BoK!);
+            # #472 guard: NEVER drop `to_world`/`look_only` to K=1 (those precede actions -> must keep full K=5 BoK!);
             # gate SMART_K1 uniformly by `consec_perception_turns < 2` and accelerate perception AFTER classification.
             smart_k1_eligible = (
                 self._consec_perception_turns < 2
@@ -6525,7 +6573,7 @@ class AgenticRtcGateway(Gateway):
             eff_k = 1
             self._smart_k1_turns += 1
 
-        # #79 P1-3: Cap combined head-start actions to max(0, eff_k - 2) so >= 2 fresh live racers ALWAYS run!
+        # #79 guard: Cap combined head-start actions to max(0, eff_k - 2) so >= 2 fresh live racers ALWAYS run!
         hs_actions = list(head_start_actions or [])[: max(0, eff_k - 2)]
         live_k = max(1, eff_k - len(hs_actions))
         race_eps = self._pick_race_endpoints(live_k)
@@ -6548,7 +6596,7 @@ class AgenticRtcGateway(Gateway):
             tasks: set[asyncio.Task[Tuple[int, Optional[_ClassifiedReply], Optional[str]]]] = set()
             task_eps: Dict[asyncio.Task[Any], str] = {}
             task_tiers: Dict[asyncio.Task[Any], str] = {}
-            # Preserve `low/medium/high` tier diversity when merging verified head-start action(s)!
+            # CAG: Preserve `low/medium/high` tier diversity when merging verified head-start action(s)!
             slot_total = live_k
             slot_indices = list(range(live_k))
             if self._multi_effort_enabled and hs_actions and eff_k >= 3:
@@ -6683,7 +6731,7 @@ class AgenticRtcGateway(Gateway):
                 eff_perc_order = live_k
                 eff_perc_wait_s = self._perception_wait_s
             elif self._fast_perc_enabled and not action_priority_active and self._consec_perception_turns < 2:
-                # #472 P1-04 / P2-04: Accelerate perception replies AFTER classification using `_fast_perc_wait_s_v38` consistently!
+                # #472 guard / P2-04: Accelerate perception replies AFTER classification using `_fast_perc_wait_s_v38` consistently!
                 use_fast_perc = True
                 eff_perc_order = min(live_k, self._fast_perc_order_v38)
                 eff_perc_wait_s = min(self._perception_wait_s, self._fast_perc_wait_s_v38)
@@ -6704,7 +6752,7 @@ class AgenticRtcGateway(Gateway):
                     if deadline - now <= 0.5:
                         break
                     wait_to = max(0.0, deadline - now - 0.5)
-                    # P1-01: Armed deep grace takes strict precedence over ordinary harvest/solo-grace timeouts (no floor > rem_d).
+                    # guard: Armed deep grace takes strict precedence over ordinary harvest/solo-grace timeouts (no floor > rem_d).
                     if deep_grace_start_ts is not None:
                         wait_d_armed, rem_d_armed = _should_wait_for_deep_grace(now)
                         if not wait_d_armed:
@@ -6936,7 +6984,7 @@ class AgenticRtcGateway(Gateway):
                 with self._tier_stats_lock:
                     self._bok_deep_grace_rescued += 1
 
-            # Unified Mixed-Pool Arbitration (v3.3/v3.5/v3.6/#79 P1-2/#238):
+            # Unified Mixed-Pool Arbitration (v3.3/v3.5/v3.6/#79 guard/#238):
             # 1) Pre-screen IK on `live_action_cands`: ONLY merge `hs_actions` if >=1 fresh live action survives IK
             #    (so if all live actions fail IK, speculative `hs_actions` can NEVER execute alone with 0 BoK!).
             # 2) #238/#239 v3.6 Deepest-Reasoning Anchor: when fallback_strategy=='deepest_reas', sort `live_surv` by
@@ -6959,7 +7007,7 @@ class AgenticRtcGateway(Gateway):
                 not (isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False)
                 for c in live_surv
             )
-            # Full pre-merge freshness & cancellation revalidation BEFORE building merged pool!
+            # CAG guard: Full pre-merge freshness & cancellation revalidation BEFORE building merged pool!
             _revalidate_hs_actions_in_place(full=True)
             merged_actions = (list(live_surv) + list(hs_actions)) if (live_surv and live_has_reachable) else list(live_surv)
 

@@ -405,7 +405,7 @@ def _ast_has_relocalize_call(code: Any) -> bool:
     bound_names: set[str] = set()
 
     for stmt in tree.body[:8]:
-        # D2-P1-1 + Wave-3.1: Accept ONLY simple straight-line safe statements:
+        # D2-guard + CAG: Accept ONLY simple straight-line safe statements:
         # `Expr(val)` or `Assign([Name not in protected], val)` where `val` is a safe robot/perception/print call
         # or grounded `find(...)[0]` non-negative integer subscript. Reject BinOp, NamedExpr, Raise, Return, control flow!
         assign_target: Optional[str] = None
@@ -705,7 +705,7 @@ def _extract_straight_line_action_calls(
     bound_names: set[str] = set()
     aborted = False
     for stmt in tree.body[:max_stmts]:
-        # P1-2 & P1-3: Stop IMMEDIATELY on ANY compound statement (If/For/While/With/Try/Def/Class/Import/etc.),
+        # guard & guard: Stop IMMEDIATELY on ANY compound statement (If/For/While/With/Try/Def/Class/Import/etc.),
         # terminating statement (Raise/Return), or protected-symbol shadowing!
         assign_target: Optional[str] = None
         if isinstance(stmt, ast.Expr):
@@ -732,7 +732,7 @@ def _extract_straight_line_action_calls(
                 if assign_target is not None:
                     bound_names.add(assign_target)
                 continue
-            # Wave-4 X-Ray BoK: Unwrap real HexaShell `print(robot.goto(...))` / `print(robot.gripper(...))` idioms safely.
+            # CAG X-Ray BoK: Unwrap real HexaShell `print(robot.goto(...))` / `print(robot.gripper(...))` idioms safely.
             if (
                 isinstance(expr_val.func, ast.Name)
                 and expr_val.func.id == "print"
@@ -759,7 +759,7 @@ def _extract_straight_line_action_calls(
                         print_ok = False
                         break
                 if not print_ok:
-                    # P1-2: Propagate unsafe `print(...)` arg failure to abort the outer statement loop!
+                    # guard: Propagate unsafe `print(...)` arg failure to abort the outer statement loop!
                     aborted = True
                     break
                 if assign_target is not None:
@@ -1198,11 +1198,11 @@ _WAVE3_PRIMARY_ONLY_TAGS = (
 
 
 def _analyze_option_provenance(opt: Mapping[str, Any]) -> Tuple[str, str, bool, set[str]]:
-    """Unified provenance analyzer shared by prompt classification & selection-boundary enforcement (D2-P1-2 / D2-P1-3).
+    """Unified provenance analyzer shared by prompt classification & selection-boundary enforcement (D2-guard / D2-guard).
 
     Returns `(kind, badge, has_provenance_conflict, declared_gated_tiers)`.
     Any malformed/null primary field, concrete primary conflict, semantic freshness contradiction,
-    or scenario-only Wave-3 promotion sets `has_provenance_conflict=True` and returns neutral display provenance.
+    or scenario-only CAG promotion sets `has_provenance_conflict=True` and returns neutral display provenance.
     """
     neutral_kind, neutral_badge = "contingency", "PRE-COMPUTED CONTINGENCY"
     declared_tiers: set[str] = set()
@@ -1249,7 +1249,7 @@ def _analyze_option_provenance(opt: Mapping[str, Any]) -> Tuple[str, str, bool, 
             _record_tier(fb_tag)
             fb_fam = _tag_provenance_family(fb_tag)
             if not has_primary_key:
-                # D2-P1-2: Require authoritative primary tags for ALL Wave-3 badges & fresh live-RGB.
+                # D2-guard: Require authoritative primary tags for ALL CAG badges & fresh live-RGB.
                 if fb_tag in _WAVE3_PRIMARY_ONLY_TAGS:
                     has_conflict = True
                 else:
@@ -1277,7 +1277,7 @@ def _analyze_option_provenance(opt: Mapping[str, Any]) -> Tuple[str, str, bool, 
     else:
         resolved_family = None
 
-    # D2-P1-3: Semantic freshness contradiction (`fast_nominal` + `is_fresh=True`, `live_fresh_deep` + `is_fresh=False`, etc.)
+    # D2-guard: Semantic freshness contradiction (`fast_nominal` + `is_fresh=True`, `live_fresh_deep` + `is_fresh=False`, etc.)
     if is_fresh_val is True:
         if resolved_family is not None and resolved_family != "fresh":
             has_conflict = True
@@ -1392,7 +1392,7 @@ def _validate_and_format_progress_ledger(progress_ledger: Any) -> Tuple[bool, st
     if raw_hs is not None and not _is_bool_like(raw_hs):
         return False, ""
     if ah_map is not None:
-        # P1-3: Reject contradictory aggregate holding_state vs per-arm arms_holding map.
+        # guard: Reject contradictory aggregate holding_state vs per-arm arms_holding map.
         if _is_bool_like(raw_hs) and bool(raw_hs) != any(ah_map.values()):
             return False, ""
         items = ", ".join(f"{ak}={ah_map[ak]}" for ak in sorted(ah_map.keys()))
@@ -1465,7 +1465,7 @@ def _validate_and_format_progress_ledger(progress_ledger: Any) -> Tuple[bool, st
 
 
 def _progress_ledger_consistent_with_telemetry(delta_telemetry: Optional[Mapping[str, Any]]) -> Tuple[bool, str]:
-    """Validate `progress_ledger` AND reconcile comparable current-state fields against outer `delta_telemetry` (D2-P1-4)."""
+    """Validate `progress_ledger` AND reconcile comparable current-state fields against outer `delta_telemetry` (D2-guard)."""
     if not isinstance(delta_telemetry, Mapping):
         return True, ""
     raw_pl = delta_telemetry.get("progress_ledger")
@@ -1506,7 +1506,7 @@ def _progress_ledger_consistent_with_telemetry(delta_telemetry: Optional[Mapping
         if pl_hs_bool != any(outer_map.values()):
             return False, ""
     if outer_scalar is not None:
-        # D2-P1-4: Resolve outer arm FIRST so legitimate mixed-arm ledgers
+        # D2-guard: Resolve outer arm FIRST so legitimate mixed-arm ledgers
         # (e.g. arm='left', holding_curr=False, ledger holding_state=True, arms_holding={'left': False, 'right': True})
         # reconcile scalar holding_curr strictly against ledger arms_holding[arm] instead of aggregate holding_state!
         ok_arms_sel, _req, tel_arm = _validate_telemetry_arms(delta_telemetry, arm=None)
@@ -1643,7 +1643,7 @@ def _validate_all_holding_telemetry(
     if not ok_curr:
         return False, None, None, False
 
-    # P0-1 & P0: Reject disjoint arm domains across prev/curr, or mixed dual-arm prev with unattributed scalar curr.
+    # guard & P0: Reject disjoint arm domains across prev/curr, or mixed dual-arm prev with unattributed scalar curr.
     if prev_map is not None and curr_map is not None and set(prev_map.keys()) != set(curr_map.keys()):
         return False, None, None, False
     if prev_map is not None and curr_map is None and curr_scalar is not None:
@@ -1734,14 +1734,14 @@ def _resolve_post_holding_state(
     if merged_map is not None:
         if effective_arm is not None:
             return merged_map.get(effective_arm)
-        # P0-2: Require unanimity across the entire merged dual-arm holding map when no effective arm is specified.
+        # guard: Require unanimity across the entire merged dual-arm holding map when no effective arm is specified.
         vals = set(merged_map.values())
         return next(iter(vals)) if len(vals) == 1 else None
 
     if h_scalar is not None:
         if _div:
             return None
-        # P1-2: Unattributed scalar holding_curr must NOT authorize an explicitly arm-targeted dual-arm query.
+        # guard: Unattributed scalar holding_curr must NOT authorize an explicitly arm-targeted dual-arm query.
         if parsed_arg_arm is not None and tel_arm != parsed_arg_arm:
             return None
         return h_scalar
@@ -1758,7 +1758,7 @@ def is_outcome_matched_recovery(
     tag = _exact_structured_tag(branch_type)
     if not tag or not isinstance(delta_telemetry, Mapping):
         return False
-    # P0-2: Validate ALL motion AND holding telemetry globally before authorizing ANY recovery branch.
+    # guard: Validate ALL motion AND holding telemetry globally before authorizing ANY recovery branch.
     motion_ok, _ = _resolve_motion_blocked_or_unreached(delta_telemetry, arm=None)
     if not motion_ok:
         return False
@@ -1774,7 +1774,7 @@ def is_outcome_matched_recovery(
         arm_motion_ok, arm_blocked = _resolve_motion_blocked_or_unreached(delta_telemetry, arm=arm)
         if not (arm_motion_ok and arm_blocked is True):
             return False
-        # P1-1: Reject unattributed blocked recovery when prev OR curr dual-arm holding shows unresolved arm ambiguity.
+        # guard: Reject unattributed blocked recovery when prev OR curr dual-arm holding shows unresolved arm ambiguity.
         _ok_sel, req_arm, tel_arm = _validate_telemetry_arms(delta_telemetry, arm=arm)
         if req_arm is None and tel_arm is None and has_divergent_dual_arm:
             return False
@@ -1873,7 +1873,7 @@ def evaluate_tier_s1_gate(
     min_conf: Optional[float] = None,
     min_margin: Optional[float] = None,
 ) -> bool:
-    """Evaluate calibrated per-tier S1 gate across Wave-3 Dual-Speed tiers (`deep_subgoal_next`, recovery, `live_fresh_fast`)."""
+    """Evaluate calibrated per-tier S1 gate across CAG Dual-Speed tiers (`deep_subgoal_next`, recovery, `live_fresh_fast`)."""
     tag = _exact_structured_tag(branch_type)
     if not tag:
         return False
@@ -1998,8 +1998,8 @@ def _enforce_tier_gate_on_verdict(
             return "live_fresh_s1_gate_rejected"
         return "recovery_s1_gate_rejected"
 
-    # Reject malformed/oversized primary provenance, semantic freshness contradictions (D2-P1-3),
-    # scenario-only Wave-3 promotions (D2-P1-2), conflicting gated tiers, or unresolved tier declarations.
+    # Reject malformed/oversized primary provenance, semantic freshness contradictions (D2-guard),
+    # scenario-only CAG promotions (D2-guard), conflicting gated tiers, or unresolved tier declarations.
     if has_conflict or len(declared_tiers) > 1 or resolved_tier is None:
         rej_tier = resolved_tier if resolved_tier is not None else (next(iter(declared_tiers)) if len(declared_tiers) == 1 else None)
         return _reject(_reason_for_tier(rej_tier))
@@ -2049,7 +2049,7 @@ def _enforce_tier_gate_on_verdict(
     return _reject(_reason_for_tier(resolved_tier))
 
 
-# Backward-compatible alias for Wave-2 tests & internal callers
+# Backward-compatible alias for CAG tests & internal callers
 _enforce_recovery_gate_on_verdict = _enforce_tier_gate_on_verdict
 
 
@@ -2542,7 +2542,7 @@ def _validate_and_format_idle_state_context(
                 return False, "", "", "", ""
         ledger_line = pl_text
 
-    # P1-4: Reconcile outcome-derived motion & holding invariants across BOTH outer `state_telemetry` AND `progress_ledger`!
+    # guard: Reconcile outcome-derived motion & holding invariants across BOTH outer `state_telemetry` AND `progress_ledger`!
     comb_reached_true = (reached is True) or (pl_r_bool is True)
     comb_blocked_true = (blocked is True) or (pl_b_bool is True)
     comb_blocked_false = (blocked is False) or (pl_b_bool is False)
@@ -2564,7 +2564,7 @@ def _validate_and_format_idle_state_context(
     if last_outcome == "ok" and comb_blocked_true:
         return False, "", "", "", ""
 
-    # P1-5 & P1-6: Strict type-checked, fail-closed COMPLETE unrounded canonical action comparison (no rounding/truncation blind spot!)
+    # guard & guard: Strict type-checked, fail-closed COMPLETE unrounded canonical action comparison (no rounding/truncation blind spot!)
     tel_last_act_raw = tel.get("last_action")
     tel_calls: Optional[List[Tuple[str, Any]]] = None
     tel_use_arrow = False
@@ -2626,7 +2626,7 @@ def _validate_and_format_idle_state_context(
     if last_outcome is not None:
         state_parts.append(f"last_outcome={last_outcome}")
 
-    # P1-1: Never echo unparsed free-text `post_state_summary` into `LIVE STATE:` — structured `state_telemetry` ONLY!
+    # guard: Never echo unparsed free-text `post_state_summary` into `LIVE STATE:` — structured `state_telemetry` ONLY!
     live_state_line = " | ".join(state_parts)
 
     safety_note = ""
@@ -3419,7 +3419,7 @@ def _resolve_local_model_hint(config: Decision2Config) -> str:
     if config.local_fallback_bases:
         main_eps.update(u for u in (_normalize_local_chat_url(raw) for raw in config.local_fallback_bases) if u)
 
-    # #472 P1-03 / #475 P1-1: Strict subset model inheritance — NEVER leak main `V3_MODEL` onto dedicated/MC S1!
+    # #472 guard / #475 guard: Strict subset model inheritance — NEVER leak main `V3_MODEL` onto dedicated/MC S1!
     in_mc = bool(local_eps and mc_eps and local_eps.issubset(mc_eps))
     in_main = bool(local_eps and main_eps and local_eps.issubset(main_eps))
     if in_mc:
@@ -3452,7 +3452,7 @@ def _resolve_local_api_key(config: Decision2Config) -> str:
 def _resolve_effective_backend(config: Decision2Config) -> str:
     """Normalize backend to one of: 'mock', 'local_vllm', 'auto', 'cloud'.
 
-    Explicit `config.backend` ALWAYS takes precedence over `DECISION2_BACKEND` env var (#285 P1-3).
+    Explicit `config.backend` ALWAYS takes precedence over `DECISION2_BACKEND` env var (#285 guard).
     """
     raw = str(config.backend or "").strip().lower()
     if not raw:
@@ -3744,6 +3744,8 @@ class LocalVLMDecisionClient:
         prev_images: Sequence[Tuple[str, str]] = (),
         timeout_s: Optional[float] = None,
         _deadline: Optional[float] = None,
+        force_disable_thinking: bool = False,
+        require_all_tokens: bool = False,
     ) -> SelectionVerdict:
         if not self._endpoints:
             raise RuntimeError("No local VLM endpoints configured")
@@ -3783,7 +3785,7 @@ class LocalVLMDecisionClient:
                     "top_logprobs": 20,
                     "stream": False,
                 }
-                if self._disable_thinking:
+                if self._disable_thinking or force_disable_thinking:
                     payload["chat_template_kwargs"] = {"enable_thinking": False}
                 resp = await asyncio.wait_for(
                     client.post(
@@ -3797,6 +3799,44 @@ class LocalVLMDecisionClient:
                 resp.raise_for_status()
                 body = resp.json()
                 ms = (time.perf_counter() - t0) * 1000.0
+                if require_all_tokens:
+                    # CAG D-Harden: Require EVERY expected token to appear with a finite logprob in top_logprobs
+                    # (never let missing "O" fall back to min_lp - 10 producing spurious 99.99% anomaly!).
+                    found_lps: Dict[str, float] = {}
+                    choices_b = body.get("choices") if isinstance(body, Mapping) else None
+                    if isinstance(choices_b, list) and choices_b and isinstance(choices_b[0], Mapping):
+                        lp_obj = choices_b[0].get("logprobs")
+                        lp_content = lp_obj.get("content") if isinstance(lp_obj, Mapping) else None
+                        if isinstance(lp_content, list) and lp_content and isinstance(lp_content[0], Mapping):
+                            top_lps = lp_content[0].get("top_logprobs")
+                            if isinstance(top_lps, list):
+                                for ent in top_lps:
+                                    if not isinstance(ent, Mapping):
+                                        continue
+                                    tok_s = str(ent.get("token") or "").strip().upper()
+                                    raw_lp = ent.get("logprob")
+                                    if (
+                                        tok_s in token_to_key
+                                        and not isinstance(raw_lp, bool)
+                                        and isinstance(raw_lp, (int, float))
+                                        and math.isfinite(float(raw_lp))
+                                    ):
+                                        lp_v = float(raw_lp)
+                                        if tok_s not in found_lps or lp_v > found_lps[tok_s]:
+                                            found_lps[tok_s] = lp_v
+                    if set(found_lps.keys()) != set(token_to_key.keys()):
+                        safe_key = token_to_key.get("O", next(iter(token_to_key.values())))
+                        safe_probs = {v: (1.0 if v == safe_key else 0.0) for v in token_to_key.values()}
+                        if time.monotonic() >= deadline:
+                            raise asyncio.TimeoutError("Local VLM verdict finished past deadline")
+                        return SelectionVerdict(
+                            choice=safe_key,
+                            probs=safe_probs,
+                            confidence=1.0,
+                            latency_ms=ms,
+                            timed_out=False,
+                            reason="missing_required_logprobs",
+                        )
                 verdict = parse_local_vlm_logprobs(body, token_to_key, latency_ms=ms)
                 if time.monotonic() >= deadline:
                     raise asyncio.TimeoutError("Local VLM verdict finished past deadline")
@@ -3885,6 +3925,98 @@ class LocalVLMDecisionClient:
         eff_to = min(float(timeout_s), self._timeout_s) if timeout_s is not None else self._timeout_s
         return await self._decide_once("\n".join(lines), images, token_to_key, timeout_s=eff_to)
 
+    async def check_in_motion_anomaly(
+        self,
+        task_hint: str,
+        arm_state_summary: str,
+        overlay_rgb: Any,
+        *,
+        timeout_s: Optional[float] = None,
+    ) -> SelectionVerdict:
+        """CAG A2: Ultra-fast single-token logprobs in-motion visual safety monitor (`O`=ok vs `A`=anomaly).
+
+        Strictly Pure RGB, non-task-specific general robotic physics; returns `ok` on any invalid/empty RGB
+        or timeout so normal smooth transit is NEVER falsely preempted.
+        """
+        t0 = time.perf_counter()
+        if timeout_s is not None and not (_is_finite_number(timeout_s) and float(timeout_s) > 0.0):
+            return SelectionVerdict(
+                choice="ok",
+                probs={"ok": 1.0, "anomaly": 0.0},
+                confidence=1.0,
+                latency_ms=0.0,
+                timed_out=True,
+                reason="invalid_timeout",
+            )
+        eff_to = min(float(timeout_s), self._timeout_s) if timeout_s is not None else min(0.8, self._timeout_s)
+        deadline = time.monotonic() + eff_to
+        try:
+            images = _collect_overlay_jpegs(
+                overlay_rgb,
+                quality=min(85, self._jpeg_quality),
+                max_dim=self._delta_max_dim or 512,
+                max_views=2,
+                deadline=deadline,
+            )
+            if time.monotonic() >= deadline:
+                raise asyncio.TimeoutError("Local VLM watchdog image prep exceeded deadline")
+            if not images:
+                return SelectionVerdict(
+                    choice="ok",
+                    probs={"ok": 1.0, "anomaly": 0.0},
+                    confidence=1.0,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    timed_out=False,
+                    reason="no_rgb_images",
+                )
+            view_names = ", ".join(lbl for lbl, _ in images)
+            token_to_key: Dict[str, str] = {"O": "ok", "A": "anomaly"}
+            lines = [
+                "ROLE: In-motion robotic manipulation visual safety watchdog.",
+                f"TASK: {str(task_hint or 'complete manipulation task')[:240]}",
+                f"ARM STATE: {str(arm_state_summary or 'in motion')[:180]}",
+                f"VIEWS ({len(images)}): {view_names}",
+                "RULES:",
+                "  - Normal smooth motion toward a target or approaching an object is ALWAYS O (ok).",
+                "  - Output A (anomaly) ONLY if there is clear visual evidence of an unexpected object slip/drop,",
+                "    the target visibly shifted away from the trajectory, or an imminent unsafe collision.",
+                "  - When uncertain, ALWAYS output O.",
+                "OPTIONS:",
+                "  O: ok (motion looks normal and safe; continue executing)",
+                "  A: anomaly (clear visual slip/drop, displaced target, or imminent collision; abort & replan)",
+                "Inspect the live RGB views and reply with ONLY ONE uppercase letter from {O, A}:",
+            ]
+            verdict = await self._decide_once(
+                "\n".join(lines),
+                images,
+                token_to_key,
+                timeout_s=eff_to,
+                _deadline=deadline,
+                force_disable_thinking=True,
+                require_all_tokens=True,
+            )
+            if time.monotonic() >= deadline:
+                raise asyncio.TimeoutError("Local VLM watchdog finished past deadline")
+            return verdict
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            return SelectionVerdict(
+                choice="ok",
+                probs={"ok": 1.0, "anomaly": 0.0},
+                confidence=1.0,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                timed_out=True,
+                reason="TimeoutError",
+            )
+        except Exception as exc:
+            return SelectionVerdict(
+                choice="ok",
+                probs={"ok": 1.0, "anomaly": 0.0},
+                confidence=1.0,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                timed_out=False,
+                reason=type(exc).__name__,
+            )
+
     async def _select_contingency_from_jpegs(
         self,
         task_description: str,
@@ -3899,7 +4031,7 @@ class LocalVLMDecisionClient:
         include_none_replan: bool = True,
         deadline: float,
     ) -> SelectionVerdict:
-        # Cap upstream deadline by local client timeout_s (P2-03) and enforce single end-to-end deadline (P1-04)
+        # Cap upstream deadline by local client timeout_s (P2-03) and enforce single end-to-end deadline (guard)
         eff_deadline = min(float(deadline), time.monotonic() + self._timeout_s)
         if (eff_deadline - time.monotonic()) <= 0.002:
             raise asyncio.TimeoutError("Local VLM deadline exhausted")
@@ -4840,6 +4972,31 @@ class Decision2Client:
                 timed_out=True,
                 reason=type(exc).__name__,
             )
+
+    async def check_in_motion_anomaly(
+        self,
+        task_hint: str,
+        arm_state_summary: str,
+        overlay_rgb: Any,
+        *,
+        timeout_s: Optional[float] = None,
+    ) -> SelectionVerdict:
+        """CAG A2: Route in-motion visual watchdog strictly to Local-S1 (`_local_client`); NEVER calls Cloud S1!"""
+        if self._local_client is None:
+            return SelectionVerdict(
+                choice="ok",
+                probs={"ok": 1.0, "anomaly": 0.0},
+                confidence=1.0,
+                latency_ms=0.0,
+                timed_out=False,
+                reason="no_local_client",
+            )
+        return await self._local_client.check_in_motion_anomaly(
+            task_hint,
+            arm_state_summary,
+            overlay_rgb,
+            timeout_s=timeout_s,
+        )
 
     async def select_candidate(
         self,

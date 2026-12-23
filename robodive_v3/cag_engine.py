@@ -1,4 +1,4 @@
-"""Continuous Asynchronous Generation (CAG) — Wave-3 Dual-Speed 3-Clock Engine for Agentic RTC.
+"""Continuous Asynchronous Generation (CAG) — CAG Dual-Speed 3-Clock Engine for Agentic RTC.
 
 Decouples the three clocks of closed-loop robotic execution with Dual-Speed Async S2:
   - Clock 1 (`ContinuousS2Scheduler`): Persistent background asyncio daemon running fast NoThink
@@ -14,11 +14,15 @@ Pool, safety guards, immutable detachment, config & timeline live cleanly in `ro
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
+import concurrent.futures
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import inspect
+import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -28,8 +32,12 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import httpx
+import numpy as np
+from PIL import Image
 
 from hexashell.runtime.llm import Reply, read_usage  # type: ignore[import]
+
+from .decision2 import LocalVLMDecisionClient
 
 from .contingency import (
     ContingencyScenario,
@@ -344,7 +352,7 @@ HYPERFLUID_SLOT_MATRIX: Tuple[SlotSpec, ...] = (
     ),
 )
 
-# Wave-2 Phase-Conditioned 3-Slot S2-for-S1 Matrices (`CAG_PHASE_MATRIX=1`, default `CAG_SLOTS=3`):
+# CAG Phase-Conditioned 3-Slot S2-for-S1 Matrices (`CAG_PHASE_MATRIX=1`, default `CAG_SLOTS=3`):
 # Eliminates 3x live_fresh_fast decode contention while directly covering physical failure branches
 # (`grasp_ok` vs `grasp_fail` on grasp-close; `nominal` vs `blocked_retract` on goto) gated deterministically by post-motion telemetry + Delta-S1!
 _PHASE_LIVE_FRESH_SLOT = SlotSpec(
@@ -514,7 +522,7 @@ PHASE_OTHER_MATRIX: Tuple[SlotSpec, ...] = (
 
 
 def _build_dual_speed_slots(phase: str, cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
-    """Wave-3 Dual-Speed Async S2 slot matrix (`CAG_DUAL_SPEED=1`):
+    """CAG Dual-Speed Async S2 slot matrix (`CAG_DUAL_SPEED=1`):
     - s0: `fast_nominal` (NoThink, `bg_max_tokens`, Motion-Only Continuation — sustains ~1s intra-subgoal fluidity)
     - s1: `deep_subgoal_next` (Thinking `deep_reasoning_effort`, `deep_max_tokens`, full conv + `[Progress Ledger]` + live RGB, `allow_perception_relocalize=True`)
     - s2: Phase-conditioned Deep Recovery (`deep_grasp_fail` on grasp_close, `deep_blocked_retract` on goto, `contingency_misalign` on other)
@@ -678,7 +686,7 @@ def _derive_slot_effort_tier(slot: SlotSpec) -> str:
 
 
 def _build_bg_effort_mix_slots(cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
-    """Wave-6 Track B (`CAG_BG_EFFORT_MIX=1`): Variable-reasoning-intensity + complementary-role CAG slots.
+    """CAG module (`CAG_BG_EFFORT_MIX=1`): Variable-reasoning-intensity + complementary-role CAG slots.
     Eliminates homogeneous clones by pairing ultra-fast low-effort reflex continuation, mid-motion compact-CoT
     fresh-RGB adaptation, directional fine-alignment clearance, and contact-failure recovery."""
     low_tok = max(64, min(512, int(cfg.bg_effort_low_max_tokens)))
@@ -771,7 +779,7 @@ def _build_bg_effort_mix_slots(cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
 
 
 def _build_phase_diverse_slots(phase: str, cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
-    """Wave-7.1 P0-4 (`CAG_PHASE_DIVERSE_SLOTS=1`, default OFF): 4 fast NoThink (`max_tokens<=224`, `~1.0-1.5s`)
+    """CAG guard (`CAG_PHASE_DIVERSE_SLOTS=1`, default OFF): 4 fast NoThink (`max_tokens<=224`, `~1.0-1.5s`)
     100%-eligible semantically-diverse action slots + 5th phase-conditioned recovery slot.
     Eliminates slow 10.7s thinking decode drag, normal-turn-dead `blocked_retract` starvation in slots 0-3,
     and perception-triggering phrasing (`Inspect...`) so `supply_p50`, `multi_candidate_rate`, and `cag_hits` surge."""
@@ -938,7 +946,7 @@ _RECOVERY_ONLY_BRANCH_TYPES = frozenset({
 
 
 def _parse_streaming_join_cap_s() -> float:
-    """Wave-7.2 Track 7.2B opt-in env `CAG_STREAMING_JOIN_CAP_S` (default 0.0 = OFF, hard-capped at 2.5s)."""
+    """CAG module opt-in env `CAG_STREAMING_JOIN_CAP_S` (default 0.0 = OFF, hard-capped at 2.5s)."""
     raw = os.environ.get("CAG_STREAMING_JOIN_CAP_S", "")
     if not str(raw).strip():
         return 0.0
@@ -1043,14 +1051,14 @@ class ContinuousS2Scheduler:
             pool._bind_authoritative_outcome_scheduler(self)
         self._armed = False  # Armed after Turn 1 completes (preserves Turn-1 Deep-CoT Anchor!)
         self._context_invalidated = False  # Pauses spawning after hard_invalidate until fresh conv arrives!
-        self._spawn_paused_for_non_action = False  # Wave-3.2: Pauses NEW spawns during zero-motion perception without aborting streaming deep_subgoal_next!
-        self._soft_epoch: int = 0  # ENG-P1-01: Monotonic soft-invalidation epoch blocking racing pre-perception non-deep admissions!
+        self._spawn_paused_for_non_action = False  # CAG: Pauses NEW spawns during zero-motion perception without aborting streaming deep_subgoal_next!
+        self._soft_epoch: int = 0  # guard: Monotonic soft-invalidation epoch blocking racing pre-perception non-deep admissions!
         self._live_s2_active = False  # Suppresses background spawns while live S2 K=5 is thinking!
         self._cancel_inflight_on_live_s2: bool = _env_bool(
             "CAG_CANCEL_INFLIGHT_ON_LIVE_S2", not bool(cfg.dual_speed_enabled)
         )
         self._cancelled_on_live_s2: int = 0
-        # Wave-6 Track B telemetry & mid-motion fresh-RGB dispatch state (guarded by _state_lock)
+        # CAG module telemetry & mid-motion fresh-RGB dispatch state (guarded by _state_lock)
         self._motion_durations_s: List[float] = []
         self._macro_primitives_counts: List[int] = []
         self._active_motion_start_ts: float = 0.0
@@ -1088,6 +1096,49 @@ class ContinuousS2Scheduler:
         self._wake_event: Optional[asyncio.Event] = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+        # CAG guard/guard/guard: Uncontended tiny leaf lock mirroring `(hard_epoch, active_motion_seq)` and
+        # monotonic `motion_outcome` version so O(1) visual polling NEVER contends with `_state_lock` image copies!
+        self._meta_mirror_lock = threading.Lock()
+        self._mirror_hard_epoch: int = 0
+        self._mirror_motion_seq: int = 0
+        self._mirror_outcome_ver: int = 0
+        self._mirror_outcome: Optional[Tuple[Optional[bool], Optional[bool], int, int]] = None
+        # CAG safety: Bounded identity ring mapping scheduler-published RGB arrays to their C-level immutable
+        # `(bytes, (H, W, 3))` snapshots taken BEFORE exposure (immune even to `arr.setflags(write=True)`!).
+        self._owned_frozen_rgbs: "collections.deque[Tuple[np.ndarray, bytes, Tuple[int, int, int]]]" = collections.deque(
+            maxlen=12
+        )
+
+    def lookup_owned_frozen_rgb_bytes(self, raw: Any) -> Optional[Tuple[bytes, Tuple[int, int, int]]]:
+        """CAG safety: O(1) lookup returning a C-immutable `(bytes, (H, W, 3))` snapshot for a published RGB array."""
+        if not isinstance(raw, np.ndarray):
+            return None
+        with self._meta_mirror_lock:
+            for arr, immut_bytes, shape in self._owned_frozen_rgbs:
+                if raw is arr:
+                    return immut_bytes, shape
+        return None
+
+    def is_owned_frozen_rgb(self, raw: Any) -> bool:
+        """CAG safety: O(1) identity check that `raw` has a C-immutable snapshot registered by this scheduler."""
+        return self.lookup_owned_frozen_rgb_bytes(raw) is not None
+
+    def fast_motion_meta(self) -> Tuple[int, int]:
+        """CAG guard: Uncontended O(1) read of `(hard_epoch, active_motion_seq)` without touching `_state_lock`."""
+        with self._meta_mirror_lock:
+            return self._mirror_hard_epoch, self._mirror_motion_seq
+
+    def fast_outcome_state(self) -> Tuple[int, Optional[Tuple[Optional[bool], Optional[bool], int, int]]]:
+        """CAG guard: Uncontended O(1) read of `(outcome_ver, authenticated_outcome_tuple)`."""
+        with self._meta_mirror_lock:
+            return self._mirror_outcome_ver, self._mirror_outcome
+
+    def note_active_motion_seq(self, motion_seq: int) -> None:
+        """CAG guard: Monotonically advance mirrored `active_motion_seq` as soon as a new motion starts."""
+        if type(motion_seq) is int and motion_seq > 0:
+            with self._meta_mirror_lock:
+                self._mirror_motion_seq = max(self._mirror_motion_seq, motion_seq)
 
     @property
     def disabled_due_to_error(self) -> bool:
@@ -1128,7 +1179,7 @@ class ContinuousS2Scheduler:
         self._notify_loop()
 
     def pause_for_live_s2(self) -> None:
-        """v3.9.1 (#698/#701) + Wave-4 (#1038): Suppress background spawns AND (under CAG_CANCEL_INFLIGHT_ON_LIVE_S2)
+        """v3.9.1 (#698/#701) + CAG : Suppress background spawns AND (under CAG_CANCEL_INFLIGHT_ON_LIVE_S2)
         immediately cancel obsolete in-flight background CAG streams + bump `_soft_epoch` + drain stale non-deep
         pool entries so live `K=5` BoK racers get 100% uncontended vLLM bandwidth with zero post-cancel admission race!"""
         stale_tasks: List[asyncio.Task[Any]] = []
@@ -1153,7 +1204,7 @@ class ContinuousS2Scheduler:
                         and not rec.task.done()
                     ]
                 else:
-                    # Wave-1 Fast-First (`dual_speed_enabled=False`): drain ALL stale pre-live-S2 entries & cancel ALL obsolete streams!
+                    # CAG Fast-First (`dual_speed_enabled=False`): drain ALL stale pre-live-S2 entries & cancel ALL obsolete streams!
                     removed, _ = self._pool.drain_non_deep(current_turn_seq=0, deep_max_turn_age=-1)
                     stale_tasks = [
                         rec.task
@@ -1203,9 +1254,13 @@ class ContinuousS2Scheduler:
         max_obs_age_s: Optional[float] = None,
         deadline: Optional[float] = None,
         stop: Callable[[], bool] = lambda: False,
+        commit_lock: Optional[threading.Lock] = None,
+        pre_pop_guard: Optional[Callable[[], bool]] = None,
+        on_pop_commit: Optional[Callable[[], None]] = None,
     ) -> Tuple[Optional[CAGCandidate], LiveObsSnapshot]:
-        """P1-01 & E-P1-03: Normalize caller inputs & config floats and check external `stop()` strictly BEFORE locks;
-        unconditionally enforce BOTH required `expected_hard_epoch` and required `expected_obs_epoch` atomically under `_state_lock -> _pool._lock`!"""
+        """guard & E-guard & CAG guard: Normalize caller inputs & config floats and check external `stop()` strictly
+        BEFORE locks; enforce `expected_hard_epoch`, `expected_obs_epoch`, and optional `commit_lock`/`pre_pop_guard`
+        atomically under `_state_lock -> _pool._lock [-> commit_lock]` so cancellation NEVER destructively pops!"""
         req_id_s = _plain_str(req_id)
         exp_hard = _strict_int(expected_hard_epoch)
         if exp_hard is None:
@@ -1244,27 +1299,40 @@ class ContinuousS2Scheduler:
                     merged = _merge_authoritative_snap_state(snap, post)
                     if merged is not None:
                         eff_hold, eff_arms_hold, eff_tcp, eff_arms_tcp, post_tcp_extra, post_arms_tcp_extra = merged
-                        consumed = self._pool.consume(
-                            req_id_s,
-                            expected_hard_epoch=snap.hard_epoch,
-                            current_turn_seq=snap.turn_seq,
-                            current_motion_seq=snap.motion_seq,
-                            deadline=dl_f,
-                            live_holding=eff_hold,
-                            live_arms_holding=eff_arms_hold,
-                            live_in_motion=bool(snap.is_in_motion),
-                            check_holding=True,
-                            live_tcp=eff_tcp,
-                            live_arms_tcp=eff_arms_tcp,
-                            post_tcp_extra=post_tcp_extra,
-                            post_arms_tcp_extra=post_arms_tcp_extra,
-                            check_tcp=True,
-                            ttl_s=ttl_s,
-                            max_obs_age_s=eff_obs_override,
-                            max_tcp_drift_m=max_tcp_drift_m,
-                            defer_evict_log=deferred_evicts,
-                        )
-        # P1-01: Log deferred evictions strictly AFTER BOTH `_state_lock` and `_pool._lock` have exited!
+
+                        def _do_pop() -> Optional[CAGCandidate]:
+                            if pre_pop_guard is not None and not pre_pop_guard():
+                                return None
+                            cand_out = self._pool.consume(
+                                req_id_s,
+                                expected_hard_epoch=snap.hard_epoch,
+                                current_turn_seq=snap.turn_seq,
+                                current_motion_seq=snap.motion_seq,
+                                deadline=dl_f,
+                                live_holding=eff_hold,
+                                live_arms_holding=eff_arms_hold,
+                                live_in_motion=bool(snap.is_in_motion),
+                                check_holding=True,
+                                live_tcp=eff_tcp,
+                                live_arms_tcp=eff_arms_tcp,
+                                post_tcp_extra=post_tcp_extra,
+                                post_arms_tcp_extra=post_arms_tcp_extra,
+                                check_tcp=True,
+                                ttl_s=ttl_s,
+                                max_obs_age_s=eff_obs_override,
+                                max_tcp_drift_m=max_tcp_drift_m,
+                                defer_evict_log=deferred_evicts,
+                            )
+                            if cand_out is not None and on_pop_commit is not None:
+                                on_pop_commit()
+                            return cand_out
+
+                        if commit_lock is not None:
+                            with commit_lock:
+                                consumed = _do_pop()
+                        else:
+                            consumed = _do_pop()
+        # guard: Log deferred evictions strictly AFTER BOTH `_state_lock` and `_pool._lock` have exited!
         for ev_ent, ev_r in deferred_evicts:
             self._pool._record_evict(ev_ent, ev_r)
         return consumed, snap
@@ -1280,7 +1348,7 @@ class ContinuousS2Scheduler:
         blocked: Optional[bool] = None,
         origin_hard_epoch: Optional[int] = None,
     ) -> None:
-        # P1-11: Strict exact-`int` `origin_hard_epoch` (unconditionally rejects `"1"`, `1.9`, `True`, `None`!)
+        # guard: Strict exact-`int` `origin_hard_epoch` (unconditionally rejects `"1"`, `1.9`, `True`, `None`!)
         if type(origin_hard_epoch) is not int:
             return
         try:
@@ -1321,6 +1389,10 @@ class ContinuousS2Scheduler:
                     blocked=new_blocked,
                 )
                 self._prev_motion_outcome_tuple = (new_blocked, new_reached, cur_he, m_seq_i)
+                with self._meta_mirror_lock:
+                    self._mirror_hard_epoch = cur_he
+                    self._mirror_outcome_ver += 1
+                    self._mirror_outcome = (new_blocked, new_reached, cur_he, m_seq_i)
                 cur_snap = self._live_snap
                 if cur_snap.hard_epoch == cur_he:
                     self._live_snap = LiveObsSnapshot(
@@ -1364,7 +1436,7 @@ class ContinuousS2Scheduler:
         snap: LiveObsSnapshot,
         post_state_info: Optional[Mapping[str, Any]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        """Build `(prev_frame, delta_telemetry)` matching `#804/#806/#807` interface for Delta-Frame S1 (P1-11: epoch-bound & deep-copied!)."""
+        """Build `(prev_frame, delta_telemetry)` matching `#804/#806/#807` interface for Delta-Frame S1 (guard: epoch-bound & deep-copied!)."""
         with self._state_lock:
             pm = self._prev_motion
         if pm.motion_seq <= 0 or pm.hard_epoch != snap.hard_epoch:
@@ -1450,7 +1522,7 @@ class ContinuousS2Scheduler:
             return self._arrival_seq
 
     def update_progress_ledger(self, ledger: Optional[Mapping[str, Any]]) -> LiveObsSnapshot:
-        """Wave-3: Publish sanitized immutable episode progress ledger for Deep Async S2 & Subgoal-Aware S1."""
+        """CAG: Publish sanitized immutable episode progress ledger for Deep Async S2 & Subgoal-Aware S1."""
         san = _sanitize_progress_ledger(ledger)
         with self._state_lock:
             prev = self._live_snap
@@ -1556,7 +1628,7 @@ class ContinuousS2Scheduler:
                         self._macro_primitives_counts = self._macro_primitives_counts[-256:]
             deep_age = self._cfg.deep_max_turn_age if self._cfg.dual_speed_enabled else 0
             deep_inflight_survived = 0
-            # Wave-3.2: Under dual-speed cross-turn survival, pause NEW spawns during pure perception cells
+            # CAG: Under dual-speed cross-turn survival, pause NEW spawns during pure perception cells
             # without setting `_context_invalidated` (which would abort streaming `deep_subgoal_next` futures!).
             if is_non_action_cell:
                 if deep_age > 0:
@@ -1573,7 +1645,7 @@ class ContinuousS2Scheduler:
                 self._mid_motion_dispatched_key = (snap.hard_epoch, snap.turn_seq)
                 self._mid_motion_dispatched_slots.clear()
             if is_committed_action:
-                # v3.9.1 (#698/#701) + Wave-3.2: Cancel obsolete earlier-turn slots & flush earlier-turn pool
+                # v3.9.1 (#698/#701) + CAG: Cancel obsolete earlier-turn slots & flush earlier-turn pool
                 # while allowing `deep_subgoal_next` to survive across up to `deep_max_turn_age` fast turns!
                 new_ts_i = int(turn_seq)
                 stale_tasks = []
@@ -1624,9 +1696,34 @@ class ContinuousS2Scheduler:
     ) -> LiveObsSnapshot:
         """Main-thread-only immutable LiveObsSnapshot publication. Deep-copies RGB & dicts; tracks per-camera RGB timestamps."""
         now = float(obs_ts if obs_ts is not None else time.monotonic())
-        c_primary = _copy_rgb(primary_rgb) if primary_rgb is not None else None
-        c_wrist = _copy_rgb(wrist_rgb) if wrist_rgb is not None else None
-        c_left_wrist = _copy_rgb(left_wrist_rgb) if left_wrist_rgb is not None else None
+        # CAG safety: Allocate a fresh owned copy, freeze it BEFORE exposure, AND capture a C-level immutable
+        # `bytes` snapshot in `_owned_frozen_rgbs` so even `arr.setflags(write=True)` can NEVER mutate worker bytes!
+        newly_frozen: List[Tuple[np.ndarray, bytes, Tuple[int, int, int]]] = []
+
+        def _freeze_owned_rgb(img: Any) -> Any:
+            if isinstance(img, np.ndarray):
+                arr = np.array(img, copy=True)
+                arr.setflags(write=False)
+                if (
+                    arr.dtype == np.uint8
+                    and arr.ndim == 3
+                    and arr.shape[2] == 3
+                    and arr.shape[0] > 0
+                    and arr.shape[1] > 0
+                    and (int(arr.shape[0]) * int(arr.shape[1])) <= 4_194_304
+                    and arr.nbytes <= (16 * 1024 * 1024)
+                ):
+                    newly_frozen.append((arr, arr.tobytes(), (int(arr.shape[0]), int(arr.shape[1]), 3)))
+                return arr
+            return img
+
+        c_primary = _freeze_owned_rgb(_copy_rgb(primary_rgb)) if primary_rgb is not None else None
+        c_wrist = _freeze_owned_rgb(_copy_rgb(wrist_rgb)) if wrist_rgb is not None else None
+        c_left_wrist = _freeze_owned_rgb(_copy_rgb(left_wrist_rgb)) if left_wrist_rgb is not None else None
+        if newly_frozen:
+            with self._meta_mirror_lock:
+                for _entry in newly_frozen:
+                    self._owned_frozen_rgbs.append(_entry)
         c_proj = copy.deepcopy(dict(projectors)) if projectors is not None else None
         c_arms_tcp = (
             {str(k): (float(v[0]), float(v[1]), float(v[2])) for k, v in arms_tcp.items() if len(v) >= 3}
@@ -1691,10 +1788,10 @@ class ContinuousS2Scheduler:
                 last_motion_outcome_seq=(0 if starting_new_motion else prev.last_motion_outcome_seq),
             )
             self._live_snap = snap
-            # Wave-6.1: Key macro-cell mid-motion window by `(hard_epoch, turn_seq)` (initialized on Primitive #1 of the turn
+            # CAG: Key macro-cell mid-motion window by `(hard_epoch, turn_seq)` (initialized on Primitive #1 of the turn
             # and preserved across inter-primitive `is_in_motion=False` boundaries and `motion_seq` increments within the same
             # macro-cell; reset ONLY on new turn / perception cell / invalidation).
-            # ENG-P1-02: Anchor `_motion_start_rgb_ts` at max capture ts already present at Primitive #1 start so no pre-motion
+            # guard: Anchor `_motion_start_rgb_ts` at max capture ts already present at Primitive #1 start so no pre-motion
             # RGB frame can ever satisfy `cam_ts > _motion_start_rgb_ts`.
             mono_now = time.monotonic()
             if bool(snap.is_in_motion):
@@ -1712,7 +1809,7 @@ class ContinuousS2Scheduler:
                     self._motion_start_rgb_ts = max([mono_now, *baseline_ts])
                     self._mid_motion_dispatched_key = cur_tkey
                     self._mid_motion_dispatched_slots.clear()
-            # P1-11: Capture deep-copied pre-motion RGB & epoch-bound state snapshot on new motion start!
+            # guard: Capture deep-copied pre-motion RGB & epoch-bound state snapshot on new motion start!
             if bool(is_in_motion) and snap.motion_seq > 0 and (
                 snap.motion_seq != self._prev_motion.motion_seq or snap.hard_epoch != self._prev_motion.hard_epoch
             ):
@@ -1732,6 +1829,16 @@ class ContinuousS2Scheduler:
                     exec_status="ok",
                 )
                 self._prev_motion_outcome_tuple = None
+                with self._meta_mirror_lock:
+                    self._mirror_outcome_ver += 1
+                    self._mirror_outcome = None
+            with self._meta_mirror_lock:
+                # CAG guard: Strictly monotonic `_mirror_motion_seq` within same `hard_epoch` (lagged M-1 never overwrites M!)
+                if int(snap.hard_epoch) != self._mirror_hard_epoch:
+                    self._mirror_hard_epoch = int(snap.hard_epoch)
+                    self._mirror_motion_seq = max(0, int(snap.motion_seq))
+                elif snap.motion_seq > 0:
+                    self._mirror_motion_seq = max(self._mirror_motion_seq, int(snap.motion_seq))
         self._notify_loop()
         return snap
 
@@ -1770,6 +1877,10 @@ class ContinuousS2Scheduler:
                 progress_ledger=prev.progress_ledger,
             )
             self._context_invalidated = True
+            with self._meta_mirror_lock:
+                self._mirror_hard_epoch = int(new_hard)
+                self._mirror_outcome_ver += 1
+                self._mirror_outcome = None
             self._spawn_paused_for_non_action = False
             self._soft_epoch += 1
             self._prev_motion = _PrevMotionContext()
@@ -1797,7 +1908,7 @@ class ContinuousS2Scheduler:
         return new_hard
 
     def invalidate_perception_soft(self, reason: str) -> int:
-        """Wave-3.2: Soft zero-motion perception invalidation — drains/cancels non-`deep_subgoal_next` entries &
+        """CAG: Soft zero-motion perception invalidation — drains/cancels non-`deep_subgoal_next` entries &
         in-flight tasks and pauses new spawns WITHOUT bumping `hard_epoch`, so slow `deep_subgoal_next` plans survive
         read-only perception ops (`measure`/`find`/`to_world`/`to_pixel`/`look_crop`) until live RGB Delta-S1 checks them."""
         if not (self._cfg.dual_speed_enabled and self._cfg.deep_max_turn_age > 0):
@@ -1878,7 +1989,7 @@ class ContinuousS2Scheduler:
     def latest_motion_outcome(
         self, hard_epoch: int, motion_seq: int
     ) -> Optional[Tuple[Optional[bool], Optional[bool], int, int]]:
-        """P1-03: Return authenticated `(blocked, reached, origin_hard_epoch, origin_motion_seq)` strictly when
+        """guard: Return authenticated `(blocked, reached, origin_hard_epoch, origin_motion_seq)` strictly when
         `_prev_motion` matches `(hard_epoch, motion_seq)`, else `None`."""
         with self._state_lock:
             pm = self._prev_motion
@@ -1901,7 +2012,7 @@ class ContinuousS2Scheduler:
         min_obs_epoch: int = 0,
         allowed_branch_prefixes: Optional[Tuple[str, ...]] = None,
     ) -> Tuple[bool, Optional[float], Optional[float]]:
-        """Wave-2 Adaptive ETA-Aware `join_wait`: return `(has_healthy, oldest_healthy_age_s, l_s2_p75_s)`."""
+        """CAG Adaptive ETA-Aware `join_wait`: return `(has_healthy, oldest_healthy_age_s, l_s2_p75_s)`."""
         now = time.monotonic()
         with self._state_lock:
             matching = [
@@ -1935,7 +2046,7 @@ class ContinuousS2Scheduler:
         allowed_branch_prefixes: Optional[Tuple[str, ...]] = None,
         exclude_recovery_only: bool = True,
     ) -> bool:
-        """Wave-7.2 Track 7.2B: True iff >=1 healthy same-epoch/turn/obs-floor NoThink in-flight slot matching
+        """CAG module: True iff >=1 healthy same-epoch/turn/obs-floor NoThink in-flight slot matching
         `allowed_branch_prefixes` has already emitted `first_tok` OR reached elapsed >= 0.5 * median NoThink done dur."""
         now = time.monotonic()
         with self._state_lock:
@@ -1982,7 +2093,7 @@ class ContinuousS2Scheduler:
         allow_fresh: bool = True,
         allow_stale: bool = True,
     ) -> Tuple[int, int]:
-        """Wave-7 P0-3 (ENG-P1-05): Return `(inflight_total, inflight_arriving_within_eta)` filtered by
+        """CAG guard (guard): Return `(inflight_total, inflight_arriving_within_eta)` filtered by
         same-epoch/turn and consecutive-hit `(allow_fresh, allow_stale)` eligibility under `_state_lock`."""
         now = time.monotonic()
         eff_eta = max(0.0, float(eta_rem_s)) if math.isfinite(float(eta_rem_s)) else 0.0
@@ -2047,7 +2158,7 @@ class ContinuousS2Scheduler:
         *,
         allowed_branch_prefixes: Optional[Tuple[str, ...]] = None,
     ) -> bool:
-        """Wave-3 Multi-Candidate Gather: True iff a same-epoch in-flight slot has a distinct branch_type."""
+        """CAG Multi-Candidate Gather: True iff a same-epoch in-flight slot has a distinct branch_type."""
         existing = {str(b) for b in existing_branches}
         with self._state_lock:
             for rec in self._inflight.values():
@@ -2073,7 +2184,7 @@ class ContinuousS2Scheduler:
         """Block up to `timeout_s` waiting for the next healthy in-flight staggered S2 request (NEVER calls `stop()` under lock)."""
         t0 = time.monotonic()
         start_seq = self.arrival_seq() if after_seq is None else int(after_seq)
-        # E-P1-02: Fail closed on non-finite or non-positive timeout_s!
+        # E-guard: Fail closed on non-finite or non-positive timeout_s!
         to_f = _strict_finite_float(timeout_s)
         if to_f is None or to_f <= 0.0:
             return False, start_seq, 0.0
@@ -2084,7 +2195,7 @@ class ContinuousS2Scheduler:
             with self._pool_cond:
                 if self._closed or self._disabled_due_to_error:
                     return False, self._arrival_seq, max(0.0, time.monotonic() - t0)
-                # E-P1-01: Check hard_epoch BEFORE arrival_seq so epoch rollover ALWAYS aborts wait!
+                # E-guard: Check hard_epoch BEFORE arrival_seq so epoch rollover ALWAYS aborts wait!
                 if self._live_snap.hard_epoch != hard_epoch:
                     return False, self._arrival_seq, max(0.0, time.monotonic() - t0)
                 if self._arrival_seq > start_seq:
@@ -2191,7 +2302,7 @@ class ContinuousS2Scheduler:
         return eps[idx], model, key
 
     def _active_phase_slots(self, snap: LiveObsSnapshot) -> Tuple[SlotSpec, ...]:
-        """Wave-3 Dual-Speed (`CAG_DUAL_SPEED=1`) or Wave-2 Phase-Conditioned (`CAG_PHASE_MATRIX=1`) slot matrix."""
+        """CAG Dual-Speed (`CAG_DUAL_SPEED=1`) or CAG Phase-Conditioned (`CAG_PHASE_MATRIX=1`) slot matrix."""
         if self._cfg.dual_speed_enabled:
             phase = _classify_active_phase(snap.active_actions, snap.active_code)
             mat = self._dual_speed_matrices.get(phase, self._dual_speed_matrices["other"])
@@ -2229,9 +2340,9 @@ class ContinuousS2Scheduler:
         now_mono: float,
     ) -> Tuple[bool, bool]:
         """Return `(allowed_now, is_mid_motion_dispatched)` under `_state_lock`.
-        ENG-P1-01: `mid_motion_only` slots NEVER dispatch outside motion (`snap.is_in_motion=False`).
-        ENG-P1-02: Require >=1 valid attachable RGB frame captured strictly after Primitive #1 start (`cam_ts > _motion_start_rgb_ts`) within `max_obs_age_s`.
-        ENG-P1-03: Deduplicate per `(hard_epoch, turn_seq)` unconditionally (even when `rolling_live_fresh=True`)."""
+        guard: `mid_motion_only` slots NEVER dispatch outside motion (`snap.is_in_motion=False`).
+        guard: Require >=1 valid attachable RGB frame captured strictly after Primitive #1 start (`cam_ts > _motion_start_rgb_ts`) within `max_obs_age_s`.
+        guard: Deduplicate per `(hard_epoch, turn_seq)` unconditionally (even when `rolling_live_fresh=True`)."""
         mmd_s = float(self._cfg.mid_motion_dispatch_s)
         is_fresh_slot = bool(sl.mid_motion_only or sl.branch_type.startswith("live_fresh"))
         if mmd_s <= 0.0 or not is_fresh_slot:
@@ -2247,7 +2358,7 @@ class ContinuousS2Scheduler:
         elapsed = max(0.0, float(now_mono) - self._active_motion_start_ts)
         if elapsed < target_delay:
             return False, False
-        # ENG-P1-02: Require >=1 valid attachable RGB image captured STRICTLY AFTER Primitive #1 start (`cam_ts > _motion_start_rgb_ts`)
+        # guard: Require >=1 valid attachable RGB image captured STRICTLY AFTER Primitive #1 start (`cam_ts > _motion_start_rgb_ts`)
         # and within `[0, max_obs_age_s]` of `now_mono` (never consume dedup on pre-motion or stale/empty frames!).
         max_age = float(self._cfg.max_obs_age_s)
         fresh_cam_found = False
@@ -2364,7 +2475,7 @@ class ContinuousS2Scheduler:
             snap = self._live_snap
             if not snap.conv_wire or not snap.tools or not _extract_allowed_tool_names(snap.tools):
                 return
-            # P1-12: Never append user context directly after an unresolved assistant tool call
+            # guard: Never append user context directly after an unresolved assistant tool call
             if _ends_with_unresolved_tool_call(snap.conv_wire):
                 return
             if len(self._inflight) >= self._effective_concurrency:
@@ -2403,7 +2514,7 @@ class ContinuousS2Scheduler:
                 or _ends_with_unresolved_tool_call(snap.conv_wire)
             ):
                 return
-            # P1-01 & ENG-P1-02: Re-sample monotonic clock under lock & revalidate phase + mid-motion gate (zero TOCTOU!)
+            # guard & guard: Re-sample monotonic clock under lock & revalidate phase + mid-motion gate (zero TOCTOU!)
             now_final = time.monotonic()
             if slot not in self._active_phase_slots(snap):
                 return
@@ -2438,7 +2549,7 @@ class ContinuousS2Scheduler:
             self._inflight[req_id] = rec
             self._inflight_slots.add(slot.slot_id)
             self._inflight_samples.append(len(self._inflight))
-            # P1-03: Assign rec.task BEFORE releasing _state_lock so invalidate_hard() can NEVER miss cancelling it!
+            # guard: Assign rec.task BEFORE releasing _state_lock so invalidate_hard() can NEVER miss cancelling it!
             task = asyncio.create_task(self._run_slot_request(client, rec, slot, snap, ep_url, model_name, api_key))
             rec.task = task
             active_tasks.add(task)
@@ -2517,7 +2628,7 @@ class ContinuousS2Scheduler:
                         snap.active_actions,
                         snap.tcp_xyz,
                     )
-                    # v3.9.2 (#722 / P1-03) + Wave-3 Dual-Speed: Hypothetical completion phrasing strictly on nominal/grasp_ok/deep_subgoal_next!
+                    # v3.9.2 (#722 / guard) + CAG Dual-Speed: Hypothetical completion phrasing strictly on nominal/grasp_ok/deep_subgoal_next!
                     if slot.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES and n_phys_steps > 0 and steps_summary:
                         status_txt += (
                             f"\nHypothetical nominal completion of ALL {n_phys_steps} step(s) in this cell: {steps_summary}. "
@@ -2545,7 +2656,7 @@ class ContinuousS2Scheduler:
                             + (" (or grounded perception relocalization if occluded)." if slot.allow_perception_relocalize else " motion.")
                         )
                 else:
-                    # P1-03: On live_fresh_*, label steps strictly as planned in-flight (never claim conditional steps already ran)!
+                    # guard: On live_fresh_*, label steps strictly as planned in-flight (never claim conditional steps already ran)!
                     if n_phys_steps > 0 and steps_summary:
                         status_txt = (
                             f"IN-FLIGHT (currently executing cell, planned steps: {steps_summary}). "
@@ -2601,8 +2712,8 @@ class ContinuousS2Scheduler:
         parts: List[Dict[str, Any]] = [{"type": "text", "text": "\n".join(state_lines)}]
         now_img = time.monotonic()
         included_cam_ts: List[float] = []
-        # #119/#120 + Wave-3: Do NOT attach pre-motion RGB on fast NoThink contingency slots with synthetic completion;
-        # DO attach live RGB on `live_fresh_*` and Wave-3 deep reasoning slots (`deep_subgoal_next`, `deep_grasp_fail`, `deep_blocked_retract`).
+        # #119/#120 + CAG: Do NOT attach pre-motion RGB on fast NoThink contingency slots with synthetic completion;
+        # DO attach live RGB on `live_fresh_*` and CAG deep reasoning slots (`deep_subgoal_next`, `deep_grasp_fail`, `deep_blocked_retract`).
         attach_live_rgb = (
             slot.branch_type.startswith("live_fresh")
             or slot.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES
@@ -2938,7 +3049,7 @@ class ContinuousS2Scheduler:
         allowed_tool_names = _extract_allowed_tool_names(snap.tools)
 
         try:
-            # P1-03: Immediate guard against hard_invalidation occurring right at task startup
+            # guard: Immediate guard against hard_invalidation occurring right at task startup
             with self._state_lock:
                 is_deep_protected = (
                     self._cfg.dual_speed_enabled
@@ -2953,7 +3064,7 @@ class ContinuousS2Scheduler:
                 ):
                     raise asyncio.CancelledError()
 
-            # P1-05: Overall per-request wall deadline (prevents SSE keepalives from pinning slots indefinitely!)
+            # guard: Overall per-request wall deadline (prevents SSE keepalives from pinning slots indefinitely!)
             (
                 t_first_tok,
                 content_parts,
@@ -2969,7 +3080,7 @@ class ContinuousS2Scheduler:
                 timeout=self._cfg.request_timeout_s,
             )
 
-            # P1-07: Strict completion check — require saw_done AND finish_reason in ("stop", "tool_calls")!
+            # guard: Strict completion check — require saw_done AND finish_reason in ("stop", "tool_calls")!
             if not saw_done or finish_reason not in ("stop", "tool_calls"):
                 raise RuntimeError("incomplete_or_truncated_stream")
 
@@ -2979,7 +3090,7 @@ class ContinuousS2Scheduler:
                 ent = tc_acc[ti]
                 raw_args = ent["arguments"]
                 nm = str(ent["name"] or "").strip()
-                # P1-08: Require explicit allowed tool name & valid JSON object arguments (empty allowlist rejects ALL)!
+                # guard: Require explicit allowed tool name & valid JSON object arguments (empty allowlist rejects ALL)!
                 if not nm or nm not in allowed_tool_names:
                     raise RuntimeError("disallowed_tool_name")
                 try:
@@ -3089,7 +3200,7 @@ class ContinuousS2Scheduler:
                 mid_motion_dispatched=bool(rec.mid_motion_dispatched),
             )
 
-            # P1-03 + v3.9.1 + Wave-3.2: Atomic hard_epoch + turn_seq check (with bounded cross-turn window for deep_subgoal_next)
+            # guard + v3.9.1 + CAG: Atomic hard_epoch + turn_seq check (with bounded cross-turn window for deep_subgoal_next)
             with self._state_lock:
                 deep_age = self._cfg.deep_max_turn_age if self._cfg.dual_speed_enabled else 0
                 if deep_age > 0 and slot.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES:
@@ -3298,6 +3409,7 @@ class ContinuousS1Consumer:
         self._s1_errors = 0
         self._s1_latencies_ms: List[float] = []
         self._wall_saved_s = 0.0
+        self._pre_arrival_s1_hook: Optional[Callable[..., Optional[CAGSelectionResult]]] = None
 
     def reset_consec(self) -> None:
         with self._lock:
@@ -3455,7 +3567,7 @@ class ContinuousS1Consumer:
 
     @staticmethod
     def _parse_s1_verdict(verdict: Any) -> Tuple[str, float, float]:
-        """P1-19: Guarded S1 probability & margin parsing (fail-closed on timed_out / NaN / inf / out-of-range!)."""
+        """guard: Guarded S1 probability & margin parsing (fail-closed on timed_out / NaN / inf / out-of-range!)."""
         if bool(getattr(verdict, "timed_out", False)):
             return "none_replan", 0.0, 0.0
         choice = str(getattr(verdict, "choice", "none_replan") or "none_replan").strip().lower()
@@ -3487,7 +3599,7 @@ class ContinuousS1Consumer:
             )
         if chosen.is_fresh:
             return self._cfg.live_fresh_min_prob, self._cfg.live_fresh_min_margin
-        # Wave-2/Wave-3: Deterministically outcome-matched physical recovery slots (`deep_grasp_fail`/`contingency_grasp_fail`
+        # CAG/CAG: Deterministically outcome-matched physical recovery slots (`deep_grasp_fail`/`contingency_grasp_fail`
         # on `holding==False`, `deep_blocked_retract`/`contingency_blocked_retract` on `blocked or not reached`)
         # use calibrated recovery floors (`>=0.70 / >=0.30`, default `0.75 / 0.35`).
         if outcome_matched and chosen.branch_type in _OUTCOME_GATED_RECOVERY_BRANCHES:
@@ -3495,7 +3607,7 @@ class ContinuousS1Consumer:
                 max(_RECOVERY_S1_MIN_PROB_FLOOR, float(self._cfg.recovery_s1_min_prob)),
                 max(_RECOVERY_S1_MIN_MARGIN_FLOOR, float(self._cfg.recovery_s1_min_margin)),
             )
-        # P1-07: Immutable NomGate floor (>= 0.92 / >= 0.75) for ALL other non-nominal contingencies!
+        # guard: Immutable NomGate floor (>= 0.92 / >= 0.75) for ALL other non-nominal contingencies!
         return (
             max(_NOMGATE_MIN_PROB_FLOOR, float(self._cfg.non_nominal_min_prob)),
             max(_NOMGATE_MIN_MARGIN_FLOOR, float(self._cfg.non_nominal_min_margin)),
@@ -3513,9 +3625,10 @@ class ContinuousS1Consumer:
         deadline: Optional[float] = None,
         stop: Callable[[], bool] = lambda: False,
         prefer_recovery: bool = False,
+        tool_completion_ok: Optional[bool] = None,
     ) -> CAGSelectionResult:
         """Consume best ready candidate from pool or join earliest healthy in-flight staggered S2."""
-        # E-P1-02: Validate deadline strictly at entry — nonfinite deadline fails closed immediately (0 S1, 0 waits, 0 consumes)!
+        # E-guard: Validate deadline strictly at entry — nonfinite deadline fails closed immediately (0 S1, 0 waits, 0 consumes)!
         eff_deadline: Optional[float] = None
         if deadline is not None:
             eff_deadline = _strict_finite_float(deadline)
@@ -3524,12 +3637,32 @@ class ContinuousS1Consumer:
 
         # v3.9.2 (#716/#717): Do not log misleading S1 "empty" events when CAG was intentionally paused on a perception turn!
         if self._scheduler.is_context_invalidated and self._pool.size() == 0:
+            if self._pre_arrival_s1_hook is not None:
+                # Fail closed & clear any stale Pre-Arrival S1 handle immediately on invalidation!
+                self._pre_arrival_s1_hook(
+                    turn_seq=turn_seq,
+                    selection_hard_epoch=self._scheduler.latest_snapshot().hard_epoch,
+                    allow_fresh=False,
+                    allow_stale=False,
+                    active_code=active_code,
+                    active_actions=active_actions,
+                    post_state_info=post_state_info,
+                    history_env=history_env,
+                    estimated_live_s2_s=estimated_live_s2_s,
+                    eff_deadline=eff_deadline,
+                    stop=stop,
+                    prefer_recovery=prefer_recovery,
+                    tool_completion_ok=tool_completion_ok,
+                    cur_tcp_tuple=None,
+                    cur_holding=None,
+                    zero_progress_now=False,
+                )
             return CAGSelectionResult(hit=False, decision="paused_perception")
 
         with self._lock:
             self._rounds += 1
         snap = self._scheduler.latest_snapshot()
-        # E-P1-01: Pin selection to entry hard_epoch — NEVER cross a hard invalidation during join/gather/S1/replan!
+        # E-guard: Pin selection to entry hard_epoch — NEVER cross a hard invalidation during join/gather/S1/replan!
         selection_hard_epoch = snap.hard_epoch
 
         # Check holding flip & 2-consecutive zero-progress safety valve (update _last_commit_tcp ONLY on committed hits!)
@@ -3576,7 +3709,30 @@ class ContinuousS1Consumer:
                 self._consec_cap_resets += 1
             return CAGSelectionResult(hit=False, decision="consec_cap")
 
-        # P1-14: Capture arrival_seq BEFORE pool scan to eliminate lost-arrival races!
+        # CAG A1: Attempt <1ms post-arrival consumption of in-motion Pre-Arrival S1 verdict (when enabled & valid)!
+        if self._pre_arrival_s1_hook is not None:
+            pre_res = self._pre_arrival_s1_hook(
+                turn_seq=turn_seq,
+                selection_hard_epoch=selection_hard_epoch,
+                allow_fresh=allow_fresh,
+                allow_stale=allow_stale,
+                active_code=active_code,
+                active_actions=active_actions,
+                post_state_info=post_state_info,
+                history_env=history_env,
+                estimated_live_s2_s=estimated_live_s2_s,
+                eff_deadline=eff_deadline,
+                stop=stop,
+                prefer_recovery=prefer_recovery,
+                tool_completion_ok=tool_completion_ok,
+                cur_tcp_tuple=cur_tcp_tuple,
+                cur_holding=cur_holding,
+                zero_progress_now=zero_progress_now,
+            )
+            if pre_res is not None and pre_res.hit and pre_res.chosen is not None:
+                return pre_res
+
+        # guard: Capture arrival_seq BEFORE pool scan to eliminate lost-arrival races!
         seq_before = self._scheduler.arrival_seq()
         motion_outcome = self._scheduler.latest_motion_outcome(snap.hard_epoch, snap.motion_seq)
         cands, raw_sz = self._pool.select_eligible(
@@ -3598,7 +3754,7 @@ class ContinuousS1Consumer:
         joined_inflight = False
         wait_join_s = 0.0
 
-        # P1-15 & P1-16 + Wave-2/Wave-3 Adaptive ETA-Aware `join_wait`:
+        # guard & guard + CAG/CAG Adaptive ETA-Aware `join_wait`:
         # When `CAG_ADAPTIVE_JOIN=1` and a healthy same-epoch slot is mid-decode, extend join_wait up to
         # `clamp(L_s2_p75 - oldest_age + 0.35s, cfg.join_wait_s, min(adaptive_join_max_s, 0.35 * est_live_s2_s))`;
         # if NO healthy slot is in-flight (and no lost arrival), return `empty` IMMEDIATELY (zero dead-wait!).
@@ -3753,7 +3909,7 @@ class ContinuousS1Consumer:
                     break
             seq_before = cur_seq
 
-        # Wave-3 True Multi-Candidate Gather (`CAG_MULTI_GATHER_MS`, default 250ms when `CAG_DUAL_SPEED=1`):
+        # CAG True Multi-Candidate Gather (`CAG_MULTI_GATHER_MS`, default 250ms when `CAG_DUAL_SPEED=1`):
         # When exactly 1 candidate is ready and another distinct-branch same-epoch slot (e.g. `deep_subgoal_next`
         # alongside `fast_nominal`) is in-flight, wait briefly so Delta-S1 compares >=2 genuinely distinct candidates!
         if len(cands) == 1 and self._cfg.multi_gather_ms > 0.0 and allowed_pref and not stop():
@@ -3887,7 +4043,7 @@ class ContinuousS1Consumer:
         shown = cands[:4]
         opt_by_key, d2_options, overlay_rgb = self._build_s1_options_and_overlay(shown, snap)
 
-        # P1-13 / F08 Hard RGB Gate: require >= 1 real non-empty RGB image array/bytes!
+        # guard / F08 Hard RGB Gate: require >= 1 real non-empty RGB image array/bytes!
         if not _has_valid_rgb_image(overlay_rgb):
             self._empty_misses += 1
             t_now = time.monotonic()
@@ -3911,7 +4067,7 @@ class ContinuousS1Consumer:
                 reusable_candidates=shown,
             )
 
-        # NEW-01 & E-P1-02: Compute remaining S1 timeout AFTER overlay render using validated finite `eff_deadline`!
+        # NEW-01 & E-guard: Compute remaining S1 timeout AFTER overlay render using validated finite `eff_deadline`!
         eff_s1_timeout = self._cfg.s1_timeout_s
         if eff_deadline is not None:
             rem_budget = eff_deadline - time.monotonic() - 0.5
@@ -4019,7 +4175,7 @@ class ContinuousS1Consumer:
                     )
             req_prob, req_margin = self._required_thresholds(chosen, outcome_matched=outcome_matched)
             if conf >= req_prob and margin >= req_margin:
-                # P1-11 & E-P1-01 & E-P1-03: Atomically re-verify pinned `selection_hard_epoch`, `snap.obs_epoch`,
+                # guard & E-guard & E-guard: Atomically re-verify pinned `selection_hard_epoch`, `snap.obs_epoch`,
                 # obs_epoch-ordered holding, TTL, and pop candidate under a single `_state_lock -> _pool._lock` critical section!
                 consumed, live_after = self._scheduler.atomic_consume_candidate(
                     chosen.req_id,
@@ -4070,7 +4226,7 @@ class ContinuousS1Consumer:
                 if outcome_matched and consumed.branch_type in _OUTCOME_GATED_RECOVERY_BRANCHES:
                     self._hits_recovery += 1
 
-                # P1-18: Update _last_commit_tcp, _last_holding, zero_progress_consec, and Wave-6 hit tiers ONLY on committed hits!
+                # guard: Update _last_commit_tcp, _last_holding, zero_progress_consec, and CAG hit tiers ONLY on committed hits!
                 with self._lock:
                     tier_tok = _sanitize_effort_tier(getattr(consumed, "effort_tier", ""))
                     if tier_tok in self._hits_by_effort_tier:
@@ -4151,7 +4307,7 @@ class ContinuousS1Consumer:
             rep_deadline = time.monotonic() + self._cfg.replan_join_wait_s
             if eff_deadline is not None:
                 rep_deadline = min(rep_deadline, eff_deadline - 0.8)
-            # P1-14: Capture arrival_seq BEFORE pool scan
+            # guard: Capture arrival_seq BEFORE pool scan
             cur_seq = self._scheduler.arrival_seq()
             newer_snap = self._scheduler.latest_snapshot()
             if newer_snap.hard_epoch == selection_hard_epoch:
@@ -4298,6 +4454,270 @@ class ContinuousS1Consumer:
         }
 
 
+# CAG A1: Strictly bounded key set for Pre-Arrival In-Motion S1 rejection telemetry.
+_INMOTION_PRE_S1_REJECT_REASONS: frozenset[str] = frozenset(
+    {
+        "cancel_non_motion",
+        "cancel_exception",
+        "cancel_mid_preempt",
+        "cancel_switch",
+        "cancel_close",
+        "cancel_other",
+        "pre_s1_cancelled",
+        "pre_s1_timeout",
+        "pre_s1_replan_or_low_conf",
+        "pre_s1_epoch_or_seq",
+        "pre_s1_motion_outcome",
+        "pre_s1_tool_completion",
+        "pre_s1_holding",
+        "pre_s1_drift",
+        "pre_s1_ik_invalid",
+        "pre_s1_atomic_consume",
+    }
+)
+
+
+def _is_plausible_watchdog_rgb_fast(raw: Any) -> bool:
+    """CAG guard / safety: Strict O(1) caller-thread immutable RGB pre-check (ZERO copy, ZERO decode!).
+
+    Accepts ONLY C-level immutable inputs: `bytes`, `str`, OR a scheduler-owned `(bytes, (H, W, 3))` raw RGB tuple.
+    Rejects ALL raw `np.ndarray`, `bytearray`, and `memoryview` fail-closed!
+    """
+    if raw is None:
+        return False
+    if type(raw) is tuple and len(raw) == 2 and type(raw[0]) is bytes and type(raw[1]) is tuple and len(raw[1]) == 3:
+        raw_b, shp = raw
+        h, w, c = shp
+        return bool(
+            type(h) is int
+            and type(w) is int
+            and type(c) is int
+            and c == 3
+            and h > 0
+            and w > 0
+            and (h * w) <= 4_194_304
+            and len(raw_b) == (h * w * 3)
+            and len(raw_b) <= (16 * 1024 * 1024)
+        )
+    if type(raw) is bytes:
+        return 0 < len(raw) <= (8 * 1024 * 1024)
+    if type(raw) is str:
+        return 0 < len(raw) <= 12_000_000
+    return False
+
+
+def _normalize_inmotion_watchdog_rgb(raw: Any) -> Any:
+    """CAG guard / safety: Strict worker-thread 8-bit 3-channel pure RGB decoder.
+
+    Accepts ONLY C-level immutable inputs: `(bytes, (H, W, 3))` raw RGB tuple (reconstructed zero-copy over immutable
+    `bytes` via `np.frombuffer`), `bytes` (8-bit RGB PNG/JPEG), or base64 `str`. Rejects ALL `np.ndarray`, RGBA,
+    16-bit PNGs (`bit_depth==8, color_type==2`), depth arrays, truncated JPEGs (`img.load()`), and `bytearray`/`memoryview`!
+    """
+    if raw is None:
+        return None
+    if type(raw) is tuple and len(raw) == 2 and type(raw[0]) is bytes and type(raw[1]) is tuple and len(raw[1]) == 3:
+        raw_b, shp = raw
+        h, w, c = shp
+        if (
+            type(h) is not int
+            or type(w) is not int
+            or type(c) is not int
+            or c != 3
+            or h <= 0
+            or w <= 0
+            or (h * w) > 4_194_304
+            or len(raw_b) != (h * w * 3)
+            or len(raw_b) > (16 * 1024 * 1024)
+        ):
+            return None
+        return np.frombuffer(raw_b, dtype=np.uint8).reshape((h, w, 3))
+    raw_bytes: Optional[bytes] = None
+    if type(raw) is bytes:
+        if len(raw) <= 0 or len(raw) > (8 * 1024 * 1024):
+            return None
+        raw_bytes = raw
+    elif type(raw) is str:
+        s = raw.strip()
+        if not s or len(s) > 12_000_000:
+            return None
+        if s.startswith("data:"):
+            comma = s.find(",")
+            if comma < 0 or ";base64" not in s[:comma].lower():
+                return None
+            s = s[comma + 1 :].strip()
+        try:
+            raw_bytes = base64.b64decode(s, validate=True)
+        except Exception:
+            return None
+        if not raw_bytes or len(raw_bytes) > (8 * 1024 * 1024):
+            return None
+    else:
+        return None
+    # guard: For PNG bytes, enforce exact IHDR 8-bit truecolor RGB ONLY (`bit_depth==8, color_type==2`) BEFORE Pillow!
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(raw_bytes) < 29 or raw_bytes[12:16] != b"IHDR":
+            return None
+        bit_depth = raw_bytes[24]
+        color_type = raw_bytes[25]
+        if bit_depth != 8 or color_type != 2:
+            return None
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            # guard: Strictly require 8-bit 3-channel RGB ONLY (reject RGBA, L, I, I;16, F, P, etc.!)
+            if img.mode != "RGB":
+                return None
+            w, h = img.size
+            if w <= 0 or h <= 0 or (w * h) > 4_194_304:
+                return None
+            img.load()  # Full decode: rejects truncated JPEGs & spoofed headers!
+            out_arr = np.asarray(img, dtype=np.uint8).copy()
+            out_arr.setflags(write=False)
+            return out_arr
+    except Exception:
+        return None
+
+
+def _has_strict_uint8_rgb_overlay(overlay_rgb: Any) -> bool:
+    """CAG guard: Strict 8-bit 3-channel pure RGB overlay gate for A1 (rejects float arrays & depth images!)."""
+    if overlay_rgb is None:
+        return False
+    items: List[Any] = list(overlay_rgb.values()) if isinstance(overlay_rgb, Mapping) else [overlay_rgb]
+    found_valid = False
+    for v in items:
+        if v is None:
+            continue
+        if isinstance(v, np.ndarray):
+            if v.dtype != np.uint8 or v.ndim != 3 or v.shape[2] != 3 or v.shape[0] <= 0 or v.shape[1] <= 0:
+                return False
+            found_valid = True
+        elif isinstance(v, (bytes, bytearray, memoryview)):
+            if _normalize_inmotion_watchdog_rgb(v) is None:
+                return False
+            found_valid = True
+        else:
+            return False
+    return found_valid
+
+
+def _verify_candidate_ik_strict(
+    actions: Sequence[Mapping[str, Any]],
+    *,
+    ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]],
+    base_tcp: Optional[Tuple[float, float, float]],
+    base_arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]],
+) -> bool:
+    """CAG guard: Exact per-action arm/angles/relative-target IK validation mirroring `CandidatePool.select_eligible`.
+
+    Fail-closed on invalid arm, invalid/missing `by_xyz` base pose, invalid orientation, or missing/failed IK!
+    NEVER catches TypeError to drop `arm=a_arm`.
+    """
+    cur_tcp_by_arm: Dict[str, Tuple[float, float, float]] = {}
+    if _is_finite_xyz(base_tcp):
+        cur_tcp_by_arm["_default"] = (float(base_tcp[0]), float(base_tcp[1]), float(base_tcp[2]))  # type: ignore[index]
+    if isinstance(base_arms_tcp, Mapping):
+        for ak, av in base_arms_tcp.items():
+            if type(ak) is str and _is_finite_xyz(av):
+                aks = ak.strip().lower()
+                if aks in ("left", "right"):
+                    cur_tcp_by_arm[aks] = (float(av[0]), float(av[1]), float(av[2]))
+
+    resolved_targets: List[Tuple[Tuple[float, float, float], Optional[Tuple[Optional[float], Optional[float], Optional[float]]], Optional[str]]] = []
+    for act in actions:
+        if not isinstance(act, Mapping):
+            continue
+        if str(act.get("fn") or "").strip().lower() != "goto":
+            continue
+        raw_arm = act.get("arm")
+        a_arm: Optional[str] = None
+        if raw_arm is not None and str(raw_arm).strip():
+            norm_arm = str(raw_arm).strip().lower()
+            if norm_arm not in ("left", "right"):
+                return False
+            a_arm = norm_arm
+        arm_key = a_arm if a_arm is not None else "_default"
+        txyz = act.get("target_xyz")
+        eff_xyz: Optional[Tuple[float, float, float]] = None
+        if _is_finite_xyz(txyz):
+            eff_xyz = (float(txyz[0]), float(txyz[1]), float(txyz[2]))  # type: ignore[index]
+        elif act.get("has_by") and _is_finite_xyz(act.get("by_xyz")):
+            base_pt = cur_tcp_by_arm.get(a_arm) if a_arm is not None else cur_tcp_by_arm.get("_default")
+            if base_pt is None:
+                return False
+            by = act["by_xyz"]
+            cand_pt = (base_pt[0] + float(by[0]), base_pt[1] + float(by[1]), base_pt[2] + float(by[2]))
+            if not _is_finite_xyz(cand_pt):
+                return False
+            eff_xyz = cand_pt
+        if eff_xyz is None:
+            return False
+        cur_tcp_by_arm[arm_key] = eff_xyz
+
+        angles_arg: Optional[Tuple[Optional[float], Optional[float], Optional[float]]] = None
+        if any(act.get(k) is not None for k in ("pitch", "yaw", "roll")):
+            parsed_ang: List[Optional[float]] = []
+            for k in ("pitch", "yaw", "roll"):
+                raw_v = act.get(k)
+                if raw_v is None:
+                    parsed_ang.append(None)
+                else:
+                    if isinstance(raw_v, bool):
+                        return False
+                    try:
+                        fv = float(raw_v)
+                    except (TypeError, ValueError, OverflowError):
+                        return False
+                    if not math.isfinite(fv):
+                        return False
+                    parsed_ang.append(fv)
+            angles_arg = (parsed_ang[0], parsed_ang[1], parsed_ang[2])
+        resolved_targets.append((eff_xyz, angles_arg, a_arm))
+
+    if not resolved_targets:
+        return True
+    if ik_check_fn is None:
+        return False
+    for eff_xyz, angles_arg, a_arm in resolved_targets:
+        try:
+            res = ik_check_fn(eff_xyz, angles_arg, arm=a_arm)
+        except Exception:
+            return False
+        if not _ik_result_is_ok(res):
+            return False
+    return True
+
+
+@dataclass
+class _PreArrivalS1Handle:
+    """CAG A1: Lock-protected background handle for in-motion Pre-Arrival Local-S1 discrimination."""
+
+    launch_id: int
+    launch_gen: int
+    hard_epoch: int
+    obs_epoch: int
+    motion_seq: int
+    turn_seq: int
+    expected_target_xyz: Tuple[float, float, float]
+    arm: Optional[str]
+    holding_at_launch: Optional[bool]
+    arms_holding_at_launch: Dict[str, Optional[bool]]
+    active_code: str
+    launched_ts: float
+    pool_size_raw: int = 0
+    shown_cands: Tuple[CAGCandidate, ...] = ()
+    backend_name: str = "local_vllm"
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    done_event: threading.Event = field(default_factory=threading.Event)
+    future: Optional[concurrent.futures.Future[Any]] = None
+    selected_cand: Optional[CAGCandidate] = None
+    conf: float = 0.0
+    margin: float = 0.0
+    s1_start_ts: float = 0.0
+    s1_end_ts: float = 0.0
+    s1_elapsed_s: float = 0.0
+    error: Optional[str] = None
+    timed_out: bool = False
+
+
 class CAGEngine:
     """Facade uniting Clock 1 (`ContinuousS2Scheduler`), Clock 2 (`ContinuousS1Consumer`), Pool & Timeline."""
 
@@ -4316,6 +4736,15 @@ class CAGEngine:
         ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
         async_transport: Any = None,
         ep_t0: Optional[float] = None,
+        inmotion_pre_s1_enabled: Optional[bool] = None,
+        inmotion_pre_s1_lead_s: Optional[float] = None,
+        inmotion_pre_s1_max_drift_m: Optional[float] = None,
+        inmotion_pre_s1_timeout_s: Optional[float] = None,
+        inmotion_pre_s1_drain_s: Optional[float] = None,
+        inmotion_visual_preempt_enabled: Optional[bool] = None,
+        inmotion_preempt_conf: Optional[float] = None,
+        inmotion_preempt_streak: Optional[int] = None,
+        inmotion_preempt_timeout_s: Optional[float] = None,
     ) -> None:
         self.config = cfg
         self.timeline = CAGTimelineLogger(ep_t0=ep_t0)
@@ -4352,8 +4781,115 @@ class CAGEngine:
         self._in_motion_switch_count = 0
         self._ik_check_fn = ik_check_fn
         self._meta_lock = threading.Lock()
+
+        # CAG A1 & A2: Opt-in True In-Motion Visual S1 Discrimination (ALL default OFF / 0!)
+        self._inmotion_pre_s1_enabled: bool = (
+            bool(inmotion_pre_s1_enabled)
+            if inmotion_pre_s1_enabled is not None
+            else _env_bool("RTC_CAG_INMOTION_PRE_S1", False)
+        )
+        raw_lead = (
+            float(inmotion_pre_s1_lead_s)
+            if inmotion_pre_s1_lead_s is not None
+            else _env_float("RTC_CAG_INMOTION_PRE_S1_LEAD_S", 0.6, 0.1, 2.0)
+        )
+        self._inmotion_pre_s1_lead_s: float = max(0.1, min(2.0, raw_lead if math.isfinite(raw_lead) else 0.6))
+        raw_drift = (
+            float(inmotion_pre_s1_max_drift_m)
+            if inmotion_pre_s1_max_drift_m is not None
+            else _env_float("RTC_CAG_INMOTION_PRE_S1_MAX_DRIFT_M", 0.035, 0.005, 0.06)
+        )
+        self._inmotion_pre_s1_max_drift_m: float = max(0.005, min(0.06, raw_drift if math.isfinite(raw_drift) else 0.035))
+        raw_pre_to = (
+            float(inmotion_pre_s1_timeout_s)
+            if inmotion_pre_s1_timeout_s is not None
+            else _env_float("RTC_CAG_INMOTION_PRE_S1_TIMEOUT_S", 1.5, 0.2, 1.5)
+        )
+        self._inmotion_pre_s1_timeout_s: float = max(0.2, min(1.5, raw_pre_to if math.isfinite(raw_pre_to) else 1.5))
+        raw_pre_drain = (
+            float(inmotion_pre_s1_drain_s)
+            if inmotion_pre_s1_drain_s is not None
+            else _env_float("RTC_CAG_INMOTION_PRE_S1_DRAIN_S", 0.35, 0.0, 0.8)
+        )
+        self._inmotion_pre_s1_drain_s: float = max(0.0, min(0.8, raw_pre_drain if math.isfinite(raw_pre_drain) else 0.35))
+
+        self._inmotion_visual_preempt_enabled: bool = (
+            bool(inmotion_visual_preempt_enabled)
+            if inmotion_visual_preempt_enabled is not None
+            else _env_bool("RTC_CAG_INMOTION_VISUAL_PREEMPT", False)
+        )
+        raw_vconf = (
+            float(inmotion_preempt_conf)
+            if inmotion_preempt_conf is not None
+            else _env_float("RTC_CAG_INMOTION_PREEMPT_CONF", 0.85, 0.55, 0.99)
+        )
+        self._inmotion_preempt_conf: float = max(0.55, min(0.99, raw_vconf if math.isfinite(raw_vconf) else 0.85))
+        raw_vstreak = (
+            int(inmotion_preempt_streak)
+            if inmotion_preempt_streak is not None
+            else _env_int("RTC_CAG_INMOTION_PREEMPT_STREAK", 2, 1, 5)
+        )
+        self._inmotion_preempt_streak: int = max(1, min(5, raw_vstreak))
+        raw_vto = (
+            float(inmotion_preempt_timeout_s)
+            if inmotion_preempt_timeout_s is not None
+            else _env_float("RTC_CAG_INMOTION_PREEMPT_TIMEOUT_S", 0.8, 0.2, 1.5)
+        )
+        self._inmotion_preempt_timeout_s: float = max(0.2, min(1.5, raw_vto if math.isfinite(raw_vto) else 0.8))
+
+        self._inmotion_lock = threading.Lock()
+        self._inmotion_closed = False
+        self._bg_local_s1: Any = None
+        self._bg_local_s1_forked = False
+        self._inmotion_fallback_exec: Optional[concurrent.futures.ThreadPoolExecutor] = None
+
+        # A1 Pre-Arrival S1 state & telemetry
+        self._pre_s1_seq = 0
+        self._pre_s1_gen = 0
+        self._pre_s1_hwm: Optional[Tuple[int, int]] = None
+        self._pre_s1_handle: Optional[_PreArrivalS1Handle] = None
+        self._pre_s1_consuming: Optional[_PreArrivalS1Handle] = None
+        self._inmotion_pre_s1_launches = 0
+        self._inmotion_pre_s1_hits = 0
+        self._inmotion_pre_s1_wall_saved_s = 0.0
+        self._inmotion_pre_s1_reject_hist: Dict[str, int] = {}
+
+        # A2 Mid-Motion Visual Watchdog state & telemetry (dedicated leaf lock `_visual_lock`, guard!)
+        self._visual_lock = threading.Lock()
+        self._visual_closed = False
+        self._watchdog_gen = 0
+        self._watchdog_inflight = False
+        self._watchdog_inflight_gen = 0
+        self._watchdog_motion_seq = 0
+        self._watchdog_hard_epoch = -1
+        self._watchdog_streak = 0
+        self._watchdog_armed = False
+        self._watchdog_reason = ""
+        self._watchdog_conf = 0.0
+        self._watchdog_future: Optional[concurrent.futures.Future[Any]] = None
+        self._inmotion_visual_checks = 0
+        self._inmotion_visual_preempts = 0
+
+        self.consumer._pre_arrival_s1_hook = self._try_consume_pre_arrival_s1
+
         if cfg.enabled:
             self.scheduler.start()
+
+    @property
+    def inmotion_pre_s1_enabled(self) -> bool:
+        return bool(self.enabled and self._inmotion_pre_s1_enabled)
+
+    @property
+    def inmotion_pre_s1_lead_s(self) -> float:
+        return float(self._inmotion_pre_s1_lead_s)
+
+    @property
+    def inmotion_visual_preempt_enabled(self) -> bool:
+        return bool(self.enabled and self._inmotion_visual_preempt_enabled)
+
+    def consume_best(self, **kwargs: Any) -> CAGSelectionResult:
+        """Convenience facade forwarding directly to `self.consumer.select_or_join(**kwargs)`."""
+        return self.consumer.select_or_join(**kwargs)
 
     @property
     def enabled(self) -> bool:
@@ -4374,15 +4910,19 @@ class CAGEngine:
         cur_t = self._current_turn_seq
         with self._meta_lock:
             self._motion_seq += 1
+            m_seq = self._motion_seq
             eff_turn = max(self._last_turn_seq, cur_t)
-            return self._motion_seq, self._cell_idx, eff_turn, self._last_cell_source
+            c_idx = self._cell_idx
+            last_src = self._last_cell_source
+        self.scheduler.note_active_motion_seq(m_seq)
+        return m_seq, c_idx, eff_turn, last_src
 
     def update_progress_ledger(self, ledger: Optional[Mapping[str, Any]]) -> LiveObsSnapshot:
-        """Wave-3: Publish sanitized episode progress ledger for Deep Async S2 & Subgoal-Aware S1."""
+        """CAG: Publish sanitized episode progress ledger for Deep Async S2 & Subgoal-Aware S1."""
         return self.scheduler.update_progress_ledger(ledger)
 
     def has_ready_recovery(self) -> bool:
-        """Wave-3 Mid-Preempt v2: True iff an unexpired recovery branch is ready in pool for the active motion."""
+        """CAG Mid-Preempt v2: True iff an unexpired recovery branch is ready in pool for the active motion."""
         snap = self.scheduler.latest_snapshot()
         motion_outcome = self.scheduler.latest_motion_outcome(snap.hard_epoch, snap.motion_seq)
         return self.pool.has_ready_recovery(snap, motion_outcome=motion_outcome)
@@ -4393,7 +4933,7 @@ class CAGEngine:
         elapsed_s: float = 0.0,
         moved_m: float = 0.0,
     ) -> float:
-        """Wave-7 P0-3: Estimate remaining motion time (seconds) from remaining distance, elapsed time, and rolling speed."""
+        """CAG guard: Estimate remaining motion time (seconds) from remaining distance, elapsed time, and rolling speed."""
         if (
             isinstance(dist_m, bool)
             or not isinstance(dist_m, (int, float))
@@ -4425,7 +4965,7 @@ class CAGEngine:
         return round(max(0.0, min(30.0, eta)), 3)
 
     def predict_likely_miss_detail(self, eta_rem_s: float = 0.0) -> Dict[str, Any]:
-        """Wave-7 P0-3: Thread-safe read-only CAG-miss predictor for Track 7A speculative early Live-S2 pre-launch."""
+        """CAG guard: Thread-safe read-only CAG-miss predictor for module speculative early Live-S2 pre-launch."""
         eff_eta = (
             max(0.0, min(60.0, float(eta_rem_s)))
             if (isinstance(eta_rem_s, (int, float)) and not isinstance(eta_rem_s, bool) and math.isfinite(float(eta_rem_s)))
@@ -4487,7 +5027,7 @@ class CAGEngine:
         }
 
     def predict_likely_miss(self, eta_rem_s: float = 0.0) -> bool:
-        """Wave-7 P0-3 (#1186 contract): Return True iff CAG pool has no ready candidate and no imminent arrival."""
+        """CAG guard : Return True iff CAG pool has no ready candidate and no imminent arrival."""
         return bool(self.predict_likely_miss_detail(eta_rem_s=eta_rem_s)["likely_miss"])
 
     def record_in_motion_switch(
@@ -4500,7 +5040,9 @@ class CAGEngine:
         conf: float = 0.0,
         between_call: bool = False,
     ) -> int:
-        """Wave-7 P0-1/P0-3: Record a confirmed unified CAG in-motion switch on the timeline & telemetry."""
+        """CAG guard/guard: Record a confirmed unified CAG in-motion switch on the timeline & telemetry."""
+        self.cancel_pre_arrival_s1("cancel_switch")
+        self._reset_inmotion_watchdog("in_motion_switch")
         with self._meta_lock:
             self._in_motion_switch_count += 1
             sw_cnt = self._in_motion_switch_count
@@ -4534,11 +5076,11 @@ class CAGEngine:
         between_call: bool = False,
         ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Wave-7 P0-3 Unified CAG -> In-Motion Monitor Bridge (`CAG_UNIFIED_INMOTION_BRIDGE=1`, default OFF).
-        ENG-P0-01: Fail-closed IK check with exact execution orientation before consumption.
-        ENG-P0-02/P1-02: Enforced <=0.35s monotonic deadline via owning-loop bridge (NEVER `asyncio.run`).
-        ENG-P0-03: Complete `[0, 1]` probability validation across offered options + `none_replan` & real runner-up margin.
-        ENG-P1-03: Strict strip/lower arm normalization rejecting invalid explicit arm values."""
+        """CAG guard Unified CAG -> In-Motion Monitor Bridge (`CAG_UNIFIED_INMOTION_BRIDGE=1`, default OFF).
+        guard: Fail-closed IK check with exact execution orientation before consumption.
+        guard/guard: Enforced <=0.35s monotonic deadline via owning-loop bridge (NEVER `asyncio.run`).
+        guard: Complete `[0, 1]` probability validation across offered options + `none_replan` & real runner-up margin.
+        guard: Strict strip/lower arm normalization rejecting invalid explicit arm values."""
         if not (self.enabled and self.config.unified_inmotion_bridge):
             return None
         if (
@@ -4549,7 +5091,7 @@ class CAGEngine:
             return None
         act_tgt = (float(active_target[0]), float(active_target[1]), float(active_target[2]))
 
-        # ENG-P0-01: Validate active_angles strictly (exact 3 finite non-bool floats, reject 4-tuples/malformed!)
+        # guard: Validate active_angles strictly (exact 3 finite non-bool floats, reject 4-tuples/malformed!)
         eff_active_angles: Optional[Tuple[float, float, float]] = None
         if active_angles is not None:
             if (
@@ -4560,7 +5102,7 @@ class CAGEngine:
                 return None
             eff_active_angles = (float(active_angles[0]), float(active_angles[1]), float(active_angles[2]))
 
-        # ENG-P1-03: Normalize arm BEFORE membership check; reject explicitly supplied invalid arm strings!
+        # guard: Normalize arm BEFORE membership check; reject explicitly supplied invalid arm strings!
         eff_arm: Optional[str] = None
         if arm is not None:
             if not isinstance(arm, str):
@@ -4570,7 +5112,7 @@ class CAGEngine:
                 return None
             eff_arm = norm_arm
 
-        # ENG-P0-01: Fail-closed if no IK checker is configured!
+        # guard: Fail-closed if no IK checker is configured!
         eff_ik = ik_check_fn if ik_check_fn is not None else self._ik_check_fn
         if not callable(eff_ik):
             return None
@@ -4632,7 +5174,7 @@ class CAGEngine:
             shift_m = math.dist(new_pt, act_tgt)
             if shift_m < 0.015 or shift_m > 0.25:
                 continue
-            # ENG-P0-01: Reject partial/malformed orientation (never silently drop to None!)
+            # guard: Reject partial/malformed orientation (never silently drop to None!)
             ang_vals = [first.get(k) for k in ("pitch", "yaw", "roll")]
             new_ang: Optional[Tuple[float, float, float]] = None
             if any(v is not None for v in ang_vals):
@@ -4643,7 +5185,7 @@ class CAGEngine:
                     continue
                 new_ang = (float(ang_vals[0]), float(ang_vals[1]), float(ang_vals[2]))
             exec_ang = new_ang if new_ang is not None else eff_active_angles
-            # ENG-P0-01: Explicit fail-closed IK check for exact final `(arm, new_pt, exec_ang)`!
+            # guard: Explicit fail-closed IK check for exact final `(arm, new_pt, exec_ang)`!
             try:
                 ik_res = eff_ik(new_pt, exec_ang, arm=eff_arm)
             except Exception:
@@ -4673,7 +5215,7 @@ class CAGEngine:
             include_none_replan=True,
         )
 
-        # ENG-P0-02 & ENG-P1-02: Enforce STRICT external monotonic deadline via background scheduler loop ONLY!
+        # guard & guard: Enforce STRICT external monotonic deadline via background scheduler loop ONLY!
         # Never call sync callables unbounded on main thread, never call unbounded `run_fn`, never call `asyncio.run`,
         # and never apply a `max(0.01, ...)` floor past `deadline_mono`!
         verdict = None
@@ -4725,7 +5267,7 @@ class CAGEngine:
         except Exception:
             return None
 
-        # ENG-P0-02: Hard monotonic deadline enforcement!
+        # guard: Hard monotonic deadline enforcement!
         if time.monotonic() > deadline_mono:
             return None
 
@@ -4736,7 +5278,7 @@ class CAGEngine:
         if chosen is None or chosen.req_id not in meta_by_id:
             return None
 
-        # ENG-P0-03: Strict probability distribution validation — reject duplicate normalized keys, extra/missing keys,
+        # guard: Strict probability distribution validation — reject duplicate normalized keys, extra/missing keys,
         # non-finite / out-of-[0,1] values, and invalid total probability mass (`abs(sum - 1.0) > 0.05`)!
         raw_probs = getattr(verdict, "probs", None)
         if not isinstance(raw_probs, Mapping) or not raw_probs:
@@ -4769,7 +5311,7 @@ class CAGEngine:
         if conf < min_p or margin < min_m:
             return None
 
-        # ENG-P0-01: Re-verify IK for exact final `(arm, new_pt, exec_ang)` immediately before atomic consumption!
+        # guard: Re-verify IK for exact final `(arm, new_pt, exec_ang)` immediately before atomic consumption!
         new_pt, _new_ang, exec_ang = meta_by_id[chosen.req_id]
         try:
             ik_final = eff_ik(new_pt, exec_ang, arm=eff_arm)
@@ -4793,6 +5335,7 @@ class CAGEngine:
             conf=conf,
             between_call=between_call,
         )
+        self.cancel_pre_arrival_s1("cancel_switch")
         return {
             "action": "switch",
             "arm": eff_arm,
@@ -4805,8 +5348,1262 @@ class CAGEngine:
             "branch_type": str(consumed.branch_type),
         }
 
+    # =========================================================================
+    # CAG A1 & A2: True In-Motion Visual S1 Discrimination (Opt-In, Default OFF)
+    # =========================================================================
+
+    def _record_pre_s1_reject(self, reason: str, *, _locked: bool = False) -> None:
+        key = str(reason or "cancel_other").strip().lower()
+        if key not in _INMOTION_PRE_S1_REJECT_REASONS:
+            key = "cancel_other"
+        if _locked:
+            self._inmotion_pre_s1_reject_hist[key] = self._inmotion_pre_s1_reject_hist.get(key, 0) + 1
+            return
+        with self._inmotion_lock:
+            self._inmotion_pre_s1_reject_hist[key] = self._inmotion_pre_s1_reject_hist.get(key, 0) + 1
+
+    def _extract_base_local_s1(self) -> Optional[LocalVLMDecisionClient]:
+        """CAG guard: Strictly require `LocalVLMDecisionClient` (NEVER accept Cloud or arbitrary unverified clients!)."""
+        d2 = getattr(self.consumer, "_d2", None)
+        if isinstance(d2, LocalVLMDecisionClient):
+            return d2
+        if d2 is not None and hasattr(d2, "_local_client"):
+            lc = getattr(d2, "_local_client", None)
+            if isinstance(lc, LocalVLMDecisionClient):
+                return lc
+        return None
+
+    def _resolve_inmotion_local_s1(self, *, for_own_loop: bool = False) -> Tuple[Optional[LocalVLMDecisionClient], bool]:
+        """CAG guard & guard: Loop-isolated Local-S1 resolver.
+
+        Returns `(client, caller_must_close)`:
+        - `for_own_loop=False` (scheduler event loop): caches one `fork_for_loop()` under `_inmotion_lock`
+          (closed in `CAGEngine.close()`); fails closed (`None, False`) if `fork_for_loop()` raises or closed.
+        - `for_own_loop=True` (fallback `asyncio.run()` loop): creates a fresh `fork_for_loop()` per invocation
+          with `caller_must_close=True` so no HTTP client is EVER reused across distinct event loops!
+        """
+        base_local = self._extract_base_local_s1()
+        if base_local is None:
+            return None, False
+        if for_own_loop:
+            with self._inmotion_lock:
+                if self._inmotion_closed:
+                    return None, False
+            try:
+                forked = base_local.fork_for_loop()
+            except Exception:
+                return None, False
+            if not isinstance(forked, LocalVLMDecisionClient):
+                return None, False
+            return forked, True
+
+        with self._inmotion_lock:
+            if self._inmotion_closed:
+                return None, False
+            if self._bg_local_s1 is not None:
+                return self._bg_local_s1, False
+            try:
+                forked = base_local.fork_for_loop()
+            except Exception:
+                return None, False
+            if not isinstance(forked, LocalVLMDecisionClient):
+                return None, False
+            self._bg_local_s1 = forked
+            self._bg_local_s1_forked = True
+            return self._bg_local_s1, False
+
+    def _submit_inmotion_task(
+        self, coro_factory: Callable[[bool], Any]
+    ) -> Optional[concurrent.futures.Future[Any]]:
+        """CAG guard: Dispatch `coro_factory(for_own_loop)` onto scheduler loop (`False`) or bounded fallback (`True`)."""
+        sched_loop = getattr(self.scheduler, "_loop", None)
+        if sched_loop is not None and sched_loop.is_running():
+            coro = coro_factory(False)
+            fut = self.scheduler.submit_background_coro(coro)
+            if fut is not None:
+                return fut
+            try:
+                coro.close()
+            except Exception:
+                pass
+        with self._inmotion_lock:
+            if self._inmotion_closed:
+                return None
+            if self._inmotion_fallback_exec is None:
+                self._inmotion_fallback_exec = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="cag-inmotion-s1"
+                )
+            ex = self._inmotion_fallback_exec
+        # safety: Pass a factory callable (NOT a pre-created coroutine) so cancelling a queued future never leaks an unawaited coroutine!
+        try:
+            return ex.submit(lambda: asyncio.run(coro_factory(True)))
+        except Exception:
+            return None
+
+    def _reset_inmotion_watchdog(self, reason: str = "") -> None:
+        """CAG guard & guard: Bump `_watchdog_gen`, clear watchdog state under leaf `_visual_lock`, and cancel pending future."""
+        wd_fut: Optional[concurrent.futures.Future[Any]] = None
+        with self._visual_lock:
+            self._watchdog_gen += 1
+            self._watchdog_streak = 0
+            self._watchdog_armed = False
+            self._watchdog_reason = ""
+            self._watchdog_conf = 0.0
+            self._watchdog_inflight = False
+            self._watchdog_inflight_gen = 0
+            wd_fut = self._watchdog_future
+            self._watchdog_future = None
+        if wd_fut is not None:
+            try:
+                wd_fut.cancel()
+            except Exception:
+                pass
+
+    def cancel_pre_arrival_s1(self, reason: str = "") -> bool:
+        """CAG A1 & guard: Atomically bump `_pre_s1_gen`, detach & cancel any active/consuming Pre-Arrival S1 handle."""
+        r_norm = str(reason or "").strip().lower()
+        if "non_motion" in r_norm or "look" in r_norm or "in_cell" in r_norm or "perc" in r_norm:
+            bucket = "cancel_non_motion"
+        elif "exc" in r_norm or "err" in r_norm:
+            bucket = "cancel_exception"
+        elif "preempt" in r_norm:
+            bucket = "cancel_mid_preempt"
+        elif "switch" in r_norm:
+            bucket = "cancel_switch"
+        elif "close" in r_norm:
+            bucket = "cancel_close"
+        else:
+            bucket = "cancel_other"
+        handles: List[_PreArrivalS1Handle] = []
+        with self._inmotion_lock:
+            self._pre_s1_gen += 1
+            if self._pre_s1_handle is not None:
+                handles.append(self._pre_s1_handle)
+                self._pre_s1_handle = None
+            if self._pre_s1_consuming is not None:
+                handles.append(self._pre_s1_consuming)
+                self._pre_s1_consuming = None
+            for h in handles:
+                try:
+                    h.stop_event.set()
+                except Exception:
+                    pass
+            if handles:
+                self._record_pre_s1_reject(bucket, _locked=True)
+        if not handles:
+            return False
+        for h in handles:
+            if h.future is not None:
+                try:
+                    h.future.cancel()
+                except Exception:
+                    pass
+        return True
+
+    def launch_pre_arrival_s1(
+        self,
+        obs_snap: Optional[LiveObsSnapshot] = None,
+        expected_target_xyz: Optional[Tuple[float, float, float]] = None,
+        motion_seq: Optional[int] = None,
+        holding_at_launch: Optional[bool] = None,
+        turn_seq: Optional[int] = None,
+        *,
+        arm: Optional[str] = None,
+        arms_holding: Optional[Mapping[str, Optional[bool]]] = None,
+        eta_rem_s: Optional[float] = None,
+        active_code: Optional[str] = None,
+    ) -> bool:
+        """CAG A1 (guard O(1) caller thread): Non-blocking Pre-Arrival In-Motion Local-S1 launch.
+
+        Caller thread performs ONLY O(1) validation + generation/high-water reservation (`<0.2ms`).
+        All pool selection, IK, overlay render, Local-S1 fork, and inference run on the background worker!
+        """
+        if not self.inmotion_pre_s1_enabled:
+            return False
+        # guard: Capture generation at VERY TOP before ANY scheduler/pool/consumer checks!
+        with self._inmotion_lock:
+            if self._inmotion_closed:
+                return False
+            pre_gen = self._pre_s1_gen
+        if not self.scheduler.armed or self.scheduler.is_context_invalidated:
+            return False
+        if self._extract_base_local_s1() is None:
+            return False
+        if self.pool.size() <= 0:
+            return False
+        allow_fresh, allow_stale = self.consumer.allowed_candidate_modes()
+        if not (allow_fresh or allow_stale):
+            return False
+
+        # Strict target, ETA & arm validation (zero non-finite / bool inputs)
+        if not _is_finite_xyz(expected_target_xyz):
+            return False
+        exp_tgt = (
+            float(expected_target_xyz[0]),  # type: ignore[index]
+            float(expected_target_xyz[1]),  # type: ignore[index]
+            float(expected_target_xyz[2]),  # type: ignore[index]
+        )
+        if eta_rem_s is not None:
+            eta_f = _strict_finite_float(eta_rem_s)
+            if eta_f is None or eta_f < 0.0 or eta_f > self._inmotion_pre_s1_lead_s:
+                return False
+        eff_arm: Optional[str] = None
+        if arm is not None:
+            if type(arm) is not str:
+                return False
+            an = arm.strip().lower()
+            if an not in ("left", "right"):
+                return False
+            eff_arm = an
+
+        live_snap = self.scheduler.latest_snapshot()
+        if live_snap is None:
+            return False
+        snap = obs_snap if isinstance(obs_snap, LiveObsSnapshot) else live_snap
+        if snap.hard_epoch != live_snap.hard_epoch:
+            return False
+        eff_mseq = int(motion_seq) if (type(motion_seq) is int and motion_seq > 0) else int(live_snap.motion_seq)
+        if eff_mseq <= 0:
+            return False
+        if obs_snap is not None and snap.motion_seq != eff_mseq:
+            return False
+        if live_snap.motion_seq > 0 and eff_mseq != live_snap.motion_seq:
+            return False
+        eff_tseq = int(turn_seq) if (type(turn_seq) is int and turn_seq >= 0) else int(snap.turn_seq)
+
+        # guard: On dual-arm snapshots (`arms_tcp` present), require explicit `arm` ("left"|"right")!
+        if snap.arms_tcp and eff_arm is None:
+            return False
+
+        # guard: Strictly reconcile caller vs snapshot holding & per-arm holding (never overwrite with empty `{}`!)
+        if holding_at_launch is not None and type(holding_at_launch) is not bool:
+            return False
+        snap_h = snap.holding if type(snap.holding) is bool else None
+        if holding_at_launch is not None and snap_h is not None and holding_at_launch != snap_h:
+            return False
+        eff_h_launch: Optional[bool] = holding_at_launch if holding_at_launch is not None else snap_h
+
+        caller_ah: Dict[str, Optional[bool]] = {}
+        if arms_holding is not None:
+            if not isinstance(arms_holding, Mapping):
+                return False
+            for ak, av in arms_holding.items():
+                if type(ak) is not str:
+                    return False
+                aks = ak.strip().lower()
+                if aks not in ("left", "right") or aks in caller_ah:
+                    return False
+                if av is not None and type(av) is not bool:
+                    return False
+                caller_ah[aks] = av
+        snap_ah: Dict[str, Optional[bool]] = {}
+        if isinstance(snap.arms_holding, Mapping):
+            for ak, av in snap.arms_holding.items():
+                if type(ak) is str:
+                    aks = ak.strip().lower()
+                    if aks in ("left", "right") and (av is None or type(av) is bool):
+                        snap_ah[aks] = av
+        eff_ah_launch: Dict[str, Optional[bool]] = dict(snap_ah)
+        for ak, av in caller_ah.items():
+            sv = eff_ah_launch.get(ak)
+            if type(av) is bool and type(sv) is bool and av != sv:
+                return False
+            if type(av) is bool or ak not in eff_ah_launch:
+                eff_ah_launch[ak] = av
+        # guard: Require the ACTIVE arm's holding to be explicitly known `bool` (dual-arm), or scalar `holding` to be `bool` (single-arm)!
+        if eff_arm in ("left", "right"):
+            if type(eff_ah_launch.get(eff_arm)) is not bool:
+                return False
+        else:
+            if type(eff_h_launch) is not bool:
+                return False
+
+        eff_active_code = str(active_code if active_code is not None else snap.active_code or "").strip()
+        dedup_key = (int(snap.hard_epoch), eff_mseq)
+
+        stale_handle: Optional[_PreArrivalS1Handle] = None
+        prev_hwm: Optional[Tuple[int, int]] = None
+        with self._inmotion_lock:
+            if self._inmotion_closed or self._pre_s1_gen != pre_gen:
+                return False
+            # guard: Enforce monotonic high-water `(hard_epoch, motion_seq)` (blocks dup & out-of-order M->M+1->M!)
+            if self._pre_s1_hwm is not None and dedup_key <= self._pre_s1_hwm:
+                return False
+            cur_he_fast, cur_ms_fast = self.scheduler.fast_motion_meta()
+            if cur_he_fast != snap.hard_epoch or (cur_ms_fast > 0 and cur_ms_fast != eff_mseq):
+                return False
+            prev_hwm = self._pre_s1_hwm
+            stale_handle = self._pre_s1_handle
+            self._pre_s1_seq += 1
+            handle = _PreArrivalS1Handle(
+                launch_id=self._pre_s1_seq,
+                launch_gen=pre_gen,
+                hard_epoch=int(snap.hard_epoch),
+                obs_epoch=int(snap.obs_epoch),
+                motion_seq=eff_mseq,
+                turn_seq=eff_tseq,
+                expected_target_xyz=exp_tgt,
+                arm=eff_arm,
+                holding_at_launch=eff_h_launch,
+                arms_holding_at_launch=eff_ah_launch,
+                active_code=eff_active_code,
+                launched_ts=time.monotonic(),
+            )
+            self._pre_s1_handle = handle
+            self._pre_s1_hwm = dedup_key
+            self._inmotion_pre_s1_launches += 1
+
+        if stale_handle is not None:
+            try:
+                stale_handle.stop_event.set()
+            except Exception:
+                pass
+            if stale_handle.future is not None:
+                try:
+                    stale_handle.future.cancel()
+                except Exception:
+                    pass
+
+        eff_timeout = float(self._inmotion_pre_s1_timeout_s)
+
+        def _make_pre_s1_coro(for_own_loop: bool) -> Any:
+            async def _run_pre_s1() -> None:
+                t_s = time.monotonic()
+                dl_mono = t_s + eff_timeout
+                local_s1: Optional[LocalVLMDecisionClient] = None
+                must_close = False
+                try:
+                    if handle.stop_event.is_set() or self._inmotion_closed:
+                        return
+                    # guard: All heavy prep (pool scan, IK, overlay render, delta context, client fork) runs HERE off caller thread!
+                    cands, raw_sz = self.pool.select_eligible(
+                        snap,
+                        ik_check_fn=self._ik_check_fn,
+                        allow_fresh=allow_fresh,
+                        allow_stale_contingency=allow_stale,
+                        active_code=eff_active_code,
+                        max_candidates=4,
+                        motion_outcome=None,
+                    )
+                    if not cands:
+                        with self._inmotion_lock:
+                            handle.s1_start_ts = t_s
+                            handle.s1_end_ts = time.monotonic()
+                            handle.s1_elapsed_s = max(0.0, handle.s1_end_ts - t_s)
+                            handle.error = "empty_pool"
+                            # safety: Roll back high-water mark on empty_pool (when gen unchanged) so a later arrival can retry!
+                            if self._pre_s1_gen == handle.launch_gen and self._pre_s1_hwm == dedup_key:
+                                self._pre_s1_hwm = prev_hwm
+                            if self._pre_s1_handle is handle:
+                                self._pre_s1_handle = None
+                        return
+
+                    shown = tuple(cands[:4])
+                    opt_by_key, d2_options, overlay_rgb = self.consumer._build_s1_options_and_overlay(shown, snap)
+                    # guard: Strict 8-bit 3-channel pure RGB overlay check (rejects float/depth arrays!)
+                    if not _has_strict_uint8_rgb_overlay(overlay_rgb):
+                        with self._inmotion_lock:
+                            handle.s1_start_ts = t_s
+                            handle.s1_end_ts = time.monotonic()
+                            handle.s1_elapsed_s = max(0.0, handle.s1_end_ts - t_s)
+                            handle.error = "invalid_rgb_overlay"
+                        return
+
+                    local_s1, must_close = self._resolve_inmotion_local_s1(for_own_loop=for_own_loop)
+                    if local_s1 is None:
+                        with self._inmotion_lock:
+                            handle.s1_start_ts = t_s
+                            handle.s1_end_ts = time.monotonic()
+                            handle.s1_elapsed_s = max(0.0, handle.s1_end_ts - t_s)
+                            handle.error = "no_local_s1"
+                        return
+
+                    with self._inmotion_lock:
+                        handle.pool_size_raw = int(raw_sz)
+                        handle.shown_cands = shown
+                        handle.backend_name = "local_vllm"
+
+                    rem_to = dl_mono - time.monotonic()
+                    if rem_to <= 0.02 or handle.stop_event.is_set() or self._inmotion_closed:
+                        with self._inmotion_lock:
+                            handle.s1_start_ts = t_s
+                            handle.s1_end_ts = time.monotonic()
+                            handle.s1_elapsed_s = max(0.0, handle.s1_end_ts - t_s)
+                            handle.timed_out = True
+                            handle.error = "timed_out"
+                        return
+
+                    prev_frame, delta_tel = (
+                        self.scheduler.build_delta_s1_context(snap, post_state_info=None)
+                        if self.consumer._d2_accepts_delta_context()
+                        else (None, None)
+                    )
+                    d2_kwargs = self.consumer._build_d2_select_kwargs(
+                        overlay_rgb=overlay_rgb,
+                        timeout_s=rem_to,
+                        post_state_summary=str(snap.active_summary or ""),
+                        prev_frame=prev_frame,
+                        delta_telemetry=delta_tel,
+                        selection_mode="auto",
+                        include_none_replan=True,
+                    )
+                    task_desc_arg = snap.task_description
+                    active_sum_arg = snap.active_summary or _extract_code_summary(eff_active_code)
+
+                    # guard: Strictly await async LocalVLMDecisionClient coroutine (no un-cancellable to_thread workers!)
+                    verdict = await asyncio.wait_for(
+                        local_s1.select_contingency(task_desc_arg, active_sum_arg, d2_options, **d2_kwargs),
+                        timeout=rem_to,
+                    )
+                    t_e = time.monotonic()
+                    el_s = max(0.0, t_e - t_s)
+                    if t_e > dl_mono + 0.05:
+                        with self._inmotion_lock:
+                            handle.s1_start_ts = t_s
+                            handle.s1_end_ts = t_e
+                            handle.s1_elapsed_s = el_s
+                            handle.timed_out = True
+                            handle.error = "timed_out"
+                        return
+                    if verdict is None:
+                        with self._inmotion_lock:
+                            handle.s1_start_ts = t_s
+                            handle.s1_end_ts = t_e
+                            handle.s1_elapsed_s = el_s
+                            handle.error = "empty_verdict"
+                        return
+                    if bool(getattr(verdict, "timed_out", False)):
+                        with self._inmotion_lock:
+                            handle.s1_start_ts = t_s
+                            handle.s1_end_ts = t_e
+                            handle.s1_elapsed_s = el_s
+                            handle.timed_out = True
+                            handle.error = "timed_out"
+                        return
+
+                    choice, conf, margin = self.consumer._parse_s1_verdict(verdict)
+                    picked = opt_by_key.get(choice)
+                    # guard: Strict probability distribution validation (finite [0,1], exact expected keys, sum~=1.0)
+                    raw_probs = getattr(verdict, "probs", None)
+                    probs_valid = False
+                    if picked is not None and isinstance(raw_probs, Mapping) and raw_probs:
+                        norm_p: Dict[str, float] = {}
+                        ok_p = True
+                        for pk, pv in raw_probs.items():
+                            if isinstance(pv, bool) or not isinstance(pv, (int, float)):
+                                ok_p = False
+                                break
+                            fv = float(pv)
+                            if not math.isfinite(fv) or fv < 0.0 or fv > 1.0:
+                                ok_p = False
+                                break
+                            nk = str(pk).strip().lower()
+                            if not nk or nk in norm_p:
+                                ok_p = False
+                                break
+                            norm_p[nk] = fv
+                        exp_keys = {str(k).strip().lower() for k in opt_by_key.keys()} | {"none_replan"}
+                        if (
+                            ok_p
+                            and set(norm_p.keys()) == exp_keys
+                            and abs(sum(norm_p.values()) - 1.0) <= 0.05
+                            and choice in norm_p
+                        ):
+                            alt_vals = [v for k, v in norm_p.items() if k != choice]
+                            conf = norm_p[choice]
+                            margin = conf - (max(alt_vals) if alt_vals else 0.0)
+                            probs_valid = True
+                    with self._inmotion_lock:
+                        handle.s1_start_ts = t_s
+                        handle.s1_end_ts = t_e
+                        handle.s1_elapsed_s = el_s
+                        if (
+                            not handle.stop_event.is_set()
+                            and self._pre_s1_gen == handle.launch_gen
+                            and picked is not None
+                            and probs_valid
+                        ):
+                            handle.selected_cand = picked
+                            handle.conf = float(conf)
+                            handle.margin = float(margin)
+                        else:
+                            handle.error = "replan_or_stopped"
+                except (asyncio.TimeoutError, httpx.TimeoutException):
+                    t_e = time.monotonic()
+                    with self._inmotion_lock:
+                        handle.s1_start_ts = t_s
+                        handle.s1_end_ts = t_e
+                        handle.s1_elapsed_s = max(0.0, t_e - t_s)
+                        handle.timed_out = True
+                        handle.error = "timed_out"
+                except asyncio.CancelledError:
+                    t_e = time.monotonic()
+                    with self._inmotion_lock:
+                        handle.s1_start_ts = t_s
+                        handle.s1_end_ts = t_e
+                        handle.s1_elapsed_s = max(0.0, t_e - t_s)
+                        handle.error = "cancelled"
+                    raise
+                except Exception as exc:
+                    t_e = time.monotonic()
+                    with self._inmotion_lock:
+                        handle.s1_start_ts = t_s
+                        handle.s1_end_ts = t_e
+                        handle.s1_elapsed_s = max(0.0, t_e - t_s)
+                        handle.error = type(exc).__name__
+                finally:
+                    if must_close and local_s1 is not None:
+                        try:
+                            await local_s1.close()
+                        except Exception:
+                            pass
+                    handle.done_event.set()
+
+            return _run_pre_s1()
+
+        fut = self._submit_inmotion_task(_make_pre_s1_coro)
+        if fut is None:
+            handle.stop_event.set()
+            handle.done_event.set()
+            with self._inmotion_lock:
+                if self._pre_s1_handle is handle:
+                    self._pre_s1_handle = None
+                if self._pre_s1_gen == pre_gen and self._pre_s1_hwm == dedup_key:
+                    self._pre_s1_hwm = prev_hwm
+                self._inmotion_pre_s1_launches = max(0, self._inmotion_pre_s1_launches - 1)
+            return False
+        handle.future = fut
+        return True
+
+    def _try_consume_pre_arrival_s1(
+        self,
+        *,
+        turn_seq: int,
+        selection_hard_epoch: int,
+        allow_fresh: bool,
+        allow_stale: bool,
+        active_code: str = "",
+        active_actions: Sequence[Mapping[str, Any]] = (),
+        post_state_info: Optional[Mapping[str, Any]] = None,
+        history_env: Optional[Mapping[str, Any]] = None,
+        estimated_live_s2_s: float = 5.0,
+        eff_deadline: Optional[float] = None,
+        stop: Callable[[], bool] = lambda: False,
+        prefer_recovery: bool = False,
+        tool_completion_ok: Optional[bool] = None,
+        cur_tcp_tuple: Optional[Tuple[float, float, float]] = None,
+        cur_holding: Optional[bool] = None,
+        zero_progress_now: bool = False,
+    ) -> Optional[CAGSelectionResult]:
+        """CAG A1: Strict <1ms post-arrival parity validation & zero-wait commit of Pre-Arrival In-Motion S1."""
+        if not self.inmotion_pre_s1_enabled:
+            return None
+        if prefer_recovery:
+            self.cancel_pre_arrival_s1("cancel_mid_preempt")
+            return None
+        with self._inmotion_lock:
+            if self._inmotion_closed:
+                return None
+            handle = self._pre_s1_handle
+            self._pre_s1_handle = None
+            if handle is None:
+                return None
+            self._pre_s1_consuming = handle
+
+        consume_entry_ts = time.monotonic()
+
+        def _fail(reason: str) -> None:
+            try:
+                handle.stop_event.set()
+            except Exception:
+                pass
+            if handle.future is not None:
+                try:
+                    handle.future.cancel()
+                except Exception:
+                    pass
+            with self._inmotion_lock:
+                if self._pre_s1_consuming is handle:
+                    self._pre_s1_consuming = None
+                self._record_pre_s1_reject(reason, _locked=True)
+            return None
+
+        try:
+            # 1) Optional short cooperative drain (<= 0.35s) if Pre-Arrival S1 is milliseconds from finishing
+            drain_waited_s = 0.0
+            if not handle.done_event.is_set() and self._inmotion_pre_s1_drain_s > 0.0 and not stop() and not handle.stop_event.is_set():
+                d_end = consume_entry_ts + self._inmotion_pre_s1_drain_s
+                if eff_deadline is not None:
+                    d_end = min(d_end, eff_deadline - 0.5)
+                while not handle.done_event.is_set() and not stop() and not handle.stop_event.is_set():
+                    rem_d = d_end - time.monotonic()
+                    if rem_d <= 0.0:
+                        break
+                    handle.done_event.wait(timeout=min(0.02, rem_d))
+                drain_waited_s = max(0.0, time.monotonic() - consume_entry_ts)
+
+            # 2) Strict <1ms post-arrival parity validation (ALL gates fail closed!)
+            if stop() or self._inmotion_closed or handle.stop_event.is_set():
+                return _fail("pre_s1_cancelled")
+            if not handle.done_event.is_set():
+                return _fail("pre_s1_timeout")
+            gen_mismatch = False
+            with self._inmotion_lock:
+                if self._pre_s1_gen != handle.launch_gen:
+                    gen_mismatch = True
+                else:
+                    chosen = handle.selected_cand
+                    conf = float(handle.conf)
+                    margin = float(handle.margin)
+                    err = handle.error
+                    timed_out = bool(handle.timed_out)
+                    s1_start_ts = float(handle.s1_start_ts or handle.launched_ts)
+                    s1_end_ts = float(handle.s1_end_ts or time.monotonic())
+                    s1_elapsed_s = float(handle.s1_elapsed_s)
+                    pool_sz_raw = int(handle.pool_size_raw)
+                    shown_cands = tuple(handle.shown_cands)
+                    backend_name = str(handle.backend_name or "local_vllm")
+            if gen_mismatch:
+                return _fail("pre_s1_cancelled")
+            if timed_out:
+                return _fail("pre_s1_timeout")
+            if err is not None or chosen is None:
+                return _fail("pre_s1_replan_or_low_conf")
+
+            # Epoch, motion_seq, context invalidation parity (checked BEFORE consec-mode!)
+            cur_snap = self.scheduler.latest_snapshot()
+            if (
+                cur_snap is None
+                or self.scheduler.is_context_invalidated
+                or cur_snap.hard_epoch != selection_hard_epoch
+                or cur_snap.hard_epoch != handle.hard_epoch
+                or cur_snap.motion_seq != handle.motion_seq
+            ):
+                return _fail("pre_s1_epoch_or_seq")
+
+            # Consec-cap mode match
+            if chosen.is_fresh and not allow_fresh:
+                return _fail("pre_s1_replan_or_low_conf")
+            if (not chosen.is_fresh) and not allow_stale:
+                return _fail("pre_s1_replan_or_low_conf")
+
+            # guard: Authenticated motion outcome + monotonic version capture!
+            pre_outcome_ver, fast_outcome = self.scheduler.fast_outcome_state()
+            motion_outcome = self.scheduler.latest_motion_outcome(handle.hard_epoch, handle.motion_seq)
+            m_blk, m_rch, orig_he, orig_ms = _unpack_authenticated_motion_outcome(motion_outcome)
+            if (
+                orig_he != handle.hard_epoch
+                or orig_ms != handle.motion_seq
+                or m_blk is True
+                or m_rch is not True
+                or fast_outcome != motion_outcome
+                or getattr(cur_snap, "is_in_motion", False) is True
+            ):
+                return _fail("pre_s1_motion_outcome")
+
+            # Positive tool completion check (strictly fail-closed unless True!)
+            if tool_completion_ok is not True:
+                return _fail("pre_s1_tool_completion")
+
+            # Authoritative holding & TCP merge from detached post_state_info + cur_snap
+            detached_post = _detach_post_state_info(post_state_info)
+            merged = _merge_authoritative_snap_state(cur_snap, detached_post)
+            if merged is None:
+                return _fail("pre_s1_holding")
+            eff_h, eff_ah_raw, eff_tcp, eff_atcp_raw, _eff_tgt, _eff_atgt = merged
+            eff_ah: Dict[str, Optional[bool]] = dict(eff_ah_raw or {})
+            eff_atcp: Dict[str, Tuple[float, float, float]] = dict(eff_atcp_raw or {})
+
+            # guard: Strict active-arm & scalar holding parity (active arm/scalar MUST be exact bool match!)
+            if handle.arm in ("left", "right"):
+                exp_arm_h = handle.arms_holding_at_launch.get(handle.arm)
+                if type(exp_arm_h) is not bool or eff_ah.get(handle.arm) is not exp_arm_h:
+                    return _fail("pre_s1_holding")
+            else:
+                if type(handle.holding_at_launch) is not bool or eff_h is not handle.holding_at_launch:
+                    return _fail("pre_s1_holding")
+            if handle.holding_at_launch is not None:
+                if eff_h is not handle.holding_at_launch:
+                    return _fail("pre_s1_holding")
+                if handle.holding_at_launch is False and any(v is True for v in eff_ah.values()):
+                    return _fail("pre_s1_holding")
+            elif not any(v is True for v in handle.arms_holding_at_launch.values()) and eff_h is True:
+                return _fail("pre_s1_holding")
+            if handle.arms_holding_at_launch:
+                for ak, hv in handle.arms_holding_at_launch.items():
+                    pv = eff_ah.get(ak)
+                    if hv is True and pv is not True:
+                        return _fail("pre_s1_holding")
+                    if hv is False and pv is not False:
+                        return _fail("pre_s1_holding")
+                    if hv is None and pv is True:
+                        return _fail("pre_s1_holding")
+                for ak, pv in eff_ah.items():
+                    if ak not in handle.arms_holding_at_launch and pv is True:
+                        return _fail("pre_s1_holding")
+            elif any(v is True for v in eff_ah.values()) and handle.holding_at_launch is not True:
+                return _fail("pre_s1_holding")
+
+            # guard: Strict active-arm + post-state TCP drift check (<= max_drift_m, default 0.035m)!
+            post_tcp_det = getattr(detached_post, "tcp_xyz", None)
+            post_atcp_det = getattr(detached_post, "arms_tcp", None) or {}
+            snap_atcp = cur_snap.arms_tcp or {}
+            if handle.arm in ("left", "right"):
+                tcp_checks: List[Optional[Tuple[float, float, float]]] = [eff_atcp.get(handle.arm)]
+                if handle.arm in snap_atcp:
+                    tcp_checks.append(snap_atcp[handle.arm])
+                if handle.arm in post_atcp_det:
+                    tcp_checks.append(post_atcp_det[handle.arm])
+                if not tcp_checks or any((not _is_finite_xyz(pt)) for pt in tcp_checks):
+                    return _fail("pre_s1_drift")
+                for pt in tcp_checks:
+                    if math.dist(pt, handle.expected_target_xyz) > self._inmotion_pre_s1_max_drift_m:  # type: ignore[arg-type]
+                        return _fail("pre_s1_drift")
+            else:
+                # Single-arm mode: fail closed if dual-arm map unexpectedly appeared!
+                if snap_atcp or eff_atcp or post_atcp_det:
+                    return _fail("pre_s1_drift")
+                tcp_checks_s: List[Optional[Tuple[float, float, float]]] = [eff_tcp]
+                if cur_snap.tcp_xyz is not None:
+                    tcp_checks_s.append(cur_snap.tcp_xyz)
+                if post_tcp_det is not None:
+                    tcp_checks_s.append(post_tcp_det)
+                if not tcp_checks_s or any((not _is_finite_xyz(pt)) for pt in tcp_checks_s):
+                    return _fail("pre_s1_drift")
+                for pt in tcp_checks_s:
+                    if math.dist(pt, handle.expected_target_xyz) > self._inmotion_pre_s1_max_drift_m:  # type: ignore[arg-type]
+                        return _fail("pre_s1_drift")
+
+            # Confidence & margin thresholds
+            req_prob, req_margin = self.consumer._required_thresholds(chosen, outcome_matched=False)
+            if conf < req_prob or margin < req_margin:
+                return _fail("pre_s1_replan_or_low_conf")
+
+            # Post-arrival anti-replay & holding safety re-check
+            from .contingency import (
+                ContingencyOption,
+                _is_stale_replay_option,
+                _violates_holding_safety,
+            )
+
+            eff_act_code = active_code or handle.active_code
+            eff_act_actions = active_actions or extract_structured_actions(eff_act_code, history_env=history_env)
+            chosen_acts = extract_structured_actions(chosen.code, history_env=history_env)
+            chosen_targets_opt: List[Tuple[float, float, float]] = []
+            chosen_arm_opt: Optional[str] = None
+            for a_item in chosen_acts:
+                if chosen_arm_opt is None and isinstance(a_item.get("arm"), str):
+                    an_c = str(a_item["arm"]).strip().lower()
+                    if an_c in ("left", "right"):
+                        chosen_arm_opt = an_c
+                txyz_c = a_item.get("target_xyz")
+                if _is_finite_xyz(txyz_c):
+                    chosen_targets_opt.append((float(txyz_c[0]), float(txyz_c[1]), float(txyz_c[2])))
+            tmp_opt = ContingencyOption(
+                option_id="PRE_S1",
+                scenario_label="nominal_success",
+                scenario_title="pre_arrival_s1",
+                color_name="green",
+                code=chosen.code,
+                reply=chosen.reply,
+                kind=chosen.kind,
+                extracted_actions=chosen_acts,
+                targets_xyz=tuple(chosen_targets_opt),
+                angles_deg=None,
+                arm=chosen_arm_opt,
+            )
+            clean_ah: Dict[str, bool] = {k: v for k, v in eff_ah.items() if type(v) is bool}
+            if _is_stale_replay_option(
+                tmp_opt,
+                active_code=eff_act_code,
+                active_actions=eff_act_actions,
+                post_tcp_xyz=eff_tcp,
+                arms_tcp=dict(eff_atcp) or None,
+                holding=eff_h,
+            ):
+                return _fail("pre_s1_replan_or_low_conf")
+            if _violates_holding_safety(
+                tmp_opt,
+                holding=eff_h,
+                post_tcp_xyz=eff_tcp,
+                arms_holding=clean_ah or None,
+                arms_tcp=dict(eff_atcp) or None,
+            ):
+                return _fail("pre_s1_holding")
+
+            # guard: Exact per-action arm/angles/relative-target IK validation mirroring CandidatePool.select_eligible!
+            if not _verify_candidate_ik_strict(
+                chosen_acts,
+                ik_check_fn=self._ik_check_fn,
+                base_tcp=eff_tcp,
+                base_arms_tcp=eff_atcp,
+            ):
+                return _fail("pre_s1_ik_invalid")
+
+            # guard & guard: Indivisible pre-pop guard + pop + commit inside `_state_lock -> _pool._lock -> _inmotion_lock`
+            # (ZERO destructive pool pop on concurrent cancel or outcome change; ZERO TOCTOU window!).
+            def _stop_with_handle() -> bool:
+                return bool(stop() or handle.stop_event.is_set() or self._inmotion_closed)
+
+            overlap_saved_s = min(max(0.0, s1_elapsed_s), max(0.0, consume_entry_ts - handle.launched_ts))
+            guard_fail_reason: List[str] = [""]
+
+            def _atomic_pre_pop_guard() -> bool:
+                # Called with `_state_lock -> _pool._lock -> _inmotion_lock` held (strict 1-way DAG!).
+                cur_ov, cur_out = self.scheduler.fast_outcome_state()
+                if cur_ov != pre_outcome_ver or cur_out != motion_outcome:
+                    guard_fail_reason[0] = "pre_s1_motion_outcome"
+                    return False
+                if (
+                    self._inmotion_closed
+                    or self._pre_s1_consuming is not handle
+                    or self._pre_s1_gen != handle.launch_gen
+                    or handle.stop_event.is_set()
+                ):
+                    guard_fail_reason[0] = "pre_s1_cancelled"
+                    return False
+                return True
+
+            def _atomic_on_pop_commit() -> None:
+                # Called ONLY if `_pool.consume` succeeded, STILL holding `_state_lock -> _pool._lock -> _inmotion_lock`!
+                self._pre_s1_consuming = None
+                self._inmotion_pre_s1_hits += 1
+                self._inmotion_pre_s1_wall_saved_s += overlap_saved_s
+
+            consumed, _live_after = self.scheduler.atomic_consume_candidate(
+                chosen.req_id,
+                expected_hard_epoch=handle.hard_epoch,
+                expected_obs_epoch=cur_snap.obs_epoch,
+                post_state_info=post_state_info,
+                deadline=eff_deadline,
+                stop=_stop_with_handle,
+                commit_lock=self._inmotion_lock,
+                pre_pop_guard=_atomic_pre_pop_guard,
+                on_pop_commit=_atomic_on_pop_commit,
+            )
+            if consumed is None:
+                return _fail(guard_fail_reason[0] or "pre_s1_atomic_consume")
+
+            decision = "hit_fresh" if consumed.is_fresh else "hit_contingency"
+            with self.consumer._lock:
+                self.consumer._s1_calls += 1
+                self.consumer._s1_latencies_ms.append(max(0.0, drain_waited_s * 1000.0))
+                if consumed.is_fresh:
+                    self.consumer._hits_fresh += 1
+                    self.consumer._fresh_consec += 1
+                    self.consumer._stale_consec = 0
+                else:
+                    self.consumer._hits_contingency += 1
+                    self.consumer._stale_consec += 1
+                    self.consumer._fresh_consec = 0
+                if consumed.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES:
+                    self.consumer._hits_deep_subgoal += 1
+                tier_tok = _sanitize_effort_tier(getattr(consumed, "effort_tier", ""))
+                if tier_tok in self.consumer._hits_by_effort_tier:
+                    self.consumer._hits_by_effort_tier[tier_tok] += 1
+                if bool(getattr(consumed, "mid_motion_dispatched", False)):
+                    self.consumer._hits_mid_motion_fresh += 1
+                if zero_progress_now:
+                    self.consumer._zero_progress_consec += 1
+                else:
+                    self.consumer._zero_progress_consec = 0
+                if cur_tcp_tuple is not None:
+                    self.consumer._last_commit_tcp = cur_tcp_tuple
+                if isinstance(cur_holding, bool):
+                    self.consumer._last_holding = cur_holding
+                # guard: Credit strictly honest overlap (zero inflation, zero double-counting)!
+                self.consumer._wall_saved_s += overlap_saved_s
+
+            self.timeline.append(
+                {
+                    "lane": "s1",
+                    "event": "inmotion_pre_s1_hit",
+                    "turn_seq": int(turn_seq),
+                    "obs_epoch": int(cur_snap.obs_epoch),
+                    "hard_epoch": int(handle.hard_epoch),
+                    "motion_seq": int(handle.motion_seq),
+                    "t_start": self.timeline.rel_t(s1_start_ts),
+                    "t_end": self.timeline.rel_t(max(s1_end_ts, s1_start_ts)),
+                    "latency_ms": round(max(0.0, s1_elapsed_s * 1000.0), 2),
+                    "post_arrival_wait_ms": round(max(0.0, drain_waited_s * 1000.0), 2),
+                    "wall_saved_s": round(overlap_saved_s, 4),
+                    "backend": backend_name,
+                    "pool_size_raw": pool_sz_raw,
+                    "candidate_ids": [c.req_id for c in shown_cands],
+                    "chosen_id": consumed.req_id,
+                    "decision": decision,
+                    "pre_arrival_hit": True,
+                    "conf": round(conf, 4),
+                    "margin": round(margin, 4),
+                }
+            )
+            return CAGSelectionResult(
+                hit=True,
+                chosen=consumed,
+                decision=decision,
+                conf=conf,
+                margin=margin,
+                s1_latency_ms=round(max(0.0, drain_waited_s * 1000.0), 3),
+                wait_join_s=drain_waited_s,
+                wall_saved_s=overlap_saved_s,
+                source="cag_inmotion_pre_s1",
+            )
+        finally:
+            try:
+                handle.stop_event.set()
+            except Exception:
+                pass
+            with self._inmotion_lock:
+                if self._pre_s1_consuming is handle:
+                    self._pre_s1_consuming = None
+
+    def submit_inmotion_visual_check(
+        self,
+        rgb_b64: Any,
+        task_hint: str = "",
+        arm_state: Optional[Mapping[str, Any]] = None,
+        motion_seq: int = 0,
+        *,
+        wrist_rgb_b64: Any = None,
+        proprio_confirm: bool = False,
+    ) -> bool:
+        """CAG A2: Non-blocking O(1) dispatch of Local-S1 single-token logprobs visual anomaly check.
+
+        - guard: Reserves `_watchdog_inflight` BEFORE any image decode/copy (caller thread stays strictly O(1)!).
+        - guard: Strictly binds submit, writeback, and poll to active `(hard_epoch, active_motion_seq)`.
+        - guard: Strict `proprio_confirm is True` (rejects `"False"` / `NaN` / truthy non-bools!).
+        - guard: Resets streak on invalid RGB or dispatch failure.
+        """
+        if not self.inmotion_visual_preempt_enabled:
+            return False
+        if type(motion_seq) is not int or motion_seq <= 0:
+            return False
+        if self._extract_base_local_s1() is None:
+            return False
+
+        # guard & safety: Capture `_watchdog_gen` BEFORE reading motion meta WITHOUT early-returning on
+        # `_watchdog_inflight`, so an invalid RGB observation while busy still resets `_watchdog_streak = 0`!
+        with self._visual_lock:
+            if self._visual_closed:
+                return False
+            launch_wd_gen = self._watchdog_gen
+
+        # guard & guard: Uncontended O(1) active `(hard_epoch, active_motion_seq)` check!
+        launched_he, active_mseq = self.scheduler.fast_motion_meta()
+        if active_mseq <= 0 or motion_seq != active_mseq:
+            return False
+
+        # safety & safety: O(1) immutable RGB lookup/pre-check BEFORE checking `_watchdog_inflight`!
+        # Scheduler-published `np.ndarray` is resolved in O(1) to its C-immutable `(bytes, shape)` snapshot so ZERO
+        # `np.ndarray` crosses to the worker thread (immune even to `arr.setflags(write=True)`!).
+        # Invalid RGB resets `_watchdog_streak = 0` AND invalidates any earlier pre-invalid in-flight check!
+        primary_payload: Any = (
+            self.scheduler.lookup_owned_frozen_rgb_bytes(rgb_b64) if isinstance(rgb_b64, np.ndarray) else rgb_b64
+        )
+        if not _is_plausible_watchdog_rgb_fast(primary_payload):
+            with self._visual_lock:
+                if (
+                    self._watchdog_gen == launch_wd_gen
+                    and self._watchdog_motion_seq == motion_seq
+                    and self._watchdog_hard_epoch == launched_he
+                ):
+                    self._watchdog_streak = 0
+                    if self._watchdog_inflight:
+                        self._watchdog_gen += 1
+            return False
+        wrist_payload: Any = None
+        if wrist_rgb_b64 is not None:
+            wrist_payload = (
+                self.scheduler.lookup_owned_frozen_rgb_bytes(wrist_rgb_b64)
+                if isinstance(wrist_rgb_b64, np.ndarray)
+                else wrist_rgb_b64
+            )
+            if not _is_plausible_watchdog_rgb_fast(wrist_payload):
+                with self._visual_lock:
+                    if (
+                        self._watchdog_gen == launch_wd_gen
+                        and self._watchdog_motion_seq == motion_seq
+                        and self._watchdog_hard_epoch == launched_he
+                    ):
+                        self._watchdog_streak = 0
+                        if self._watchdog_inflight:
+                            self._watchdog_gen += 1
+                return False
+
+        # Build bounded sanitized arm_state summary BEFORE reserving `_watchdog_inflight`
+        state_parts: List[str] = []
+        if isinstance(arm_state, Mapping):
+            a_val = arm_state.get("arm")
+            if type(a_val) is str and a_val.strip().lower() in ("left", "right"):
+                state_parts.append(f"arm={a_val.strip().lower()}")
+            h_val = arm_state.get("holding")
+            if type(h_val) is bool:
+                state_parts.append(f"holding={h_val}")
+            t_val = arm_state.get("tcp_xyz")
+            if _is_finite_xyz(t_val):
+                state_parts.append(f"tcp=({float(t_val[0]):.3f},{float(t_val[1]):.3f},{float(t_val[2]):.3f})")
+            el_val = _strict_finite_float(arm_state.get("elapsed_s"))
+            if el_val is not None and el_val >= 0.0:
+                state_parts.append(f"elapsed={el_val:.2f}s")
+            eta_val = _strict_finite_float(arm_state.get("eta_rem_s"))
+            if eta_val is not None and eta_val >= 0.0:
+                state_parts.append(f"eta={eta_val:.2f}s")
+        arm_summary = ", ".join(state_parts) if state_parts else "in motion"
+        safe_task = str(task_hint or "")[:240]
+        eff_to = float(self._inmotion_preempt_timeout_s)
+        # guard: Strict exact `bool` True ONLY!
+        eff_proprio = (proprio_confirm is True)
+
+        # guard, guard, guard, guard: Reserve `_watchdog_inflight` INSIDE `try/except BaseException` without any
+        # separate `reserved` flag — `my_wd_gen` is assigned BEFORE `_watchdog_inflight = True`, so ANY `BaseException`
+        # before dispatch ALWAYS rolls back `_watchdog_inflight` and resets streak cleanly!
+        my_wd_gen: Optional[int] = None
+        dispatched = False
+        fut: Optional[concurrent.futures.Future[Any]] = None
+        try:
+            with self._visual_lock:
+                if self._visual_closed or self._watchdog_inflight or self._watchdog_gen != launch_wd_gen:
+                    return False
+                if self._watchdog_motion_seq != motion_seq or self._watchdog_hard_epoch != launched_he:
+                    self._watchdog_gen += 1
+                    self._watchdog_motion_seq = motion_seq
+                    self._watchdog_hard_epoch = launched_he
+                    self._watchdog_streak = 0
+                    self._watchdog_armed = False
+                    self._watchdog_reason = ""
+                    self._watchdog_conf = 0.0
+                if self._watchdog_armed:
+                    return False
+                my_wd_gen = self._watchdog_gen
+                self._watchdog_inflight_gen = my_wd_gen
+                self._watchdog_inflight = True
+
+            # safety: Payloads are strictly C-level immutable (`bytes`, `str`, or `(bytes, shape)` tuple) -> ZERO copy!
+            raw_primary_ref = primary_payload
+            raw_wrist_ref = wrist_payload
+
+            def _make_watchdog_coro(for_own_loop: bool) -> Any:
+                async def _run_watchdog() -> None:
+                    newly_armed_log: Optional[Tuple[str, float, int, int]] = None
+                    wd_dl = time.monotonic() + eff_to
+                    local_s1: Optional[LocalVLMDecisionClient] = None
+                    must_close = False
+                    try:
+                        # guard & guard & safety: Strict worker-thread RGB decode over C-immutable inputs!
+                        norm_primary = _normalize_inmotion_watchdog_rgb(raw_primary_ref)
+                        if norm_primary is None:
+                            with self._visual_lock:
+                                if self._watchdog_gen == my_wd_gen and self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
+                                    self._watchdog_streak = 0
+                            return
+                        overlay: Dict[str, Any] = {"primary": norm_primary}
+                        if raw_wrist_ref is not None:
+                            norm_wrist = _normalize_inmotion_watchdog_rgb(raw_wrist_ref)
+                            if norm_wrist is None:
+                                with self._visual_lock:
+                                    if self._watchdog_gen == my_wd_gen and self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
+                                        self._watchdog_streak = 0
+                                return
+                            overlay["wrist"] = norm_wrist
+
+                        local_s1, must_close = self._resolve_inmotion_local_s1(for_own_loop=for_own_loop)
+                        if local_s1 is None:
+                            with self._visual_lock:
+                                if self._watchdog_gen == my_wd_gen and self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
+                                    self._watchdog_streak = 0
+                            return
+
+                        rem_w = wd_dl - time.monotonic()
+                        if rem_w <= 0.02:
+                            with self._visual_lock:
+                                if self._watchdog_gen == my_wd_gen and self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
+                                    self._watchdog_streak = 0
+                            return
+
+                        # guard: Strictly await async LocalVLMDecisionClient coroutine (zero un-cancellable to_thread workers!)
+                        verdict = await asyncio.wait_for(
+                            local_s1.check_in_motion_anomaly(safe_task, arm_summary, overlay, timeout_s=rem_w),
+                            timeout=rem_w,
+                        )
+                        if time.monotonic() > wd_dl + 0.05:
+                            verdict = None
+                        is_high_conf_anomaly = False
+                        anom_conf = 0.0
+                        if verdict is not None and not bool(getattr(verdict, "timed_out", False)):
+                            v_choice = str(getattr(verdict, "choice", "") or "").strip().lower()
+                            raw_probs = getattr(verdict, "probs", None)
+                            if v_choice == "anomaly" and isinstance(raw_probs, Mapping):
+                                norm_p: Dict[str, float] = {}
+                                probs_ok = True
+                                for k, v in raw_probs.items():
+                                    if isinstance(v, bool) or not isinstance(v, (int, float)):
+                                        probs_ok = False
+                                        break
+                                    fv = float(v)
+                                    if not math.isfinite(fv) or fv < 0.0 or fv > 1.0:
+                                        probs_ok = False
+                                        break
+                                    nk = str(k).strip().lower()
+                                    if nk in norm_p:
+                                        probs_ok = False
+                                        break
+                                    norm_p[nk] = fv
+                                if (
+                                    probs_ok
+                                    and set(norm_p.keys()) == {"ok", "anomaly"}
+                                    and abs((norm_p["ok"] + norm_p["anomaly"]) - 1.0) <= 0.05
+                                    and norm_p["anomaly"] >= self._inmotion_preempt_conf
+                                ):
+                                    is_high_conf_anomaly = True
+                                    anom_conf = float(norm_p["anomaly"])
+                        # guard & guard: Re-verify active `(hard_epoch, active_motion_seq)` AND `_watchdog_gen == my_wd_gen`!
+                        cur_he_now, cur_ms_now = self.scheduler.fast_motion_meta()
+                        with self._visual_lock:
+                            if (
+                                not self._visual_closed
+                                and self._watchdog_gen == my_wd_gen
+                                and cur_he_now == launched_he
+                                and cur_ms_now == motion_seq
+                                and self._watchdog_motion_seq == motion_seq
+                                and self._watchdog_hard_epoch == launched_he
+                            ):
+                                if is_high_conf_anomaly:
+                                    self._watchdog_streak += 1
+                                    if self._watchdog_streak >= self._inmotion_preempt_streak or (
+                                        self._watchdog_streak >= 1 and eff_proprio
+                                    ):
+                                        if not self._watchdog_armed:
+                                            reason_lbl = (
+                                                "visual_anomaly_proprio"
+                                                if (eff_proprio and self._watchdog_streak < self._inmotion_preempt_streak)
+                                                else "visual_anomaly_streak"
+                                            )
+                                            self._watchdog_armed = True
+                                            self._watchdog_reason = reason_lbl
+                                            self._watchdog_conf = round(anom_conf, 4)
+                                            self._inmotion_visual_preempts += 1
+                                            newly_armed_log = (reason_lbl, round(anom_conf, 4), int(self._last_turn_seq), motion_seq)
+                                else:
+                                    self._watchdog_streak = 0
+                    except Exception:
+                        with self._visual_lock:
+                            if self._watchdog_gen == my_wd_gen and self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
+                                self._watchdog_streak = 0
+                    finally:
+                        # guard: Nested try/finally guarantees `_watchdog_inflight` clears even if `local_s1.close()` raises CancelledError!
+                        try:
+                            if must_close and local_s1 is not None:
+                                await local_s1.close()
+                        except Exception:
+                            pass
+                        finally:
+                            with self._visual_lock:
+                                if self._watchdog_inflight_gen == my_wd_gen:
+                                    self._watchdog_inflight = False
+                                    self._watchdog_inflight_gen = 0
+
+                    if newly_armed_log is not None:
+                        r_lbl, r_conf, t_seq_l, m_seq_l = newly_armed_log
+                        t_now = time.monotonic()
+                        with self._meta_lock:
+                            c_idx = self._cell_idx
+                        self.timeline.append(
+                            {
+                                "lane": "s0",
+                                "event": "inmotion_visual_preempt",
+                                "cell_idx": int(c_idx),
+                                "turn_seq": int(t_seq_l),
+                                "motion_seq": int(m_seq_l),
+                                "op": r_lbl,
+                                "conf": r_conf,
+                                "t_start": self.timeline.rel_t(t_now),
+                                "t_end": self.timeline.rel_t(t_now),
+                                "dur_s": 0.0,
+                                "steps": 0,
+                                "source": "cag_inmotion_visual_preempt",
+                            }
+                        )
+
+                return _run_watchdog()
+
+            fut = self._submit_inmotion_task(_make_watchdog_coro)
+            dispatched = (fut is not None)
+        except BaseException:
+            if (not dispatched) and (my_wd_gen is not None):
+                with self._visual_lock:
+                    if self._watchdog_gen == my_wd_gen:
+                        if self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
+                            self._watchdog_streak = 0
+                        self._watchdog_gen += 1
+                    if self._watchdog_inflight and self._watchdog_inflight_gen == my_wd_gen:
+                        self._watchdog_inflight = False
+                        self._watchdog_inflight_gen = 0
+                if fut is not None:
+                    try:
+                        fut.cancel()
+                    except Exception:
+                        pass
+            raise
+        if fut is None:
+            with self._visual_lock:
+                if self._watchdog_inflight and self._watchdog_inflight_gen == my_wd_gen:
+                    self._watchdog_inflight = False
+                    self._watchdog_inflight_gen = 0
+                if (
+                    self._watchdog_gen == my_wd_gen
+                    and self._watchdog_motion_seq == motion_seq
+                    and self._watchdog_hard_epoch == launched_he
+                ):
+                    self._watchdog_streak = 0
+            return False
+        # guard: Never call `fut.cancel()` while holding `_visual_lock`!
+        fut_to_cancel: Optional[concurrent.futures.Future[Any]] = None
+        with self._visual_lock:
+            if self._watchdog_gen == my_wd_gen:
+                self._watchdog_future = fut
+                self._inmotion_visual_checks += 1
+            else:
+                fut_to_cancel = fut
+        if fut_to_cancel is not None:
+            try:
+                fut_to_cancel.cancel()
+            except Exception:
+                pass
+            return False
+        return True
+
+    def poll_inmotion_visual_preempt(
+        self,
+        motion_seq: int,
+        *,
+        consume: bool = True,
+    ) -> Tuple[bool, str, float]:
+        """CAG A2 (guard & guard): Strict O(1) uncontended read (`<5us`, touches ONLY leaf `_meta_mirror_lock` & `_visual_lock`)."""
+        if not self.inmotion_visual_preempt_enabled:
+            return False, "", 0.0
+        if type(motion_seq) is not int or motion_seq <= 0:
+            return False, "", 0.0
+        cur_he, active_mseq = self.scheduler.fast_motion_meta()
+        if active_mseq <= 0 or motion_seq != active_mseq:
+            return False, "", 0.0
+        with self._visual_lock:
+            if (
+                self._watchdog_armed
+                and self._watchdog_motion_seq == motion_seq
+                and self._watchdog_hard_epoch == cur_he
+            ):
+                reason = str(self._watchdog_reason or "visual_anomaly")
+                conf = float(self._watchdog_conf)
+                if consume:
+                    self._watchdog_armed = False
+                    self._watchdog_streak = 0
+                return True, reason, conf
+            return False, "", 0.0
+
     def record_mid_preempt(self, *, reason: str, turn_seq: int) -> None:
         """Record a mid-motion fail-fast abort (`CAG_MID_PREEMPT=1`), preserving fresh/recovery pool candidates."""
+        self.cancel_pre_arrival_s1("cancel_mid_preempt")
+        self._reset_inmotion_watchdog("mid_preempt")
         safe_r = _sanitize_status_reason(reason)
         with self._meta_lock:
             self._mid_preempt_aborts += 1
@@ -4842,21 +6639,140 @@ class CAGEngine:
     def on_non_motion_op(self, op: str) -> None:
         norm = str(op or "").strip().lower()
         if norm in _HARD_INVALID_PERC_OPS:
+            self.cancel_pre_arrival_s1("cancel_non_motion")
+            self._reset_inmotion_watchdog(f"non_motion:{norm}")
             self.scheduler.invalidate_perception_soft(f"perception_op:{norm}")
             self.consumer.reset_consec()
 
     def on_motion_exception(self, reason: str = "motion_exception") -> None:
+        self.cancel_pre_arrival_s1("cancel_exception")
+        self._reset_inmotion_watchdog("motion_exception")
         self.scheduler.invalidate_hard(_sanitize_status_reason(reason))
         self.consumer.reset_consec()
 
     def on_partial_move(self) -> None:
-        """Recoverable partial move (short_of_target / blocked): keep pool so deep recovery/fresh slots can assist."""
+        """Recoverable partial move (short_of_target / blocked): cancel speculative pre-S1/watchdog while keeping pool."""
+        self.cancel_pre_arrival_s1("cancel_other")
+        self._reset_inmotion_watchdog("partial_move")
         return None
 
     def write_timeline(self, ep_dir: Path) -> Path:
         return self.timeline.write_jsonl(ep_dir)
 
     def close(self) -> None:
+        self.cancel_pre_arrival_s1("cancel_close")
+        self._reset_inmotion_watchdog("close")
+        bg_to_close: Any = None
+        fb_exec: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        with self._inmotion_lock:
+            self._inmotion_closed = True
+            if self._bg_local_s1_forked and self._bg_local_s1 is not None:
+                bg_to_close = self._bg_local_s1
+            fb_exec = self._inmotion_fallback_exec
+            self._inmotion_fallback_exec = None
+        with self._visual_lock:
+            self._visual_closed = True
+            self._watchdog_gen += 1
+            self._watchdog_armed = False
+            self._watchdog_streak = 0
+            self._watchdog_inflight = False
+            self._watchdog_inflight_gen = 0
+        # guard: Close forked bg Local-S1 client BEFORE clearing reference and BEFORE stopping scheduler loop!
+        # Runs fallback ONLY when `submit_background_coro` returned None or raised before scheduling (NEVER starts
+        # a second concurrent `close()` if a scheduled close timed out!), and clears `_bg_local_s1` ONLY on success!
+        if bg_to_close is not None and hasattr(bg_to_close, "close"):
+            bg_closed_ok = False
+            scheduled_on_sched = False
+            try:
+                sched_loop = getattr(self.scheduler, "_loop", None)
+                if sched_loop is not None and sched_loop.is_running():
+                    close_coro = bg_to_close.close()
+                    cfut: Optional[concurrent.futures.Future[Any]] = None
+                    try:
+                        cfut = self.scheduler.submit_background_coro(close_coro)
+                    except Exception as exc_sub:
+                        try:
+                            close_coro.close()
+                        except Exception:
+                            pass
+                        logging.getLogger(__name__).warning(
+                            "CAGEngine.close(): submit_background_coro(bg_local_s1.close) failed (%s); trying fallback",
+                            type(exc_sub).__name__,
+                        )
+                    else:
+                        if cfut is None:
+                            try:
+                                close_coro.close()
+                            except Exception:
+                                pass
+                        else:
+                            scheduled_on_sched = True
+                            try:
+                                cfut.result(timeout=2.0)
+                                bg_closed_ok = True
+                            except Exception as exc_wait:
+                                try:
+                                    cfut.cancel()
+                                except Exception:
+                                    pass
+                                logging.getLogger(__name__).warning(
+                                    "CAGEngine.close(): scheduled bg_local_s1.close() failed/timed out (%s)",
+                                    type(exc_wait).__name__,
+                                )
+                if not scheduled_on_sched:
+                    try:
+                        asyncio.get_running_loop()
+                        has_running_loop = True
+                    except RuntimeError:
+                        has_running_loop = False
+                    if not has_running_loop:
+                        asyncio.run(asyncio.wait_for(bg_to_close.close(), timeout=2.0))
+                        bg_closed_ok = True
+                    else:
+                        th_err: List[BaseException] = []
+
+                        def _close_in_helper_thread() -> None:
+                            try:
+                                asyncio.run(asyncio.wait_for(bg_to_close.close(), timeout=2.0))
+                            except BaseException as exc_th:
+                                th_err.append(exc_th)
+
+                        helper_th = threading.Thread(
+                            target=_close_in_helper_thread,
+                            name="cag-bg-s1-close",
+                            daemon=True,
+                        )
+                        helper_th.start()
+                        helper_th.join(timeout=2.2)
+                        if helper_th.is_alive():
+                            logging.getLogger(__name__).warning(
+                                "CAGEngine.close(): fallback helper thread timed out closing bg_local_s1"
+                            )
+                        elif th_err:
+                            logging.getLogger(__name__).warning(
+                                "CAGEngine.close(): fallback bg_local_s1.close() failed (%s)",
+                                type(th_err[0]).__name__,
+                            )
+                        else:
+                            bg_closed_ok = True
+            except Exception as exc_bg:
+                logging.getLogger(__name__).warning(
+                    "CAGEngine.close(): bg_local_s1.close() failed (%s)", type(exc_bg).__name__
+                )
+            if bg_closed_ok:
+                with self._inmotion_lock:
+                    if self._bg_local_s1 is bg_to_close:
+                        self._bg_local_s1 = None
+                        self._bg_local_s1_forked = False
+        else:
+            with self._inmotion_lock:
+                self._bg_local_s1 = None
+                self._bg_local_s1_forked = False
+        if fb_exec is not None:
+            try:
+                fb_exec.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
         self.scheduler.close()
 
     def telemetry(self) -> Dict[str, Any]:
@@ -4864,6 +6780,14 @@ class CAGEngine:
             mp_aborts = self._mid_preempt_aborts
             mp_skips = self._mid_preempt_tail_skipped
             sw_cnt = self._in_motion_switch_count
+        with self._inmotion_lock:
+            pre_s1_launches = self._inmotion_pre_s1_launches
+            pre_s1_hits = self._inmotion_pre_s1_hits
+            pre_s1_ws = self._inmotion_pre_s1_wall_saved_s
+            pre_s1_rej = dict(self._inmotion_pre_s1_reject_hist)
+        with self._visual_lock:
+            vis_checks = self._inmotion_visual_checks
+            vis_preempts = self._inmotion_visual_preempts
         out: Dict[str, Any] = {
             "cag_enabled": bool(self.enabled),
             "cag_unified_inmotion_bridge": bool(self.config.unified_inmotion_bridge),
@@ -4890,6 +6814,16 @@ class CAGEngine:
             ),
             "cag_mid_preempt_aborts": mp_aborts,
             "cag_mid_preempt_tail_skipped": mp_skips,
+            "inmotion_pre_s1_enabled": bool(self.inmotion_pre_s1_enabled),
+            "inmotion_pre_s1_lead_s": float(self._inmotion_pre_s1_lead_s),
+            "inmotion_pre_s1_max_drift_m": float(self._inmotion_pre_s1_max_drift_m),
+            "inmotion_pre_s1_launches": int(pre_s1_launches),
+            "inmotion_pre_s1_hits": int(pre_s1_hits),
+            "inmotion_pre_s1_wall_saved_s": round(float(pre_s1_ws), 3),
+            "inmotion_pre_s1_reject_hist": pre_s1_rej,
+            "inmotion_visual_preempt_enabled": bool(self.inmotion_visual_preempt_enabled),
+            "inmotion_visual_checks": int(vis_checks),
+            "inmotion_visual_preempts": int(vis_preempts),
         }
         out.update(self.scheduler.stats())
         out.update(self.pool.stats())
