@@ -690,7 +690,7 @@ def _classify_code_kind(code: str) -> str:
             _mark_shadowed(_wn.target)
 
     def _collect_shadows(node: Optional[ast.AST]) -> None:
-        """P1-NEW-01: Conservatively collect any binding/shadowing/mutation of protected names inside
+        """guard: Conservatively collect any binding/shadowing/mutation of protected names inside
         skipped expressions, branches, comprehensions (PEP 572 walrus leaks!), or control-flow blocks,
         stopping ONLY at true scope boundaries (`Def`/`AsyncDef`/`Class`/`Lambda`)."""
         if node is None or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
@@ -738,7 +738,7 @@ def _classify_code_kind(code: str) -> str:
             _collect_shadows(expr.orelse)
             return hit
         if isinstance(expr, ast.BoolOp):
-            # guard & P1-NEW-01: ONLY `values[0]` is credited for reachability; collect shadows across skipped `values[1:]`!
+            # guard & guard: ONLY `values[0]` is credited for reachability; collect shadows across skipped `values[1:]`!
             hit = bool(expr.values) and _expr_has_reachable_action(expr.values[0])
             for skipped in expr.values[1:]:
                 _collect_shadows(skipped)
@@ -788,7 +788,7 @@ def _classify_code_kind(code: str) -> str:
             r_hit = _expr_has_reachable_action(expr.right)
             return l_hit or r_hit
         if isinstance(expr, ast.Compare):
-            # guard & P1-NEW-01: ONLY `left` and `comparators[0]` are credited; collect shadows across skipped `comparators[1:]`!
+            # guard & guard: ONLY `left` and `comparators[0]` are credited; collect shadows across skipped `comparators[1:]`!
             l_hit = _expr_has_reachable_action(expr.left)
             c0_hit = bool(expr.comparators) and _expr_has_reachable_action(expr.comparators[0])
             for skipped in expr.comparators[1:]:
@@ -1056,6 +1056,246 @@ _EXPECTED_HOLDING_ELIGIBLE_BRANCHES: FrozenSet[str] = frozenset(
         "live_fresh_deep",
     }
 )
+# Opt-in planned-release handoff (`CAG_ALLOW_PLANNED_RELEASE_HANDOFF=1`) ONLY on nominal/fresh branches.
+_PLANNED_RELEASE_ELIGIBLE_BRANCHES: FrozenSet[str] = frozenset(
+    {"contingency_nominal", "live_fresh_fast"}
+)
+_AST_MAX_CODE_BYTES = 32768
+_AST_MAX_NODES = 512
+_AST_MAX_DEPTH = 32
+_AST_ALLOWED_ROBOT_METHODS: FrozenSet[str] = frozenset({"goto", "gripper", "home", "look", "sleep", "wait"})
+_AST_ALLOWED_BARE_CALLS: FrozenSet[str] = _AST_ALLOWED_ROBOT_METHODS | frozenset({"print"})
+_AST_GOTO_ALLOWED_KWARGS: FrozenSet[str] = frozenset(
+    {"arm", "xyz", "by", "pitch", "yaw", "roll", "grip", "grip_cmd", "open", "path", "dry_run", "contact", "gentle", "speed"}
+)
+_AST_RESERVED_IDENTIFIERS: FrozenSet[str] = (
+    _AST_ALLOWED_BARE_CALLS | frozenset({"robot", "both", "eval", "exec", "getattr", "setattr", "delattr", "__import__", "open"})
+)
+
+
+def _extract_planned_release_arms_from_ast(code: str) -> Optional[FrozenSet[str]]:
+    """strict positive-grammar AST analyzer for unconditional explicit `gripper(arm, 'open')` releases.
+
+    Fail-closed invariants (guard / guard / guard / guard):
+    - Exact `type(code) is str`, char & UTF-8 byte bounds `<= 32768` checked BEFORE `strip()`/`parse()`,
+      iterative node count `<= 512` & depth `<= 32`, and `compile(tree, '<cag_ast>', 'exec')` verification.
+    - Exact case-sensitive whitelisted callables (`robot.<fn>` or bare `<fn>`), NO `.lower()` on identifiers,
+      NO dunder assignment targets (`__...`), NO `ast.BinOp` (prevents `1/0` or `1+"x"` raising before release).
+    - Unconditional `goto(...)` arity, arm-conflict, and closed-kwarg validation.
+    - Returns `frozenset` of explicitly released arms (`left`/`right`) ONLY if every explicitly opened arm is NOT
+      subsequently closed and no `close -> open` or mixed grasp+release occurs.
+    """
+    if type(code) is not str:
+        return None
+    try:
+        if len(code) > _AST_MAX_CODE_BYTES or len(code.encode("utf-8")) > _AST_MAX_CODE_BYTES:
+            return None
+        if not code.strip():
+            return None
+        tree = ast.parse(code)
+        if not isinstance(tree, ast.Module) or not tree.body:
+            return None
+
+        # Iterative size & depth bound (100% immune to RecursionError / AST DoS)
+        node_count = 0
+        stack: List[Tuple[ast.AST, int]] = [(tree, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            node_count += 1
+            if node_count > _AST_MAX_NODES or depth > _AST_MAX_DEPTH:
+                return None
+            for ch in ast.iter_child_nodes(cur):
+                stack.append((ch, depth + 1))
+
+        # guard: Verify AST actually compiles cleanly (rejects `__debug__ = False` and compile-invalid constructs)
+        compile(tree, "<cag_ast>", "exec")
+
+        bound_names: Set[str] = set()
+
+        def _is_pure_passive_expr(root: ast.AST) -> bool:
+            expr_stack: List[ast.AST] = [root]
+            while expr_stack:
+                nd = expr_stack.pop()
+                if isinstance(nd, ast.Constant):
+                    continue
+                if isinstance(nd, ast.Name):
+                    if (
+                        type(nd.id) is not str
+                        or nd.id.startswith("__")
+                        or nd.id in _AST_RESERVED_IDENTIFIERS
+                        or nd.id not in bound_names
+                    ):
+                        return False
+                    continue
+                if isinstance(nd, (ast.Tuple, ast.List)):
+                    expr_stack.extend(nd.elts)
+                    continue
+                if isinstance(nd, ast.UnaryOp):
+                    if isinstance(nd.op, (ast.UAdd, ast.USub)):
+                        if isinstance(nd.operand, ast.Constant) and type(nd.operand.value) in (int, float):
+                            continue
+                        return False
+                    if isinstance(nd.op, ast.Not):
+                        expr_stack.append(nd.operand)
+                        continue
+                    return False
+                return False
+            return True
+
+        def _const_str(nd: Optional[ast.AST]) -> Optional[str]:
+            if isinstance(nd, ast.Constant) and type(nd.value) is str:
+                return nd.value.strip().lower()
+            return None
+
+        def _const_bool(nd: Optional[ast.AST]) -> Optional[bool]:
+            if isinstance(nd, ast.Constant) and type(nd.value) is bool:
+                return nd.value
+            return None
+
+        arm_state: Dict[str, bool] = {}
+        explicit_open_arms: Set[str] = set()
+
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                if not stmt.targets:
+                    return None
+                for tgt in stmt.targets:
+                    if not isinstance(tgt, ast.Name) or type(tgt.id) is not str:
+                        return None
+                    if tgt.id.startswith("__") or tgt.id in _AST_RESERVED_IDENTIFIERS:
+                        return None
+                if not _is_pure_passive_expr(stmt.value):
+                    return None
+                for tgt in stmt.targets:
+                    bound_names.add(tgt.id)
+                continue
+
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+                return None
+
+            call = stmt.value
+            fn_name = ""
+            if isinstance(call.func, ast.Attribute):
+                # guard: Exact case-sensitive receiver `"robot"` & method name!
+                if not (isinstance(call.func.value, ast.Name) and call.func.value.id == "robot"):
+                    return None
+                if type(call.func.attr) is not str or call.func.attr not in _AST_ALLOWED_ROBOT_METHODS:
+                    return None
+                fn_name = call.func.attr
+            elif isinstance(call.func, ast.Name):
+                if type(call.func.id) is not str or call.func.id not in _AST_ALLOWED_BARE_CALLS:
+                    return None
+                fn_name = call.func.id
+            else:
+                return None
+
+            # Zero *args, zero **kwargs, zero duplicate kwargs, strictly passive argument expressions
+            if any(isinstance(a, ast.Starred) for a in call.args):
+                return None
+            kw_map: Dict[str, ast.AST] = {}
+            for kw in call.keywords:
+                if kw.arg is None or kw.arg in kw_map:
+                    return None
+                kw_map[kw.arg] = kw.value
+            for arg_nd in call.args:
+                if not _is_pure_passive_expr(arg_nd):
+                    return None
+            for val_nd in kw_map.values():
+                if not _is_pure_passive_expr(val_nd):
+                    return None
+
+            if fn_name == "print":
+                # guard: Disallow kwargs on `print(...)` (prevents `print(end=1)` TypeError before release!)
+                if kw_map:
+                    return None
+            elif fn_name == "gripper":
+                cmd_keys_present = [ck for ck in ("cmd", "action", "goal", "state") if ck in kw_map]
+                if len(cmd_keys_present) > 1 or not set(kw_map.keys()).issubset({"arm", "cmd", "action", "goal", "state"}):
+                    return None
+                raw_arm: Optional[str] = None
+                raw_cmd: Optional[str] = None
+                if len(call.args) == 2:
+                    if kw_map:
+                        return None
+                    raw_arm = _const_str(call.args[0])
+                    raw_cmd = _const_str(call.args[1])
+                elif len(call.args) == 1:
+                    if set(kw_map.keys()) != {"arm"}:
+                        return None
+                    raw_arm = _const_str(kw_map["arm"])
+                    raw_cmd = _const_str(call.args[0])
+                elif len(call.args) == 0:
+                    if "arm" not in kw_map or len(cmd_keys_present) != 1 or len(kw_map) != 2:
+                        return None
+                    raw_arm = _const_str(kw_map["arm"])
+                    raw_cmd = _const_str(kw_map[cmd_keys_present[0]])
+                else:
+                    return None
+                if raw_arm not in ("left", "right", "both") or raw_cmd not in ("open", "close"):
+                    return None
+                targets = ("left", "right") if raw_arm == "both" else (raw_arm,)
+                for t_arm in targets:
+                    if raw_cmd == "open":
+                        if arm_state.get(t_arm) is True:
+                            return None
+                        arm_state[t_arm] = False
+                        explicit_open_arms.add(t_arm)
+                    else:
+                        arm_state[t_arm] = True
+                        explicit_open_arms.discard(t_arm)
+            elif fn_name == "goto":
+                # guard: Unconditionally validate goto arity, closed kwargs & arm/xyz conflicts!
+                if len(call.args) > 2 or not set(kw_map.keys()).issubset(_AST_GOTO_ALLOWED_KWARGS):
+                    return None
+                if "xyz" in kw_map:
+                    if len(call.args) >= 2:
+                        return None
+                    if len(call.args) >= 1 and "arm" in kw_map:
+                        return None
+                    if len(call.args) == 1 and _const_str(call.args[0]) not in ("left", "right"):
+                        return None
+                if "arm" in kw_map:
+                    if len(call.args) >= 2:
+                        return None
+                    if len(call.args) == 1 and not isinstance(call.args[0], (ast.Tuple, ast.List)):
+                        return None
+                    if _const_str(kw_map["arm"]) not in ("left", "right", "both"):
+                        return None
+                elif len(call.args) == 2:
+                    if _const_str(call.args[0]) not in ("left", "right", "both"):
+                        return None
+                grip_keys = [gk for gk in ("grip", "grip_cmd", "open") if gk in kw_map]
+                if len(grip_keys) > 1:
+                    return None
+                if len(grip_keys) == 1:
+                    raw_arm = _const_str(kw_map["arm"]) if "arm" in kw_map else (_const_str(call.args[0]) if call.args else None)
+                    if raw_arm not in ("left", "right", "both"):
+                        return None
+                    gk = grip_keys[0]
+                    if gk == "open":
+                        ob = _const_bool(kw_map[gk])
+                        gcmd = ("open" if ob else "close") if ob is not None else None
+                    else:
+                        gcmd = _const_str(kw_map[gk])
+                    if gcmd not in ("open", "close"):
+                        return None
+                    targets = ("left", "right") if raw_arm == "both" else (raw_arm,)
+                    for t_arm in targets:
+                        if gcmd == "open":
+                            if arm_state.get(t_arm) is True:
+                                return None
+                            arm_state[t_arm] = False
+                        else:
+                            arm_state[t_arm] = True
+                            explicit_open_arms.discard(t_arm)
+
+        if not explicit_open_arms or not arm_state or not all(v is False for v in arm_state.values()):
+            return None
+        if not explicit_open_arms.issuperset(arm_state.keys()):
+            return None
+        return frozenset(explicit_open_arms)
+    except (SyntaxError, ValueError, TypeError, RecursionError, MemoryError, UnicodeError):
+        return None
 _RECOVERY_S1_MIN_PROB_FLOOR = 0.70
 _RECOVERY_S1_MIN_MARGIN_FLOOR = 0.30
 _DEEP_SUBGOAL_MIN_PROB_FLOOR = 0.65
@@ -1068,6 +1308,8 @@ def _derive_expected_holding(
     *,
     holding_at_spawn: Optional[bool] = None,
     branch_type: Optional[str] = None,
+    active_code: Optional[str] = None,
+    allow_planned_release: Optional[bool] = None,
 ) -> Tuple[Optional[bool], Optional[Dict[str, bool]]]:
     """Derive expected post-cell holding state STRICTLY for monotonic planned grasps (`open* -> close+`).
 
@@ -1131,8 +1373,10 @@ def _derive_expected_holding(
 
     arm_state: Dict[str, bool] = {}
     arm_saw_open: Set[str] = set()
+    arm_explicit_gripper_open: Set[str] = set()
     has_explicit_arm = False
     has_unqualified_arm = False
+    has_opaque_both = False
     unqual_state: Optional[bool] = None
     unqual_saw_open = False
 
@@ -1140,6 +1384,8 @@ def _derive_expected_holding(
         if not isinstance(act, Mapping):
             continue
         fn = str(act.get("fn") or "").strip().lower()
+        if fn == "both":
+            has_opaque_both = True
         is_grip_action = (
             fn == "gripper"
             or ("grip" in act)
@@ -1167,9 +1413,12 @@ def _derive_expected_holding(
                     if arm_state.get(t_arm) is True:
                         return None, None
                     arm_saw_open.add(t_arm)
+                    if fn == "gripper":
+                        arm_explicit_gripper_open.add(t_arm)
                     arm_state[t_arm] = False
                 else:
                     arm_state[t_arm] = True
+                    arm_explicit_gripper_open.discard(t_arm)
         else:
             has_unqualified_arm = True
             if has_explicit_arm:
@@ -1183,20 +1432,54 @@ def _derive_expected_holding(
                 unqual_state = True
 
     if arm_state:
-        if not all(v is True for v in arm_state.values()):
-            return None, None
-        if arm_saw_open:
-            # guard: Require complete known boolean dual-arm telemetry so an untracked arm cannot mask a drop!
+        if all(v is True for v in arm_state.values()):
+            if arm_saw_open:
+                # guard: Require complete known boolean dual-arm telemetry so an untracked arm cannot mask a drop!
+                if (
+                    not arms_holding_at_spawn
+                    or any(type(arms_holding_at_spawn.get(a)) is not bool for a in ("left", "right"))
+                    or any(type(v) is not bool for v in arms_holding_at_spawn.values())
+                ):
+                    return None, None
+                for t_arm in arm_saw_open:
+                    if arms_holding_at_spawn.get(t_arm) is not False:
+                        return None, None
+            return True, dict(arm_state)
+
+        # Opt-in fail-closed planned release (`CAG_ALLOW_PLANNED_RELEASE_HANDOFF=1`, default False).
+        eff_allow_rel = (
+            bool(allow_planned_release)
+            if allow_planned_release is not None
+            else _env_bool("CAG_ALLOW_PLANNED_RELEASE_HANDOFF", False)
+        )
+        if (
+            eff_allow_rel
+            and not has_opaque_both
+            and branch_type in _PLANNED_RELEASE_ELIGIBLE_BRANCHES
+            and all(v is False for v in arm_state.values())
+            and arm_explicit_gripper_open.issuperset(arm_state.keys())
+        ):
+            # guard / guard: Pass raw exact-str directly into bounded AST parser (no caller-side `.strip()`!)
+            if type(active_code) is not str:
+                return None, None
+            ast_rel_arms = _extract_planned_release_arms_from_ast(active_code)
+            if not ast_rel_arms or ast_rel_arms != set(arm_state.keys()):
+                return None, None
             if (
                 not arms_holding_at_spawn
+                or set(arms_holding_at_spawn.keys()) != {"left", "right"}
+                or type(holding_at_spawn) is not bool
                 or any(type(arms_holding_at_spawn.get(a)) is not bool for a in ("left", "right"))
-                or any(type(v) is not bool for v in arms_holding_at_spawn.values())
+                or holding_at_spawn != any(bool(v) for v in arms_holding_at_spawn.values())
             ):
                 return None, None
-            for t_arm in arm_saw_open:
-                if arms_holding_at_spawn.get(t_arm) is not False:
-                    return None, None
-        return True, dict(arm_state)
+            if any(arms_holding_at_spawn.get(t_arm) is not True for t_arm in arm_state):
+                return None, None
+            # guard: Return complete dual-arm `post_arms` (`{"left": bool, "right": bool}`) so every arm is explicitly verified!
+            post_arms = {a: bool(arm_state.get(a, arms_holding_at_spawn[a])) for a in ("left", "right")}
+            exp_global = any(post_arms.values())
+            return exp_global, post_arms
+        return None, None
 
     if unqual_state is True:
         if unqual_saw_open:
@@ -1412,7 +1695,7 @@ def _detach_json_value(obj: Any) -> Any:
 
 @dataclass(frozen=True)
 class _FrozenReplyTemplate:
-    """guard/guard: Immutable canonical reply snapshot stored privately inside `_PoolEntry`."""
+    """guard: Immutable canonical reply snapshot stored privately inside `_PoolEntry`."""
     text: str
     calls: Tuple[Any, ...]
     finish_reason: Optional[str]
@@ -1424,7 +1707,7 @@ class _FrozenReplyTemplate:
 
 
 def _freeze_reply_once(reply: Reply) -> _FrozenReplyTemplate:
-    """guard/guard: Read `reply` attributes EXACTLY ONCE into an immutable `_FrozenReplyTemplate`."""
+    """guard: Read `reply` attributes EXACTLY ONCE into an immutable `_FrozenReplyTemplate`."""
     raw_calls = getattr(reply, "calls", None) or []
     frozen_calls = tuple(_deep_freeze(tc) for tc in raw_calls)
     raw_usage = getattr(reply, "usage", None)
@@ -1531,7 +1814,7 @@ def _derive_canonical_relative_goto_arms(
     *,
     allowed_tool_names: Optional[Set[str]] = None,
 ) -> Tuple[str, ...]:
-    """guard/guard: Derive relative-goto arms STRICTLY from executable `code` and `reply` calls (ignoring spoofed caller `actions`!)."""
+    """guard: Derive relative-goto arms STRICTLY from executable `code` and `reply` calls (ignoring spoofed caller `actions`!)."""
     arms: Set[str] = set()
     code_s = _plain_str(code or "").strip()
     if code_s:
@@ -1833,16 +2116,18 @@ class CAGConfig:
     deep_max_turn_age: int = 3
     deep_max_obs_age_s: float = 12.0
     deep_max_tcp_drift_m: float = 0.18
-    # CAG module :
+    # CAG (#1128, all default-OFF for strict backward compatibility):
     macro_chunk_libero: bool = False
     bg_effort_mix_enabled: bool = False
     bg_effort_low_max_tokens: int = 256
     bg_effort_med_max_tokens: int = 768
     mid_motion_dispatch_s: float = 0.0
     mid_motion_dispatch_frac: float = 0.45
-    # CAG module :
+    # CAG (#1185, all default-OFF for strict backward compatibility):
     unified_inmotion_bridge: bool = False
     phase_diverse_slots: bool = False
+    # Opt-in fail-closed planned release handoff (default OFF -> 100% bit-identical to CAG)
+    allow_planned_release_handoff: bool = False
 
     def __post_init__(self) -> None:
         # guard: Immutable NomGate floor for non-nominal contingencies
@@ -1898,7 +2183,7 @@ class CAGConfig:
             else 0.18
         )
         object.__setattr__(self, "deep_max_tcp_drift_m", max(0.02, min(0.50, raw_dtd)))
-        # CAG module strict validation (reject bool/NaN/inf, clamp safe domains)
+        # CAG strict validation (reject bool/NaN/inf, clamp safe domains)
         object.__setattr__(self, "macro_chunk_libero", bool(self.macro_chunk_libero))
         object.__setattr__(self, "bg_effort_mix_enabled", bool(self.bg_effort_mix_enabled))
         raw_low_tok = self.bg_effort_low_max_tokens
@@ -1942,6 +2227,11 @@ class CAGConfig:
             self,
             "phase_diverse_slots",
             self.phase_diverse_slots if type(self.phase_diverse_slots) is bool else False,
+        )
+        object.__setattr__(
+            self,
+            "allow_planned_release_handoff",
+            self.allow_planned_release_handoff if type(self.allow_planned_release_handoff) is bool else False,
         )
 
     @classmethod
@@ -2017,6 +2307,7 @@ class CAGConfig:
             mid_motion_dispatch_frac=_env_float("CAG_MID_MOTION_DISPATCH_FRAC", 0.45, 0.15, 0.85),
             unified_inmotion_bridge=_env_bool("CAG_UNIFIED_INMOTION_BRIDGE", False),
             phase_diverse_slots=_env_bool("CAG_PHASE_DIVERSE_SLOTS", False),
+            allow_planned_release_handoff=_env_bool("CAG_ALLOW_PLANNED_RELEASE_HANDOFF", False),
         )
 
 
@@ -2692,7 +2983,7 @@ class CAGTimelineLogger:
 
 @dataclass(frozen=True)
 class _PoolEntry:
-    """guard/guard/guard: Private immutable pool record materialized with exact built-in primitives & frozen reply template
+    """guard: Private immutable pool record materialized with exact built-in primitives & frozen reply template
     BEFORE lock in `CandidatePool.admit()` — ZERO mutable `CAGCandidate` or `Reply` retained in pool!"""
     admission_seq: int
     req_id: str
@@ -2794,7 +3085,7 @@ class CandidatePool:
         self._lock = threading.RLock()
         self._authoritative_outcome_owner: Optional["ContinuousS2Scheduler"] = None
         self._entries: Dict[str, _PoolEntry] = {}
-        # CAG.1A: Immutable `(count, max_hard_epoch)` mirror updated under `self._lock` on every `_entries` mutation
+        # CAGA: Immutable `(count, max_hard_epoch)` mirror updated under `self._lock` on every `_entries` mutation
         # so O(1) motion-thread pre-checks NEVER acquire `self._lock`!
         self._fast_ready_meta: Tuple[int, int] = (0, -1)
         self._seen_req_ids: Set[str] = set()
@@ -2821,7 +3112,7 @@ class CandidatePool:
             self._authoritative_outcome_owner = owner
 
     def _sync_fast_ready_meta_locked(self) -> None:
-        """CAG.1A: Caller MUST hold `self._lock`. Publishes an immutable `(count, max_hard_epoch)` tuple for O(1) lock-free reads."""
+        """CAGA: Caller MUST hold `self._lock`. Publishes an immutable `(count, max_hard_epoch)` tuple for O(1) lock-free reads."""
         n = len(self._entries)
         if n <= 0:
             self._fast_ready_meta = (0, -1)
@@ -2829,7 +3120,7 @@ class CandidatePool:
             self._fast_ready_meta = (n, max(e.hard_epoch for e in self._entries.values()))
 
     def has_ready_candidate_fast(self, expected_hard_epoch: Optional[int] = None) -> bool:
-        """CAG.1A: O(1) lock-free fast-path pre-check (NEVER acquires `self._lock`!).
+        """CAGA: O(1) lock-free fast-path pre-check (NEVER acquires `self._lock`!).
 
         Returns True iff at least one pool entry is present (and, when `expected_hard_epoch` is provided as a strict
         int, at least one entry has `hard_epoch >= expected_hard_epoch`). Authoritative TTL/epoch/IK/holding/TCP
@@ -2893,7 +3184,7 @@ class CandidatePool:
     def admit(
         self, cand: CAGCandidate, *, allowed_tool_names: Optional[Set[str]] = None
     ) -> Tuple[bool, str]:
-        """guard/guard/guard/guard: Read `cand.reply` & `cand.code` EXACTLY ONCE at entry into an immutable
+        """guard: Read `cand.reply` & `cand.code` EXACTLY ONCE at entry into an immutable
         `_FrozenReplyTemplate`, validate strictly against that single snapshot, derive canonical `actions` strictly
         from validated `code`, reject future timestamps, and store ONLY immutable `_PoolEntry` primitives!"""
         # guard: Single-read snapshot of `cand.reply`, `cand.code`, and `cand.branch_type` BEFORE any check (eliminates TOCTOU!)
@@ -3275,13 +3566,49 @@ class CandidatePool:
         cand: CAGCandidate,
         live_holding: Optional[bool],
         live_arms_holding: Optional[Mapping[str, Optional[bool]]],
+        *,
+        planned_release_arms: Optional[FrozenSet[str]] = None,
     ) -> bool:
-        """Arm-aware, fail-closed holding consistency guard (guard / guard):
-        - Rejects ANY unexpected drop (`True -> False`) FIRST, BEFORE expected-holding overrides!
+        """Arm-aware, fail-closed holding consistency guard (guard / guard / ):
+        - Rejects ANY unexpected drop (`True -> False`) FIRST, BEFORE expected-holding overrides,
+          EXCEPT when opt-in `planned_release_arms` (strictly AST-verified unconditional
+          `gripper(arm, 'open')` on `contingency_nominal`/`live_fresh_fast`) explicitly authorizes
+          `arm_k -> False` AND `exp_arms[arm_k] is False` AND `cur_v is False`.
         - Allows planned grasp transitions (`expected_holding=True` / `expected_arms_holding={arm: True}`),
-          while strictly failing closed on missing arm/global observations, failed grasps, and untouched-arm flips."""
+          while strictly failing closed on missing arm/global observations, failed grasps/releases, and untouched-arm flips."""
         exp_arms = cand.expected_arms_holding or {}
         spawn_arms = cand.arms_holding_at_spawn or {}
+        # guard: Independently verify exact dual-arm `{"left", "right"}` boolean telemetry, transition invariants,
+        # and global `any(...)` consistency across ALL THREE (`spawn_arms`, `exp_arms`, `live_arms_holding`)
+        # BEFORE granting ANY per-arm OR global planned-release exception!
+        rel_arms: Optional[FrozenSet[str]] = None
+        if (
+            planned_release_arms
+            and set(planned_release_arms).issubset({"left", "right"})
+            and getattr(cand, "branch_type", "") in _PLANNED_RELEASE_ELIGIBLE_BRANCHES
+            and isinstance(live_arms_holding, Mapping)
+            and set(spawn_arms.keys()) == {"left", "right"}
+            and all(type(v) is bool for v in spawn_arms.values())
+            and set(exp_arms.keys()) == {"left", "right"}
+            and all(type(v) is bool for v in exp_arms.values())
+            and set(live_arms_holding.keys()) == {"left", "right"}
+            and all(type(v) is bool for v in live_arms_holding.values())
+            and all(
+                spawn_arms[a] is True and exp_arms[a] is False and live_arms_holding[a] is False
+                for a in planned_release_arms
+            )
+            and all(
+                exp_arms[a] == spawn_arms[a] and live_arms_holding[a] == spawn_arms[a]
+                for a in ({"left", "right"} - set(planned_release_arms))
+            )
+            and type(cand.holding_at_spawn) is bool
+            and cand.holding_at_spawn == any(spawn_arms.values())
+            and type(cand.expected_holding) is bool
+            and cand.expected_holding == any(exp_arms.values())
+            and type(live_holding) is bool
+            and live_holding == any(live_arms_holding.values())
+        ):
+            rel_arms = planned_release_arms
         required_arms = set(exp_arms.keys()) | {k for k, v in spawn_arms.items() if v is not None}
         if required_arms:
             if not live_arms_holding:
@@ -3291,16 +3618,29 @@ class CandidatePool:
                 if cur_v is None:
                     return True
                 prev_v = spawn_arms.get(arm_k)
+                authorized_rel = bool(
+                    rel_arms
+                    and arm_k in rel_arms
+                    and arm_k in exp_arms
+                    and exp_arms[arm_k] is False
+                    and cur_v is False
+                )
                 # guard: Unexpected True -> False drop ALWAYS fails closed BEFORE expected_arms_holding overrides!
-                if prev_v is True and cur_v is not True:
+                if prev_v is True and cur_v is not True and not authorized_rel:
                     return True
                 if arm_k in exp_arms:
                     if cur_v != exp_arms[arm_k]:
                         return True
                 elif prev_v is not None and cur_v != prev_v:
                     return True
-        # guard: Global unexpected True -> False drop ALWAYS fails closed BEFORE expected_holding overrides!
-        if cand.holding_at_spawn is True and live_holding is not True:
+        # guard: Global unexpected True -> False drop ALWAYS fails closed unless complete dual-arm planned release passed!
+        global_rel_ok = bool(
+            rel_arms
+            and {"left", "right"}.issubset(required_arms)
+            and cand.expected_holding is False
+            and live_holding is False
+        )
+        if cand.holding_at_spawn is True and live_holding is not True and not global_rel_ok:
             return True
         if cand.expected_holding is not None:
             if live_holding is None or live_holding != cand.expected_holding:
@@ -3500,7 +3840,7 @@ class CandidatePool:
         survivors: List[CAGCandidate] = []
         evicted_pairs: List[Tuple[_PoolEntry, str]] = []
 
-        # NEW-02 & P1-79C-02 & P1-4CF-02: Authoritative live_snap for holding & TCP; ignore stale older obs_epoch
+        # NEW-02 & guard & guard: Authoritative live_snap for holding & TCP; ignore stale older obs_epoch
         # post_state_info, and NEVER let unversioned post_state_info mask holding flips OR TCP drift in live_snap!
         live_holding = live_snap.holding
         live_arms_holding = live_snap.arms_holding
@@ -3552,6 +3892,15 @@ class CandidatePool:
             if live_arms_holding
             else None
         )
+
+        planned_rel_arms_sel: Optional[FrozenSet[str]] = None
+        if self._cfg.allow_planned_release_handoff and type(active_code) is str:
+            if active_code != "":
+                planned_rel_arms_sel = _extract_planned_release_arms_from_ast(active_code)
+            else:
+                raw_snap_ac = getattr(live_snap, "active_code", None)
+                if type(raw_snap_ac) is str:
+                    planned_rel_arms_sel = _extract_planned_release_arms_from_ast(raw_snap_ac)
 
         for ent in raw_entries:
             # 1. Hard epoch & TTL & RGB/obs future/age -> permanently evict from pool (evaluated on immutable `_PoolEntry`!)
@@ -3611,13 +3960,27 @@ class CandidatePool:
 
             # 2. Holding flip & CAG/3 deterministic physical outcome gates (single & dual-arm; checks BOTH live_snap & non-older post_state_info!)
             if ent.is_fresh or ent.branch_type in _FAST_NOMINAL_BRANCH_TYPES or ent.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES:
-                flipped_live = self._holding_flipped(ent, live_holding, live_arms_holding)  # type: ignore[arg-type]
+                ent_rel_arms = (
+                    planned_rel_arms_sel
+                    if (
+                        planned_rel_arms_sel
+                        and ent.branch_type in _PLANNED_RELEASE_ELIGIBLE_BRANCHES
+                        and ent.hard_epoch == live_snap.hard_epoch
+                        and ent.turn_seq > 0
+                        and ent.turn_seq == live_snap.turn_seq
+                    )
+                    else None
+                )
+                flipped_live = self._holding_flipped(
+                    ent, live_holding, live_arms_holding, planned_release_arms=ent_rel_arms  # type: ignore[arg-type]
+                )
                 flipped_post = (
                     (post_holding_extra is not None or post_arms_holding_extra is not None)
                     and self._holding_flipped(
                         ent,  # type: ignore[arg-type]
                         post_holding_extra if post_holding_extra is not None else live_holding,
                         post_arms_holding_extra if post_arms_holding_extra is not None else live_arms_holding,
+                        planned_release_arms=ent_rel_arms,
                     )
                 )
                 if flipped_live or flipped_post:
@@ -4047,6 +4410,11 @@ class CandidatePool:
         ready_nominal = 0
         ready_recovery = 0
         branches: Set[str] = set()
+        planned_rel_arms_chr: Optional[FrozenSet[str]] = None
+        if self._cfg.allow_planned_release_handoff:
+            raw_chr_ac = getattr(live_snap, "active_code", None)
+            if type(raw_chr_ac) is str:
+                planned_rel_arms_chr = _extract_planned_release_arms_from_ast(raw_chr_ac)
         for ent in entries:
             if ent.hard_epoch != live_snap.hard_epoch:
                 continue
@@ -4083,7 +4451,20 @@ class CandidatePool:
                     continue
             if is_deep_ent and (live_snap.holding is None and live_snap.arms_holding is None):
                 continue
-            if self._holding_flipped(ent, live_snap.holding, live_snap.arms_holding):  # type: ignore[arg-type]
+            ent_rel_arms_chr = (
+                planned_rel_arms_chr
+                if (
+                    planned_rel_arms_chr
+                    and ent.branch_type in _PLANNED_RELEASE_ELIGIBLE_BRANCHES
+                    and ent.hard_epoch == live_snap.hard_epoch
+                    and ent.turn_seq > 0
+                    and ent.turn_seq == live_snap.turn_seq
+                )
+                else None
+            )
+            if self._holding_flipped(
+                ent, live_snap.holding, live_snap.arms_holding, planned_release_arms=ent_rel_arms_chr  # type: ignore[arg-type]
+            ):
                 continue
             deep_cross_turn = (
                 is_deep_dual
@@ -4220,6 +4601,7 @@ class CandidatePool:
         max_obs_age_s: Optional[float] = None,
         max_tcp_drift_m: Optional[float] = None,
         defer_evict_log: Optional[List[Tuple[_PoolEntry, str]]] = None,
+        active_code: Optional[str] = None,
     ) -> Optional[CAGCandidate]:
         """guard, guard, guard, guard, guard, guard, guard, guard, guard:
         Detach & validate ALL caller flags & telemetry strictly BEFORE acquiring `_lock`, and atomically validate
@@ -4257,7 +4639,31 @@ class CandidatePool:
         eff_obs_age = eff_obs_opt
         eff_tcp_drift = eff_drift_opt
 
-        # guard: Detach & validate ALL caller telemetry BEFORE acquiring `self._lock` (fail closed without popping entry!)
+        # guard / guard: Detach & validate ALL caller telemetry BEFORE acquiring `self._lock` (exact `type(...) is str`, fail closed!)
+        caller_rel_arms_pf: Optional[FrozenSet[str]] = None
+        owner_rel_arms_pf: Optional[FrozenSet[str]] = None
+        owner_rel_he_pf: Optional[int] = None
+        owner_rel_ts_pf: Optional[int] = None
+        if active_code is not None and type(active_code) is not str:
+            return None
+        if self._cfg.allow_planned_release_handoff:
+            if active_code is not None:
+                caller_rel_arms_pf = _extract_planned_release_arms_from_ast(active_code)
+            else:
+                owner_rel = self._authoritative_outcome_owner
+                if owner_rel is not None and hasattr(owner_rel, "latest_snapshot"):
+                    try:
+                        osnap = owner_rel.latest_snapshot()
+                        if osnap is not None:
+                            o_he = _strict_int(getattr(osnap, "hard_epoch", None))
+                            o_ts = _strict_int(getattr(osnap, "turn_seq", None))
+                            o_ac = getattr(osnap, "active_code", None)
+                            if o_he is not None and o_ts is not None and o_ts > 0 and type(o_ac) is str:
+                                owner_rel_arms_pf = _extract_planned_release_arms_from_ast(o_ac)
+                                owner_rel_he_pf = o_he
+                                owner_rel_ts_pf = o_ts
+                    except Exception:
+                        owner_rel_arms_pf = None
         det_hold: Optional[bool] = None
         if live_holding is not None:
             det_hold = _plain_bool(live_holding)
@@ -4403,8 +4809,31 @@ class CandidatePool:
                 )
                 # POOL-guard: Unconditionally require live holding telemetry & enforce holding check on `deep_subgoal_next` (ignoring `check_holding=False`)!
                 missing_deep_holding = is_deep_entry and (det_hold is None and det_arms_hold is None)
+                # guard: Require affirmative matching `expected_hard_epoch == entry.hard_epoch` AND `current_turn_seq == entry.turn_seq`!
+                entry_rel_arms_pf: Optional[FrozenSet[str]] = None
+                if (
+                    self._cfg.allow_planned_release_handoff
+                    and entry.branch_type in _PLANNED_RELEASE_ELIGIBLE_BRANCHES
+                    and entry.turn_seq > 0
+                    and exp_he_i is not None
+                    and exp_he_i == entry.hard_epoch
+                    and cur_ts_i is not None
+                    and cur_ts_i == entry.turn_seq
+                ):
+                    if caller_rel_arms_pf is not None:
+                        entry_rel_arms_pf = caller_rel_arms_pf
+                    elif (
+                        active_code is None
+                        and owner_rel_arms_pf is not None
+                        and owner_rel_he_pf == entry.hard_epoch
+                        and owner_rel_ts_pf == entry.turn_seq
+                    ):
+                        entry_rel_arms_pf = owner_rel_arms_pf
                 if (do_holding_check or is_deep_entry) and (
-                    missing_deep_holding or self._holding_flipped(entry, det_hold, det_arms_hold)  # type: ignore[arg-type]
+                    missing_deep_holding
+                    or self._holding_flipped(
+                        entry, det_hold, det_arms_hold, planned_release_arms=entry_rel_arms_pf  # type: ignore[arg-type]
+                    )
                 ):
                     evicted_reason = "holding_flipped"
                 elif (entry.has_relative_goto or (do_tcp_check and entry.is_fresh) or deep_action_cross_turn_c) and (

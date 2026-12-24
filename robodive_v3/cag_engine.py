@@ -686,7 +686,7 @@ def _derive_slot_effort_tier(slot: SlotSpec) -> str:
 
 
 def _build_bg_effort_mix_slots(cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
-    """CAG module (`CAG_BG_EFFORT_MIX=1`): Variable-reasoning-intensity + complementary-role CAG slots.
+    """CAG (`CAG_BG_EFFORT_MIX=1`): Variable-reasoning-intensity + complementary-role CAG slots.
     Eliminates homogeneous clones by pairing ultra-fast low-effort reflex continuation, mid-motion compact-CoT
     fresh-RGB adaptation, directional fine-alignment clearance, and contact-failure recovery."""
     low_tok = max(64, min(512, int(cfg.bg_effort_low_max_tokens)))
@@ -946,7 +946,7 @@ _RECOVERY_ONLY_BRANCH_TYPES = frozenset({
 
 
 def _parse_streaming_join_cap_s() -> float:
-    """CAG module opt-in env `CAG_STREAMING_JOIN_CAP_S` (default 0.0 = OFF, hard-capped at 2.5s)."""
+    """CAG opt-in env `CAG_STREAMING_JOIN_CAP_S` (default 0.0 = OFF, hard-capped at 2.5s)."""
     raw = os.environ.get("CAG_STREAMING_JOIN_CAP_S", "")
     if not str(raw).strip():
         return 0.0
@@ -1058,7 +1058,7 @@ class ContinuousS2Scheduler:
             "CAG_CANCEL_INFLIGHT_ON_LIVE_S2", not bool(cfg.dual_speed_enabled)
         )
         self._cancelled_on_live_s2: int = 0
-        # CAG module telemetry & mid-motion fresh-RGB dispatch state (guarded by _state_lock)
+        # CAG telemetry & mid-motion fresh-RGB dispatch state (guarded by _state_lock)
         self._motion_durations_s: List[float] = []
         self._macro_primitives_counts: List[int] = []
         self._active_motion_start_ts: float = 0.0
@@ -1101,14 +1101,14 @@ class ContinuousS2Scheduler:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
-        # CAG guard/guard/guard: Uncontended tiny leaf lock mirroring `(hard_epoch, active_motion_seq)` and
+        # CAG guard: Uncontended tiny leaf lock mirroring `(hard_epoch, active_motion_seq)` and
         # monotonic `motion_outcome` version so O(1) visual polling NEVER contends with `_state_lock` image copies!
         self._meta_mirror_lock = threading.Lock()
         self._mirror_hard_epoch: int = 0
         self._mirror_motion_seq: int = 0
         self._mirror_outcome_ver: int = 0
         self._mirror_outcome: Optional[Tuple[Optional[bool], Optional[bool], int, int]] = None
-        # CAG safety: Bounded identity ring + per-camera latest map linking scheduler-published RGB
+        # CAG NEW guard / CAG: Bounded identity ring + per-camera latest map linking scheduler-published RGB
         # arrays to their C-level immutable `(bytes, (H, W, 3))` snapshots taken BEFORE exposure (immune to `setflags(write=True)`
         # AND never evicting a carried-over wrist camera during primary-only updates!).
         self._owned_frozen_rgbs: "collections.deque[Tuple[Any, bytes, Tuple[int, int, int]]]" = collections.deque(
@@ -1117,7 +1117,7 @@ class ContinuousS2Scheduler:
         self._latest_cam_immut_bytes: Dict[str, Tuple[Any, bytes, Tuple[int, int, int]]] = {}
 
     def lookup_owned_frozen_rgb_bytes(self, raw: Any) -> Optional[Tuple[bytes, Tuple[int, int, int]]]:
-        """CAG safety: O(1) lookup returning a C-immutable `(bytes, (H, W, 3))` snapshot for a published RGB image."""
+        """CAG/8.2 NEW guard: O(1) lookup returning a C-immutable `(bytes, (H, W, 3))` snapshot for a published RGB image."""
         if not isinstance(raw, (np.ndarray, Image.Image)):
             return None
         with self._meta_mirror_lock:
@@ -1130,7 +1130,7 @@ class ContinuousS2Scheduler:
         return None
 
     def is_owned_frozen_rgb(self, raw: Any) -> bool:
-        """CAG safety: O(1) identity check that `raw` has a C-immutable snapshot registered by this scheduler."""
+        """CAG NEW guard: O(1) identity check that `raw` has a C-immutable snapshot registered by this scheduler."""
         return self.lookup_owned_frozen_rgb_bytes(raw) is not None
 
     def fast_motion_meta(self) -> Tuple[int, int]:
@@ -1188,7 +1188,7 @@ class ContinuousS2Scheduler:
         self._notify_loop()
 
     def pause_for_live_s2(self) -> None:
-        """v3.9.1 (#698/#701) + CAG : Suppress background spawns AND (under CAG_CANCEL_INFLIGHT_ON_LIVE_S2)
+        """v3.9.1 (#698/#701) + CAG (#1038): Suppress background spawns AND (under CAG_CANCEL_INFLIGHT_ON_LIVE_S2)
         immediately cancel obsolete in-flight background CAG streams + bump `_soft_epoch` + drain stale non-deep
         pool entries so live `K=5` BoK racers get 100% uncontended vLLM bandwidth with zero post-cancel admission race!"""
         stale_tasks: List[asyncio.Task[Any]] = []
@@ -1705,7 +1705,7 @@ class ContinuousS2Scheduler:
     ) -> LiveObsSnapshot:
         """Main-thread-only immutable LiveObsSnapshot publication. Deep-copies RGB & dicts; tracks per-camera RGB timestamps."""
         now = float(obs_ts if obs_ts is not None else time.monotonic())
-        # CAG safety: Allocate a fresh owned copy, freeze it BEFORE exposure, AND capture a C-level
+        # CAG NEW guard / CAG: Allocate a fresh owned copy, freeze it BEFORE exposure, AND capture a C-level
         # immutable `bytes` snapshot in `_owned_frozen_rgbs` + `_latest_cam_immut_bytes` so even `arr.setflags(write=True)`
         # can NEVER mutate worker bytes and carried-over cameras never get evicted!
         newly_frozen: List[Tuple[str, Any, bytes, Tuple[int, int, int]]] = []
@@ -2071,7 +2071,7 @@ class ContinuousS2Scheduler:
         allowed_branch_prefixes: Optional[Tuple[str, ...]] = None,
         exclude_recovery_only: bool = True,
     ) -> bool:
-        """CAG module: True iff >=1 healthy same-epoch/turn/obs-floor NoThink in-flight slot matching
+        """CAG: True iff >=1 healthy same-epoch/turn/obs-floor NoThink in-flight slot matching
         `allowed_branch_prefixes` has already emitted `first_tok` OR reached elapsed >= 0.5 * median NoThink done dur."""
         now = time.monotonic()
         with self._state_lock:
@@ -2298,7 +2298,7 @@ class ContinuousS2Scheduler:
     def _pick_endpoint(self, slot: SlotSpec) -> Tuple[str, str, str]:
         """Return `(endpoint_url, model_name, api_key)` respecting admission load and credential isolation.
 
-        Score each endpoint individually (isolating exceptions and rejecting negative,
+        CAG: Score each endpoint individually (isolating exceptions and rejecting negative,
         boolean, or non-finite load values whenever any valid endpoint exists), then break ties
         among minimum-load endpoints via per-pool LRU `last_used` sequence numbers so tied
         endpoints spread evenly with zero starvation even under alternating partial-tie sets.
@@ -2668,6 +2668,8 @@ class ContinuousS2Scheduler:
                     snap.arms_holding,
                     holding_at_spawn=snap.holding,
                     branch_type=slot.branch_type,
+                    active_code=snap.active_code,
+                    allow_planned_release=bool(self._cfg.allow_planned_release_handoff),
                 )
                 steps_summary, n_phys_steps = _format_active_steps_summary(snap.active_actions, exp_h, exp_arms_h)
                 if not slot.branch_type.startswith("live_fresh"):
@@ -2785,7 +2787,7 @@ class ContinuousS2Scheduler:
             ):
                 if rgb is None:
                     continue
-                # P1-NEW-04: Exclude individually expired cameras so 1 stale wrist camera never stalls S2 supply!
+                # guard: Exclude individually expired cameras so 1 stale wrist camera never stalls S2 supply!
                 if not (isinstance(cam_ts, (int, float)) and math.isfinite(float(cam_ts)) and float(cam_ts) > 0.0):
                     continue
                 if (now_img - float(cam_ts)) > self._cfg.max_obs_age_s:
@@ -3216,6 +3218,8 @@ class ContinuousS2Scheduler:
                 snap.arms_holding,
                 holding_at_spawn=snap.holding,
                 branch_type=slot.branch_type,
+                active_code=snap.active_code,
+                allow_planned_release=bool(self._cfg.allow_planned_release_handoff),
             )
 
             cand_kind = _classify_code_kind(code) if code else "action"
@@ -4539,7 +4543,7 @@ _INMOTION_PRE_S1_REJECT_REASONS: frozenset[str] = frozenset(
 
 
 def _is_plausible_watchdog_rgb_fast(raw: Any) -> bool:
-    """CAG guard / safety: Strict O(1) caller-thread immutable RGB pre-check (ZERO copy, ZERO decode!).
+    """CAG guard / NEW guard: Strict O(1) caller-thread immutable RGB pre-check (ZERO copy, ZERO decode!).
 
     Accepts ONLY C-level immutable inputs: `bytes`, `str`, OR a scheduler-owned `(bytes, (H, W, 3))` raw RGB tuple.
     Rejects ALL raw `np.ndarray`, `bytearray`, and `memoryview` fail-closed!
@@ -4568,7 +4572,7 @@ def _is_plausible_watchdog_rgb_fast(raw: Any) -> bool:
 
 
 def _normalize_inmotion_watchdog_rgb(raw: Any) -> Any:
-    """CAG guard / safety: Strict worker-thread 8-bit 3-channel pure RGB decoder.
+    """CAG guard / NEW guard: Strict worker-thread 8-bit 3-channel pure RGB decoder.
 
     Accepts ONLY C-level immutable inputs: `(bytes, (H, W, 3))` raw RGB tuple (reconstructed zero-copy over immutable
     `bytes` via `np.frombuffer`), `bytes` (8-bit RGB PNG/JPEG), or base64 `str`. Rejects ALL `np.ndarray`, RGBA,
@@ -4950,7 +4954,7 @@ class CAGEngine:
         self._watchdog_future: Optional[concurrent.futures.Future[Any]] = None
         self._inmotion_visual_checks = 0
         self._inmotion_visual_preempts = 0
-        # CAG.1A: O(1) A2 Visual Watchdog calibration telemetry (guarded by leaf `_visual_lock`, zero behavior change!)
+        # CAGA: O(1) A2 Visual Watchdog calibration telemetry (guarded by leaf `_visual_lock`, zero behavior change!)
         self._inmotion_visual_ok = 0
         self._inmotion_visual_timeouts = 0
         self._inmotion_visual_errors = 0
@@ -5052,7 +5056,7 @@ class CAGEngine:
         return round(max(0.0, min(30.0, eta)), 3)
 
     def predict_likely_miss_detail(self, eta_rem_s: float = 0.0) -> Dict[str, Any]:
-        """CAG guard: Thread-safe read-only CAG-miss predictor for module speculative early Live-S2 pre-launch."""
+        """CAG guard: Thread-safe read-only CAG-miss predictor for Track 7A speculative early Live-S2 pre-launch."""
         eff_eta = (
             max(0.0, min(60.0, float(eta_rem_s)))
             if (isinstance(eta_rem_s, (int, float)) and not isinstance(eta_rem_s, bool) and math.isfinite(float(eta_rem_s)))
@@ -5114,7 +5118,7 @@ class CAGEngine:
         }
 
     def predict_likely_miss(self, eta_rem_s: float = 0.0) -> bool:
-        """CAG guard : Return True iff CAG pool has no ready candidate and no imminent arrival."""
+        """CAG guard (#1186 contract): Return True iff CAG pool has no ready candidate and no imminent arrival."""
         return bool(self.predict_likely_miss_detail(eta_rem_s=eta_rem_s)["likely_miss"])
 
     def record_in_motion_switch(
@@ -5127,7 +5131,7 @@ class CAGEngine:
         conf: float = 0.0,
         between_call: bool = False,
     ) -> int:
-        """CAG guard/guard: Record a confirmed unified CAG in-motion switch on the timeline & telemetry."""
+        """CAG guard: Record a confirmed unified CAG in-motion switch on the timeline & telemetry."""
         self.cancel_pre_arrival_s1("cancel_switch")
         self._reset_inmotion_watchdog("in_motion_switch")
         with self._meta_lock:
@@ -5165,7 +5169,7 @@ class CAGEngine:
     ) -> Optional[Dict[str, Any]]:
         """CAG guard Unified CAG -> In-Motion Monitor Bridge (`CAG_UNIFIED_INMOTION_BRIDGE=1`, default OFF).
         guard: Fail-closed IK check with exact execution orientation before consumption.
-        guard/guard: Enforced <=0.35s monotonic deadline via owning-loop bridge (NEVER `asyncio.run`).
+        guard: Enforced <=0.35s monotonic deadline via owning-loop bridge (NEVER `asyncio.run`).
         guard: Complete `[0, 1]` probability validation across offered options + `none_replan` & real runner-up margin.
         guard: Strict strip/lower arm normalization rejecting invalid explicit arm values."""
         if not (self.enabled and self.config.unified_inmotion_bridge):
@@ -5521,7 +5525,7 @@ class CAGEngine:
                     max_workers=1, thread_name_prefix="cag-inmotion-s1"
                 )
             ex = self._inmotion_fallback_exec
-        # safety: Pass a factory callable (NOT a pre-created coroutine) so cancelling a queued future never leaks an unawaited coroutine!
+        # NEW guard: Pass a factory callable (NOT a pre-created coroutine) so cancelling a queued future never leaks an unawaited coroutine!
         try:
             return ex.submit(lambda: asyncio.run(coro_factory(True)))
         except Exception:
@@ -5708,12 +5712,12 @@ class CAGEngine:
         eff_active_code = str(active_code if active_code is not None else snap.active_code or "").strip()
         dedup_key = (int(snap.hard_epoch), eff_mseq)
 
-        # CAG.1A: O(1) lock-free non-empty pool pre-check BEFORE incrementing launches / locking runner trigger!
+        # CAGA: O(1) lock-free non-empty pool pre-check BEFORE incrementing launches / locking runner trigger!
         # Returning False when empty lets runner.py retry 0.15s later if a CAG candidate lands before arrival.
         if not self.pool.has_ready_candidate_fast(expected_hard_epoch=int(snap.hard_epoch)):
             return False
 
-        # Pre-Arrival S1: Capture O(1) C-level immutable `(bytes, shape)` snapshots for `snap` RGB views on the caller thread
+        # CAG: Capture O(1) C-level immutable `(bytes, shape)` snapshots for `snap` RGB views on the caller thread
         # so the background `_run_pre_s1` thread NEVER races with mutable caller buffers or main-thread `session.dispatch`!
         snap_immut_rgb: Dict[str, Tuple[bytes, Tuple[int, int, int]]] = {}
         for _ck, _cimg in (
@@ -5798,7 +5802,7 @@ class CAGEngine:
                             handle.s1_end_ts = time.monotonic()
                             handle.s1_elapsed_s = max(0.0, handle.s1_end_ts - t_s)
                             handle.error = "empty_pool"
-                            # safety: Roll back high-water mark on empty_pool (when gen unchanged) so a later arrival can retry!
+                            # NEW guard: Roll back high-water mark on empty_pool (when gen unchanged) so a later arrival can retry!
                             if self._pre_s1_gen == handle.launch_gen and self._pre_s1_hwm == dedup_key:
                                 self._pre_s1_hwm = prev_hwm
                             if self._pre_s1_handle is handle:
@@ -5807,7 +5811,7 @@ class CAGEngine:
                         return
 
                     shown = tuple(cands[:4])
-                    # Pre-Arrival S1: NEVER invoke main-thread `self._render_overlay_fn` (`session.dispatch`) from the
+                    # CAG: NEVER invoke main-thread `self._render_overlay_fn` (`session.dispatch`) from the
                     # background Pre-Arrival S1 thread! Build strictly from `snap`'s frozen Pure RGB frames, replacing
                     # scheduler-owned arrays with zero-copy read-only views backed by C-immutable `bytes`!
                     opt_by_key, d2_options, overlay_rgb = self.consumer._build_s1_options_and_overlay(
@@ -5830,7 +5834,7 @@ class CAGEngine:
                             else:
                                 safe_overlay[_ok] = _ov
                         overlay_rgb = safe_overlay if safe_overlay else None
-                    # Strict RGB check: Strict 8-bit 3-channel pure RGB overlay check (accepts RGB PIL/ndarray/bytes!)
+                    # guard / CAG: Strict 8-bit 3-channel pure RGB overlay check (accepts RGB PIL/ndarray/bytes!)
                     if not _has_strict_uint8_rgb_overlay(overlay_rgb):
                         with self._inmotion_lock:
                             handle.s1_start_ts = t_s
@@ -6415,7 +6419,7 @@ class CAGEngine:
         if self._extract_base_local_s1() is None:
             return False
 
-        # guard & safety: Capture `_watchdog_gen` BEFORE reading motion meta WITHOUT early-returning on
+        # guard & NEW guard: Capture `_watchdog_gen` BEFORE reading motion meta WITHOUT early-returning on
         # `_watchdog_inflight`, so an invalid RGB observation while busy still resets `_watchdog_streak = 0`!
         with self._visual_lock:
             if self._visual_closed:
@@ -6427,7 +6431,7 @@ class CAGEngine:
         if active_mseq <= 0 or motion_seq != active_mseq:
             return False
 
-        # safety & safety: O(1) immutable RGB lookup/pre-check BEFORE checking `_watchdog_inflight`!
+        # NEW guard & NEW guard: O(1) immutable RGB lookup/pre-check BEFORE checking `_watchdog_inflight`!
         # Scheduler-published `np.ndarray` is resolved in O(1) to its C-immutable `(bytes, shape)` snapshot so ZERO
         # `np.ndarray` crosses to the worker thread (immune even to `arr.setflags(write=True)`!).
         # Invalid RGB resets `_watchdog_streak = 0` AND invalidates any earlier pre-invalid in-flight check!
@@ -6512,7 +6516,7 @@ class CAGEngine:
                 self._watchdog_inflight_gen = my_wd_gen
                 self._watchdog_inflight = True
 
-            # safety: Payloads are strictly C-level immutable (`bytes`, `str`, or `(bytes, shape)` tuple) -> ZERO copy!
+            # NEW guard: Payloads are strictly C-level immutable (`bytes`, `str`, or `(bytes, shape)` tuple) -> ZERO copy!
             raw_primary_ref = primary_payload
             raw_wrist_ref = wrist_payload
 
@@ -6523,7 +6527,7 @@ class CAGEngine:
                     local_s1: Optional[LocalVLMDecisionClient] = None
                     must_close = False
                     try:
-                        # guard & guard & safety: Strict worker-thread RGB decode over C-immutable inputs!
+                        # guard & guard & NEW guard: Strict worker-thread RGB decode over C-immutable inputs!
                         norm_primary = _normalize_inmotion_watchdog_rgb(raw_primary_ref)
                         if norm_primary is None:
                             with self._visual_lock:

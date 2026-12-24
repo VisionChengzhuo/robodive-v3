@@ -1364,7 +1364,7 @@ def _summarize_action_code_ast(
     history_env: Optional[Mapping[str, Any]] = None,
     max_len: int = 160,
 ) -> str:
-    """CAG : Extract canonical AST `goto`/`gripper`/`both`/`home` summary (NEVER truncated `# comment` line-0!)."""
+    """CAG (#1038): Extract canonical AST `goto`/`gripper`/`both`/`home` summary (NEVER truncated `# comment` line-0!)."""
     src = str(code or "").strip()
     if not src:
         return ""
@@ -1517,7 +1517,7 @@ def _extract_task(messages: Sequence[Mapping[str, Any]]) -> str:
 
 @dataclass
 class _EarlyLiveS2Handle:
-    """In-flight speculative Early Live-S2 BoK pre-launch handle (CAG module guard)."""
+    """In-flight speculative Early Live-S2 BoK pre-launch handle (CAG guard)."""
 
     launch_id: int
     turn_seq: int
@@ -1564,7 +1564,7 @@ _EARLY_RGB_KEYS: Tuple[str, ...] = (
     "left_wrist_rgb",
 )
 
-# CAG/7.3 module: Strictly closed key set for Early Live-S2 rejection telemetry (bounded cardinality <= 15).
+# CAG/7.3 Track 7.3A: Strictly closed key set for Early Live-S2 rejection telemetry (bounded cardinality <= 15).
 _EARLY_S2_REJECT_REASONS: frozenset[str] = frozenset(
     {
         "launch_disabled",
@@ -1751,6 +1751,8 @@ class AgenticRtcGateway(Gateway):
         smart_k1_enabled: Optional[bool] = None,
         turn1_deep_anchor: Optional[bool] = None,
         fast_perc_enabled: Optional[bool] = None,
+        fast_perc_allow_deep_streak: Optional[bool] = None,
+        cag_preserve_trailing_look: Optional[bool] = None,
         early_launch_mc: Optional[bool] = None,
         keep_mc_on_partial_move: Optional[bool] = None,
         cag_enabled: Optional[bool] = None,
@@ -1805,6 +1807,17 @@ class AgenticRtcGateway(Gateway):
         )
         self._fast_perc_order_v38 = _env_int("RTC_V38_FAST_PERC_ORDER", 1, minimum=1)
         self._fast_perc_wait_s_v38 = _env_float("RTC_V38_FAST_PERC_WAIT_S", 1.5, minimum=0.0)
+        # opt-in levers (default False -> 100% bit-identical to CAG when unset):
+        self._fast_perc_allow_deep_streak = (
+            bool(fast_perc_allow_deep_streak)
+            if fast_perc_allow_deep_streak is not None
+            else _env_bool("RTC_FAST_PERC_ALLOW_DEEP_STREAK", False)
+        )
+        self._cag_preserve_trailing_look = (
+            bool(cag_preserve_trailing_look)
+            if cag_preserve_trailing_look is not None
+            else _env_bool("CAG_PRESERVE_TRAILING_LOOK", False)
+        )
         self._early_launch_mc = (
             bool(early_launch_mc)
             if early_launch_mc is not None
@@ -1866,7 +1879,7 @@ class AgenticRtcGateway(Gateway):
         self._idle_margin = max(0.0, float(idle_margin)) if idle_margin is not None else _env_float("RTC_BEST_OF_K_IDLE_MARGIN", 0.25, minimum=0.0)
         self._idle_min_prob = max(0.0, float(idle_min_prob)) if idle_min_prob is not None else _env_float("RTC_BEST_OF_K_IDLE_MIN_PROB", 0.60, minimum=0.0)
         self._bok_timeout_s = max(0.5, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 10.0, minimum=0.5)
-        # CAG module guard (guard): Default OFF (0.0) for strict zero-regression parity; opt-in via RTC_BOK_FALLBACK_BUDGET_S=2.0
+        # CAG guard (guard): Default OFF (0.0) for strict zero-regression parity; opt-in via RTC_BOK_FALLBACK_BUDGET_S=2.0
         if bok_fallback_budget_s is not None and not isinstance(bok_fallback_budget_s, bool):
             raw_fb_b = _as_finite_float(bok_fallback_budget_s)
             self._bok_fallback_budget_s = max(0.0, min(5.0, raw_fb_b)) if raw_fb_b is not None else 0.0
@@ -1880,7 +1893,7 @@ class AgenticRtcGateway(Gateway):
             raw_grace = _env_float("CAG_BOK_SOLO_GRACE_S", 1.5, minimum=0.0)
             self._bok_solo_grace_s = max(0.0, min(5.0, raw_grace)) if math.isfinite(raw_grace) else 1.5
 
-        # CAG module guard: Speculative Early Live-S2 Pre-Launch (default OFF -> 0 drift to CAG!)
+        # CAG guard: Speculative Early Live-S2 Pre-Launch (default OFF -> 0 drift to CAG!)
         self._early_live_s2_enabled = (
             bool(early_live_s2_enabled)
             if early_live_s2_enabled is not None
@@ -1922,7 +1935,7 @@ class AgenticRtcGateway(Gateway):
         )
         self._early_s2_transport_factory = early_s2_transport_factory
 
-        # CAG module: Multi-Effort + Diverse-Strategy Parallel BoK (default OFF -> 0 drift to CAG dd2b07a!)
+        # CAG: Multi-Effort + Diverse-Strategy Parallel BoK (default OFF -> 0 drift to CAG dd2b07a!)
         self._multi_effort_enabled = (
             bool(multi_effort_enabled)
             if multi_effort_enabled is not None
@@ -2551,7 +2564,7 @@ class AgenticRtcGateway(Gateway):
         except RuntimeError:
             running_loop = None
 
-        # GW-guard & GW-P1-11a: Initialize loop locals upfront & wait for any in-flight stopped-owner batch!
+        # GW-guard & guard: Initialize loop locals upfront & wait for any in-flight stopped-owner batch!
         loop: Optional[asyncio.AbstractEventLoop] = None
         loop_alive = False
         loop_stopped = False
@@ -2627,7 +2640,7 @@ class AgenticRtcGateway(Gateway):
                     all_owner_closed = False
                     _finish_err(cid, cf, exc)
 
-            # P1-06c & GW-guard: Serialize ALL stopped-owner-loop closes in ONE batch & aggregate per-client failures!
+            # guard & GW-guard: Serialize ALL stopped-owner-loop closes in ONE batch & aggregate per-client failures!
             if stopped_owner_batch and loop is not None:
                 batch_ok = [True]
 
@@ -2699,7 +2712,7 @@ class AgenticRtcGateway(Gateway):
         super().close()
 
     async def aclose(self) -> None:
-        """GW-P1-06a/b/c & guard: Async cleanup with guaranteed off-loop Early Live-S2 worker termination,
+        """guard & guard: Async cleanup with guaranteed off-loop Early Live-S2 worker termination,
         atomic cid reservation, serialized stopped-owner-loop batch, and Future-safe asyncio.wait draining."""
         await asyncio.to_thread(self._shutdown_early_live_s2)
         async def _await_res(aw: Any) -> None:
@@ -2822,7 +2835,7 @@ class AgenticRtcGateway(Gateway):
                         _finish_err(cid, cf, exc)
                     raise
 
-            # P1-06c & GW-guard: Serialize ALL stopped-owner-loop closes in ONE executor batch & release batch_gate strictly on exit!
+            # guard & GW-guard: Serialize ALL stopped-owner-loop closes in ONE executor batch & release batch_gate strictly on exit!
             if stopped_owner_batch and loop is not None:
                 for b_cid, _, _ in stopped_owner_batch:
                     started_cids.add(b_cid)
@@ -2908,7 +2921,7 @@ class AgenticRtcGateway(Gateway):
                 if u_cid not in started_cids and not u_cf.done():
                     _finish_err(u_cid, u_cf, asyncio.CancelledError())
 
-        # P1-06a: Drain pre-existing concurrent.futures.Futures via wrap_future directly into asyncio.wait (NO create_task!)
+        # guard: Drain pre-existing concurrent.futures.Futures via wrap_future directly into asyncio.wait (NO create_task!)
         if pre_existing:
             drain_futs: List[asyncio.Future[Any]] = [asyncio.wrap_future(h, loop=cur_loop) for h in pre_existing]
             await asyncio.wait(drain_futs)
@@ -3173,6 +3186,7 @@ class AgenticRtcGateway(Gateway):
         *,
         allow_partial_move: bool = False,
         allow_mid_preempt: bool = False,
+        preserve_trailing_look: bool = False,
     ) -> str:
         """F05/#53/v3.8.1: Detect if the just-executed cell raised an error/blocked/dropped or emitted perception stdout.
 
@@ -3249,7 +3263,7 @@ class AgenticRtcGateway(Gateway):
             err_markers = err_markers + mid_preempt_markers
         if not allow_partial_move:
             err_markers = err_markers + partial_move_markers
-        perc_markers = (
+        coord_perc_markers = (
             "thinglist(",
             "mask(",
             "center=",
@@ -3258,6 +3272,8 @@ class AgenticRtcGateway(Gateway):
             "thing#",
             "mask#",
             "spot (",
+        )
+        look_annot_markers = (
             "(crop)",
             "(grid)",
             "(marks)",
@@ -3269,8 +3285,113 @@ class AgenticRtcGateway(Gateway):
             re.search(r"\b[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)\s*:", txt) is not None for txt in trailing_tools
         ):
             return "error"
-        if any(any(tok in low for tok in perc_markers) for low in lows):
+        if any(any(tok in low for tok in coord_perc_markers) for low in lows):
             return "perception"
+        _pic_detect_re = re.compile(r"\[\s*picture")
+        has_look_annot = any(any(tok in low for tok in look_annot_markers) for low in lows)
+        has_pic_tag = any(_pic_detect_re.search(low) is not None for low in lows)
+        if not preserve_trailing_look:
+            if has_look_annot:
+                return "perception"
+            return ""
+        if has_look_annot or has_pic_tag:
+            # (`CAG_PRESERVE_TRAILING_LOOK=1`):
+            # - guard: Strictly reject ALL failure/partial-move markers (incl. whitespace-tolerant JSON) regardless of `allow_partial_move`.
+            # - guard & guard: Full-line `^...$` positive allowlist matching ONLY exact recognized successful HexaShell
+            #   motion stdout lines BEFORE standalone trailing `[picture attached: ...]` line(s) (plain or annotated).
+            _strict_fail_re = re.compile(
+                r'(?:"ok"\s*:\s*false|"reached"\s*:\s*false|'
+                r"\bblocked\b(?!\s*[:=]\s*false\b)|"
+                r"\b(?:failed|refused|dropped|not\s+executed|notexecuted|short\s+of\s+target|"
+                r"unreached|error|not\s+closed|not\s+reachable)\b)",
+                re.IGNORECASE,
+            )
+            if any(_strict_fail_re.search(low) is not None for low in lows):
+                return "perception"
+            _num_s = r"[-+]?\d+(?:\.\d+)?"
+            _int_s = r"[-+]?\d+"
+            _nn_i = r"\d+"
+            _nn_f = r"\d+(?:\.\d+)?"
+            _vec3_s = rf"\(\s*{_num_s}\s*,\s*{_num_s}\s*,\s*{_num_s}\s*\)"
+            _arm_s = r"(?:\s+(?:left|right))?"
+            _steps_left_s = rf"(?:\s+\[{_nn_i}\s+steps?\s+left\])?"
+            _pos_move_res = (
+                re.compile(
+                    rf"^\s*move{_arm_s}:\s+at\s+{_vec3_s}\s+pitch\s+{_int_s}\s+yaw\s+{_int_s}\s+roll\s+{_int_s}"
+                    rf"\s+±{_nn_f}\s*mm\s+{_nn_f}°\s+{_nn_i}\s+steps?"
+                    rf"(?:\s+\((?:line|swing|arc|straight|direct|joint|auto|holding|open|opened|closed|reached)\))?{_steps_left_s}\s*$"
+                ),
+                re.compile(
+                    rf"^\s*move{_arm_s}:\s+at\s+{_vec3_s}"
+                    rf"(?:(?:\s*,\s*|\s+)(?:reached=true|blocked=false|holding=(?:true|false)))*\s*$"
+                ),
+                re.compile(rf"^\s*move{_arm_s}:\s+reached(?:\s+target|\s+at\s+{_vec3_s})?\s*$"),
+            )
+            _pos_grip_res = (
+                re.compile(
+                    rf"^\s*grip{_arm_s}:\s+(?:"
+                    rf"open\s+{_nn_f}\s+\(gap\s+~{_nn_f}\s*cm\)|"
+                    rf"closed\s+on\s+something\s+~{_nn_f}\s*cm\s+wide\s+\(holding\)|"
+                    rf"closed\s+fully\s+\(empty\s*-\s*unless\s+it\s+is\s+something\s+thin\s+like\s+cloth\s+or\s+paper:\s+check\s+a\s+picture\)"
+                    rf")\s+{_nn_i}\s+steps?{_steps_left_s}\s*$"
+                ),
+                re.compile(
+                    rf"^\s*grip{_arm_s}:\s+(?:opened|closed(?:\s+\(holding\))?|holding=(?:true|false))\s*$"
+                ),
+            )
+            _pos_home_both_res = (
+                re.compile(rf"^\s*both:\s+{_nn_i}\s+steps?\s+together{_steps_left_s}\s*$"),
+                re.compile(
+                    rf"^\s*home{_arm_s}:\s+(?:at\s+{_vec3_s}(?:\s+pitch\s+{_int_s}\s+yaw\s+{_int_s}\s+roll\s+{_int_s}"
+                    rf"\s+±{_nn_f}\s*mm\s+{_nn_f}°\s+{_nn_i}\s+steps?)?{_steps_left_s}|{_nn_i}\s+steps?{_steps_left_s}|reached|done|ok)\s*$"
+                ),
+            )
+            _small_mm_s = r"(?:[0-9]|[1-5][0-9]|60)"
+            _small_deg_s = r"(?:[0-9]|[12][0-9]|30)"
+            _benign_note_re = re.compile(
+                rf"^\s*note:\s+exact\s+pose\s+out\s+of\s+reach;\s+going\s+to\s+the\s+closest\s+reachable\s+pose\s+"
+                rf"\({_small_mm_s}\s+mm,\s+{_small_deg_s}°\s+off\)"
+                rf"(?:;\s+it\s+tilts\s+what\s+it\s+holds\s+by\s+{_small_deg_s}°)?\s*$"
+            )
+            _cam_item = r"[a-z0-9_]+(?:\s+\((?:crop|grid|marks|\d+x\d+)\))*"
+            _pure_pic_re = re.compile(
+                rf"^\s*\[picture\s+attached:\s+{_cam_item}(?:\s*,\s*{_cam_item})*(?:,\s*side\s+by\s+side)?\]\s*$"
+            )
+            seen_motion = False
+            seen_pic = False
+            prev_was_move = False
+            for low in lows:
+                for raw_line in low.splitlines():
+                    if not raw_line.strip():
+                        continue
+                    if _pure_pic_re.match(raw_line) is not None:
+                        if not seen_motion:
+                            return "perception"
+                        seen_pic = True
+                        prev_was_move = False
+                        continue
+                    if "[picture" in raw_line:
+                        return "perception"
+                    if any(rx.match(raw_line) is not None for rx in _pos_move_res):
+                        if seen_pic:
+                            return "perception"
+                        seen_motion = True
+                        prev_was_move = True
+                    elif any(rx.match(raw_line) is not None for rx in _pos_grip_res) or any(
+                        rx.match(raw_line) is not None for rx in _pos_home_both_res
+                    ):
+                        if seen_pic:
+                            return "perception"
+                        seen_motion = True
+                        prev_was_move = False
+                    elif prev_was_move and _benign_note_re.match(raw_line) is not None:
+                        if seen_pic:
+                            return "perception"
+                        prev_was_move = False
+                    else:
+                        return "perception"
+            if not (seen_motion and seen_pic):
+                return "perception"
         return ""
 
     def body(self, messages: Any, tools: Any, tool_choice: str = "auto") -> Dict[str, Any]:
@@ -3622,6 +3743,7 @@ class AgenticRtcGateway(Gateway):
             messages,
             allow_partial_move=True,
             allow_mid_preempt=mid_preempted,
+            preserve_trailing_look=self._cag_preserve_trailing_look,
         )
         if trailing_status == "error":
             if hasattr(cag, "cancel_pre_arrival_s1"):
@@ -3679,7 +3801,7 @@ class AgenticRtcGateway(Gateway):
         except Exception:
             _accepts_prefer_rec = False
             _accepts_tool_ok = False
-            # guard: If signature inspection fails, fail closed by cancelling any pending Pre-Arrival S1 handle
+            # G-guard: If signature inspection fails, fail closed by cancelling any pending Pre-Arrival S1 handle
             # and skipping CAG consumption cleanly so execution falls back to Live BoK!
             if hasattr(cag, "cancel_pre_arrival_s1"):
                 try:
@@ -3690,7 +3812,7 @@ class AgenticRtcGateway(Gateway):
         if _accepts_prefer_rec:
             sel_kwargs["prefer_recovery"] = mid_preempted
         if _accepts_tool_ok:
-            # guard: Fail closed (`tool_completion_ok = False`) on any inspection/parsing error!
+            # G-guard: Fail closed (`tool_completion_ok = False`) on any inspection/parsing error!
             try:
                 _host_ok = bool(
                     getattr(snap, "motion_seq", 0) > 0
@@ -3807,7 +3929,7 @@ class AgenticRtcGateway(Gateway):
             cag.scheduler.arm()
 
     def _check_cag_predict_likely_miss(self, eta_rem_s: float) -> bool:
-        """Consult `cag_engine.predict_likely_miss(eta_rem_s=...)` (module contract) or fall back to pool readiness."""
+        """Consult `cag_engine.predict_likely_miss(eta_rem_s=...)` (Track 7B contract) or fall back to pool readiness."""
         cag = self._cag_engine
         if cag is None or not getattr(cag, "enabled", False):
             return True
@@ -3835,7 +3957,7 @@ class AgenticRtcGateway(Gateway):
         return True
 
     def _read_cag_hard_epoch(self) -> Optional[int]:
-        """guard / CAG: Fail-closed read of CAG scheduler hard_epoch via `latest_snapshot()` (fallback legacy `sched.hard_epoch`)."""
+        """guard / CAG.1: Fail-closed read of CAG scheduler hard_epoch via `latest_snapshot()` (fallback legacy `sched.hard_epoch`)."""
         cag = self._cag_engine
         if cag is None or not getattr(cag, "enabled", False):
             return 0
@@ -3856,7 +3978,7 @@ class AgenticRtcGateway(Gateway):
         return raw if (type(raw) is int and raw >= 0) else None
 
     def _read_cag_epoch_and_motion_seq(self) -> Optional[Tuple[int, int]]:
-        """CAG module / guard: Atomic fail-closed read of `(hard_epoch, motion_seq)` strictly from `latest_snapshot()`."""
+        """CAG / guard: Atomic fail-closed read of `(hard_epoch, motion_seq)` strictly from `latest_snapshot()`."""
         cag = self._cag_engine
         if cag is None or not getattr(cag, "enabled", False):
             return (0, 0)
@@ -3921,7 +4043,7 @@ class AgenticRtcGateway(Gateway):
         *,
         allow_host_verified_neutral_only: bool = False,
     ) -> bool:
-        """P0-02a / CAG: Strict positive-allowlist JSON + AST MoveResult + full-line anchored completion check (fail-closed)."""
+        """guard / CAG: Strict positive-allowlist JSON + AST MoveResult + full-line anchored completion check (fail-closed)."""
         if self._classify_trailing_tool_status(messages, allow_partial_move=True, allow_mid_preempt=False) != "":
             return False
 
@@ -3979,14 +4101,14 @@ class AgenticRtcGateway(Gateway):
         # Neutral HexaShell metadata lines (never satisfy `found_positive` alone; strictly closed camera-label allowlist!)
         _cam_tok = r"(?:primary|head|agentview|wrist|left_wrist|right_wrist|front|side|top|overhead|eye_in_hand|camera(?:_[0-9]{1,2}|[0-9]{1,2})?)"
         neutral_hex_both_re = re.compile(rf"^\s*Both:\s+{_nonneg_i}\s+steps?\s+together{_steps_left_opt}\s*$")
-        # CAG.5A: Strictly closed camera allowlist + optional `(WxH)` + trailing `, side by side` (keep `(grid)`/`marks`/`outlines`/`crop` fail-closed!)
+        # CAGA: Strictly closed camera allowlist + optional `(WxH)` + trailing `, side by side` (keep `(grid)`/`marks`/`outlines`/`crop` fail-closed!)
         neutral_hex_pic_re = re.compile(
             rf"^\s*\[picture\s+attached:\s+{_cam_tok}(?:\s*,\s*{_cam_tok})*"
             rf"(?:\s+\(\d+x\d+\))?"
             rf"(?:,\s+side\s+by\s+side)?"
             rf"\]\s*$"
         )
-        # CAG.5A: Strictly anchored read-only `robot.state()` lines (`hexashell/robot/results.py`; rejects `(blocked?)`)
+        # CAGA: Strictly anchored read-only `robot.state()` lines (`hexashell/robot/results.py`; rejects `(blocked?)`)
         neutral_hex_state_step_re = re.compile(
             rf"^\s*step\s+[1-9]\d*\s+of\s+[1-9]\d*\s+\({_nonneg_i}\s+left\)\s*$"
         )
@@ -3995,7 +4117,7 @@ class AgenticRtcGateway(Gateway):
             rf"\s+gripper\s+(?P<gstate>closed,\s+holding|closed\s+fully\s+\(empty,\s+or\s+something\s+thin\)|open\s+{_nonneg_f})"
             rf"\s+\((?:home|{_nonneg_i}\s+cm\s+/\s+{_nonneg_i}°\s+from\s+home)\)\s*$"
         )
-        # CAG.5A R2 guard: Strictly anchored harmless kinematic `note:` lines with bounded IK deviation (<= 60mm, <= 30°),
+        # CAGA R2 guard: Strictly anchored harmless kinematic `note:` lines with bounded IK deviation (<= 60mm, <= 30°),
         # ONLY valid immediately after a positive `Move`!
         _small_mm = r"(?:[0-9]|[1-5][0-9]|60)"
         _small_deg = r"(?:[0-9]|[12][0-9]|30)"
@@ -4182,7 +4304,7 @@ class AgenticRtcGateway(Gateway):
         found_positive = False
         found_host_verified_neutral = False
         saw_disallowed_neutral = False
-        # CAG.5A R3 guard: Persist explicit per-arm holding across all trailing tool messages in the turn
+        # CAGA R3 guard: Persist explicit per-arm holding across all trailing tool messages in the turn
         # and enforce symmetric unnamed ("arm") vs named ("left"/"right") consistency!
         turn_arm_holding: Dict[str, bool] = {}
 
@@ -4403,7 +4525,7 @@ class AgenticRtcGateway(Gateway):
         self,
         obs_state: Optional[Mapping[str, Any]],
     ) -> Tuple[bool, Optional[Tuple[float, float, float]], Dict[str, Tuple[float, float, float]], Optional[bool], Dict[str, Optional[bool]]]:
-        """guard/guard/CAG BUG-2B: Extract strictly validated `(blocked_or_invalid, tcp_xyz, arms_tcp, holding, arms_holding)`."""
+        """guard/CAG BUG-2B: Extract strictly validated `(blocked_or_invalid, tcp_xyz, arms_tcp, holding, arms_holding)`."""
         blocked = False
         tcp_xyz: Optional[Tuple[float, float, float]] = None
         arms_tcp: Dict[str, Tuple[float, float, float]] = {}
@@ -4493,7 +4615,7 @@ class AgenticRtcGateway(Gateway):
         return True
 
     def _record_early_s2_reject(self, reason: str, *, _locked: bool = False) -> None:
-        """CAG module: Thread-safe bounded-key rejection counter for Early Live-S2 diagnostics."""
+        """CAG: Thread-safe bounded-key rejection counter for Early Live-S2 diagnostics."""
         if reason not in _EARLY_S2_REJECT_REASONS:
             return
         if _locked:
@@ -4509,7 +4631,7 @@ class AgenticRtcGateway(Gateway):
         obs_rgb: Optional[Mapping[str, Any]] = None,
         obs_state: Optional[Mapping[str, Any]] = None,
     ) -> bool:
-        """CAG module guard: Speculatively pre-launch Live-S2 BoK when motion nears completion (`eta_rem_s <= lead_s`)
+        """CAG guard: Speculatively pre-launch Live-S2 BoK when motion nears completion (`eta_rem_s <= lead_s`)
         and CAG predicts a likely miss (`predict_likely_miss()`). Thread-safe, deduped per `(turn_seq, hard_epoch)`, Pure RGB."""
         if (not self._early_live_s2_enabled) or self._k < 2 or self._native_rtc_turns < 1:
             self._record_early_s2_reject("launch_disabled")
@@ -4819,7 +4941,7 @@ class AgenticRtcGateway(Gateway):
         *,
         allow_headstart: bool = False,
     ) -> Tuple[Optional[Reply], List[_ClassifiedReply], Optional[_EarlyHeadStartContext]]:
-        """guard/guard/guard/CAG: Strict fail-closed speculative Early Live-S2 consumption.
+        """guard/CAG: Strict fail-closed speculative Early Live-S2 consumption.
 
         - `>= 2` verified safe action candidates -> affirmative live post-motion RGB S1 commit `(Reply, [], None)`.
         - `1` verified safe IK-ok action candidate (when `allow_headstart=True` and `early_k >= 2`) -> NEVER commit raw;
@@ -4901,7 +5023,7 @@ class AgenticRtcGateway(Gateway):
             if now_v >= (deadline - 0.5):
                 return _val_fail("consume_closed_or_stopped")
 
-            # P0-02b: Fetch ONE single authoritative snapshot when CAG enabled; fail closed on None / missing status / mismatch!
+            # guard: Fetch ONE single authoritative snapshot when CAG enabled; fail closed on None / missing status / mismatch!
             _missing = object()
             snap_blocked: Any = _missing
             snap_reached: Any = _missing
@@ -5051,7 +5173,7 @@ class AgenticRtcGateway(Gateway):
             if not (snap_reached is True or post_info.get("reached") is True or pl_reached_true):
                 return _val_fail("consume_outcome_seq")
             max_drift = min(0.06, self._early_live_s2_max_tcp_drift_m)
-            # guard/guard/CAG BUG-2B: Strict comparable proprioception allowing `Optional[bool]` (None = idle/unmeasured arm),
+            # guard/CAG BUG-2B: Strict comparable proprioception allowing `Optional[bool]` (None = idle/unmeasured arm),
             # failing closed on any measured-arm holding flip, unexpected `None -> True` grasp, unknown/dup arm keys, or snapshot contradiction!
             post_holding = post_info.get("holding") if type(post_info.get("holding")) is bool else None
             post_tcp = _parse_finite_xyz_3(post_info.get("tcp_xyz"))
@@ -5107,7 +5229,7 @@ class AgenticRtcGateway(Gateway):
             elif not any(hv is True for hv in handle.arms_holding.values()) and post_holding is True:
                 return _val_fail("consume_holding")
             if handle.tcp_xyz is not None:
-                # CAG: On dual-arm setups, `handle.tcp_xyz` records the moving arm (e.g. `left`) while
+                # CAG.2: On dual-arm setups, `handle.tcp_xyz` records the moving arm (e.g. `left`) while
                 # `post_tcp` always aliases the default arm (`right`). Skip scalar comparison ONLY when
                 # `handle.tcp_xyz` is an exact arm-copy alias (`<= 1e-4m`) of an arm `ak` in `handle.arms_tcp`
                 # that stayed within `max_drift`, AND `post_tcp` (if present) is an exact arm-copy alias of `post_at`.
@@ -6150,7 +6272,7 @@ class AgenticRtcGateway(Gateway):
                     if om.get("raw_only"):
                         self._overlay_raw_only_count += 1
 
-            # CAG : Build verified proprioceptive state_telemetry + AST last_action_summary (zero sim GT, zero raw prose!)
+            # CAG (#1038/#1041): Build verified proprioceptive state_telemetry + AST last_action_summary (zero sim GT, zero raw prose!)
             post_info = self._collect_post_state_info(messages)
             post_state_summary = str(post_info.get("summary") or "")[:200]
             state_telemetry: Dict[str, Any] = {}
@@ -6298,7 +6420,7 @@ class AgenticRtcGateway(Gateway):
                     raise
 
             min_attempt_rem = min(0.5, self._bok_timeout_s * 0.5)
-            # CAG module guard (guard): Carve dedicated Local S1 fallback budget right before dispatch,
+            # CAG guard (guard): Carve dedicated Local S1 fallback budget right before dispatch,
             # requiring distinct clients, usable reserve (>= max(min_attempt_rem, 0.5) + 0.05), and remaining >= reserve + 0.5s.
             now_pre = time.monotonic()
             remaining = max(0.0, budget_end - now_pre)
@@ -6724,14 +6846,15 @@ class AgenticRtcGateway(Gateway):
                 if rem_d <= 0.0:
                     return False, 0.0
                 return True, rem_d
-            # Fast-perc speeds up read-only turns (find/measure), but auto-disables after 2 consec perc turns to prevent starvation
-            # and on Turn 1 when Turn-1 Deep-CoT Anchor is enabled (wait for all `live_k` Turn-1 racers up to `perc_wait_s`).
+            # Fast-perc speeds up read-only turns (find/measure), auto-disabling after 2 consec perc turns unless
+            # opt-in `RTC_FAST_PERC_ALLOW_DEEP_STREAK=1` is set (keeping Turn-1 Deep-CoT Anchor & action_priority intact).
+            fast_perc_streak_ok = self._fast_perc_allow_deep_streak or (self._consec_perception_turns < 2)
             if is_turn1_anchor:
                 use_fast_perc = False
                 eff_perc_order = live_k
                 eff_perc_wait_s = self._perception_wait_s
-            elif self._fast_perc_enabled and not action_priority_active and self._consec_perception_turns < 2:
-                # #472 guard / P2-04: Accelerate perception replies AFTER classification using `_fast_perc_wait_s_v38` consistently!
+            elif self._fast_perc_enabled and not action_priority_active and fast_perc_streak_ok:
+                # #472 guard / guard: Accelerate perception replies AFTER classification using `_fast_perc_wait_s_v38` consistently!
                 use_fast_perc = True
                 eff_perc_order = min(live_k, self._fast_perc_order_v38)
                 eff_perc_wait_s = min(self._perception_wait_s, self._fast_perc_wait_s_v38)
@@ -6739,7 +6862,7 @@ class AgenticRtcGateway(Gateway):
                 use_fast_perc = (
                     self._perc_fast_order > 0
                     and not action_priority_active
-                    and self._consec_perception_turns < 2
+                    and fast_perc_streak_ok
                 )
                 eff_perc_order = min(live_k, self._perc_fast_order) if use_fast_perc else min(live_k, self._perception_order)
                 eff_perc_wait_s = self._perc_fast_wait_s if (use_fast_perc and eff_perc_order <= 1) else self._perception_wait_s
