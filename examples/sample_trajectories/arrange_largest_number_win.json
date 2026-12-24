@@ -1,0 +1,290 @@
+{
+  "title": "RoboDojo Official ($0-Cloud 9/34 Record Run) — Multi-Tile Reasoning Win (5-Candidate Visual S1 Selection conf=0.9957 + Early Live-S2)",
+  "benchmark": "RoboDojo Official (34 tasks, max_turns=80, Pure RGB depth=False, $0 Cloud Local 27B S1+S2)",
+  "instruction": "Arrange the numbers from left to right to form the largest possible number, and place them on the pad.",
+  "outcome": {
+    "success": true,
+    "wall_clock_s": 364.5,
+    "sim_steps": 453,
+    "end_reason": "episode_over"
+  },
+  "telemetry_summary": {
+    "cag_hits": 2,
+    "cag_hits_contingency": 2,
+    "cag_hits_fresh": 0,
+    "cag_wall_saved_s": 15.937,
+    "inmotion_pre_s1_hits": 0,
+    "early_live_s2_hits": 1,
+    "early_live_s2_wall_saved_s": 2.64,
+    "action_bok_calls": 20,
+    "action_bok_ok": 20
+  },
+  "highlighted_turns": [
+    14,
+    15,
+    20,
+    21
+  ],
+  "timeline_events": [
+    {
+      "lane": "s1",
+      "event": "select",
+      "turn_seq": 14,
+      "t_start": 171.2173,
+      "t_end": 171.2173,
+      "t_rel_s": 171.2173,
+      "latency_ms": 0.0,
+      "pool_size_raw": 0,
+      "chosen_id": null,
+      "decision": "empty",
+      "conf": 0.0,
+      "margin": 0.0
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 14,
+      "t_start": 171.2185,
+      "t_end": 180.4624,
+      "t_rel_s": 180.4624,
+      "dur_s": 9.2438,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 14,
+      "t_start": 180.4721,
+      "t_end": 181.3687,
+      "t_rel_s": 181.3738,
+      "dur_s": 0.8966,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 14,
+      "t_start": 181.3767,
+      "t_end": 182.3796,
+      "t_rel_s": 182.3818,
+      "dur_s": 1.0029,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 14,
+      "t_start": 182.3845,
+      "t_end": 184.0675,
+      "t_rel_s": 184.0693,
+      "dur_s": 1.683,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 14,
+      "t_start": 184.0697,
+      "t_end": 185.4019,
+      "t_rel_s": 185.404,
+      "dur_s": 1.3323,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s1",
+      "event": "select",
+      "turn_seq": 15,
+      "t_start": 185.4303,
+      "t_end": 186.0413,
+      "t_rel_s": 186.0413,
+      "latency_ms": 610.98,
+      "pool_size_raw": 2,
+      "chosen_id": null,
+      "decision": "replan",
+      "conf": 0.8808,
+      "margin": 0.7616
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 15,
+      "t_start": 186.0426,
+      "t_end": 198.6929,
+      "t_rel_s": 198.6929,
+      "dur_s": 12.6504,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 15,
+      "t_start": 198.7011,
+      "t_end": 199.7745,
+      "t_rel_s": 199.7762,
+      "dur_s": 1.0735,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 15,
+      "t_start": 199.7774,
+      "t_end": 200.3094,
+      "t_rel_s": 200.3105,
+      "dur_s": 0.532,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 15,
+      "t_start": 200.3117,
+      "t_end": 201.401,
+      "t_rel_s": 201.4021,
+      "dur_s": 1.0893,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 15,
+      "t_start": 201.4025,
+      "t_end": 204.6129,
+      "t_rel_s": 204.6142,
+      "dur_s": 3.2104,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 15,
+      "t_start": 204.6155,
+      "t_end": 207.3397,
+      "t_rel_s": 207.341,
+      "dur_s": 2.7242,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s1",
+      "event": "select",
+      "turn_seq": 20,
+      "t_start": 263.6298,
+      "t_end": 263.6298,
+      "t_rel_s": 263.6299,
+      "latency_ms": 0.0,
+      "pool_size_raw": 0,
+      "chosen_id": null,
+      "decision": "empty",
+      "conf": 0.0,
+      "margin": 0.0
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 20,
+      "t_start": 268.0543,
+      "t_end": 282.0072,
+      "t_rel_s": 282.0072,
+      "dur_s": 13.9529,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 20,
+      "t_start": 282.022,
+      "t_end": 288.9244,
+      "t_rel_s": 288.9262,
+      "dur_s": 6.9024,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 20,
+      "t_start": 288.9285,
+      "t_end": 294.8161,
+      "t_rel_s": 294.8179,
+      "dur_s": 5.8876,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s1",
+      "event": "select",
+      "turn_seq": 21,
+      "t_start": 295.1062,
+      "t_end": 295.6516,
+      "t_rel_s": 295.6522,
+      "latency_ms": 545.45,
+      "pool_size_raw": 5,
+      "chosen_id": "cag-0111-s0",
+      "decision": "hit_contingency",
+      "conf": 0.9957,
+      "margin": 0.9923
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 21,
+      "t_start": 295.6523,
+      "t_end": 295.6523,
+      "t_rel_s": 295.6523,
+      "dur_s": 0.0,
+      "source": "cag_hit_contingency"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 21,
+      "t_start": 295.6671,
+      "t_end": 297.5767,
+      "t_rel_s": 297.5778,
+      "dur_s": 1.9095,
+      "source": "cag_hit_contingency"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 21,
+      "t_start": 297.5782,
+      "t_end": 298.8188,
+      "t_rel_s": 298.8202,
+      "dur_s": 1.2406,
+      "source": "cag_hit_contingency"
+    }
+  ],
+  "robot_cells": [
+    {
+      "turn": 14,
+      "step_before": 154,
+      "step_after": 177,
+      "seconds": 4.93,
+      "code": "robot.gripper('left','open')\nrobot.goto('left',(-0.048,-0.066,0.88),pitch=90,yaw=0,grip=0.55)\nrobot.goto('left',(-0.048,-0.066,0.777),pitch=90,yaw=0,grip=0.55)\ng=robot.gripper('left','close');print(g)",
+      "output": "Grip left: closed on something ~2.7 cm wide (holding)  5 steps  [873 steps left]"
+    },
+    {
+      "turn": 15,
+      "step_before": 177,
+      "step_after": 208,
+      "seconds": 8.65,
+      "code": "robot.goto('left',(-0.048,-0.066,0.84),pitch=90,yaw=0)\nrobot.goto('left',(-0.032,-0.066,0.84),pitch=90,yaw=0)\nrobot.goto('left',(-0.032,-0.066,0.779),pitch=90,yaw=0)\nrobot.gripper('left','open')\nrobot.goto('left',(-0.032,-0.066,0.92),pitch=90,yaw=0)\nrobot.look('head')",
+      "output": "[picture attached: head]"
+    },
+    {
+      "turn": 20,
+      "step_before": 309,
+      "step_after": 362,
+      "seconds": 12.81,
+      "code": "robot.goto('right',(0.30,-0.207,0.922),pitch=0,yaw=0,grip='open')\nrobot.goto('left',(-0.386,-0.075,0.89),pitch=90,yaw=0,grip='open')\nrobot.look('left_wrist')",
+      "output": "[picture attached: left_wrist]"
+    },
+    {
+      "turn": 21,
+      "step_before": 362,
+      "step_after": 374,
+      "seconds": 3.17,
+      "code": "# TRIGGER: Left hand is above the isolated 0 tile with open fingers.\nrobot.goto('left',(-0.386,-0.075,0.779),pitch=90,yaw=0,grip='open')\ng=robot.gripper('left','close');print(g)",
+      "output": "Grip left: closed on something ~4.5 cm wide (holding)  5 steps  [676 steps left]"
+    }
+  ]
+}

@@ -1,0 +1,196 @@
+{
+  "title": "RoboDojo Official ($0-Cloud 9/34 Record Run) — Dual-Arm Block Swap Win (0.0ms Post-Arrival Pre-S1 Commit)",
+  "benchmark": "RoboDojo Official (34 tasks, max_turns=80, Pure RGB depth=False, $0 Cloud Local 27B S1+S2)",
+  "instruction": "Swap the two blocks using the empty mat, pressing the button after each move.",
+  "outcome": {
+    "success": true,
+    "wall_clock_s": 534.3,
+    "sim_steps": 370,
+    "end_reason": "episode_over"
+  },
+  "telemetry_summary": {
+    "cag_hits": 1,
+    "cag_hits_contingency": 1,
+    "cag_hits_fresh": 0,
+    "cag_wall_saved_s": 0.711,
+    "inmotion_pre_s1_hits": 1,
+    "early_live_s2_hits": 0,
+    "early_live_s2_wall_saved_s": 0.0,
+    "action_bok_calls": 15,
+    "action_bok_ok": 15
+  },
+  "highlighted_turns": [
+    17,
+    18,
+    19
+  ],
+  "timeline_events": [
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 17,
+      "t_start": 299.7163,
+      "t_end": 312.1481,
+      "t_rel_s": 312.1481,
+      "dur_s": 12.4317,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 17,
+      "t_start": 312.1594,
+      "t_end": 313.7934,
+      "t_rel_s": 313.7957,
+      "dur_s": 1.634,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 17,
+      "t_start": 313.7976,
+      "t_end": 317.3146,
+      "t_rel_s": 317.3162,
+      "dur_s": 3.5169,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 17,
+      "t_start": 317.3178,
+      "t_end": 321.5657,
+      "t_rel_s": 321.5668,
+      "dur_s": 4.2479,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s1",
+      "event": "inmotion_pre_s1_hit",
+      "turn_seq": 18,
+      "t_start": 320.6563,
+      "t_end": 321.3675,
+      "t_rel_s": 321.8167,
+      "latency_ms": 711.14,
+      "post_arrival_wait_ms": 0.0,
+      "wall_saved_s": 0.7111,
+      "pool_size_raw": 1,
+      "chosen_id": "cag-0052-s0",
+      "decision": "hit_contingency",
+      "conf": 0.9047,
+      "margin": 0.8093,
+      "pre_arrival_hit": true
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 18,
+      "t_start": 321.8169,
+      "t_end": 321.8169,
+      "t_rel_s": 321.8169,
+      "dur_s": 0.0,
+      "source": "cag_inmotion_pre_s1"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 18,
+      "t_start": 321.8311,
+      "t_end": 323.5686,
+      "t_rel_s": 323.5709,
+      "dur_s": 1.7375,
+      "source": "cag_inmotion_pre_s1"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 18,
+      "t_start": 323.5713,
+      "t_end": 325.4243,
+      "t_rel_s": 325.4266,
+      "dur_s": 1.853,
+      "source": "cag_inmotion_pre_s1"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 18,
+      "t_start": 325.4281,
+      "t_end": 327.3402,
+      "t_rel_s": 327.3416,
+      "dur_s": 1.912,
+      "source": "cag_inmotion_pre_s1"
+    },
+    {
+      "lane": "s1",
+      "event": "select",
+      "turn_seq": 19,
+      "t_start": 328.3543,
+      "t_end": 328.3543,
+      "t_rel_s": 328.3544,
+      "latency_ms": 0.0,
+      "pool_size_raw": 0,
+      "chosen_id": null,
+      "decision": "empty",
+      "conf": 0.0,
+      "margin": 0.0
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 19,
+      "t_start": 340.9821,
+      "t_end": 358.9794,
+      "t_rel_s": 358.9794,
+      "dur_s": 17.9973,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 19,
+      "t_start": 358.995,
+      "t_end": 363.8201,
+      "t_rel_s": 363.8224,
+      "dur_s": 4.8251,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 19,
+      "t_start": 363.8242,
+      "t_end": 365.9978,
+      "t_rel_s": 365.9993,
+      "dur_s": 2.1736,
+      "source": "live_s2_bok"
+    }
+  ],
+  "robot_cells": [
+    {
+      "turn": 17,
+      "step_before": 108,
+      "step_after": 146,
+      "seconds": 9.42,
+      "code": "m=robot.goto('left',(0,-0.300,0.900),pitch=90,yaw=100,grip='close')\nprint(m)\nm=robot.goto('left',(-0.25,-0.25,0.95),pitch=90,yaw=100,grip='open')\nprint(m)\nm=robot.goto('right',(0.115,-0.200,0.90),pitch=90,yaw=0,grip='open')\nprint(m)\nrobot.look('all',tile=True)",
+      "output": "Move left: at (-0.000, -0.300, 0.899) pitch 90 yaw 100 roll 0  ±1 mm 0°  6 steps (line)  [586 steps left]\nMove left: at (-0.250, -0.250, 0.950) pitch 90 yaw 100 roll 0  ±0 mm 0°  14 steps (line)  [572 steps left]\nMove right: at (0.115, -0.200, 0.900) pitch 90 yaw 0 roll 0  ±0 mm 0°  18 steps (line)  [554 steps left]\n[picture attached: head, left_wrist, right_wrist, side by side]"
+    },
+    {
+      "turn": 18,
+      "step_before": 146,
+      "step_after": 167,
+      "seconds": 5.53,
+      "code": "# TRIGGER: right gripper is open above the right block; left arm is lifted clear.\nm = robot.goto('right', (0.115, -0.200, 0.783), pitch=90, yaw=0, grip='open')\nprint(m)\ng = robot.gripper('right', 'close')\nprint(g)\nif g.holding and 0.025 < g.width_m < 0.05:\n    m = robot.goto('right', (0.115, -0.200, 0.883), pitch=90, yaw=0, grip='close')\n    print(m)\n    robot.look('head')",
+      "output": "Move right: at (0.115, -0.200, 0.784) pitch 90 yaw 0 roll 0  ±1 mm 0°  7 steps (line)  [547 steps left]\nGrip right: closed on something ~4.6 cm wide (holding)  7 steps  [540 steps left]\nMove right: at (0.114, -0.200, 0.883) pitch 90 yaw 0 roll 0  ±1 mm 0°  7 steps (line)  [533 steps left]"
+    },
+    {
+      "turn": 19,
+      "step_before": 167,
+      "step_after": 192,
+      "seconds": 7.01,
+      "code": "# Carry the lifted right block to the vacated left mat, then lower to its mat height.\nm = robot.goto('right', (-0.115, -0.200, 0.883), pitch=90, yaw=0, grip='close')\nprint(m)\nm = robot.goto('right', (-0.115, -0.200, 0.785), pitch=90, yaw=0, grip='close')\nprint(m)\nrobot.look('head', crop=(220, 250, 420, 360), zoom=3)",
+      "output": "Move right: at (-0.114, -0.202, 0.881) pitch 86 yaw 0 roll 0  ±3 mm 4°  17 steps (line)  [516 steps left]\n  note: exact pose out of reach; going to the closest reachable pose (4 mm, 4° off); it tilts what it holds by 4°\nMove right: at (-0.116, -0.201, 0.786) pitch 90 yaw 0 roll 0  ±2 mm 0°  8 steps (line)  [508 steps left]\n[picture attached: head (crop)]"
+    }
+  ]
+}

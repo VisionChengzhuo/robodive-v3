@@ -1,0 +1,482 @@
+{
+  "title": "RoboDojo Official — Long-Horizon Sequential Sorting Win (3x In-Motion Pre-Arrival S1 + 7x CAG + Visual Replan Rejection)",
+  "benchmark": "RoboDojo Official (34 tasks, max_turns=80, Pure RGB depth=False, $0 Cloud Local 27B S1+S2)",
+  "instruction": "Observe the object placement order, remember it, then place the corresponding objects into the basket in the same order.",
+  "outcome": {
+    "success": true,
+    "wall_clock_s": 779.3,
+    "sim_steps": 1175,
+    "end_reason": "episode_over"
+  },
+  "telemetry_summary": {
+    "cag_hits": 7,
+    "cag_hits_contingency": 6,
+    "cag_hits_fresh": 1,
+    "cag_wall_saved_s": 32.968,
+    "inmotion_pre_s1_hits": 3,
+    "early_live_s2_hits": 0,
+    "early_live_s2_wall_saved_s": 6.449,
+    "action_bok_calls": 26,
+    "action_bok_ok": 26
+  },
+  "highlighted_turns": [
+    22,
+    23,
+    24,
+    37,
+    38,
+    39,
+    55,
+    56,
+    57
+  ],
+  "timeline_events": [
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 22,
+      "t_start": 275.8001,
+      "t_end": 290.4642,
+      "t_rel_s": 290.4642,
+      "dur_s": 14.6641,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 22,
+      "t_start": 290.4764,
+      "t_end": 293.1105,
+      "t_rel_s": 293.1123,
+      "dur_s": 2.6341,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 22,
+      "t_start": 293.1142,
+      "t_end": 294.4014,
+      "t_rel_s": 294.4042,
+      "dur_s": 1.2872,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 22,
+      "t_start": 294.4047,
+      "t_end": 295.4525,
+      "t_rel_s": 295.455,
+      "dur_s": 1.0478,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 22,
+      "t_start": 295.4575,
+      "t_end": 297.5595,
+      "t_rel_s": 297.5613,
+      "dur_s": 2.102,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s1",
+      "event": "inmotion_pre_s1_hit",
+      "turn_seq": 23,
+      "t_start": 296.3933,
+      "t_end": 297.0973,
+      "t_rel_s": 297.8528,
+      "latency_ms": 703.95,
+      "post_arrival_wait_ms": 0.0,
+      "wall_saved_s": 0.704,
+      "pool_size_raw": 1,
+      "chosen_id": "cag-0053-s0",
+      "decision": "hit_contingency",
+      "conf": 0.7549,
+      "margin": 0.5098,
+      "pre_arrival_hit": true
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 23,
+      "t_start": 297.853,
+      "t_end": 297.853,
+      "t_rel_s": 297.853,
+      "dur_s": 0.0,
+      "source": "cag_inmotion_pre_s1"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 23,
+      "t_start": 297.8666,
+      "t_end": 303.9269,
+      "t_rel_s": 303.9292,
+      "dur_s": 6.0603,
+      "source": "cag_inmotion_pre_s1"
+    },
+    {
+      "lane": "s1",
+      "event": "select",
+      "turn_seq": 24,
+      "t_start": 304.0262,
+      "t_end": 304.4474,
+      "t_rel_s": 304.4474,
+      "latency_ms": 421.17,
+      "pool_size_raw": 4,
+      "chosen_id": null,
+      "decision": "replan",
+      "conf": 0.2451,
+      "margin": -0.5098
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 24,
+      "t_start": 304.4491,
+      "t_end": 315.6965,
+      "t_rel_s": 315.6965,
+      "dur_s": 11.2474,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 24,
+      "t_start": 315.7085,
+      "t_end": 317.5092,
+      "t_rel_s": 317.5117,
+      "dur_s": 1.8007,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 24,
+      "t_start": 317.5136,
+      "t_end": 319.5548,
+      "t_rel_s": 319.5561,
+      "dur_s": 2.0412,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 24,
+      "t_start": 319.5566,
+      "t_end": 320.554,
+      "t_rel_s": 320.5557,
+      "dur_s": 0.9973,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 24,
+      "t_start": 320.5571,
+      "t_end": 323.4037,
+      "t_rel_s": 323.4058,
+      "dur_s": 2.8466,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s1",
+      "event": "select",
+      "turn_seq": 37,
+      "t_start": 475.07,
+      "t_end": 475.5125,
+      "t_rel_s": 475.513,
+      "latency_ms": 442.47,
+      "pool_size_raw": 1,
+      "chosen_id": "cag-0145-s0",
+      "decision": "hit_contingency",
+      "conf": 0.8933,
+      "margin": 0.7866
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 37,
+      "t_start": 475.5131,
+      "t_end": 475.5131,
+      "t_rel_s": 475.5131,
+      "dur_s": 0.0,
+      "source": "cag_hit_contingency"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 37,
+      "t_start": 475.5167,
+      "t_end": 481.1655,
+      "t_rel_s": 481.1668,
+      "dur_s": 5.6488,
+      "source": "cag_hit_contingency"
+    },
+    {
+      "lane": "s1",
+      "event": "inmotion_pre_s1_hit",
+      "turn_seq": 38,
+      "t_start": 480.4963,
+      "t_end": 481.2036,
+      "t_rel_s": 481.2208,
+      "latency_ms": 707.31,
+      "post_arrival_wait_ms": 27.66,
+      "wall_saved_s": 0.7004,
+      "pool_size_raw": 3,
+      "chosen_id": "cag-0157-s1",
+      "decision": "hit_fresh",
+      "conf": 0.8176,
+      "margin": 0.6351,
+      "pre_arrival_hit": true
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 38,
+      "t_start": 481.2209,
+      "t_end": 481.2209,
+      "t_rel_s": 481.2209,
+      "dur_s": 0.0,
+      "source": "cag_inmotion_pre_s1"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 38,
+      "t_start": 481.2355,
+      "t_end": 483.3835,
+      "t_rel_s": 483.3849,
+      "dur_s": 2.148,
+      "source": "cag_inmotion_pre_s1"
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 39,
+      "t_start": 490.4634,
+      "t_end": 498.3115,
+      "t_rel_s": 498.3115,
+      "dur_s": 7.8481,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 39,
+      "t_start": 498.3243,
+      "t_end": 499.5716,
+      "t_rel_s": 499.5731,
+      "dur_s": 1.2473,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 39,
+      "t_start": 499.5862,
+      "t_end": 501.6731,
+      "t_rel_s": 501.6751,
+      "dur_s": 2.087,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 55,
+      "t_start": 699.7332,
+      "t_end": 711.2167,
+      "t_rel_s": 711.2167,
+      "dur_s": 11.4835,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 55,
+      "t_start": 711.2332,
+      "t_end": 714.4752,
+      "t_rel_s": 714.4766,
+      "dur_s": 3.242,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 55,
+      "t_start": 714.478,
+      "t_end": 715.8697,
+      "t_rel_s": 715.8707,
+      "dur_s": 1.3917,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 55,
+      "t_start": 715.8712,
+      "t_end": 716.9813,
+      "t_rel_s": 716.9829,
+      "dur_s": 1.1101,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 55,
+      "t_start": 716.9861,
+      "t_end": 719.3324,
+      "t_rel_s": 719.3334,
+      "dur_s": 2.3462,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s1",
+      "event": "inmotion_pre_s1_hit",
+      "turn_seq": 56,
+      "t_start": 717.9559,
+      "t_end": 718.5047,
+      "t_rel_s": 719.3972,
+      "latency_ms": 548.8,
+      "post_arrival_wait_ms": 0.0,
+      "wall_saved_s": 0.5488,
+      "pool_size_raw": 1,
+      "chosen_id": "cag-0284-s0",
+      "decision": "hit_contingency",
+      "conf": 0.9241,
+      "margin": 0.8483,
+      "pre_arrival_hit": true
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 56,
+      "t_start": 719.3973,
+      "t_end": 719.3973,
+      "t_rel_s": 719.3973,
+      "dur_s": 0.0,
+      "source": "cag_inmotion_pre_s1"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 56,
+      "t_start": 719.4133,
+      "t_end": 723.0276,
+      "t_rel_s": 723.0293,
+      "dur_s": 3.6142,
+      "source": "cag_inmotion_pre_s1"
+    },
+    {
+      "lane": "s1",
+      "event": "select",
+      "turn_seq": 57,
+      "t_start": 724.0401,
+      "t_end": 724.0401,
+      "t_rel_s": 724.0401,
+      "latency_ms": 0.0,
+      "pool_size_raw": 1,
+      "chosen_id": null,
+      "decision": "empty",
+      "conf": 0.0,
+      "margin": 0.0
+    },
+    {
+      "lane": "s0",
+      "event": "cell",
+      "turn_seq": 57,
+      "t_start": 727.5551,
+      "t_end": 736.0688,
+      "t_rel_s": 736.0688,
+      "dur_s": 8.5137,
+      "source": "live_s2_bok"
+    },
+    {
+      "lane": "s0",
+      "event": "motion",
+      "turn_seq": 57,
+      "t_start": 736.0847,
+      "t_end": 739.2192,
+      "t_rel_s": 739.2206,
+      "dur_s": 3.1345,
+      "source": "live_s2_bok"
+    }
+  ],
+  "robot_cells": [
+    {
+      "turn": 22,
+      "step_before": 574,
+      "step_after": 607,
+      "seconds": 7.09,
+      "code": "m=robot.goto('right',(0.320,-0.065,0.87),pitch=90,yaw=-90,grip='open')\nprint(m)\nm=robot.goto('right',(0.320,-0.065,0.784),pitch=90,yaw=-90,grip='open')\nprint(m)\ng=robot.gripper('right','close'); print(g)\nif g.holding:\n    m=robot.goto('right',(0.320,-0.065,0.94),pitch=90,yaw=-90); print(m)",
+      "output": "Move right: at (0.320, -0.065, 0.870) pitch 90 yaw 90 roll 0  ±0 mm 0°  13 steps (line)  [1013 steps left]\n  note: fingers turned half a turn (the same grasp for an empty gripper), so the wrist camera sees upside down: pass yaw=90 from now on - once the gripper closes, yaw=-90 is taken as yaw=90 (with roll=0 too, it turns the wrist half a turn)\nMove right: at (0.320, -0.065, 0.785) pitch 90 yaw 90"
+    },
+    {
+      "turn": 23,
+      "step_before": 607,
+      "step_after": 633,
+      "seconds": 6.08,
+      "code": "# TRIGGER: The watch grasp is complete and the right hand has lifted clear.\nm=robot.goto('right',(-0.10,-0.25,0.94),pitch=90,yaw=-90,grip='close')\nprint(m)",
+      "output": "Move right: short of target — at (-0.098, -0.251, 0.936) pitch 85 yaw 90 roll 0, 5 mm / 5° from (-0.100, -0.250, 0.940) pitch 90 yaw 90 roll 0  26 steps  [967 steps left]\n  note: kept the fingers' heading, yaw 90: yaw -90 names the same grasp half a turn round, and turning there would take what it holds half a turn round (with roll=0 too, it turns)\n  note: exact pose out of reach; going to the clo"
+    },
+    {
+      "turn": 24,
+      "step_before": 633,
+      "step_after": 664,
+      "seconds": 7.7,
+      "code": "# TRIGGER: Watch remains held; move to a clear central transfer spot away from the phone.\nm=robot.goto('right',(-0.10,-0.35,0.93),pitch=90,yaw=90,grip='close')\nprint(m)\nm=robot.goto('right',(-0.10,-0.35,0.799),pitch=90,yaw=90,grip='close')\nprint(m)\nif m.ok:\n    print(robot.gripper('right','open'))\n    print(robot.goto('right',(-0.10,-0.35,0.94),pitch=90,yaw=90,grip='open'))",
+      "output": "Move right: at (-0.100, -0.350, 0.930) pitch 90 yaw 90 roll 0  ±0 mm 0°  8 steps (line)  [959 steps left]\nMove right: at (-0.100, -0.350, 0.799) pitch 90 yaw 90 roll 0  ±0 mm 0°  9 steps (line)  [950 steps left]\nGrip right: open 1.00 (gap ~8.9 cm)  5 steps  [945 steps left]\nMove right: at (-0.100, -0.350, 0.939) pitch 89 yaw 90 roll 0  ±1 mm 1°  9 steps (line)  [936 steps left]\n  note: exact pose "
+    },
+    {
+      "turn": 37,
+      "step_before": 812,
+      "step_after": 837,
+      "seconds": 5.65,
+      "code": "# TRIGGER: The watch is held after the lift; carry it above the policy basket.\nm=robot.goto('left',(-0.398,-0.103,0.94),pitch=90,yaw=17,grip='close')\nprint(m)",
+      "output": "Move left: at (-0.398, -0.103, 0.940) pitch 90 yaw 17 roll 0  ±0 mm 0°  25 steps (line)  [763 steps left]"
+    },
+    {
+      "turn": 38,
+      "step_before": 837,
+      "step_after": 846,
+      "seconds": 2.16,
+      "code": "# TRIGGER: The watch remains between the left fingers during the carry.\nm=robot.goto('left',(-0.398,-0.103,0.81),pitch=90,yaw=17,grip='close')\nprint(m)",
+      "output": "Move left: at (-0.398, -0.103, 0.810) pitch 90 yaw 17 roll 0  ±0 mm 0°  9 steps (line)  [754 steps left]"
+    },
+    {
+      "turn": 39,
+      "step_before": 846,
+      "step_after": 861,
+      "seconds": 3.36,
+      "code": "# TRIGGER: The watch is lowered inside the basket; release it before lifting away.\ng=robot.gripper('left','open'); print(g)\nm=robot.goto('left',(-0.398,-0.103,0.96),pitch=90,yaw=17,grip='open')\nprint(m)\nrobot.look('left_wrist')",
+      "output": "Grip left: open 1.00 (gap ~8.9 cm)  6 steps  [748 steps left]\nMove left: at (-0.398, -0.103, 0.959) pitch 90 yaw 17 roll 0  ±1 mm 0°  9 steps (line)  [739 steps left]\n[picture attached: left_wrist]"
+    },
+    {
+      "turn": 55,
+      "step_before": 1085,
+      "step_after": 1121,
+      "seconds": 8.1,
+      "code": "m=robot.goto('left',(-0.199,-0.149,0.88),pitch=90,yaw=-35,grip='open')\nprint(m)\nm=robot.goto('left',(-0.199,-0.149,0.786),pitch=90,yaw=-35,grip='open')\nprint(m)\nif m.ok:\n    g=robot.gripper('left','close'); print(g)\n    if g.holding:\n        m=robot.goto('left',(-0.199,-0.149,0.94),pitch=90,yaw=-35,grip='close'); print(m)",
+      "output": "Move left: at (-0.199, -0.149, 0.880) pitch 90 yaw -35 roll 0  ±0 mm 0°  15 steps (line)  [500 steps left]\nMove left: at (-0.199, -0.149, 0.787) pitch 90 yaw -35 roll 0  ±1 mm 0°  6 steps (line)  [494 steps left]\nGrip left: closed on something ~4.3 cm wide (holding)  5 steps  [489 steps left]\nMove left: at (-0.199, -0.149, 0.940) pitch 90 yaw -35 roll 0  ±0 mm 0°  10 steps (line)  [479 steps left]"
+    },
+    {
+      "turn": 56,
+      "step_before": 1121,
+      "step_after": 1136,
+      "seconds": 3.63,
+      "code": "# TRIGGER: The gold car is held after the lift; carry it above the policy basket.\nm=robot.goto('left',(-0.398,-0.103,0.94),pitch=90,yaw=-35,grip='close')\nprint(m)",
+      "output": "Move left: at (-0.398, -0.103, 0.940) pitch 90 yaw -35 roll 0  ±0 mm 0°  15 steps (line)  [464 steps left]"
+    },
+    {
+      "turn": 57,
+      "step_before": 1136,
+      "step_after": 1149,
+      "seconds": 3.14,
+      "code": "# TRIGGER: The gold car is held above the basket; lower, release, and lift clear.\nm=robot.goto('left',(-0.398,-0.103,0.825),pitch=90,yaw=-35,grip='close')\nprint(m)\nif m.ok:\n    g=robot.gripper('left','open'); print(g)\n    m=robot.goto('left',(-0.398,-0.103,0.95),pitch=90,yaw=-35,grip='open')\n    print(m)",
+      "output": "Move left: BLOCKED — at (-0.398, -0.100, 0.832) pitch 89 yaw -35 roll 0, 8 mm / 1° from (-0.398, -0.103, 0.825) pitch 90 yaw -35 roll 0  13 steps  [451 steps left]\n  note: the arm lags its command by 8 mm, held up from below: something is in the way (touching an object or the table?)"
+    }
+  ]
+}

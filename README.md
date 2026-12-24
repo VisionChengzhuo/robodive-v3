@@ -239,3 +239,8 @@ For upstream simulator setup (MuJoCo / LIBERO-Pro 2.0 / Isaac Sim / RoboDojo), s
 - Built cleanly on top of [HexaFuture/HexaShell](https://github.com/HexaFuture/HexaShell) with `0` lines modified in upstream `hexashell/`.
 | `RTC_CAG_INMOTION_PRE_S1` | `0` | Set `1` to pre-launch fast local `S1` in the final `~0.6s` of motion for `<1 ms` post-arrival candidate commit |
 | `RTC_CAG_INMOTION_VISUAL_PREEMPT` | `0` | Set `1` to enable throttled high-confidence (`>=0.85`, `streak >= 2`) mid-motion visual anomaly watchdog |
+
+
+## Sample Trajectories
+
+See [`examples/sample_trajectories/`](examples/sample_trajectories/README.md) for verbatim verified winning execution traces.
