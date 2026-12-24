@@ -1303,3 +1303,190 @@ def test_inmotion_pre_s1_invalid_overlay_explicit_reject_bucket() -> None:
         assert "pre_s1_replan_or_low_conf" not in tel["inmotion_pre_s1_reject_hist"]
     finally:
         eng.close()
+
+def test_pick_endpoint_rotates_tied_admission_and_respects_load() -> None:
+    """`_pick_endpoint` MUST rotate tied `(waiting, running)` endpoints evenly
+    (25/25/25/25 across 4 endpoints) instead of piling onto `eps[0]`, while strictly
+    preferring lower `(waiting, running)` load when imbalanced and isolating NaN/errors."""
+    from collections import Counter
+    from robodive_v3.cag_engine import ContinuousS2Scheduler, SlotSpec
+    from robodive_v3.cag_pool import CAGTimelineLogger, CandidatePool
+
+    eps = [
+        "http://127.0.0.1:18700/v1/chat/completions",
+        "http://127.0.0.1:18701/v1/chat/completions",
+        "http://127.0.0.1:18702/v1/chat/completions",
+        "http://127.0.0.1:18703/v1/chat/completions",
+    ]
+    fast_eps = [
+        "http://127.0.0.1:18800/v1/chat/completions",
+        "http://127.0.0.1:18801/v1/chat/completions",
+    ]
+
+    class _FakeAdmission:
+        def __init__(
+            self,
+            loads: Dict[str, tuple[Any, Any]],
+            *,
+            raise_err: bool = False,
+            raise_urls: Optional[set[str]] = None,
+        ) -> None:
+            self.loads = loads
+            self.raise_err = raise_err
+            self.raise_urls = raise_urls or set()
+
+        def waiting(self, url: str) -> Any:
+            if self.raise_err or url in self.raise_urls:
+                raise RuntimeError("admission down")
+            return self.loads.get(url, (0.0, 0.0))[0]
+
+        def running(self, url: str) -> Any:
+            if self.raise_err or url in self.raise_urls:
+                raise RuntimeError("admission down")
+            return self.loads.get(url, (0.0, 0.0))[1]
+
+    slot_main = SlotSpec(
+        slot_id=0,
+        branch_type="live_fresh_fast",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=384,
+        allow_fast_nominal_override=False,
+        scenario_label="live_fresh_fast",
+    )
+    slot_fast = SlotSpec(
+        slot_id=1,
+        branch_type="contingency_nominal",
+        enable_thinking=False,
+        reasoning_effort=None,
+        max_tokens=384,
+        allow_fast_nominal_override=True,
+        scenario_label="nominal",
+    )
+
+    adm = _FakeAdmission({u: (0.0, 0.0) for u in eps + fast_eps})
+    cfg = CAGConfig(
+        enabled=True,
+        fast_nominal_bases=tuple(fast_eps),
+        fast_nominal_model="fast-model",
+        fast_nominal_api_key="FAST_KEY",
+    )
+    tl = CAGTimelineLogger()
+    sched = ContinuousS2Scheduler(
+        cfg,
+        CandidatePool(cfg, tl),
+        tl,
+        endpoints=eps,
+        model="sensenova-roborosi-27b",
+        api_key="EMPTY",
+        admission=adm,
+    )
+    try:
+        # 1) 100 tied (0, 0) calls -> exact 25/25/25/25 distribution
+        counts_zero = Counter(sched._pick_endpoint(slot_main)[0] for _ in range(100))
+        assert counts_zero == {u: 25 for u in eps}
+
+        # 2) 100 tied non-zero (1, 2) calls -> exact 25/25/25/25 distribution
+        adm.loads = {u: (1.0, 2.0) for u in eps}
+        counts_nonzero = Counter(sched._pick_endpoint(slot_main)[0] for _ in range(100))
+        assert counts_nonzero == {u: 25 for u in eps}
+
+        # 3) Strictly imbalanced load -> ALWAYS picks lowest (waiting, running) regardless of cursor
+        adm.loads = {
+            eps[0]: (2.0, 1.0),
+            eps[1]: (0.0, 3.0),
+            eps[2]: (0.0, 1.0),
+            eps[3]: (1.0, 0.0),
+        }
+        counts_imb = Counter(sched._pick_endpoint(slot_main)[0] for _ in range(40))
+        assert counts_imb == {eps[2]: 40}
+
+        # 4) Two tied lowest-load endpoints (eps[1] & eps[3]) -> balanced 50/50 split across tied winners
+        adm.loads = {
+            eps[0]: (1.0, 0.0),
+            eps[1]: (0.0, 1.0),
+            eps[2]: (0.0, 2.0),
+            eps[3]: (0.0, 1.0),
+        }
+        counts_partial = Counter(sched._pick_endpoint(slot_main)[0] for _ in range(100))
+        assert counts_partial == {eps[1]: 50, eps[3]: 50}
+
+        # 5) NaN / bool load guard -> non-finite or bool never breaks stable sort or beats finite endpoints
+        adm.loads = {
+            eps[0]: (float("nan"), 0.0),
+            eps[1]: (True, 0.0),
+            eps[2]: (0.0, 0.0),
+            eps[3]: (0.0, 0.0),
+        }
+        counts_nan = Counter(sched._pick_endpoint(slot_main)[0] for _ in range(100))
+        assert counts_nan == {eps[2]: 50, eps[3]: 50}
+
+        # 6) Admission exception fallback -> clean round-robin rotation across all 4 endpoints
+        adm.raise_err = True
+        counts_err = Counter(sched._pick_endpoint(slot_main)[0] for _ in range(100))
+        assert counts_err == {u: 25 for u in eps}
+
+        # 7) Alternating main + fast-nominal calls -> separate per-pool cursors prevent parity aliasing
+        adm.raise_err = False
+        adm.loads = {u: (0.0, 0.0) for u in eps + fast_eps}
+        main_alt = Counter()
+        fast_alt = Counter()
+        for _ in range(40):
+            u_m, m_m, k_m = sched._pick_endpoint(slot_main)
+            assert m_m == "sensenova-roborosi-27b" and k_m == "EMPTY"
+            main_alt[u_m] += 1
+            u_f, m_f, k_f = sched._pick_endpoint(slot_fast)
+            assert m_f == "fast-model" and k_f == "FAST_KEY"
+            fast_alt[u_f] += 1
+        assert main_alt == {u: 10 for u in eps}
+        assert fast_alt == {u: 20 for u in fast_eps}
+
+        # 8) R2 guard: Negative load MUST be rejected (never monopolize dispatch)
+        adm.loads = {
+            eps[0]: (-1.0, 0.0),
+            eps[1]: (0.0, -5.0),
+            eps[2]: (1.0, 0.0),
+            eps[3]: (1.0, 0.0),
+        }
+        counts_neg = Counter(sched._pick_endpoint(slot_main)[0] for _ in range(40))
+        assert counts_neg == {eps[2]: 20, eps[3]: 20}
+
+        # 9) R2 guard: Half-malformed `(0, NaN)/(0, True)/(0, inf)` MUST NOT beat valid `(1, 0)`
+        adm.loads = {
+            eps[0]: (0.0, float("nan")),
+            eps[1]: (0.0, True),
+            eps[2]: (0.0, float("inf")),
+            eps[3]: (1.0, 0.0),
+        }
+        counts_half = Counter(sched._pick_endpoint(slot_main)[0] for _ in range(20))
+        assert counts_half == {eps[3]: 20}
+
+        # 10) R2 guard: Single-endpoint admission exception MUST NOT disable load selection for healthy peers
+        adm.raise_err = False
+        adm.raise_urls = {eps[0]}
+        adm.loads = {
+            eps[0]: (0.0, 0.0),
+            eps[1]: (2.0, 0.0),
+            eps[2]: (0.0, 1.0),
+            eps[3]: (3.0, 0.0),
+        }
+        counts_iso = Counter(sched._pick_endpoint(slot_main)[0] for _ in range(20))
+        assert counts_iso == {eps[2]: 20}
+        adm.raise_urls = set()
+
+        # 11) R2 guard: Alternating partial ties [A, B] -> [B, C] -> ZERO starvation of A, B, or C!
+        counts_alt_tie = Counter()
+        for step in range(60):
+            if step % 2 == 0:
+                # [eps[0], eps[1]] tied at (0, 0)
+                adm.loads = {eps[0]: (0.0, 0.0), eps[1]: (0.0, 0.0), eps[2]: (2.0, 0.0), eps[3]: (2.0, 0.0)}
+            else:
+                # [eps[1], eps[2]] tied at (0, 0)
+                adm.loads = {eps[0]: (2.0, 0.0), eps[1]: (0.0, 0.0), eps[2]: (0.0, 0.0), eps[3]: (2.0, 0.0)}
+            counts_alt_tie[sched._pick_endpoint(slot_main)[0]] += 1
+        assert sum(counts_alt_tie.values()) == 60
+        assert all(19 <= counts_alt_tie[u] <= 21 for u in (eps[0], eps[1], eps[2]))
+        assert counts_alt_tie[eps[3]] == 0
+    finally:
+        sched.close()
+

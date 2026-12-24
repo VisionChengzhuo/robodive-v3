@@ -1073,6 +1073,10 @@ class ContinuousS2Scheduler:
         self._req_seq = 0
         self._rr_slot_cursor = 0
         self._rr_ep_cursor = 0
+        self._ep_lru_seq = 0
+        self._ep_last_used: Dict[int, int] = {}
+        self._fast_nom_ep_lru_seq = 0
+        self._fast_nom_ep_last_used: Dict[int, int] = {}
         self._last_spawn_ts = 0.0
         self._last_spawn_obs_epoch = -1
         self._inflight: Dict[str, _InFlightRecord] = {}
@@ -2292,8 +2296,15 @@ class ContinuousS2Scheduler:
                     self._thread = None
 
     def _pick_endpoint(self, slot: SlotSpec) -> Tuple[str, str, str]:
-        """Return `(endpoint_url, model_name, api_key)` respecting admission load and credential isolation."""
-        if slot.allow_fast_nominal_override and self._fast_nom_endpoints and self._fast_nom_model:
+        """Return `(endpoint_url, model_name, api_key)` respecting admission load and credential isolation.
+
+        Score each endpoint individually (isolating exceptions and rejecting negative,
+        boolean, or non-finite load values whenever any valid endpoint exists), then break ties
+        among minimum-load endpoints via per-pool LRU `last_used` sequence numbers so tied
+        endpoints spread evenly with zero starvation even under alternating partial-tie sets.
+        """
+        use_fast_nom = bool(slot.allow_fast_nominal_override and self._fast_nom_endpoints and self._fast_nom_model)
+        if use_fast_nom:
             eps = self._fast_nom_endpoints
             model = self._fast_nom_model
             key = self._fast_nom_api_key
@@ -2305,22 +2316,47 @@ class ContinuousS2Scheduler:
             return "", model, key
         if len(eps) == 1:
             return eps[0], model, key
+        eps_list = list(eps)
+        candidate_indices = list(range(len(eps_list)))
         if self._admission is not None:
-            try:
-                ranked = sorted(
-                    eps,
-                    key=lambda u: (
-                        float(self._admission.waiting(u) or 0.0),
-                        float(self._admission.running(u) or 0.0),
-                    ),
-                )
-                return ranked[0], model, key
-            except Exception:
-                pass
+            def _parse_load(raw: Any) -> Optional[float]:
+                if raw is None:
+                    return 0.0
+                if isinstance(raw, bool):
+                    return None
+                val = float(raw)
+                if not math.isfinite(val) or val < 0.0:
+                    return None
+                return val
+
+            valid_scored: List[Tuple[int, Tuple[float, float]]] = []
+            for idx, u in enumerate(eps_list):
+                try:
+                    w = _parse_load(self._admission.waiting(u))
+                    r = _parse_load(self._admission.running(u))
+                except Exception:
+                    continue
+                if w is not None and r is not None:
+                    valid_scored.append((idx, (w, r)))
+            if valid_scored:
+                min_load = min(lk for _, lk in valid_scored)
+                candidate_indices = [idx for idx, lk in valid_scored if lk == min_load]
         with self._state_lock:
-            idx = self._rr_ep_cursor % len(eps)
-            self._rr_ep_cursor += 1
-        return eps[idx], model, key
+            if use_fast_nom:
+                chosen_idx = min(
+                    candidate_indices,
+                    key=lambda idx: (self._fast_nom_ep_last_used.get(idx, 0), idx),
+                )
+                self._fast_nom_ep_lru_seq += 1
+                self._fast_nom_ep_last_used[chosen_idx] = self._fast_nom_ep_lru_seq
+            else:
+                chosen_idx = min(
+                    candidate_indices,
+                    key=lambda idx: (self._ep_last_used.get(idx, 0), idx),
+                )
+                self._ep_lru_seq += 1
+                self._ep_last_used[chosen_idx] = self._ep_lru_seq
+        return eps_list[chosen_idx], model, key
 
     def _active_phase_slots(self, snap: LiveObsSnapshot) -> Tuple[SlotSpec, ...]:
         """CAG Dual-Speed (`CAG_DUAL_SPEED=1`) or CAG Phase-Conditioned (`CAG_PHASE_MATRIX=1`) slot matrix."""
