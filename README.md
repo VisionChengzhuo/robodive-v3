@@ -58,13 +58,18 @@ Standard turn-based robot coding agents freeze the robot for `6–16s` on every 
   <img src="assets/robodive_v3_multieffort_cag_timeline.svg" alt="Multi-Effort Thinking BoK + Streaming-Join CAG Multi-Lane Real-Trace Timelines (LIBERO-10 & Dual-Arm RoboDojo)" width="100%">
 </p>
 
+<p align="center">
+  <img src="assets/robodive_v3_inmotion_s1_timeline.svg" alt="Real-Trace In-Motion Pre-Arrival Visual S1 Discrimination & 54.5 ms Cross-Turn Motion Continuity (Dual-Arm RoboDojo)" width="100%">
+</p>
+
 > **Interactive 7-Swimlane Real-Trace Inspector**: Open [`assets/robodive_v3_visual_switch_timeline.html`](assets/robodive_v3_visual_switch_timeline.html) locally in any browser to inspect zoomed real-run `S0` motion blocks, 5 concurrent `S2` async slots (`nominal` / `fresh RGB` / `misalign`), `S1` visual switching diamonds, and `Best-of-K` visual overrule events directly from raw run logs.
 
 - **Real-Trace Continuous Pipeline (Matched LIBERO-10 Episode)**: On `LIBERO-10 Task 5 BASE` (*"pick up the book and place it in the back compartment of the caddy"*), Native HexaShell times out at `618.5s`, whereas **Hyper-Fluid CAG** chains **`7` live CAG hits** with `182 ms` local `27B` Delta-S1 to win in **`106.3s` (`5.82×` faster)**.
 - **Verified Live Visual Trajectory Switching (100% Real Logs, Zero Synthetic Data)**:
   - **CAG Non-Nominal Live Visual Switches**: Across Official `339/339` LIBERO-Pro 2.0, **`41.7% (230/552)`** of executed CAG hits switched away from the pre-predicted nominal branch based on fresh RGB frames (**`223` `live_fresh_fast` (`40.4%`)** + **`7` `contingency_misalign` (`1.3%`)**).
   - **Best-of-K Visual Overrules**: `S1` visually overruled the fastest candidate `cand_0` in favor of a better parallel trajectory in **`16.4% (253/1,544)`** of LIBERO-339 BoK decisions and **`13.5% (111/821)`** of RoboDojo-34 BoK decisions (e.g., `stack_blocks` WIN in `153.7s` with `5/9` BoK visual overrules, such as overriding `p(C0)=3.3% → C2 p=96.1%` in `434 ms`).
-  - **Fluidity Gains**: Hyper-Fluid CAG cuts median inter-motion gap `gap_p50` to **`3.81s`** (`46.2% < 2.0s`, `552` hits) on LIBERO-339 and **`0.681s`** (`4.8×` smoother, `51.6% < 2.0s`) on dual-arm RoboDojo-34.
+  - **Real-Trace In-Motion Visual S1 Discrimination (Zero-Wait Post-Arrival Handoff)**: On dual-arm RoboDojo, **Pre-Arrival In-Motion S1** fires local `27B` visual selection *before* the arm stops moving — completing `384.0 ms` before arrival on `fill_pen_holder` for a **`0.0 ms` post-arrival wait and `54.5 ms` cross-turn motion gap (`conf = 0.978`)**, and hiding `722.7 ms` of S1 inference inside motion on winning `arrange_largest_number` for a **`152.1 ms` cross-turn `live_fresh_fast` switch (`conf = 0.881`)**, alongside `1,942` calibrated mid-motion visual watchdog checks with `0` errors and `0` false preemptions.
+- **Fluidity Gains**: Hyper-Fluid CAG cuts median inter-motion gap `gap_p50` to **`3.81s`** (`46.2% < 2.0s`, `552` hits) on LIBERO-339 and **`0.681s`** (`4.8×` smoother, `51.6% < 2.0s`) on dual-arm RoboDojo-34.
 
 ---
 
@@ -156,6 +161,7 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 │   ├── robodive_v3_architecture.svg            # Decoupled S2 / CAG / S1 / System-0 architecture diagram
 │   ├── robodive_v3_timeline.svg                # Real-trace Native HexaShell vs. RoboDive v3 CAG execution timeline
 │   ├── robodive_v3_multieffort_cag_timeline.svg # Multi-effort BoK + streaming-join CAG real-trace timelines (LIBERO-10 & RoboDojo)
+│   ├── robodive_v3_inmotion_s1_timeline.svg     # Real-trace in-motion pre-arrival S1 switching & 54.5 ms gap (RoboDojo)
 │   └── robodive_v3_visual_switch_timeline.html # Interactive 7-swimlane visual-switching & BoK overrule inspector
 ├── robodive_v3/                                # RoboDive v3 Agentic RTC harness (zero edits to upstream)
 │   ├── cag_pool.py                             # Rolling CandidatePool, safety admission, IK/AST checks & telemetry
