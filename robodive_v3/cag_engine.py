@@ -56,12 +56,16 @@ from .cag_pool import (  # noqa: F401 — re-exported for backwards-compatible i
     LiveObsSnapshot,
     MACRO_CHUNK_GUIDANCE,
     MACRO_CHUNK_LIBERO_GUIDANCE,
+    SAFE_MACRO_CHUNK_V2_GUIDANCE,
+    classify_safe_macro_chunk,
+    safe_macro_first_action_compatible,
     _sanitize_effort_tier,
     _ALLOWED_ERROR_NAMES,
     _BLOCKED_RETRACT_BRANCH_TYPES,
     _DEEP_SUBGOAL_BRANCH_TYPES,
     _DEEP_SUBGOAL_MIN_MARGIN_FLOOR,
     _DEEP_SUBGOAL_MIN_PROB_FLOOR,
+    _DEPTH2_BRANCH_TYPES,
     _DEFAULT_ALLOWED_TOOL_NAMES,
     _DetachedPostState,
     _EXPECTED_HOLDING_ELIGIBLE_BRANCHES,
@@ -109,6 +113,7 @@ from .cag_pool import (  # noqa: F401 — re-exported for backwards-compatible i
     _extract_first_goto_xyz,
     _extract_last_goto_xyz,
     _extract_last_goto_xyz_by_arm,
+    _extract_planned_release_arms_from_ast,
     _extract_primary_tool_name,
     _extract_relative_goto_arms,
     _format_active_steps_summary,
@@ -686,10 +691,11 @@ def _derive_slot_effort_tier(slot: SlotSpec) -> str:
 
 
 def _build_bg_effort_mix_slots(cfg: CAGConfig) -> Tuple[SlotSpec, ...]:
-    """CAG (`CAG_BG_EFFORT_MIX=1`): Variable-reasoning-intensity + complementary-role CAG slots.
+    """CAG Track B (`CAG_BG_EFFORT_MIX=1`): Variable-reasoning-intensity + complementary-role CAG slots.
     Eliminates homogeneous clones by pairing ultra-fast low-effort reflex continuation, mid-motion compact-CoT
     fresh-RGB adaptation, directional fine-alignment clearance, and contact-failure recovery."""
-    low_tok = max(64, min(512, int(cfg.bg_effort_low_max_tokens)))
+    min_low_tok = 256 if bool(getattr(cfg, "safe_macro_chunk_v2", False)) else 64
+    low_tok = max(min_low_tok, min(512, int(cfg.bg_effort_low_max_tokens)))
     med_tok = max(128, min(2048, int(cfg.bg_effort_med_max_tokens)))
     use_mid_gate = bool(cfg.mid_motion_dispatch_s > 0.0)
     s0 = SlotSpec(
@@ -946,7 +952,7 @@ _RECOVERY_ONLY_BRANCH_TYPES = frozenset({
 
 
 def _parse_streaming_join_cap_s() -> float:
-    """CAG opt-in env `CAG_STREAMING_JOIN_CAP_S` (default 0.0 = OFF, hard-capped at 2.5s)."""
+    """CAG Track 7.2B opt-in env `CAG_STREAMING_JOIN_CAP_S` (default 0.0 = OFF, hard-capped at 2.5s)."""
     raw = os.environ.get("CAG_STREAMING_JOIN_CAP_S", "")
     if not str(raw).strip():
         return 0.0
@@ -1045,6 +1051,7 @@ class ContinuousS2Scheduler:
         self._state_lock = threading.RLock()
         self._pool_cond = threading.Condition(self._state_lock)
         self._live_snap = LiveObsSnapshot()
+        self._commit_motion_floor_by_key: Dict[Tuple[int, int, int], int] = {}
         self._prev_motion = _PrevMotionContext()
         self._prev_motion_outcome_tuple: Optional[Tuple[Optional[bool], Optional[bool], int, int]] = None
         if hasattr(pool, "_bind_authoritative_outcome_scheduler"):
@@ -1052,13 +1059,13 @@ class ContinuousS2Scheduler:
         self._armed = False  # Armed after Turn 1 completes (preserves Turn-1 Deep-CoT Anchor!)
         self._context_invalidated = False  # Pauses spawning after hard_invalidate until fresh conv arrives!
         self._spawn_paused_for_non_action = False  # CAG: Pauses NEW spawns during zero-motion perception without aborting streaming deep_subgoal_next!
-        self._soft_epoch: int = 0  # guard: Monotonic soft-invalidation epoch blocking racing pre-perception non-deep admissions!
+        self._soft_epoch: int = 0  # ENG-guard: Monotonic soft-invalidation epoch blocking racing pre-perception non-deep admissions!
         self._live_s2_active = False  # Suppresses background spawns while live S2 K=5 is thinking!
         self._cancel_inflight_on_live_s2: bool = _env_bool(
             "CAG_CANCEL_INFLIGHT_ON_LIVE_S2", not bool(cfg.dual_speed_enabled)
         )
         self._cancelled_on_live_s2: int = 0
-        # CAG telemetry & mid-motion fresh-RGB dispatch state (guarded by _state_lock)
+        # CAG Track B telemetry & mid-motion fresh-RGB dispatch state (guarded by _state_lock)
         self._motion_durations_s: List[float] = []
         self._macro_primitives_counts: List[int] = []
         self._active_motion_start_ts: float = 0.0
@@ -1188,7 +1195,7 @@ class ContinuousS2Scheduler:
         self._notify_loop()
 
     def pause_for_live_s2(self) -> None:
-        """v3.9.1 (#698/#701) + CAG (#1038): Suppress background spawns AND (under CAG_CANCEL_INFLIGHT_ON_LIVE_S2)
+        """v3.9.1  + CAG : Suppress background spawns AND (under CAG_CANCEL_INFLIGHT_ON_LIVE_S2)
         immediately cancel obsolete in-flight background CAG streams + bump `_soft_epoch` + drain stale non-deep
         pool entries so live `K=5` BoK racers get 100% uncontended vLLM bandwidth with zero post-cancel admission race!"""
         stale_tasks: List[asyncio.Task[Any]] = []
@@ -1267,7 +1274,7 @@ class ContinuousS2Scheduler:
         pre_pop_guard: Optional[Callable[[], bool]] = None,
         on_pop_commit: Optional[Callable[[], None]] = None,
     ) -> Tuple[Optional[CAGCandidate], LiveObsSnapshot]:
-        """guard & E-guard & CAG guard: Normalize caller inputs & config floats and check external `stop()` strictly
+        """guard & E-guard & CAG guard: Normalize caller inputs & config floats and check external `stop` strictly
         BEFORE locks; enforce `expected_hard_epoch`, `expected_obs_epoch`, and optional `commit_lock`/`pre_pop_guard`
         atomically under `_state_lock -> _pool._lock [-> commit_lock]` so cancellation NEVER destructively pops!"""
         req_id_s = _plain_str(req_id)
@@ -1315,6 +1322,7 @@ class ContinuousS2Scheduler:
                             cand_out = self._pool.consume(
                                 req_id_s,
                                 expected_hard_epoch=snap.hard_epoch,
+                                expected_obs_epoch=snap.obs_epoch,
                                 current_turn_seq=snap.turn_seq,
                                 current_motion_seq=snap.motion_seq,
                                 deadline=dl_f,
@@ -1445,7 +1453,7 @@ class ContinuousS2Scheduler:
         snap: LiveObsSnapshot,
         post_state_info: Optional[Mapping[str, Any]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        """Build `(prev_frame, delta_telemetry)` matching `#804/#806/#807` interface for Delta-Frame S1 (guard: epoch-bound & deep-copied!)."""
+        """Build `(prev_frame, delta_telemetry)` matching `spec` interface for Delta-Frame S1 (guard: epoch-bound & deep-copied!)."""
         with self._state_lock:
             pm = self._prev_motion
         if pm.motion_seq <= 0 or pm.hard_epoch != snap.hard_epoch:
@@ -1580,7 +1588,10 @@ class ContinuousS2Scheduler:
         active_summary: str = "",
         active_actions: Sequence[Mapping[str, Any]] = (),
         committed: bool = False,
-    ) -> LiveObsSnapshot:
+        expected_hard_epoch: Optional[int] = None,
+        expected_turn_seq: Optional[int] = None,
+        expected_committed_seq: Optional[int] = None,
+    ) -> Optional[LiveObsSnapshot]:
         """Update conversation wire & active action; on committed action cells, clear obsolete earlier-turn slots so all C=4 fire fresh!"""
         raw_act = str(active_code or "").strip()
         is_non_action_cell = bool(raw_act and _classify_code_kind(raw_act) != "action")
@@ -1590,6 +1601,38 @@ class ContinuousS2Scheduler:
         loop: Optional[asyncio.AbstractEventLoop] = None
         with self._state_lock:
             prev = self._live_snap
+            # CAG safety guard: Optional atomic `(expected_hard_epoch, expected_turn_seq, expected_committed_seq)`
+            # CAS inside `_state_lock` prevents both hard-invalidation races AND same-turn concurrent commits!
+            if expected_hard_epoch is not None:
+                exp_he_u = _strict_int(expected_hard_epoch)
+                if (
+                    self._closed
+                    or self._context_invalidated
+                    or prev is None
+                    or exp_he_u is None
+                    or int(prev.hard_epoch) != exp_he_u
+                ):
+                    return None
+            if expected_turn_seq is not None:
+                exp_ts_u = _strict_int(expected_turn_seq)
+                if (
+                    self._closed
+                    or self._context_invalidated
+                    or prev is None
+                    or exp_ts_u is None
+                    or int(prev.turn_seq) != exp_ts_u
+                ):
+                    return None
+            if expected_committed_seq is not None:
+                exp_cs_u = _strict_int(expected_committed_seq)
+                if (
+                    self._closed
+                    or self._context_invalidated
+                    or prev is None
+                    or exp_cs_u is None
+                    or int(prev.committed_seq) != exp_cs_u
+                ):
+                    return None
             new_committed = prev.committed_seq + (1 if committed else 0)
             clear_outcome_ucc = bool(committed or int(turn_seq) != prev.turn_seq)
             snap = LiveObsSnapshot(
@@ -1624,6 +1667,15 @@ class ContinuousS2Scheduler:
                 last_motion_outcome_seq=(0 if clear_outcome_ucc else prev.last_motion_outcome_seq),
             )
             self._live_snap = snap
+            if committed and self._cfg.depth2_chain_enabled:
+                ckey_m = (int(snap.hard_epoch), int(snap.turn_seq), int(snap.committed_seq))
+                self._commit_motion_floor_by_key.pop(ckey_m, None)
+                self._commit_motion_floor_by_key[ckey_m] = int(prev.motion_seq)
+                while len(self._commit_motion_floor_by_key) > 64:
+                    oldest_cm = next(iter(self._commit_motion_floor_by_key))
+                    if oldest_cm == ckey_m:
+                        break
+                    self._commit_motion_floor_by_key.pop(oldest_cm, None)
             if is_committed_action:
                 n_prims = len(snap.active_actions)
                 if n_prims == 0 and raw_act:
@@ -1654,7 +1706,7 @@ class ContinuousS2Scheduler:
                 self._mid_motion_dispatched_key = (snap.hard_epoch, snap.turn_seq)
                 self._mid_motion_dispatched_slots.clear()
             if is_committed_action:
-                # v3.9.1 (#698/#701) + CAG: Cancel obsolete earlier-turn slots & flush earlier-turn pool
+                # v3.9.1  + CAG: Cancel obsolete earlier-turn slots & flush earlier-turn pool
                 # while allowing `deep_subgoal_next` to survive across up to `deep_max_turn_age` fast turns!
                 new_ts_i = int(turn_seq)
                 stale_tasks = []
@@ -1816,7 +1868,7 @@ class ContinuousS2Scheduler:
             # CAG: Key macro-cell mid-motion window by `(hard_epoch, turn_seq)` (initialized on Primitive #1 of the turn
             # and preserved across inter-primitive `is_in_motion=False` boundaries and `motion_seq` increments within the same
             # macro-cell; reset ONLY on new turn / perception cell / invalidation).
-            # guard: Anchor `_motion_start_rgb_ts` at max capture ts already present at Primitive #1 start so no pre-motion
+            # ENG-guard: Anchor `_motion_start_rgb_ts` at max capture ts already present at Primitive #1 start so no pre-motion
             # RGB frame can ever satisfy `cam_ts > _motion_start_rgb_ts`.
             mono_now = time.monotonic()
             if bool(snap.is_in_motion):
@@ -1867,11 +1919,35 @@ class ContinuousS2Scheduler:
         self._notify_loop()
         return snap
 
-    def invalidate_hard(self, reason: str) -> int:
-        """Hard invalidation: bump hard_epoch, pause spawns until fresh conv arrives, drain pool atomically, cancel stale."""
+    def invalidate_hard(
+        self,
+        reason: str,
+        *,
+        expected_hard_epoch: Optional[int] = None,
+        expected_turn_seq: Optional[int] = None,
+        expected_committed_seq: Optional[int] = None,
+    ) -> int:
+        """Hard invalidation: bump hard_epoch, pause spawns until fresh conv arrives, drain pool atomically, cancel stale.
+        When any `expected_*` CAS kwarg is supplied, atomically skips invalidation under `_state_lock` if the scheduler
+        has already advanced to newer authoritative state."""
         safe_reason = _sanitize_status_reason(reason)
         with self._state_lock:
+            exp_he_inv = _strict_int(expected_hard_epoch) if expected_hard_epoch is not None else None
+            exp_ts_inv = _strict_int(expected_turn_seq) if expected_turn_seq is not None else None
+            exp_cs_inv = _strict_int(expected_committed_seq) if expected_committed_seq is not None else None
+            bad_cas_inv = (
+                (expected_hard_epoch is not None and exp_he_inv is None)
+                or (expected_turn_seq is not None and exp_ts_inv is None)
+                or (expected_committed_seq is not None and exp_cs_inv is None)
+            )
             prev = self._live_snap
+            if (
+                bad_cas_inv
+                or (exp_he_inv is not None and int(prev.hard_epoch) != exp_he_inv)
+                or (exp_ts_inv is not None and int(prev.turn_seq) != exp_ts_inv)
+                or (exp_cs_inv is not None and int(prev.committed_seq) != exp_cs_inv)
+            ):
+                return int(prev.hard_epoch)
             new_hard = prev.hard_epoch + 1
             self._live_snap = LiveObsSnapshot(
                 obs_epoch=prev.obs_epoch + 1,
@@ -2071,7 +2147,7 @@ class ContinuousS2Scheduler:
         allowed_branch_prefixes: Optional[Tuple[str, ...]] = None,
         exclude_recovery_only: bool = True,
     ) -> bool:
-        """CAG: True iff >=1 healthy same-epoch/turn/obs-floor NoThink in-flight slot matching
+        """CAG Track 7.2B: True iff >=1 healthy same-epoch/turn/obs-floor NoThink in-flight slot matching
         `allowed_branch_prefixes` has already emitted `first_tok` OR reached elapsed >= 0.5 * median NoThink done dur."""
         now = time.monotonic()
         with self._state_lock:
@@ -2118,7 +2194,7 @@ class ContinuousS2Scheduler:
         allow_fresh: bool = True,
         allow_stale: bool = True,
     ) -> Tuple[int, int]:
-        """CAG guard (guard): Return `(inflight_total, inflight_arriving_within_eta)` filtered by
+        """CAG guard (ENG-guard): Return `(inflight_total, inflight_arriving_within_eta)` filtered by
         same-epoch/turn and consecutive-hit `(allow_fresh, allow_stale)` eligibility under `_state_lock`."""
         now = time.monotonic()
         eff_eta = max(0.0, float(eta_rem_s)) if math.isfinite(float(eta_rem_s)) else 0.0
@@ -2206,7 +2282,7 @@ class ContinuousS2Scheduler:
         exclude_branches: Optional[Set[str]] = None,
         stop: Callable[[], bool] = lambda: False,
     ) -> Tuple[bool, int, float]:
-        """Block up to `timeout_s` waiting for the next healthy in-flight staggered S2 request (NEVER calls `stop()` under lock)."""
+        """Block up to `timeout_s` waiting for the next healthy in-flight staggered S2 request (NEVER calls `stop` under lock)."""
         t0 = time.monotonic()
         start_seq = self.arrival_seq() if after_seq is None else int(after_seq)
         # E-guard: Fail closed on non-finite or non-positive timeout_s!
@@ -2397,9 +2473,9 @@ class ContinuousS2Scheduler:
         now_mono: float,
     ) -> Tuple[bool, bool]:
         """Return `(allowed_now, is_mid_motion_dispatched)` under `_state_lock`.
-        guard: `mid_motion_only` slots NEVER dispatch outside motion (`snap.is_in_motion=False`).
-        guard: Require >=1 valid attachable RGB frame captured strictly after Primitive #1 start (`cam_ts > _motion_start_rgb_ts`) within `max_obs_age_s`.
-        guard: Deduplicate per `(hard_epoch, turn_seq)` unconditionally (even when `rolling_live_fresh=True`)."""
+        ENG-guard: `mid_motion_only` slots NEVER dispatch outside motion (`snap.is_in_motion=False`).
+        ENG-guard: Require >=1 valid attachable RGB frame captured strictly after Primitive #1 start (`cam_ts > _motion_start_rgb_ts`) within `max_obs_age_s`.
+        ENG-guard: Deduplicate per `(hard_epoch, turn_seq)` unconditionally (even when `rolling_live_fresh=True`)."""
         mmd_s = float(self._cfg.mid_motion_dispatch_s)
         is_fresh_slot = bool(sl.mid_motion_only or sl.branch_type.startswith("live_fresh"))
         if mmd_s <= 0.0 or not is_fresh_slot:
@@ -2415,7 +2491,7 @@ class ContinuousS2Scheduler:
         elapsed = max(0.0, float(now_mono) - self._active_motion_start_ts)
         if elapsed < target_delay:
             return False, False
-        # guard: Require >=1 valid attachable RGB image captured STRICTLY AFTER Primitive #1 start (`cam_ts > _motion_start_rgb_ts`)
+        # ENG-guard: Require >=1 valid attachable RGB image captured STRICTLY AFTER Primitive #1 start (`cam_ts > _motion_start_rgb_ts`)
         # and within `[0, max_obs_age_s]` of `now_mono` (never consume dedup on pre-motion or stale/empty frames!).
         max_age = float(self._cfg.max_obs_age_s)
         fresh_cam_found = False
@@ -2571,7 +2647,7 @@ class ContinuousS2Scheduler:
                 or _ends_with_unresolved_tool_call(snap.conv_wire)
             ):
                 return
-            # guard & guard: Re-sample monotonic clock under lock & revalidate phase + mid-motion gate (zero TOCTOU!)
+            # guard & ENG-guard: Re-sample monotonic clock under lock & revalidate phase + mid-motion gate (zero TOCTOU!)
             now_final = time.monotonic()
             if slot not in self._active_phase_slots(snap):
                 return
@@ -2606,7 +2682,7 @@ class ContinuousS2Scheduler:
             self._inflight[req_id] = rec
             self._inflight_slots.add(slot.slot_id)
             self._inflight_samples.append(len(self._inflight))
-            # guard: Assign rec.task BEFORE releasing _state_lock so invalidate_hard() can NEVER miss cancelling it!
+            # guard: Assign rec.task BEFORE releasing _state_lock so invalidate_hard can NEVER miss cancelling it!
             task = asyncio.create_task(self._run_slot_request(client, rec, slot, snap, ep_url, model_name, api_key))
             rec.task = task
             active_tasks.add(task)
@@ -2638,7 +2714,7 @@ class ContinuousS2Scheduler:
         msgs: List[Dict[str, Any]] = [copy.deepcopy(dict(m)) for m in snap.conv_wire]
         tool_name = _extract_primary_tool_name(snap.tools)
 
-        # Synthetic Turn-(t-1) anti-replay guard (#85/#93 + v3.9.1 #700 §2):
+        # Synthetic Turn-(t-1) anti-replay guard (spec + v3.9.1 spec §2):
         # Skipped on post-motion fast-track replan (`skip_synthetic_turn=True`) where Turn-(t-1) is already in conv_wire!
         raw_code = "" if skip_synthetic_turn else str(snap.active_code or "").strip()
         injected_synthetic = False
@@ -2670,6 +2746,10 @@ class ContinuousS2Scheduler:
                     branch_type=slot.branch_type,
                     active_code=snap.active_code,
                     allow_planned_release=bool(self._cfg.allow_planned_release_handoff),
+                    single_arm_topology=bool(
+                        self._cfg.single_arm_topology
+                        and (self._cfg.allow_planned_release_handoff or self._cfg.depth2_chain_enabled)
+                    ),
                 )
                 steps_summary, n_phys_steps = _format_active_steps_summary(snap.active_actions, exp_h, exp_arms_h)
                 if not slot.branch_type.startswith("live_fresh"):
@@ -2687,7 +2767,7 @@ class ContinuousS2Scheduler:
                         snap.active_actions,
                         snap.tcp_xyz,
                     )
-                    # v3.9.2 (#722 / guard) + CAG Dual-Speed: Hypothetical completion phrasing strictly on nominal/grasp_ok/deep_subgoal_next!
+                    # v3.9.2 (spec / guard) + CAG Dual-Speed: Hypothetical completion phrasing strictly on nominal/grasp_ok/deep_subgoal_next!
                     if slot.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES and n_phys_steps > 0 and steps_summary:
                         status_txt += (
                             f"\nHypothetical nominal completion of ALL {n_phys_steps} step(s) in this cell: {steps_summary}. "
@@ -2763,7 +2843,9 @@ class ContinuousS2Scheduler:
             if ledger_txt:
                 state_lines.append(ledger_txt)
         state_lines.append(slot.scenario_prompt)
-        if self._cfg.macro_chunk_libero:
+        if self._cfg.safe_macro_chunk_v2:
+            state_lines.append(SAFE_MACRO_CHUNK_V2_GUIDANCE.strip())
+        elif self._cfg.macro_chunk_libero:
             state_lines.append(MACRO_CHUNK_LIBERO_GUIDANCE.strip())
         elif self._cfg.macro_chunk:
             state_lines.append(MACRO_CHUNK_GUIDANCE)
@@ -2771,7 +2853,7 @@ class ContinuousS2Scheduler:
         parts: List[Dict[str, Any]] = [{"type": "text", "text": "\n".join(state_lines)}]
         now_img = time.monotonic()
         included_cam_ts: List[float] = []
-        # #119/#120 + CAG: Do NOT attach pre-motion RGB on fast NoThink contingency slots with synthetic completion;
+        # spec + CAG: Do NOT attach pre-motion RGB on fast NoThink contingency slots with synthetic completion;
         # DO attach live RGB on `live_fresh_*` and CAG deep reasoning slots (`deep_subgoal_next`, `deep_grasp_fail`, `deep_blocked_retract`).
         attach_live_rgb = (
             slot.branch_type.startswith("live_fresh")
@@ -2848,11 +2930,16 @@ class ContinuousS2Scheduler:
             if slot.temperature is not None
             else (0.4 if slot.branch_type.startswith("live_fresh") else 0.2)
         )
+        _is_d2_slot_tok = (
+            slot.branch_type in _DEPTH2_BRANCH_TYPES and int(getattr(self._cfg, "depth2_max_tokens", 0) or 0) > 0
+        )
         eff_max_tokens = (
             max(64, int(slot.max_tokens))
-            if (slot.enable_thinking or self._cfg.bg_effort_mix_enabled)
+            if (slot.enable_thinking or self._cfg.bg_effort_mix_enabled or _is_d2_slot_tok)
             else max(64, min(int(slot.max_tokens), int(self._cfg.bg_max_tokens)))
         )
+        if self._cfg.safe_macro_chunk_v2 and not slot.enable_thinking and not _is_d2_slot_tok:
+            eff_max_tokens = max(256, eff_max_tokens)
         payload: Dict[str, Any] = {
             "model": model_name,
             "messages": msgs,
@@ -3220,6 +3307,10 @@ class ContinuousS2Scheduler:
                 branch_type=slot.branch_type,
                 active_code=snap.active_code,
                 allow_planned_release=bool(self._cfg.allow_planned_release_handoff),
+                single_arm_topology=bool(
+                    self._cfg.single_arm_topology
+                    and (self._cfg.allow_planned_release_handoff or self._cfg.depth2_chain_enabled)
+                ),
             )
 
             cand_kind = _classify_code_kind(code) if code else "action"
@@ -3468,6 +3559,7 @@ class ContinuousS1Consumer:
         self._consec_cap_resets = 0
         self._s1_calls = 0
         self._s1_errors = 0
+        self._safe_macro_tiebreak_wins = 0
         self._s1_latencies_ms: List[float] = []
         self._wall_saved_s = 0.0
         self._pre_arrival_s1_hook: Optional[Callable[..., Optional[CAGSelectionResult]]] = None
@@ -3655,6 +3747,8 @@ class ContinuousS1Consumer:
     def _required_thresholds(self, chosen: CAGCandidate, *, outcome_matched: bool = False) -> Tuple[float, float]:
         if chosen.branch_type in _FAST_NOMINAL_BRANCH_TYPES:
             return self._cfg.min_prob, self._cfg.min_margin
+        if chosen.branch_type in _DEPTH2_BRANCH_TYPES and self._cfg.depth2_chain_enabled:
+            return self._cfg.min_prob, self._cfg.min_margin
         if chosen.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES:
             return (
                 max(_DEEP_SUBGOAL_MIN_PROB_FLOOR, float(self._cfg.deep_subgoal_min_prob)),
@@ -3662,7 +3756,7 @@ class ContinuousS1Consumer:
             )
         if chosen.is_fresh:
             return self._cfg.live_fresh_min_prob, self._cfg.live_fresh_min_margin
-        # CAG/CAG: Deterministically outcome-matched physical recovery slots (`deep_grasp_fail`/`contingency_grasp_fail`
+        # CAG: Deterministically outcome-matched physical recovery slots (`deep_grasp_fail`/`contingency_grasp_fail`
         # on `holding==False`, `deep_blocked_retract`/`contingency_blocked_retract` on `blocked or not reached`)
         # use calibrated recovery floors (`>=0.70 / >=0.30`, default `0.75 / 0.35`).
         if outcome_matched and chosen.branch_type in _OUTCOME_GATED_RECOVERY_BRANCHES:
@@ -3698,7 +3792,7 @@ class ContinuousS1Consumer:
             if eff_deadline is None:
                 return CAGSelectionResult(hit=False, decision="deadline_expired")
 
-        # v3.9.2 (#716/#717): Do not log misleading S1 "empty" events when CAG was intentionally paused on a perception turn!
+        # v3.9.2 : Do not log misleading S1 "empty" events when CAG was intentionally paused on a perception turn!
         if self._scheduler.is_context_invalidated and self._pool.size() == 0:
             if self._pre_arrival_s1_hook is not None:
                 # Fail closed & clear any stale Pre-Arrival S1 handle immediately on invalidation!
@@ -3817,7 +3911,7 @@ class ContinuousS1Consumer:
         joined_inflight = False
         wait_join_s = 0.0
 
-        # guard & guard + CAG/CAG Adaptive ETA-Aware `join_wait`:
+        # guard & guard + CAG Adaptive ETA-Aware `join_wait`:
         # When `CAG_ADAPTIVE_JOIN=1` and a healthy same-epoch slot is mid-decode, extend join_wait up to
         # `clamp(L_s2_p75 - oldest_age + 0.35s, cfg.join_wait_s, min(adaptive_join_max_s, 0.35 * est_live_s2_s))`;
         # if NO healthy slot is in-flight (and no lost arrival), return `empty` IMMEDIATELY (zero dead-wait!).
@@ -4210,34 +4304,134 @@ class ContinuousS1Consumer:
         s1_ms = max(0.0, (t_s1_end - t_s1_start) * 1000.0)
         self._s1_latencies_ms.append(s1_ms)
 
-        # 4. Evaluate S1 verdict
+        # 4. Evaluate S1 verdict (with optional CAG accuracy-preserving safe-macro tiebreak)
         if choice in opt_by_key:
-            chosen = opt_by_key[choice]
             merged_chk = _merge_authoritative_snap_state(snap, _detach_post_state_info(post_state_info))
-            outcome_matched = False
-            if merged_chk is not None:
+
+            def _cand_outcome_matched(cand_obj: CAGCandidate) -> bool:
+                if merged_chk is None:
+                    return False
                 eff_h_chk, eff_arms_h_chk = merged_chk[0], merged_chk[1]
-                if chosen.branch_type in _GRASP_FAIL_BRANCH_TYPES:
-                    outcome_matched = (
+                if cand_obj.branch_type in _GRASP_FAIL_BRANCH_TYPES:
+                    return (
                         snap.motion_seq > 0
-                        and chosen.motion_seq == snap.motion_seq
-                        and chosen.hard_epoch == selection_hard_epoch
-                        and _grasp_fail_outcome_matched(chosen, eff_h_chk, eff_arms_h_chk)
+                        and cand_obj.motion_seq == snap.motion_seq
+                        and cand_obj.hard_epoch == selection_hard_epoch
+                        and _grasp_fail_outcome_matched(cand_obj, eff_h_chk, eff_arms_h_chk)
                     )
-                elif chosen.branch_type in _BLOCKED_RETRACT_BRANCH_TYPES:
+                if cand_obj.branch_type in _BLOCKED_RETRACT_BRANCH_TYPES:
                     m_blk_v, m_rch_v, orig_he_v, orig_ms_v = _unpack_authenticated_motion_outcome(motion_outcome)
-                    outcome_matched = (
+                    return (
                         snap.motion_seq > 0
-                        and chosen.motion_seq == snap.motion_seq
+                        and cand_obj.motion_seq == snap.motion_seq
                         and orig_he_v is not None
                         and orig_he_v == selection_hard_epoch
-                        and orig_he_v == chosen.hard_epoch
+                        and orig_he_v == cand_obj.hard_epoch
                         and orig_ms_v is not None
                         and orig_ms_v == snap.motion_seq
                         and _blocked_retract_outcome_matched(m_blk_v, m_rch_v)
                     )
+                return False
+
+            chosen = opt_by_key[choice]
+            outcome_matched = _cand_outcome_matched(chosen)
             req_prob, req_margin = self._required_thresholds(chosen, outcome_matched=outcome_matched)
-            if conf >= req_prob and margin >= req_margin:
+            tiebreak_passed = False
+            tb_margin = float(self._cfg.safe_macro_chunk_tiebreak_margin)
+            if self._cfg.safe_macro_chunk_v2 and tb_margin > 0.0 and len(opt_by_key) >= 2:
+                top_safe, top_n = classify_safe_macro_chunk(chosen.code)
+                want_promote_macro = (not top_safe) and top_n == 1
+                want_rescue_macro = top_safe and not (conf >= req_prob and margin >= req_margin)
+                if (want_promote_macro or want_rescue_macro) and conf >= 0.40:
+                    raw_probs_tb = getattr(verdict, "probs", None)
+                    clean_probs_tb: Dict[str, float] = {}
+                    probs_ok_tb = isinstance(raw_probs_tb, Mapping)
+                    if probs_ok_tb:
+                        for pk, pv in raw_probs_tb.items():
+                            if type(pk) is not str or isinstance(pv, bool) or not isinstance(pv, (int, float)):
+                                probs_ok_tb = False
+                                break
+                            try:
+                                fv = float(pv)
+                            except (TypeError, ValueError, OverflowError):
+                                probs_ok_tb = False
+                                break
+                            if not (math.isfinite(fv) and 0.0 <= fv <= 1.0):
+                                probs_ok_tb = False
+                                break
+                            nk = pk.strip().lower()
+                            if not nk or nk in clean_probs_tb:
+                                probs_ok_tb = False
+                                break
+                            clean_probs_tb[nk] = fv
+                    expected_keys_tb = set(opt_by_key.keys()) | {"none_replan"}
+                    if (
+                        probs_ok_tb
+                        and set(clean_probs_tb.keys()) == expected_keys_tb
+                        and abs(sum(clean_probs_tb.values()) - 1.0) <= 1e-3
+                        and choice in clean_probs_tb
+                        and abs(clean_probs_tb[choice] - conf) <= 1e-6
+                        and conf >= max(clean_probs_tb.values()) - 1e-9
+                    ):
+                        p_none_tb = clean_probs_tb["none_replan"]
+                        if p_none_tb <= 0.20:
+                            if want_promote_macro:
+                                best_alt_key: Optional[str] = None
+                                best_alt_sort: Optional[Tuple[float, int, str]] = None
+                                for alt_k, alt_c in opt_by_key.items():
+                                    if alt_k == choice:
+                                        continue
+                                    p_alt = clean_probs_tb[alt_k]
+                                    if p_alt < 0.40 or p_alt < (conf - tb_margin - 1e-9):
+                                        continue
+                                    alt_safe, alt_n = classify_safe_macro_chunk(alt_c.code)
+                                    if not alt_safe:
+                                        continue
+                                    # guard: Only pool probability mass when first physical primitive is verified compatible!
+                                    if not safe_macro_first_action_compatible(chosen.code, chosen.actions, alt_c.code, alt_c.actions):
+                                        continue
+                                    alt_om = _cand_outcome_matched(alt_c)
+                                    alt_rp, alt_rm = self._required_thresholds(alt_c, outcome_matched=alt_om)
+                                    comb_p = conf + p_alt
+                                    other_p = [v for k, v in clean_probs_tb.items() if k not in (choice, alt_k)]
+                                    max_other = max(other_p) if other_p else 0.0
+                                    if comb_p >= max(req_prob, alt_rp) and (comb_p - max_other) >= max(req_margin, alt_rm):
+                                        sort_k = (p_alt, -abs(alt_n - 3), alt_k)
+                                        if best_alt_sort is None or sort_k > best_alt_sort:
+                                            best_alt_sort = sort_k
+                                            best_alt_key = alt_k
+                                if best_alt_key is not None:
+                                    chosen = opt_by_key[best_alt_key]
+                                    choice = best_alt_key
+                                    conf = clean_probs_tb[best_alt_key]
+                                    other_all = [v for k, v in clean_probs_tb.items() if k != best_alt_key]
+                                    margin = conf - (max(other_all) if other_all else 0.0)
+                                    outcome_matched = _cand_outcome_matched(chosen)
+                                    req_prob, req_margin = self._required_thresholds(chosen, outcome_matched=outcome_matched)
+                                    tiebreak_passed = True
+                            else:
+                                # Case B (symmetry rescue): top-1 is already a verified safe 2-4 prim macro
+                                # whose margin was split solely by a compatible tied clean 1-prim micro stub.
+                                for alt_k, alt_c in opt_by_key.items():
+                                    if alt_k == choice:
+                                        continue
+                                    p_alt = clean_probs_tb[alt_k]
+                                    if p_alt < 0.40 or p_alt < (conf - tb_margin - 1e-9):
+                                        continue
+                                    alt_safe, alt_n = classify_safe_macro_chunk(alt_c.code)
+                                    if alt_safe or alt_n != 1:
+                                        continue
+                                    if not safe_macro_first_action_compatible(chosen.code, chosen.actions, alt_c.code, alt_c.actions):
+                                        continue
+                                    alt_om = _cand_outcome_matched(alt_c)
+                                    alt_rp, alt_rm = self._required_thresholds(alt_c, outcome_matched=alt_om)
+                                    comb_p = conf + p_alt
+                                    other_p = [v for k, v in clean_probs_tb.items() if k not in (choice, alt_k)]
+                                    max_other = max(other_p) if other_p else 0.0
+                                    if comb_p >= max(req_prob, alt_rp) and (comb_p - max_other) >= max(req_margin, alt_rm):
+                                        tiebreak_passed = True
+                                        break
+            if tiebreak_passed or (conf >= req_prob and margin >= req_margin):
                 # guard & E-guard & E-guard: Atomically re-verify pinned `selection_hard_epoch`, `snap.obs_epoch`,
                 # obs_epoch-ordered holding, TTL, and pop candidate under a single `_state_lock -> _pool._lock` critical section!
                 consumed, live_after = self._scheduler.atomic_consume_candidate(
@@ -4291,6 +4485,8 @@ class ContinuousS1Consumer:
 
                 # guard: Update _last_commit_tcp, _last_holding, zero_progress_consec, and CAG hit tiers ONLY on committed hits!
                 with self._lock:
+                    if tiebreak_passed:
+                        self._safe_macro_tiebreak_wins += 1
                     tier_tok = _sanitize_effort_tier(getattr(consumed, "effort_tier", ""))
                     if tier_tok in self._hits_by_effort_tier:
                         self._hits_by_effort_tier[tier_tok] += 1
@@ -4479,6 +4675,7 @@ class ContinuousS1Consumer:
             multi_rounds_snap = int(self._multi_candidate_rounds)
             join_ext_snap = int(self._join_wait_extended)
             stream_join_ext_snap = int(self._streaming_join_extended)
+            safe_macro_tb_snap = int(self._safe_macro_tiebreak_wins)
         tot_hits = self._hits_fresh + self._hits_contingency + self._hits_joined
         p50_ms = (
             round(sorted(self._s1_latencies_ms)[len(self._s1_latencies_ms) // 2], 1)
@@ -4512,6 +4709,7 @@ class ContinuousS1Consumer:
             "cag_consec_cap_resets": self._consec_cap_resets,
             "cag_s1_calls": self._s1_calls,
             "cag_s1_errors": self._s1_errors,
+            "cag_safe_macro_tiebreak_wins": safe_macro_tb_snap,
             "cag_s1_latency_ms": p50_ms,
             "cag_wall_saved_s": round(self._wall_saved_s, 3),
         }
@@ -4540,6 +4738,83 @@ _INMOTION_PRE_S1_REJECT_REASONS: frozenset[str] = frozenset(
         "pre_s1_atomic_consume",
     }
 )
+
+# CAG Track B: Strictly bounded closed allowlist for Depth-2 `planned_end` queue drops.
+_D2_DROP_REASONS: frozenset[str] = frozenset(
+    {
+        "superseded_parent",
+        "parent_not_committed",
+        "parent_non_motion",
+        "parent_exception",
+        "parent_partial_move",
+        "parent_mid_preempt",
+        "parent_switch",
+        "parent_trailing_error",
+        "parent_trailing_perception",
+        "parent_tool_incomplete",
+        "parent_epoch_or_turn",
+        "parent_motion_outcome",
+        "parent_tcp_drift",
+        "parent_holding_mismatch",
+        "ttl_expired",
+        "admit_rejected",
+        "promotion_pending_cancelled",
+        "live_s2_preempt",
+        "engine_closed",
+    }
+)
+
+
+def _d2_xyz_dist(
+    a: Optional[Tuple[float, float, float]], b: Optional[Tuple[float, float, float]]
+) -> Optional[float]:
+    if not (_is_finite_xyz(a) and _is_finite_xyz(b)):
+        return None
+    assert a is not None and b is not None
+    dx = float(a[0]) - float(b[0])
+    dy = float(a[1]) - float(b[1])
+    dz = float(a[2]) - float(b[2])
+    d = math.sqrt(dx * dx + dy * dy + dz * dz)
+    return d if math.isfinite(d) else None
+
+
+@dataclass
+class _Depth2ParentContext:
+    parent_req_id: str
+    parent_code: str
+    parent_actions: Tuple[Dict[str, Any], ...]
+    parent_expected_tcp: Optional[Tuple[float, float, float]]
+    parent_expected_arms_tcp: Optional[Dict[str, Tuple[float, float, float]]]
+    parent_tcp_at_trigger: Optional[Tuple[float, float, float]]
+    parent_arms_tcp_at_trigger: Optional[Dict[str, Tuple[float, float, float]]]
+    parent_holding_at_trigger: Optional[bool]
+    parent_arms_holding_at_trigger: Optional[Dict[str, Optional[bool]]]
+    parent_expected_holding: Optional[bool]
+    parent_expected_arms_holding: Optional[Dict[str, bool]]
+    expected_parent_hard_epoch: int
+    expected_parent_turn_seq: int
+    parent_committed: bool
+    d2_gen: int
+    expected_parent_soft_epoch: int = 0
+    parent_min_motion_seq: int = 0
+    parent_rev: int = 0
+    parent_targeted_arms: frozenset[str] = field(default_factory=frozenset)
+    parent_commit_tcp: Optional[Tuple[float, float, float]] = None
+    parent_commit_arms_tcp: Optional[Dict[str, Tuple[float, float, float]]] = None
+    expected_parent_committed_seq: Optional[int] = None
+    trigger_turn_seq: int = 0
+    trigger_committed_seq: int = -1
+    created_ts: float = field(default_factory=time.monotonic)
+
+
+@dataclass(frozen=True)
+class _Depth2Record:
+    parent_req_id: str
+    d2_gen: int
+    cand: CAGCandidate
+    allowed_tool_names: Tuple[str, ...]
+    soft_epoch: int = 0
+    created_ts: float = field(default_factory=time.monotonic)
 
 
 def _is_plausible_watchdog_rgb_fast(raw: Any) -> bool:
@@ -4576,7 +4851,7 @@ def _normalize_inmotion_watchdog_rgb(raw: Any) -> Any:
 
     Accepts ONLY C-level immutable inputs: `(bytes, (H, W, 3))` raw RGB tuple (reconstructed zero-copy over immutable
     `bytes` via `np.frombuffer`), `bytes` (8-bit RGB PNG/JPEG), or base64 `str`. Rejects ALL `np.ndarray`, RGBA,
-    16-bit PNGs (`bit_depth==8, color_type==2`), depth arrays, truncated JPEGs (`img.load()`), and `bytearray`/`memoryview`!
+    16-bit PNGs (`bit_depth==8, color_type==2`), depth arrays, truncated JPEGs (`img.load`), and `bytearray`/`memoryview`!
     """
     if raw is None:
         return None
@@ -4798,6 +5073,9 @@ class _PreArrivalS1Handle:
     margin: float = 0.0
     s1_start_ts: float = 0.0
     s1_end_ts: float = 0.0
+    d2_cancel_ver: Optional[int] = None
+    origin_turn_seq: Optional[int] = None
+    origin_committed_seq: Optional[int] = None
     s1_elapsed_s: float = 0.0
     error: Optional[str] = None
     timed_out: bool = False
@@ -4857,6 +5135,7 @@ class CAGEngine:
         )
         self._last_cell_source = "live_s2_bok"
         self._last_turn_seq = 0
+        self._last_cell_wm: Tuple[int, int, int] = (-1, -1, -1)
         self._cell_idx = 0
         self._motion_seq = 0
         self._mid_preempt_aborts = 0
@@ -4954,12 +5233,49 @@ class CAGEngine:
         self._watchdog_future: Optional[concurrent.futures.Future[Any]] = None
         self._inmotion_visual_checks = 0
         self._inmotion_visual_preempts = 0
-        # CAGA: O(1) A2 Visual Watchdog calibration telemetry (guarded by leaf `_visual_lock`, zero behavior change!)
+        # CAG: O(1) A2 Visual Watchdog calibration telemetry (guarded by leaf `_visual_lock`, zero behavior change!)
         self._inmotion_visual_ok = 0
         self._inmotion_visual_timeouts = 0
         self._inmotion_visual_errors = 0
         self._inmotion_visual_max_p_anom = 0.0
         self._inmotion_visual_p_anom_ge_50 = 0
+
+        # CAG Track B: Opt-in Depth-2 `planned_end` speculative queue chaining (dedicated leaf lock `_d2_lock`!).
+        # Quarantine storage is STRICTLY isolated from `self.pool._entries` until `promote_depth2_if_clean` succeeds!
+        self._d2_lock = threading.Lock()
+        self._d2_closed = False
+        self._d2_gen = 0
+        self._d2_cancel_ver = 0
+        self._d2_committed_watermark: Tuple[int, int] = (-1, -1)
+        self._d2_terminal_watermark: Tuple[int, int] = (-1, -1)
+        self._d2_executed_parent_by_turn: Dict[Tuple[int, int], Tuple[str, str, int]] = {}
+        self._d2_reserved_cver: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        self._d2_promoted_ids: "collections.deque[Tuple[str, str, int, int, int]]" = collections.deque()
+        self._d2_promoted_id_set: Set[Tuple[str, str, int, int, int]] = set()
+        self._d2_revoke_only_promoted_ids: "collections.deque[Tuple[str, str, int, int, int]]" = collections.deque()
+        self._d2_revoke_only_promoted_id_set: Set[Tuple[str, str, int, int, int]] = set()
+        self._d2_revoked_commits_q: "collections.deque[Tuple[int, int, int]]" = collections.deque()
+        self._d2_revoked_commits: Set[Tuple[int, int, int]] = set()
+        self._d2_ineligible_retired_q: "collections.deque[Tuple[int, int, str, str, int]]" = collections.deque()
+        self._d2_ineligible_retired: Set[Tuple[int, int, str, str, int]] = set()
+        self._d2_ever_promoted_rids_q: "collections.deque[str]" = collections.deque()
+        self._d2_ever_promoted_rids: Set[str] = set()
+        self._d2_seq = 0
+        self._d2_active_parent: Optional[_Depth2ParentContext] = None
+        self._d2_quarantine: Dict[str, List[_Depth2Record]] = {}
+        self._d2_inflight_futures: Dict[str, concurrent.futures.Future[Any]] = {}
+        self._d2_inflight_tasks: Dict[str, Tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = {}
+        self._d2_inflight_stops: Dict[str, threading.Event] = {}
+        self._d2_inflight_spawn_ts: Dict[str, float] = {}
+        self._d2_spawned = 0
+        self._d2_promoted = 0
+        self._d2_dropped_reasons: Dict[str, int] = {}
+        self._d2_hits = 0
+        self._d2_wall_saved_s = 0.0
+        self._d2_failed = 0
+        self._d2_promote_wait_count = 0
+        self._d2_promote_wait_hits = 0
+        self._d2_promote_wait_total_s = 0.0
 
         self.consumer._pre_arrival_s1_hook = self._try_consume_pre_arrival_s1
 
@@ -4990,7 +5306,220 @@ class CAGEngine:
     def _current_turn_seq(self) -> int:
         return int(self.scheduler.latest_snapshot().turn_seq)
 
-    def note_cell_committed(self, *, turn_seq: int, source: str) -> int:
+    def _purge_promoted_ids_locked(
+        self,
+        *,
+        max_wm: Optional[Tuple[int, int]] = None,
+        retain_for_revocation: bool = False,
+    ) -> None:
+        """CAG safety guard: Caller MUST hold `self._d2_lock`. Purge ALL promoted `depth2_chained` keys
+        whose originating parent `(hard_epoch, target_turn_seq - 1) <= max_wm` (or all keys if `max_wm is None`),
+        EVEN IF a consumer already removed the entry from `self.pool` prior to revocation! When `retain_for_revocation=True`
+        (ineligible parent retirement), retain bounded revocation-only auth records so conflicting sibling callbacks still
+        trigger authoritative revocation without allowing execution, hit accounting, or registration."""
+        def _retain_revoke_only(pk: Tuple[str, str, int, int, int]) -> None:
+            if pk not in self._d2_revoke_only_promoted_id_set:
+                self._d2_revoke_only_promoted_ids.append(pk)
+                self._d2_revoke_only_promoted_id_set.add(pk)
+                while len(self._d2_revoke_only_promoted_ids) > 512:
+                    old_rk = self._d2_revoke_only_promoted_ids.popleft()
+                    self._d2_revoke_only_promoted_id_set.discard(old_rk)
+
+        if max_wm is None:
+            if retain_for_revocation:
+                for pk in self._d2_promoted_ids:
+                    _retain_revoke_only(pk)
+            else:
+                self._d2_revoke_only_promoted_ids.clear()
+                self._d2_revoke_only_promoted_id_set.clear()
+            self._d2_promoted_ids.clear()
+            self._d2_promoted_id_set.clear()
+            return
+        kept: "collections.deque[Tuple[str, str, int, int, int]]" = collections.deque()
+        for pk in self._d2_promoted_ids:
+            if (int(pk[2]), int(pk[3]) - 1) <= max_wm:
+                self._d2_promoted_id_set.discard(pk)
+                if retain_for_revocation:
+                    _retain_revoke_only(pk)
+            else:
+                kept.append(pk)
+        self._d2_promoted_ids = kept
+        if not retain_for_revocation and self._d2_revoke_only_promoted_ids:
+            kept_ro: "collections.deque[Tuple[str, str, int, int, int]]" = collections.deque()
+            for rpk in self._d2_revoke_only_promoted_ids:
+                if (int(rpk[2]), int(rpk[3]) - 1) <= max_wm:
+                    self._d2_revoke_only_promoted_id_set.discard(rpk)
+                else:
+                    kept_ro.append(rpk)
+            self._d2_revoke_only_promoted_ids = kept_ro
+
+    def note_cell_committed(
+        self,
+        *,
+        turn_seq: int,
+        source: str,
+        expected_hard_epoch: Optional[int] = None,
+        expected_committed_seq: Optional[int] = None,
+    ) -> int:
+        # CAG safety guard: When `depth2_chain_enabled=True`,
+        # BOTH non-CAG and CAG commits MUST supply originating `expected_hard_epoch` AND `expected_committed_seq`
+        # (never borrowing a newer epoch or committed_seq!), and BOTH paths guard `_last_turn_seq`/`_last_cell_source`
+        # with strictly-increasing 3-tuple `_last_cell_wm = (hard_epoch, turn_seq, committed_seq)`!
+        exp_cseq_nc = _strict_int(expected_committed_seq) if expected_committed_seq is not None else None
+        if self.config.depth2_chain_enabled and not str(source or "").startswith("cag"):
+            if expected_hard_epoch is None:
+                raise ValueError("expected_hard_epoch is required for non-CAG note_cell_committed when depth2_chain_enabled=True")
+            ts_i = _strict_int(turn_seq)
+            exp_he_nc = _strict_int(expected_hard_epoch)
+            nc_auth_ok = False
+            wm_nc_pub: Tuple[int, int, int] = (-1, -1, -1)
+            committed_cell_idx = 0
+            if (
+                ts_i is not None
+                and ts_i > 0
+                and exp_he_nc is not None
+                and exp_he_nc >= 0
+                and exp_cseq_nc is not None
+                and exp_cseq_nc >= 0
+            ):
+                nc_futs: List[concurrent.futures.Future[Any]] = []
+                nc_tasks: List[Tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = []
+                nc_pool_evicted: List[_PoolEntry] = []
+                committed_cell_idx = 0
+                with self.scheduler._state_lock:
+                    live_s = self.scheduler._live_snap
+                    _nc_non_action_ctx_ok = (
+                        live_s is not None
+                        and int(live_s.turn_seq) == ts_i
+                        and bool(str(live_s.active_code or "").strip())
+                        and _classify_code_kind(str(live_s.active_code or "").strip()) != "action"
+                    )
+                    if (
+                        (not self.scheduler._closed)
+                        and ((not self.scheduler._context_invalidated) or _nc_non_action_ctx_ok)
+                        and live_s is not None
+                        and int(live_s.hard_epoch) == exp_he_nc
+                        and ts_i in (int(live_s.turn_seq), int(live_s.turn_seq) + 1)
+                        and int(live_s.committed_seq) == exp_cseq_nc
+                    ):
+                        wm_nc = (int(live_s.hard_epoch), ts_i)
+                        # CAG safety guard: Normalize pre-commit notifications (`ts_i == live_s.turn_seq + 1`) to the
+                        # expected post-commit sequence (`committed_seq + 1`) so pre-commit + post-commit callbacks
+                        # for the same logical cell never double-increment `_cell_idx`!
+                        norm_cseq_nc = int(live_s.committed_seq) + (1 if ts_i == (int(live_s.turn_seq) + 1) else 0)
+                        wm_nc_pub = (int(live_s.hard_epoch), ts_i, norm_cseq_nc)
+                        # CAG safety guard: Decouple metadata watermark deduplication (`_last_cell_wm`) from
+                        # revocation deduplication (`_d2_revoked_commits`) so `wm_nc_pub <= _last_cell_wm` skips ONLY
+                        # metadata/`_cell_idx` publication while still running the `_d2_revoked_commits`-guarded
+                        # revocation block!
+                        with self._meta_lock:
+                            if wm_nc_pub > self._last_cell_wm:
+                                self._cell_idx += 1
+                                self._last_cell_wm = wm_nc_pub
+                                self._last_turn_seq = int(turn_seq)
+                                self._last_cell_source = str(source)
+                            committed_cell_idx = self._cell_idx
+                        nc_auth_ok = True
+                        with self.pool._lock:
+                            with self._d2_lock:
+                                # CAG safety guard: Guard revocation dedup by normalized
+                                # 3-tuple `(hard_epoch, turn_seq, normalized_committed_seq)` so pre-/post-commit
+                                # duplicates for the same commit are idempotent while a genuinely newer same-turn
+                                # commit `(H, T, C+1)` still triggers full authoritative revocation!
+                                if wm_nc_pub not in self._d2_revoked_commits:
+                                    self._d2_revoked_commits_q.append(wm_nc_pub)
+                                    self._d2_revoked_commits.add(wm_nc_pub)
+                                    while len(self._d2_revoked_commits_q) > 512:
+                                        old_rk_nc = self._d2_revoked_commits_q.popleft()
+                                        self._d2_revoked_commits.discard(old_rk_nc)
+                                    self._d2_cancel_ver += 1
+                                    self._record_d2_executed_parent_locked(wm_nc, "", "", -1)
+                                    self._d2_terminal_watermark = max(self._d2_terminal_watermark, wm_nc)
+                                    self._purge_promoted_ids_locked(max_wm=(wm_nc[0], wm_nc[1] + 1))
+                                    nc_pool_evicted = self.pool.drain_depth2_locked(max_wm=(wm_nc[0], wm_nc[1] + 1))
+                                    if nc_pool_evicted:
+                                        self._record_d2_drop_locked("parent_not_committed", len(nc_pool_evicted))
+                                    cur_nc = self._d2_active_parent
+                                    if cur_nc is not None and (
+                                        (
+                                            int(cur_nc.expected_parent_hard_epoch),
+                                            int(cur_nc.expected_parent_turn_seq),
+                                        )
+                                        <= (wm_nc[0], wm_nc[1] + 1)
+                                        or (
+                                            (not cur_nc.parent_committed)
+                                            and int(cur_nc.expected_parent_hard_epoch) == wm_nc[0]
+                                        )
+                                    ):
+                                        distinct_nc: Set[str] = (
+                                            {r.cand.req_id for recs in self._d2_quarantine.values() for r in recs}
+                                            | set(self._d2_inflight_futures.keys())
+                                            | set(self._d2_inflight_tasks.keys())
+                                            | set(self._d2_inflight_stops.keys())
+                                        )
+                                        self._d2_gen += 1
+                                        self._d2_active_parent = None
+                                        self._d2_quarantine.clear()
+                                        for ev in self._d2_inflight_stops.values():
+                                            try:
+                                                ev.set()
+                                            except Exception:
+                                                pass
+                                        self._d2_inflight_stops.clear()
+                                        self._d2_inflight_spawn_ts.clear()
+                                        nc_futs = list(self._d2_inflight_futures.values())
+                                        self._d2_inflight_futures.clear()
+                                        nc_tasks = list(self._d2_inflight_tasks.values())
+                                        self._d2_inflight_tasks.clear()
+                                        if distinct_nc:
+                                            self._record_d2_drop_locked("parent_not_committed", len(distinct_nc))
+                for ev_p in nc_pool_evicted:
+                    self.pool._record_evict(ev_p, "parent_not_committed")
+                self._cancel_d2_handles(nc_futs, nc_tasks)
+            if nc_auth_ok:
+                return committed_cell_idx
+            # CAG safety guard: Reject stale/delayed old-epoch callbacks WITHOUT mutating `_cell_idx`/`_last_turn_seq`!
+            with self._meta_lock:
+                return self._cell_idx
+        if self.config.depth2_chain_enabled:
+            # CAG safety guard: Require BOTH explicit `expected_hard_epoch` AND `expected_committed_seq`
+            # on CAG metadata updates too (never borrowing newer epoch/seq!) and guard with strictly-increasing `_last_cell_wm`!
+            ts_cag = _strict_int(turn_seq)
+            exp_he_cag = _strict_int(expected_hard_epoch) if expected_hard_epoch is not None else None
+            cag_auth_ok = False
+            wm_cag_pub: Tuple[int, int, int] = (-1, -1, -1)
+            if (
+                ts_cag is not None
+                and ts_cag > 0
+                and exp_he_cag is not None
+                and exp_he_cag >= 0
+                and exp_cseq_nc is not None
+                and exp_cseq_nc >= 0
+            ):
+                with self.scheduler._state_lock:
+                    live_sc = self.scheduler._live_snap
+                    if (
+                        (not self.scheduler._closed)
+                        and (not self.scheduler._context_invalidated)
+                        and live_sc is not None
+                        and int(live_sc.hard_epoch) == exp_he_cag
+                        and ts_cag in (int(live_sc.turn_seq), int(live_sc.turn_seq) + 1)
+                        and int(live_sc.committed_seq) == exp_cseq_nc
+                    ):
+                        norm_cseq_cag = int(live_sc.committed_seq) + (1 if ts_cag == (int(live_sc.turn_seq) + 1) else 0)
+                        wm_cag_pub = (int(live_sc.hard_epoch), ts_cag, norm_cseq_cag)
+                        # CAG safety guard: Perform leaf `_meta_lock` watermark check & publication INSIDE
+                        # `scheduler._state_lock` (matching non-CAG path so hard invalidation cannot race!).
+                        with self._meta_lock:
+                            if wm_cag_pub <= self._last_cell_wm:
+                                return self._cell_idx
+                            self._cell_idx += 1
+                            self._last_cell_wm = wm_cag_pub
+                            self._last_turn_seq = int(turn_seq)
+                            self._last_cell_source = str(source)
+                            return self._cell_idx
+            with self._meta_lock:
+                return self._cell_idx
         with self._meta_lock:
             self._cell_idx += 1
             self._last_turn_seq = int(turn_seq)
@@ -5118,7 +5647,7 @@ class CAGEngine:
         }
 
     def predict_likely_miss(self, eta_rem_s: float = 0.0) -> bool:
-        """CAG guard (#1186 contract): Return True iff CAG pool has no ready candidate and no imminent arrival."""
+        """CAG guard (spec contract): Return True iff CAG pool has no ready candidate and no imminent arrival."""
         return bool(self.predict_likely_miss_detail(eta_rem_s=eta_rem_s)["likely_miss"])
 
     def record_in_motion_switch(
@@ -5133,13 +5662,25 @@ class CAGEngine:
     ) -> int:
         """CAG guard: Record a confirmed unified CAG in-motion switch on the timeline & telemetry."""
         self.cancel_pre_arrival_s1("cancel_switch")
+        self.drop_depth2("parent_switch")
         self._reset_inmotion_watchdog("in_motion_switch")
-        with self._meta_lock:
-            self._in_motion_switch_count += 1
-            sw_cnt = self._in_motion_switch_count
-            c_idx = self._cell_idx
-            m_seq = self._motion_seq
-            t_seq = max(self._last_turn_seq, self._current_turn_seq)
+        # CAG safety guard: Preserve exact `bf007c3` read-inside-`_meta_lock` on default-OFF; keep `_meta_lock`
+        # a strict leaf lock when `depth2_chain_enabled` is active!
+        if self.config.depth2_chain_enabled:
+            cur_t_sw = self._current_turn_seq
+            with self._meta_lock:
+                self._in_motion_switch_count += 1
+                sw_cnt = self._in_motion_switch_count
+                c_idx = self._cell_idx
+                m_seq = self._motion_seq
+                t_seq = max(self._last_turn_seq, cur_t_sw)
+        else:
+            with self._meta_lock:
+                self._in_motion_switch_count += 1
+                sw_cnt = self._in_motion_switch_count
+                c_idx = self._cell_idx
+                m_seq = self._motion_seq
+                t_seq = max(self._last_turn_seq, self._current_turn_seq)
         t_now = time.monotonic()
         op_lbl = "in_motion_switch"
         self.timeline.log_s0(
@@ -5168,10 +5709,10 @@ class CAGEngine:
         ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """CAG guard Unified CAG -> In-Motion Monitor Bridge (`CAG_UNIFIED_INMOTION_BRIDGE=1`, default OFF).
-        guard: Fail-closed IK check with exact execution orientation before consumption.
-        guard: Enforced <=0.35s monotonic deadline via owning-loop bridge (NEVER `asyncio.run`).
-        guard: Complete `[0, 1]` probability validation across offered options + `none_replan` & real runner-up margin.
-        guard: Strict strip/lower arm normalization rejecting invalid explicit arm values."""
+        ENG-guard: Fail-closed IK check with exact execution orientation before consumption.
+        ENG-guard: Enforced <=0.35s monotonic deadline via owning-loop bridge (NEVER `asyncio.run`).
+        ENG-guard: Complete `[0, 1]` probability validation across offered options + `none_replan` & real runner-up margin.
+        ENG-guard: Strict strip/lower arm normalization rejecting invalid explicit arm values."""
         if not (self.enabled and self.config.unified_inmotion_bridge):
             return None
         if (
@@ -5182,7 +5723,7 @@ class CAGEngine:
             return None
         act_tgt = (float(active_target[0]), float(active_target[1]), float(active_target[2]))
 
-        # guard: Validate active_angles strictly (exact 3 finite non-bool floats, reject 4-tuples/malformed!)
+        # ENG-guard: Validate active_angles strictly (exact 3 finite non-bool floats, reject 4-tuples/malformed!)
         eff_active_angles: Optional[Tuple[float, float, float]] = None
         if active_angles is not None:
             if (
@@ -5193,7 +5734,7 @@ class CAGEngine:
                 return None
             eff_active_angles = (float(active_angles[0]), float(active_angles[1]), float(active_angles[2]))
 
-        # guard: Normalize arm BEFORE membership check; reject explicitly supplied invalid arm strings!
+        # ENG-guard: Normalize arm BEFORE membership check; reject explicitly supplied invalid arm strings!
         eff_arm: Optional[str] = None
         if arm is not None:
             if not isinstance(arm, str):
@@ -5203,7 +5744,7 @@ class CAGEngine:
                 return None
             eff_arm = norm_arm
 
-        # guard: Fail-closed if no IK checker is configured!
+        # ENG-guard: Fail-closed if no IK checker is configured!
         eff_ik = ik_check_fn if ik_check_fn is not None else self._ik_check_fn
         if not callable(eff_ik):
             return None
@@ -5265,7 +5806,7 @@ class CAGEngine:
             shift_m = math.dist(new_pt, act_tgt)
             if shift_m < 0.015 or shift_m > 0.25:
                 continue
-            # guard: Reject partial/malformed orientation (never silently drop to None!)
+            # ENG-guard: Reject partial/malformed orientation (never silently drop to None!)
             ang_vals = [first.get(k) for k in ("pitch", "yaw", "roll")]
             new_ang: Optional[Tuple[float, float, float]] = None
             if any(v is not None for v in ang_vals):
@@ -5276,7 +5817,7 @@ class CAGEngine:
                     continue
                 new_ang = (float(ang_vals[0]), float(ang_vals[1]), float(ang_vals[2]))
             exec_ang = new_ang if new_ang is not None else eff_active_angles
-            # guard: Explicit fail-closed IK check for exact final `(arm, new_pt, exec_ang)`!
+            # ENG-guard: Explicit fail-closed IK check for exact final `(arm, new_pt, exec_ang)`!
             try:
                 ik_res = eff_ik(new_pt, exec_ang, arm=eff_arm)
             except Exception:
@@ -5306,7 +5847,7 @@ class CAGEngine:
             include_none_replan=True,
         )
 
-        # guard & guard: Enforce STRICT external monotonic deadline via background scheduler loop ONLY!
+        # ENG-guard & ENG-guard: Enforce STRICT external monotonic deadline via background scheduler loop ONLY!
         # Never call sync callables unbounded on main thread, never call unbounded `run_fn`, never call `asyncio.run`,
         # and never apply a `max(0.01, ...)` floor past `deadline_mono`!
         verdict = None
@@ -5358,7 +5899,7 @@ class CAGEngine:
         except Exception:
             return None
 
-        # guard: Hard monotonic deadline enforcement!
+        # ENG-guard: Hard monotonic deadline enforcement!
         if time.monotonic() > deadline_mono:
             return None
 
@@ -5369,7 +5910,7 @@ class CAGEngine:
         if chosen is None or chosen.req_id not in meta_by_id:
             return None
 
-        # guard: Strict probability distribution validation — reject duplicate normalized keys, extra/missing keys,
+        # ENG-guard: Strict probability distribution validation — reject duplicate normalized keys, extra/missing keys,
         # non-finite / out-of-[0,1] values, and invalid total probability mass (`abs(sum - 1.0) > 0.05`)!
         raw_probs = getattr(verdict, "probs", None)
         if not isinstance(raw_probs, Mapping) or not raw_probs:
@@ -5402,7 +5943,7 @@ class CAGEngine:
         if conf < min_p or margin < min_m:
             return None
 
-        # guard: Re-verify IK for exact final `(arm, new_pt, exec_ang)` immediately before atomic consumption!
+        # ENG-guard: Re-verify IK for exact final `(arm, new_pt, exec_ang)` immediately before atomic consumption!
         new_pt, _new_ang, exec_ang = meta_by_id[chosen.req_id]
         try:
             ik_final = eff_ik(new_pt, exec_ang, arm=eff_arm)
@@ -5426,6 +5967,7 @@ class CAGEngine:
             conf=conf,
             between_call=between_call,
         )
+        # CAG safety guard: Preserve `bf007c3` post-switch `cancel_pre_arrival_s1("cancel_switch")` parity!
         self.cancel_pre_arrival_s1("cancel_switch")
         return {
             "action": "switch",
@@ -5468,9 +6010,9 @@ class CAGEngine:
         """CAG guard & guard: Loop-isolated Local-S1 resolver.
 
         Returns `(client, caller_must_close)`:
-        - `for_own_loop=False` (scheduler event loop): caches one `fork_for_loop()` under `_inmotion_lock`
-          (closed in `CAGEngine.close()`); fails closed (`None, False`) if `fork_for_loop()` raises or closed.
-        - `for_own_loop=True` (fallback `asyncio.run()` loop): creates a fresh `fork_for_loop()` per invocation
+        - `for_own_loop=False` (scheduler event loop): caches one `fork_for_loop` under `_inmotion_lock`
+          (closed in `CAGEngine.close`); fails closed (`None, False`) if `fork_for_loop` raises or closed.
+        - `for_own_loop=True` (fallback `asyncio.run` loop): creates a fresh `fork_for_loop` per invocation
           with `caller_must_close=True` so no HTTP client is EVER reused across distinct event loops!
         """
         base_local = self._extract_base_local_s1()
@@ -5647,12 +6189,47 @@ class CAGEngine:
                 return False
             eff_arm = an
 
-        live_snap = self.scheduler.latest_snapshot()
+        # CAG safety guard: Atomically capture BOTH `live_snap` AND originating `_d2_cancel_ver` under strict 1-way
+        # DAG `_state_lock -> _d2_lock` so an authoritative revocation between snapshot capture and launch can NEVER
+        # let pre-revocation Pre-S1 work inherit a post-revocation cancel version!
+        launch_d2_cver: Optional[int] = None
+        launch_origin_ts: Optional[int] = None
+        launch_origin_cseq: Optional[int] = None
+        if self.config.depth2_chain_enabled:
+            with self.scheduler._state_lock:
+                live_snap = self.scheduler._live_snap
+                if live_snap is not None:
+                    launch_origin_ts = int(live_snap.turn_seq)
+                    launch_origin_cseq = int(live_snap.committed_seq)
+                with self._d2_lock:
+                    if self._d2_closed:
+                        return False
+                    launch_d2_cver = int(self._d2_cancel_ver)
+        else:
+            live_snap = self.scheduler.latest_snapshot()
         if live_snap is None:
             return False
         snap = obs_snap if isinstance(obs_snap, LiveObsSnapshot) else live_snap
         if snap.hard_epoch != live_snap.hard_epoch:
             return False
+        # CAG safety guard: When Depth-2 chaining is enabled and caller supplied `obs_snap`, require exact
+        # `(hard_epoch, turn_seq, committed_seq)` parity with `live_snap` before authorizing Depth-2 speculation
+        # (preserving ordinary Pre-S1 when disabled or when only ordinary Pre-S1 runs!).
+        if self.config.depth2_chain_enabled and isinstance(obs_snap, LiveObsSnapshot):
+            snap_he_d2 = _strict_int(getattr(snap, "hard_epoch", None))
+            snap_ts_d2 = _strict_int(getattr(snap, "turn_seq", None))
+            snap_cseq_d2 = _strict_int(getattr(snap, "committed_seq", None))
+            if (
+                snap_he_d2 is None
+                or snap_ts_d2 is None
+                or snap_cseq_d2 is None
+                or snap_he_d2 != int(live_snap.hard_epoch)
+                or snap_ts_d2 != launch_origin_ts
+                or snap_cseq_d2 != launch_origin_cseq
+            ):
+                launch_d2_cver = None
+                launch_origin_ts = None
+                launch_origin_cseq = None
         eff_mseq = int(motion_seq) if (type(motion_seq) is int and motion_seq > 0) else int(live_snap.motion_seq)
         if eff_mseq <= 0:
             return False
@@ -5712,7 +6289,7 @@ class CAGEngine:
         eff_active_code = str(active_code if active_code is not None else snap.active_code or "").strip()
         dedup_key = (int(snap.hard_epoch), eff_mseq)
 
-        # CAGA: O(1) lock-free non-empty pool pre-check BEFORE incrementing launches / locking runner trigger!
+        # CAG: O(1) lock-free non-empty pool pre-check BEFORE incrementing launches / locking runner trigger!
         # Returning False when empty lets runner.py retry 0.15s later if a CAG candidate lands before arrival.
         if not self.pool.has_ready_candidate_fast(expected_hard_epoch=int(snap.hard_epoch)):
             return False
@@ -5759,6 +6336,9 @@ class CAGEngine:
                 arms_holding_at_launch=eff_ah_launch,
                 active_code=eff_active_code,
                 launched_ts=time.monotonic(),
+                d2_cancel_ver=launch_d2_cver,
+                origin_turn_seq=launch_origin_ts,
+                origin_committed_seq=launch_origin_cseq,
             )
             self._pre_s1_handle = handle
             self._pre_s1_hwm = dedup_key
@@ -5917,7 +6497,7 @@ class CAGEngine:
 
                     choice, conf, margin = self.consumer._parse_s1_verdict(verdict)
                     picked = opt_by_key.get(choice)
-                    # guard: Strict probability distribution validation (finite [0,1], exact expected keys, sum~=1.0)
+                    # ENG-guard: Strict probability distribution validation (finite [0,1], exact expected keys, sum~=1.0)
                     raw_probs = getattr(verdict, "probs", None)
                     probs_valid = False
                     if picked is not None and isinstance(raw_probs, Mapping) and raw_probs:
@@ -5947,6 +6527,7 @@ class CAGEngine:
                             conf = norm_p[choice]
                             margin = conf - (max(alt_vals) if alt_vals else 0.0)
                             probs_valid = True
+                    d2_locked_cand: Optional[CAGCandidate] = None
                     with self._inmotion_lock:
                         handle.s1_start_ts = t_s
                         handle.s1_end_ts = t_e
@@ -5960,8 +6541,30 @@ class CAGEngine:
                             handle.selected_cand = picked
                             handle.conf = float(conf)
                             handle.margin = float(margin)
+                            d2_locked_cand = picked
                         else:
                             handle.error = "replan_or_stopped"
+                    if (
+                        d2_locked_cand is not None
+                        and self.config.depth2_chain_enabled
+                        and handle.d2_cancel_ver is not None
+                        and handle.origin_turn_seq is not None
+                        and handle.origin_committed_seq is not None
+                    ):
+                        try:
+                            self.trigger_depth2_for_parent(
+                                d2_locked_cand,
+                                parent_committed=False,
+                                expected_hard_epoch=handle.hard_epoch,
+                                expected_turn_seq=int(snap.turn_seq) + 1,
+                                expected_pre_s1_gen=handle.launch_gen,
+                                pre_s1_stop_event=handle.stop_event,
+                                expected_cancel_ver=handle.d2_cancel_ver,
+                                expected_origin_turn_seq=handle.origin_turn_seq,
+                                expected_origin_committed_seq=handle.origin_committed_seq,
+                            )
+                        except Exception:
+                            pass
                 except (asyncio.TimeoutError, httpx.TimeoutException):
                     t_e = time.monotonic()
                     with self._inmotion_lock:
@@ -6663,7 +7266,7 @@ class CAGEngine:
                             if self._watchdog_gen == my_wd_gen and self._watchdog_motion_seq == motion_seq and self._watchdog_hard_epoch == launched_he:
                                 self._watchdog_streak = 0
                     finally:
-                        # guard: Nested try/finally guarantees `_watchdog_inflight` clears even if `local_s1.close()` raises CancelledError!
+                        # guard: Nested try/finally guarantees `_watchdog_inflight` clears even if `local_s1.close` raises CancelledError!
                         try:
                             if must_close and local_s1 is not None:
                                 await local_s1.close()
@@ -6729,7 +7332,7 @@ class CAGEngine:
                 ):
                     self._watchdog_streak = 0
             return False
-        # guard: Never call `fut.cancel()` while holding `_visual_lock`!
+        # guard: Never call `fut.cancel` while holding `_visual_lock`!
         fut_to_cancel: Optional[concurrent.futures.Future[Any]] = None
         with self._visual_lock:
             if self._watchdog_gen == my_wd_gen:
@@ -6776,6 +7379,7 @@ class CAGEngine:
     def record_mid_preempt(self, *, reason: str, turn_seq: int) -> None:
         """Record a mid-motion fail-fast abort (`CAG_MID_PREEMPT=1`), preserving fresh/recovery pool candidates."""
         self.cancel_pre_arrival_s1("cancel_mid_preempt")
+        self.drop_depth2("parent_mid_preempt")
         self._reset_inmotion_watchdog("mid_preempt")
         safe_r = _sanitize_status_reason(reason)
         with self._meta_lock:
@@ -6813,12 +7417,14 @@ class CAGEngine:
         norm = str(op or "").strip().lower()
         if norm in _HARD_INVALID_PERC_OPS:
             self.cancel_pre_arrival_s1("cancel_non_motion")
+            self.drop_depth2("parent_non_motion")
             self._reset_inmotion_watchdog(f"non_motion:{norm}")
             self.scheduler.invalidate_perception_soft(f"perception_op:{norm}")
             self.consumer.reset_consec()
 
     def on_motion_exception(self, reason: str = "motion_exception") -> None:
         self.cancel_pre_arrival_s1("cancel_exception")
+        self.drop_depth2("parent_exception")
         self._reset_inmotion_watchdog("motion_exception")
         self.scheduler.invalidate_hard(_sanitize_status_reason(reason))
         self.consumer.reset_consec()
@@ -6826,14 +7432,3044 @@ class CAGEngine:
     def on_partial_move(self) -> None:
         """Recoverable partial move (short_of_target / blocked): cancel speculative pre-S1/watchdog while keeping pool."""
         self.cancel_pre_arrival_s1("cancel_other")
+        self.drop_depth2("parent_partial_move")
         self._reset_inmotion_watchdog("partial_move")
         return None
+
+    # ------------------------------------------------------------------
+    # CAG Track B: Opt-in Depth-2 `planned_end` Speculative Chaining
+    # ------------------------------------------------------------------
+    def _record_d2_drop_locked(self, reason: str, count: int = 1) -> None:
+        key = reason if reason in _D2_DROP_REASONS else "parent_epoch_or_turn"
+        n = max(1, int(count))
+        self._d2_dropped_reasons[key] = self._d2_dropped_reasons.get(key, 0) + n
+
+    def _record_d2_executed_parent_locked(
+        self, wm: Tuple[int, int], req_id: str, code: str = "", committed_seq: int = -1
+    ) -> None:
+        """CAG safety guard: Bounded FIFO per-turn authenticated executed parent
+        `(req_id, code, committed_seq)` registry (under `_d2_lock`)."""
+        self._d2_executed_parent_by_turn.pop(wm, None)
+        self._d2_executed_parent_by_turn[wm] = (str(req_id or ""), str(code or "").strip(), int(committed_seq))
+        if int(committed_seq) < 0:
+            self._d2_reserved_cver.pop(wm, None)
+        while len(self._d2_executed_parent_by_turn) > 64:
+            oldest_k = next(iter(self._d2_executed_parent_by_turn))
+            if oldest_k == wm:
+                break
+            self._d2_executed_parent_by_turn.pop(oldest_k, None)
+            self._d2_reserved_cver.pop(oldest_k, None)
+
+    @staticmethod
+    def _cancel_d2_handles(
+        futs: Sequence[concurrent.futures.Future[Any]],
+        tasks: Sequence[Tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]],
+    ) -> None:
+        """CAG safety guard: Cancel both submitted futures AND running asyncio worker tasks outside all locks!"""
+        for fut in futs:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+        for lp, tsk in tasks:
+            try:
+                if (not tsk.done()) and (not lp.is_closed()):
+                    lp.call_soon_threadsafe(tsk.cancel)
+            except Exception:
+                pass
+
+    def _cand_turn_provenance_ok(
+        self, cand: Any, target_turn_seq: int, *, is_d2_override: bool = False
+    ) -> bool:
+        """CAG safety guard: Authenticate candidate `turn_seq` provenance against `target_turn_seq`
+        (strictly enforcing `c_ts == target_turn_seq - 1` for Depth-2 even if mutable `branch_type` was altered!)."""
+        c_ts = _strict_int(getattr(cand, "turn_seq", None))
+        if c_ts is None or c_ts <= 0 or c_ts > target_turn_seq:
+            return False
+        raw_bt = getattr(cand, "branch_type", "")
+        c_bt = raw_bt if (type(raw_bt) is str) else ""
+        # CAG safety guard: Promoted `depth2_chained` entries originate at parent turn `T` and target STRICTLY `T+1`!
+        if is_d2_override or (c_bt in _DEPTH2_BRANCH_TYPES):
+            return c_ts == (target_turn_seq - 1)
+        if c_bt in _DEEP_SUBGOAL_BRANCH_TYPES and self.config.dual_speed_enabled:
+            max_age = max(0, int(self.config.deep_max_turn_age))
+            return (target_turn_seq - c_ts) <= (1 + max_age)
+        return c_ts in (target_turn_seq - 1, target_turn_seq)
+
+    def _retire_if_empty_locked(self, d2_gen: int) -> None:
+        """CAG safety: Centralized empty-wave retirement advancing per-turn `_d2_terminal_watermark` when retiring
+        a committed parent (blocks same-turn resurrection without ever blocking strictly newer turns!)."""
+        if (
+            self._d2_gen == d2_gen
+            and not self._d2_inflight_stops
+            and not self._d2_inflight_futures
+            and not self._d2_inflight_tasks
+            and not self._d2_quarantine
+            and self._d2_active_parent is not None
+        ):
+            if self._d2_active_parent.parent_committed:
+                p_wm = (
+                    int(self._d2_active_parent.expected_parent_hard_epoch),
+                    int(self._d2_active_parent.expected_parent_turn_seq),
+                )
+                self._d2_terminal_watermark = max(self._d2_terminal_watermark, p_wm)
+            self._d2_active_parent = None
+            self._d2_gen += 1
+
+    def _mark_d2_slot_failed_locked(self, req_id: str, d2_gen: int) -> None:
+        # CAG safety guard & safety guard & safety guard: Count failure ONLY if still owned, then retire if empty!
+        if self._d2_gen == d2_gen and req_id in self._d2_inflight_stops:
+            self._d2_inflight_stops.pop(req_id, None)
+            self._d2_inflight_futures.pop(req_id, None)
+            self._d2_inflight_tasks.pop(req_id, None)
+            self._d2_inflight_spawn_ts.pop(req_id, None)
+            self._d2_failed += 1
+            self._retire_if_empty_locked(d2_gen)
+
+    def depth2_quarantine_size(self, parent_req_id: Optional[str] = None) -> int:
+        with self._d2_lock:
+            if parent_req_id is not None:
+                return len(self._d2_quarantine.get(str(parent_req_id), ()))
+            return sum(len(v) for v in self._d2_quarantine.values())
+
+    def drop_depth2(
+        self,
+        reason: str = "parent_epoch_or_turn",
+        *,
+        expected_gen: Optional[int] = None,
+        expected_rev: Optional[int] = None,
+        require_uncommitted: bool = False,
+        bump_cancel_ver: bool = True,
+    ) -> int:
+        """O(1) `replace_from` drop: bump `_d2_cancel_ver` & terminally fence the authenticated live turn (for external
+        invalidations), advance `_d2_gen`, clear quarantined Depth-2 records, and cancel futures."""
+        # CAG safety guard: Zero-overhead default-OFF early return (ZERO lock acquisitions or state mutations when OFF!)
+        if not self.config.depth2_chain_enabled:
+            return 0
+        futs_to_cancel: List[concurrent.futures.Future[Any]] = []
+        tasks_to_cancel: List[Tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = []
+        pool_evicted: List[_PoolEntry] = []
+        dropped_n = 0
+
+        def _drop_under_d2_lock(live_drop_wm: Optional[Tuple[int, int]], *, drain_pool_locked: bool = False) -> int:
+            nonlocal futs_to_cancel, tasks_to_cancel, pool_evicted
+            if expected_gen is not None and self._d2_gen != expected_gen:
+                return 0
+            # CAG safety guard & guard: Scope stale rejections to exact `parent_rev` and `require_uncommitted`!
+            if (
+                expected_rev is not None
+                and self._d2_active_parent is not None
+                and self._d2_active_parent.parent_rev != expected_rev
+            ):
+                return 0
+            if require_uncommitted and self._d2_active_parent is not None and self._d2_active_parent.parent_committed:
+                return 0
+            # CAG safety guard: External invalidations (`bump_cancel_ver=True`) advance `_d2_cancel_ver`,
+            # terminally fence the authenticated live `(hard_epoch, turn_seq)`, AND atomically drain any
+            # already-promoted `depth2_chained` entries `<= live_drop_wm` from `self.pool` (preserving non-Depth-2
+            # pool entries for partial move / mid-preempt recovery!).
+            if bump_cancel_ver:
+                self._d2_cancel_ver += 1
+                if live_drop_wm is not None:
+                    self._d2_terminal_watermark = max(self._d2_terminal_watermark, live_drop_wm)
+            if drain_pool_locked:
+                purge_wm = (live_drop_wm[0], live_drop_wm[1] + 1) if live_drop_wm is not None else None
+                self._purge_promoted_ids_locked(max_wm=purge_wm)
+                pool_evicted = self.pool.drain_depth2_locked(max_wm=live_drop_wm)
+            # CAG safety guard & safety guard: Count actual slot IDs only (never synthesize a fake drop after all slots failed!)
+            distinct_ids: Set[str] = (
+                {r.cand.req_id for recs in self._d2_quarantine.values() for r in recs}
+                | set(self._d2_inflight_futures.keys())
+                | set(self._d2_inflight_tasks.keys())
+                | set(self._d2_inflight_stops.keys())
+            )
+            had_parent = self._d2_active_parent is not None
+            had_committed_wm: Optional[Tuple[int, int]] = (
+                (
+                    int(self._d2_active_parent.expected_parent_hard_epoch),
+                    int(self._d2_active_parent.expected_parent_turn_seq),
+                )
+                if (self._d2_active_parent is not None and self._d2_active_parent.parent_committed)
+                else None
+            )
+            if not distinct_ids and not had_parent:
+                if pool_evicted:
+                    self._record_d2_drop_locked(reason, len(pool_evicted))
+                return len(pool_evicted)
+            self._d2_gen += 1
+            if had_committed_wm is not None:
+                self._d2_terminal_watermark = max(self._d2_terminal_watermark, had_committed_wm)
+            self._d2_active_parent = None
+            self._d2_quarantine.clear()
+            for ev in self._d2_inflight_stops.values():
+                try:
+                    ev.set()
+                except Exception:
+                    pass
+            self._d2_inflight_stops.clear()
+            self._d2_inflight_spawn_ts.clear()
+            futs_to_cancel = list(self._d2_inflight_futures.values())
+            self._d2_inflight_futures.clear()
+            tasks_to_cancel = list(self._d2_inflight_tasks.values())
+            self._d2_inflight_tasks.clear()
+            n_drop = len(distinct_ids) + len(pool_evicted)
+            if n_drop > 0:
+                self._record_d2_drop_locked(reason, n_drop)
+            return n_drop
+
+        if bump_cancel_ver:
+            # Strict 1-way DAG `_state_lock -> pool._lock -> _d2_lock` to atomically authenticate live turn,
+            # fence external invalidation, AND evict any already-promoted `depth2_chained` entries from pool!
+            with self.scheduler._state_lock:
+                live_s = self.scheduler._live_snap
+                live_wm = (
+                    (int(live_s.hard_epoch), int(live_s.turn_seq))
+                    if (live_s is not None and int(live_s.turn_seq) > 0)
+                    else None
+                )
+                with self.pool._lock:
+                    with self._d2_lock:
+                        dropped_n = _drop_under_d2_lock(live_wm, drain_pool_locked=True)
+        else:
+            with self._d2_lock:
+                dropped_n = _drop_under_d2_lock(None, drain_pool_locked=False)
+        for ev_p in pool_evicted:
+            self.pool._record_evict(ev_p, reason)
+        self._cancel_d2_handles(futs_to_cancel, tasks_to_cancel)
+        return dropped_n
+
+    def _retire_d2_wave_for_committed_turn(
+        self,
+        *,
+        hard_epoch: int,
+        turn_seq: int,
+        expected_cancel_ver: int,
+        reason: str = "parent_not_committed",
+        replacing_req_id: Optional[str] = None,
+        replacing_code: Optional[str] = None,
+        replacing_committed_seq: Optional[int] = None,
+    ) -> int:
+        """CAG safety guard: Authenticate `(hard_epoch, turn_seq, committed_seq)` under
+        strict 1-way DAG (`scheduler._state_lock -> pool._lock -> _d2_lock`), advance `_d2_terminal_watermark` +
+        `_d2_gen`, evict any promoted `depth2_chained` entries `<= wm` from `self.pool`, and revoke same-turn parent!"""
+        futs_to_cancel: List[concurrent.futures.Future[Any]] = []
+        tasks_to_cancel: List[Tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = []
+        pool_evicted: List[_PoolEntry] = []
+        dropped_n = 0
+        rep_pair: Optional[Tuple[str, str]] = (
+            (str(replacing_req_id), str(replacing_code or "").strip())
+            if replacing_req_id is not None
+            else None
+        )
+        rep_cseq = _strict_int(replacing_committed_seq) if replacing_committed_seq is not None else None
+        if replacing_committed_seq is not None and rep_cseq is None:
+            return 0
+        with self.scheduler._state_lock:
+            if (
+                self.scheduler._closed
+                or self.scheduler._context_invalidated
+                or self.scheduler._live_snap is None
+                or self.scheduler._live_snap.hard_epoch != hard_epoch
+                or self.scheduler._live_snap.turn_seq != turn_seq
+                or (rep_cseq is not None and int(self.scheduler._live_snap.committed_seq) != rep_cseq)
+            ):
+                return 0
+            live_cseq_ret = int(self.scheduler._live_snap.committed_seq)
+            with self.pool._lock:
+                with self._d2_lock:
+                    if self._d2_closed or self._d2_cancel_ver != expected_cancel_ver:
+                        return 0
+                    wm = (hard_epoch, turn_seq)
+                    prev_exec_rec = self._d2_executed_parent_by_turn.get(wm)
+                    # CAG safety guard: Require exact matching `(req_id, code, committed_seq)` reservation!
+                    rep_triple: Optional[Tuple[str, str, int]] = (
+                        (rep_pair[0], rep_pair[1], rep_cseq if rep_cseq is not None else live_cseq_ret)
+                        if rep_pair is not None
+                        else None
+                    )
+                    if rep_triple is not None and prev_exec_rec != rep_triple:
+                        return 0
+                    same_turn_conflict = (rep_triple is None) and (
+                        wm == self._d2_committed_watermark or prev_exec_rec is not None
+                    )
+                    same_parent_ineligible = (
+                        rep_triple is not None
+                        and prev_exec_rec == rep_triple
+                        and wm > self._d2_committed_watermark
+                        and wm > self._d2_terminal_watermark
+                    )
+                    # CAG safety guard: Keep `_d2_revoked_commits` STRICTLY for completed authoritative revocations
+                    # (which bump `_d2_cancel_ver` and cancel `(H, T+1)` descendants!). Record retired ineligible
+                    # parent identities separately in `_d2_ineligible_retired` so replaying the SAME ineligible parent
+                    # is idempotent WITHOUT suppressing a subsequent authoritative revocation for `(H, T)`!
+                    def _mark_ineligible_retired_locked() -> None:
+                        if rep_triple is not None:
+                            ik = (wm[0], wm[1], rep_triple[0], rep_triple[1], rep_triple[2])
+                            if ik not in self._d2_ineligible_retired:
+                                self._d2_ineligible_retired_q.append(ik)
+                                self._d2_ineligible_retired.add(ik)
+                                while len(self._d2_ineligible_retired_q) > 512:
+                                    old_ik = self._d2_ineligible_retired_q.popleft()
+                                    self._d2_ineligible_retired.discard(old_ik)
+
+                    if same_turn_conflict or same_parent_ineligible:
+                        self._record_d2_executed_parent_locked(wm, "", "", -1)
+                        _mark_ineligible_retired_locked()
+                        self._d2_terminal_watermark = max(self._d2_terminal_watermark, wm)
+                        self._purge_promoted_ids_locked(
+                            max_wm=(wm[0], wm[1] + 1),
+                            retain_for_revocation=bool(same_parent_ineligible),
+                        )
+                        pool_evicted = self.pool.drain_depth2_locked(max_wm=wm)
+                    elif wm <= self._d2_terminal_watermark or wm <= self._d2_committed_watermark:
+                        return 0
+                    keep_cur_parent = False
+                    cur_p = self._d2_active_parent
+                    if cur_p is not None:
+                        cur_wm = (cur_p.expected_parent_hard_epoch, cur_p.expected_parent_turn_seq)
+                        if cur_wm > wm:
+                            self._d2_terminal_watermark = max(self._d2_terminal_watermark, wm)
+                            self._record_d2_executed_parent_locked(wm, "", "", -1)
+                            _mark_ineligible_retired_locked()
+                            keep_cur_parent = True
+                        elif (not same_turn_conflict) and cur_p.parent_committed and cur_wm == wm:
+                            keep_cur_parent = True
+                    if keep_cur_parent:
+                        if pool_evicted:
+                            self._record_d2_drop_locked(reason, len(pool_evicted))
+                        dropped_n = len(pool_evicted)
+                    else:
+                        self._d2_terminal_watermark = max(self._d2_terminal_watermark, wm)
+                        self._record_d2_executed_parent_locked(wm, "", "", -1)
+                        _mark_ineligible_retired_locked()
+                        if not pool_evicted:
+                            self._purge_promoted_ids_locked(
+                                max_wm=(wm[0], wm[1] + 1),
+                                retain_for_revocation=bool(same_parent_ineligible),
+                            )
+                            pool_evicted = self.pool.drain_depth2_locked(max_wm=wm)
+                        distinct_ids: Set[str] = (
+                            {r.cand.req_id for recs in self._d2_quarantine.values() for r in recs}
+                            | set(self._d2_inflight_futures.keys())
+                            | set(self._d2_inflight_tasks.keys())
+                            | set(self._d2_inflight_stops.keys())
+                        )
+                        if cur_p is None and not distinct_ids:
+                            if pool_evicted:
+                                self._record_d2_drop_locked(reason, len(pool_evicted))
+                            dropped_n = len(pool_evicted)
+                        else:
+                            self._d2_gen += 1
+                            self._d2_active_parent = None
+                            self._d2_quarantine.clear()
+                            for ev in self._d2_inflight_stops.values():
+                                try:
+                                    ev.set()
+                                except Exception:
+                                    pass
+                            self._d2_inflight_stops.clear()
+                            self._d2_inflight_spawn_ts.clear()
+                            futs_to_cancel = list(self._d2_inflight_futures.values())
+                            self._d2_inflight_futures.clear()
+                            tasks_to_cancel = list(self._d2_inflight_tasks.values())
+                            self._d2_inflight_tasks.clear()
+                            dropped_n = len(distinct_ids) + len(pool_evicted)
+                            if dropped_n > 0:
+                                self._record_d2_drop_locked(reason, dropped_n)
+        for ev_p in pool_evicted:
+            self.pool._record_evict(ev_p, reason)
+        self._cancel_d2_handles(futs_to_cancel, tasks_to_cancel)
+        return dropped_n
+
+    def _is_eligible_depth2_parent(self, cand: Any) -> bool:
+        if not (self.enabled and self.config.depth2_chain_enabled):
+            return False
+        if not isinstance(cand, CAGCandidate):
+            return False
+        if type(cand.req_id) is not str or not cand.req_id.strip():
+            return False
+        if type(cand.code) is not str or not cand.code.strip():
+            return False
+        if cand.kind != "action":
+            return False
+        if _classify_code_kind(cand.code) != "action":
+            return False
+        if not cand.actions:
+            return False
+        if bool(getattr(cand, "has_relative_goto", False)):
+            return False
+        return True
+
+    def _build_depth2_virtual_snapshot(
+        self,
+        snap: LiveObsSnapshot,
+        parent: _Depth2ParentContext,
+        *,
+        slot_idx: int,
+    ) -> LiveObsSnapshot:
+        """Build virtual `planned_end` snapshot appending `C1` + predicted post-`C1` state while preserving `conv_wire` prefix."""
+        msgs: List[Dict[str, Any]] = [copy.deepcopy(dict(m)) for m in snap.conv_wire]
+        tool_name = _extract_primary_tool_name(snap.tools)
+
+        # CAG safety guard: Inspect trailing assistant/tool group (handling fully resolved, partially
+        # resolved multi-call tails, and per-call code matching without replaying completed cells!).
+        def _tc_code(tc_obj: Mapping[str, Any]) -> str:
+            return str(_extract_code_from_tool_call(tc_obj) or "").strip()
+
+        def _inspect_tail_assistant(
+            seq: Sequence[Mapping[str, Any]],
+        ) -> Tuple[Optional[Mapping[str, Any]], List[Mapping[str, Any]], List[Mapping[str, Any]], Dict[str, int]]:
+            resolved_ids: Set[str] = set()
+            tool_idx_by_id: Dict[str, int] = {}
+            idx_m = len(seq) - 1
+            while idx_m >= 0:
+                role_m = str(seq[idx_m].get("role") or "").strip().lower()
+                if role_m == "tool":
+                    tid = str(seq[idx_m].get("tool_call_id") or "")
+                    if tid:
+                        resolved_ids.add(tid)
+                        tool_idx_by_id.setdefault(tid, idx_m)
+                    idx_m -= 1
+                    continue
+                if role_m == "assistant":
+                    tcs_m = seq[idx_m].get("tool_calls")
+                    if isinstance(tcs_m, list) and tcs_m:
+                        pend_m: List[Mapping[str, Any]] = []
+                        res_m: List[Mapping[str, Any]] = []
+                        for tc in tcs_m:
+                            if not isinstance(tc, Mapping):
+                                continue
+                            if str(tc.get("id") or "") in resolved_ids:
+                                res_m.append(tc)
+                            else:
+                                pend_m.append(tc)
+                        return seq[idx_m], pend_m, res_m, tool_idx_by_id
+                break
+            return None, [], [], {}
+
+        is_preceding_turn_snap = int(snap.turn_seq) < int(parent.expected_parent_turn_seq)
+
+        # CAG safety: For preceding-turn snapshots (`snap.turn_seq < expected_parent_turn_seq`), ALWAYS resolve
+        # any pending preceding-turn calls independently of `raw_cur` so a preceding-turn call is NEVER mistaken for
+        # the target parent! Only synthesize `cag_d2_cur` when uncommitted, `raw_cur` is non-empty, and not yet represented.
+        if is_preceding_turn_snap and msgs:
+            raw_cur = str(snap.active_code or "").strip()
+            _asst_c, pend_c, res_c, _tidx_c = _inspect_tail_assistant(msgs)
+            cur_nom_content = (
+                f"Hypothetical nominal completion of current cell: "
+                f"{snap.active_summary or _extract_code_summary(raw_cur)}."
+                if raw_cur
+                else "Completed."
+            )
+            cur_represented = bool(raw_cur) and any(_tc_code(tc) == raw_cur for tc in res_c)
+            if pend_c:
+                for idx_tc, tc_cur in enumerate(pend_c):
+                    tc_id = str(tc_cur.get("id") or f"cag_d2_cur_{idx_tc}")
+                    if raw_cur and _tc_code(tc_cur) == raw_cur:
+                        cur_represented = True
+                        msgs.append({"role": "tool", "tool_call_id": tc_id, "content": cur_nom_content})
+                    else:
+                        msgs.append({"role": "tool", "tool_call_id": tc_id, "content": "Completed."})
+            if (not parent.parent_committed) and raw_cur and (not cur_represented):
+                msgs.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "cag_d2_cur",
+                                "type": "function",
+                                "function": {
+                                    "name": tool_name,
+                                    "arguments": json.dumps({"code": raw_cur}, ensure_ascii=False),
+                                },
+                            }
+                        ],
+                    }
+                )
+                msgs.append({"role": "tool", "tool_call_id": "cag_d2_cur", "content": cur_nom_content})
+
+        # CAG safety: Attach `[DEPTH-2 PLANNED_END]` matching individual pending tool calls, resolving any
+        # unrelated pending calls cleanly, and preserving planned-end guidance without replaying an already-resolved
+        # target-turn `p_code`!
+        p_code = parent.parent_code.strip()
+        if p_code and msgs:
+            p_steps, n_p_steps = _format_active_steps_summary(
+                parent.parent_actions,
+                parent.parent_expected_holding,
+                parent.parent_expected_arms_holding,
+            )
+            p_tcp_txt = ""
+            if parent.parent_expected_arms_tcp:
+                bits = [
+                    f"{k}=({v[0]:.3f},{v[1]:.3f},{v[2]:.3f})"
+                    for k, v in sorted(parent.parent_expected_arms_tcp.items())
+                ]
+                p_tcp_txt = " | Predicted arms TCP: " + ", ".join(bits)
+            elif parent.parent_expected_tcp is not None:
+                pt = parent.parent_expected_tcp
+                p_tcp_txt = f" | Predicted TCP: ({pt[0]:.3f}, {pt[1]:.3f}, {pt[2]:.3f})"
+            p_hold_txt = ""
+            if parent.parent_expected_holding is not None:
+                p_hold_txt = f" | Predicted holding: {parent.parent_expected_holding}"
+            elif parent.parent_holding_at_trigger is not None:
+                p_hold_txt = f" | Predicted holding: {parent.parent_holding_at_trigger}"
+            planned_end_content = (
+                f"[DEPTH-2 PLANNED_END | parent={parent.parent_req_id} | epoch={parent.expected_parent_hard_epoch}] "
+                f"Assume the queued next cell ({n_p_steps} step(s): {p_steps or _extract_code_summary(p_code)}) "
+                f"completes cleanly{p_tcp_txt}{p_hold_txt}. "
+                f"Do NOT repeat ANY step above and do NOT call find/measure/to_world/to_pixel/look/state/finish. "
+                f"Emit ONLY the NEXT distinct physical motion step after this queued cell completes."
+            )
+            _asst_p, pend_p, res_p, tidx_p = _inspect_tail_assistant(msgs)
+            matched_pend = False
+            if pend_p:
+                for idx_p, tc_p in enumerate(pend_p):
+                    orig_id = str(tc_p.get("id") or f"cag_d2_p_{slot_idx}_{idx_p}")
+                    # CAG safety guard: Only reuse existing pending parent call on target-turn snapshots!
+                    if (not is_preceding_turn_snap) and _tc_code(tc_p) == p_code:
+                        matched_pend = True
+                        msgs.append({"role": "tool", "tool_call_id": orig_id, "content": planned_end_content})
+                    else:
+                        msgs.append({"role": "tool", "tool_call_id": orig_id, "content": "Completed."})
+            if not matched_pend:
+                # Check if target-turn trailing group ALREADY resolved `p_code` -> attach planned-end guidance
+                # directly to that copied tool result without replaying `assistant(p_code)`!
+                resolved_target_tid: Optional[str] = None
+                if not is_preceding_turn_snap:
+                    for tc_r in reversed(res_p):
+                        if _tc_code(tc_r) == p_code:
+                            resolved_target_tid = str(tc_r.get("id") or "")
+                            break
+                if resolved_target_tid and resolved_target_tid in tidx_p:
+                    t_pos = tidx_p[resolved_target_tid]
+                    old_raw = msgs[t_pos].get("content")
+                    if isinstance(old_raw, list):
+                        msgs[t_pos]["content"] = list(old_raw) + [{"type": "text", "text": planned_end_content}]
+                    elif old_raw is None or isinstance(old_raw, str):
+                        old_c = old_raw or ""
+                        msgs[t_pos]["content"] = (old_c + "\n" + planned_end_content) if old_c else planned_end_content
+                    else:
+                        msgs.append({"role": "user", "content": planned_end_content})
+                else:
+                    msgs.append(
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"cag_d2_p_{slot_idx}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": tool_name,
+                                        "arguments": json.dumps({"code": p_code}, ensure_ascii=False),
+                                    },
+                                }
+                            ],
+                        }
+                    )
+                    msgs.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": f"cag_d2_p_{slot_idx}",
+                            "content": planned_end_content,
+                        }
+                    )
+
+        pred_arms_tcp: Optional[Dict[str, Tuple[float, float, float]]] = None
+        if snap.arms_tcp or parent.parent_expected_arms_tcp:
+            pred_arms_tcp = dict(snap.arms_tcp or {})
+            if parent.parent_expected_arms_tcp:
+                pred_arms_tcp.update(parent.parent_expected_arms_tcp)
+        pred_arms_hold: Optional[Dict[str, Optional[bool]]] = None
+        if parent.parent_expected_arms_holding is not None:
+            pred_arms_hold = dict(snap.arms_holding or {})
+            pred_arms_hold.update(parent.parent_expected_arms_holding)
+        elif snap.arms_holding is not None:
+            pred_arms_hold = dict(snap.arms_holding)
+
+        return LiveObsSnapshot(
+            obs_epoch=snap.obs_epoch,
+            hard_epoch=parent.expected_parent_hard_epoch,
+            turn_seq=parent.expected_parent_turn_seq,
+            motion_seq=snap.motion_seq,
+            committed_seq=snap.committed_seq,
+            obs_ts=snap.obs_ts,
+            rgb_ts=snap.rgb_ts,
+            primary_rgb_ts=snap.primary_rgb_ts,
+            wrist_rgb_ts=snap.wrist_rgb_ts,
+            left_wrist_rgb_ts=snap.left_wrist_rgb_ts,
+            primary_rgb=snap.primary_rgb,
+            wrist_rgb=snap.wrist_rgb,
+            left_wrist_rgb=snap.left_wrist_rgb,
+            projectors=snap.projectors,
+            tcp_xyz=(parent.parent_expected_tcp if parent.parent_expected_tcp is not None else snap.tcp_xyz),
+            arms_tcp=pred_arms_tcp,
+            holding=(
+                parent.parent_expected_holding
+                if parent.parent_expected_holding is not None
+                else snap.holding
+            ),
+            arms_holding=pred_arms_hold,
+            active_summary="",
+            active_code="",
+            active_actions=(),
+            conv_wire=tuple(msgs),
+            tools=snap.tools,
+            task_description=snap.task_description,
+            is_in_motion=snap.is_in_motion,
+            progress_ledger=snap.progress_ledger,
+        )
+
+    def _can_reuse_uncommitted_d2_parent(
+        self,
+        cur_p: _Depth2ParentContext,
+        snap: LiveObsSnapshot,
+        cur_soft_ep: int,
+        new_pred_hold: Optional[bool],
+        new_pred_arms_hold: Optional[Dict[str, bool]],
+        *,
+        canon_actions: Tuple[Dict[str, Any], ...],
+        pred_tcp: Optional[Tuple[float, float, float]],
+        pred_arms_tcp_targeted: Optional[Mapping[str, Tuple[float, float, float]]],
+        targeted_arms_fs: frozenset[str],
+        parent_committed: bool = False,
+        expired_futs_out: Optional[List[concurrent.futures.Future[Any]]] = None,
+        expired_tasks_out: Optional[List[Tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]]] = None,
+    ) -> bool:
+        """CAG safety: Verify wave has viable work (atomically pruning expired quarantine AND expired in-flight
+        slots) AND matches canonical planned motion, holding predictions, topology, and ALL untargeted/gripper-only
+        baselines before reuse!"""
+        # CAG safety guard: Prune TTL-expired quarantine records BEFORE checking viability so expired records
+        # never suppress regeneration!
+        now_reuse = time.monotonic()
+        max_ttl = float(self.config.depth2_max_ttl_s)
+        eff_done_ttl = min(float(self.config.ttl_s), max_ttl)
+        q_list = self._d2_quarantine.get(cur_p.parent_req_id)
+        if q_list:
+            exp_n = 0
+            for q_rec in q_list:
+                qc = q_rec.cand
+                if not (
+                    math.isfinite(qc.done_ts)
+                    and 0.0 < qc.done_ts <= now_reuse
+                    and (now_reuse - qc.done_ts) <= eff_done_ttl
+                    and math.isfinite(qc.spawn_ts)
+                    and 0.0 < qc.spawn_ts <= now_reuse
+                    and (now_reuse - qc.spawn_ts) <= max_ttl
+                ):
+                    exp_n += 1
+            if exp_n > 0:
+                # CAG safety guard: Strict all-or-nothing wave abort — if ANY quarantined sibling expired,
+                # cancel ALL remaining in-flight slots of this wave too so `_retire_if_empty_locked` always retires
+                # the wave cleanly (zero partial committed-wave promotion!).
+                self._record_d2_drop_locked("ttl_expired", len(q_list))
+                self._d2_quarantine.pop(cur_p.parent_req_id, None)
+                rem_inf_ids = (
+                    set(self._d2_inflight_futures.keys())
+                    | set(self._d2_inflight_tasks.keys())
+                    | set(self._d2_inflight_stops.keys())
+                )
+                for ev_r in self._d2_inflight_stops.values():
+                    try:
+                        ev_r.set()
+                    except Exception:
+                        pass
+                self._d2_inflight_stops.clear()
+                self._d2_inflight_spawn_ts.clear()
+                if expired_futs_out is not None:
+                    expired_futs_out.extend(self._d2_inflight_futures.values())
+                self._d2_inflight_futures.clear()
+                if expired_tasks_out is not None:
+                    expired_tasks_out.extend(self._d2_inflight_tasks.values())
+                self._d2_inflight_tasks.clear()
+                if rem_inf_ids:
+                    self._record_d2_drop_locked("ttl_expired", len(rem_inf_ids))
+                return False
+        # CAG safety guard: Atomically prune TTL-expired in-flight reservations from ALL tracking dicts,
+        # signal their stop events, and collect futures & tasks for post-lock cancellation so empty committed waves retire cleanly!
+        inflight_ids = list(
+            set(self._d2_inflight_futures.keys())
+            | set(self._d2_inflight_tasks.keys())
+            | set(self._d2_inflight_stops.keys())
+        )
+        exp_inf_n = 0
+        for rid in inflight_ids:
+            ts_s = float(self._d2_inflight_spawn_ts.get(rid, cur_p.created_ts))
+            if not (math.isfinite(ts_s) and 0.0 < ts_s <= now_reuse and (now_reuse - ts_s) <= max_ttl):
+                ev_exp = self._d2_inflight_stops.pop(rid, None)
+                if ev_exp is not None:
+                    try:
+                        ev_exp.set()
+                    except Exception:
+                        pass
+                fut_exp = self._d2_inflight_futures.pop(rid, None)
+                if fut_exp is not None and expired_futs_out is not None:
+                    expired_futs_out.append(fut_exp)
+                tsk_exp = self._d2_inflight_tasks.pop(rid, None)
+                if tsk_exp is not None and expired_tasks_out is not None:
+                    expired_tasks_out.append(tsk_exp)
+                self._d2_inflight_spawn_ts.pop(rid, None)
+                exp_inf_n += 1
+        if exp_inf_n > 0:
+            self._record_d2_drop_locked("ttl_expired", exp_inf_n)
+            # CAG safety guard: Abort any remaining quarantined or in-flight siblings of the expired wave!
+            rem_q = self._d2_quarantine.pop(cur_p.parent_req_id, None)
+            if rem_q:
+                self._record_d2_drop_locked("ttl_expired", len(rem_q))
+            rem_inf_ids2 = (
+                set(self._d2_inflight_futures.keys())
+                | set(self._d2_inflight_tasks.keys())
+                | set(self._d2_inflight_stops.keys())
+            )
+            for ev_r2 in self._d2_inflight_stops.values():
+                try:
+                    ev_r2.set()
+                except Exception:
+                    pass
+            self._d2_inflight_stops.clear()
+            self._d2_inflight_spawn_ts.clear()
+            if expired_futs_out is not None:
+                expired_futs_out.extend(self._d2_inflight_futures.values())
+            self._d2_inflight_futures.clear()
+            if expired_tasks_out is not None:
+                expired_tasks_out.extend(self._d2_inflight_tasks.values())
+            self._d2_inflight_tasks.clear()
+            if rem_inf_ids2:
+                self._record_d2_drop_locked("ttl_expired", len(rem_inf_ids2))
+            return False
+        has_viable_work = bool(
+            self._d2_quarantine.get(cur_p.parent_req_id)
+            or self._d2_inflight_futures
+            or self._d2_inflight_tasks
+            or self._d2_inflight_stops
+        )
+        if not has_viable_work:
+            return False
+        if cur_p.expected_parent_soft_epoch != cur_soft_ep:
+            return False
+        # CAG safety guard: Validate committed_seq provenance across speculative registration & commit upgrade so an
+        # intervening commit changing conversation context can NEVER upgrade/reuse stale speculative work!
+        snap_ts_r = int(snap.turn_seq)
+        snap_cseq_r = int(snap.committed_seq)
+        if cur_p.parent_committed:
+            if cur_p.expected_parent_committed_seq != snap_cseq_r:
+                return False
+        elif parent_committed:
+            if not (
+                (cur_p.trigger_turn_seq == (snap_ts_r - 1) and snap_cseq_r == (cur_p.trigger_committed_seq + 1))
+                or (cur_p.trigger_turn_seq == snap_ts_r and snap_cseq_r == cur_p.trigger_committed_seq)
+            ):
+                return False
+        else:
+            if cur_p.trigger_turn_seq != snap_ts_r or cur_p.trigger_committed_seq != snap_cseq_r:
+                return False
+        # CAG safety guard: Exact canonical motion-plan & target-endpoint equality!
+        if cur_p.parent_actions != canon_actions:
+            return False
+        if cur_p.parent_expected_tcp != pred_tcp:
+            return False
+        if cur_p.parent_targeted_arms != targeted_arms_fs:
+            return False
+        if targeted_arms_fs:
+            if not cur_p.parent_expected_arms_tcp or not pred_arms_tcp_targeted:
+                return False
+            for ak in targeted_arms_fs:
+                if cur_p.parent_expected_arms_tcp.get(ak) != pred_arms_tcp_targeted.get(ak):
+                    return False
+        if cur_p.parent_holding_at_trigger != snap.holding:
+            return False
+        if (cur_p.parent_arms_holding_at_trigger or None) != (snap.arms_holding or None):
+            return False
+        if cur_p.parent_expected_holding != new_pred_hold:
+            return False
+        if (cur_p.parent_expected_arms_holding or None) != (new_pred_arms_hold or None):
+            return False
+        tol_m = min(0.015, float(self.config.depth2_max_drift_m) * 0.25)
+        # CAG safety guard: Validate arm topology AND every untargeted arm (not just gripper-only parents!)
+        if cur_p.parent_arms_tcp_at_trigger:
+            if not snap.arms_tcp or set(snap.arms_tcp.keys()) != set(cur_p.parent_arms_tcp_at_trigger.keys()):
+                return False
+            for ak, base_pt in cur_p.parent_arms_tcp_at_trigger.items():
+                if ak in cur_p.parent_targeted_arms:
+                    continue
+                d = _d2_xyz_dist(snap.arms_tcp.get(ak), base_pt)
+                if d is None or d > tol_m:
+                    return False
+        elif snap.arms_tcp:
+            # Arm topology changed unexpectedly from single-arm to multi-arm -> regenerate!
+            return False
+        # Gripper-only single-arm parent (no planned goto target): require scalar TCP stayed within tight tolerance!
+        if cur_p.parent_expected_tcp is None and not cur_p.parent_expected_arms_tcp:
+            if cur_p.parent_tcp_at_trigger is None:
+                return False
+            d = _d2_xyz_dist(snap.tcp_xyz, cur_p.parent_tcp_at_trigger)
+            if d is None or d > tol_m:
+                return False
+        return True
+
+    def trigger_depth2_for_parent(
+        self,
+        parent_cand: CAGCandidate,
+        *,
+        parent_committed: bool,
+        expected_hard_epoch: int,
+        expected_turn_seq: int,
+        expected_pre_s1_gen: Optional[int] = None,
+        pre_s1_stop_event: Optional[threading.Event] = None,
+        parent_min_motion_seq: Optional[int] = None,
+        expected_cancel_ver: Optional[int] = None,
+        supersede_reason: str = "superseded_parent",
+        expected_committed_seq: Optional[int] = None,
+        expected_origin_turn_seq: Optional[int] = None,
+        expected_origin_committed_seq: Optional[int] = None,
+    ) -> int:
+        """Spawn up to `CAG_DEPTH2_SLOTS` (1..2) quarantined Depth-2 (`t+2`) BG S2 requests for `parent_cand` (`t+1`)."""
+        # CAG safety: Capture cancellation version as VERY FIRST sync op!
+        with self._d2_lock:
+            if self._d2_closed:
+                return 0
+            if expected_cancel_ver is not None:
+                exp_cver = _strict_int(expected_cancel_ver)
+                if exp_cver is None or self._d2_cancel_ver != exp_cver:
+                    return 0
+                start_cver = exp_cver
+            else:
+                start_cver = int(self._d2_cancel_ver)
+        he_i = _strict_int(expected_hard_epoch)
+        ts_i = _strict_int(expected_turn_seq)
+        exp_cseq_i = _strict_int(expected_committed_seq) if expected_committed_seq is not None else None
+        exp_orig_ts_i = _strict_int(expected_origin_turn_seq) if expected_origin_turn_seq is not None else None
+        exp_orig_cseq_i = _strict_int(expected_origin_committed_seq) if expected_origin_committed_seq is not None else None
+        if he_i is None or he_i < 0 or ts_i is None or ts_i <= 0:
+            return 0
+        if expected_committed_seq is not None and exp_cseq_i is None:
+            return 0
+        if expected_origin_turn_seq is not None and exp_orig_ts_i is None:
+            return 0
+        if expected_origin_committed_seq is not None and exp_orig_cseq_i is None:
+            return 0
+        # guard: Reject cancelled/stale Pre-Arrival S1 worker triggers before touching Depth-2 state!
+        if pre_s1_stop_event is not None and pre_s1_stop_event.is_set():
+            return 0
+        if expected_pre_s1_gen is not None:
+            with self._inmotion_lock:
+                if self._inmotion_closed or self._pre_s1_gen != expected_pre_s1_gen:
+                    return 0
+        # CAG safety guard: Separate candidate hard-epoch & turn-seq provenance mismatch (ZERO state mutation —
+        # reject stale/foreign candidate cleanly!) from authenticated ineligible-parent retirement!
+        cand_he = _strict_int(getattr(parent_cand, "hard_epoch", None))
+        if cand_he != he_i or not self._cand_turn_provenance_ok(parent_cand, ts_i):
+            return 0
+        # CAG safety guard: Snapshot mutable `parent_cand` attributes ONCE into immutable locals before ANY checks,
+        # canonical extraction, or registration so concurrent candidate mutation can NEVER split code vs endpoints!
+        if not isinstance(parent_cand, CAGCandidate):
+            return 0
+        raw_p_rid = getattr(parent_cand, "req_id", None)
+        raw_p_code = getattr(parent_cand, "code", None)
+        raw_p_kind = getattr(parent_cand, "kind", None)
+        raw_p_has_rel = bool(getattr(parent_cand, "has_relative_goto", False))
+        raw_p_has_acts = bool(getattr(parent_cand, "actions", None))
+        pre_parent_req_id = raw_p_rid if (type(raw_p_rid) is str) else ""
+        pre_parent_code = raw_p_code if (type(raw_p_code) is str) else ""
+        code_chk = pre_parent_code.strip()
+        if parent_committed:
+            with self._d2_lock:
+                prev_exec_pre = self._d2_executed_parent_by_turn.get((he_i, ts_i))
+                if (
+                    self._d2_closed
+                    or not pre_parent_req_id
+                    or prev_exec_pre is None
+                    or prev_exec_pre[:2] != (pre_parent_req_id, code_chk)
+                    or (exp_cseq_i is not None and prev_exec_pre[2] != exp_cseq_i)
+                ):
+                    return 0
+        elig_ok = bool(
+            self.enabled
+            and self.config.depth2_chain_enabled
+            and pre_parent_req_id.strip()
+            and code_chk
+            and raw_p_kind == "action"
+            and _classify_code_kind(pre_parent_code) == "action"
+            and raw_p_has_acts
+            and (not raw_p_has_rel)
+        )
+        if not elig_ok:
+            if parent_committed:
+                self._retire_d2_wave_for_committed_turn(
+                    hard_epoch=he_i,
+                    turn_seq=ts_i,
+                    expected_cancel_ver=start_cver,
+                    reason=supersede_reason,
+                    replacing_req_id=pre_parent_req_id or None,
+                    replacing_code=code_chk,
+                    replacing_committed_seq=exp_cseq_i,
+                )
+            return 0
+        # CAG safety guard: Derive canonical actions STRICTLY from single-read `pre_parent_code`!
+        canon_actions = tuple(copy.deepcopy(dict(a)) for a in extract_structured_actions(pre_parent_code))
+        if (not canon_actions) or _has_relative_goto(canon_actions) or bool(_extract_ast_relative_goto_arms(pre_parent_code)):
+            if parent_committed:
+                self._retire_d2_wave_for_committed_turn(
+                    hard_epoch=he_i,
+                    turn_seq=ts_i,
+                    expected_cancel_ver=start_cver,
+                    reason=supersede_reason,
+                    replacing_req_id=pre_parent_req_id,
+                    replacing_code=code_chk,
+                    replacing_committed_seq=exp_cseq_i,
+                )
+            return 0
+
+        pred_tcp = _extract_last_goto_xyz(canon_actions)
+        pred_arms_tcp_targeted = _extract_last_goto_xyz_by_arm(canon_actions)
+        targeted_arms_fs = frozenset(pred_arms_tcp_targeted.keys()) if pred_arms_tcp_targeted else frozenset()
+        n_slots = max(1, min(2, int(self.config.depth2_slots)))
+        # CAG safety guard: Pre-allocate ALL slot stop events BEFORE entering `_d2_lock`!
+        pre_stop_events: List[threading.Event] = [threading.Event() for _ in range(n_slots)]
+
+        futs_to_cancel: List[concurrent.futures.Future[Any]] = []
+        tasks_to_cancel: List[Tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = []
+        expired_futs_to_cancel: List[concurrent.futures.Future[Any]] = []
+        expired_tasks_to_cancel: List[Tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = []
+        jobs_to_launch: List[Tuple[str, int, threading.Event, _Depth2ParentContext]] = []
+        unlaunched: Dict[str, threading.Event] = {}
+        my_gen = 0
+        wave_reg_ts = 0.0
+        snap: Optional[LiveObsSnapshot] = None
+        cur_soft_ep = 0
+        reg_installed = False
+
+        # CAG safety: Authenticate scheduler turn for BOTH committed (`live_ts == ts_i`) and speculative
+        # (`live_ts in (ts_i - 1, ts_i)`) registrations, retrying up to 3 times on benign snapshot refreshes, and always
+        # cancelling any TTL-pruned in-flight futures outside both locks via `finally`!
+        def _turn_ok_for(live_ts_v: int, is_comm: bool) -> bool:
+            return (live_ts_v == ts_i) if is_comm else (live_ts_v in (ts_i - 1, ts_i))
+
+        try:
+            for _reg_attempt in range(3):
+                with self.scheduler._state_lock:
+                    if self.scheduler._closed or self.scheduler._context_invalidated:
+                        return 0
+                    snap = self.scheduler._live_snap
+                    cur_soft_ep = int(self.scheduler._soft_epoch)
+                if (
+                    snap is None
+                    or snap.hard_epoch != he_i
+                    or not _turn_ok_for(int(snap.turn_seq), parent_committed)
+                    or (exp_cseq_i is not None and int(snap.committed_seq) != exp_cseq_i)
+                    or ((not parent_committed) and exp_orig_ts_i is not None and int(snap.turn_seq) != exp_orig_ts_i)
+                    or ((not parent_committed) and exp_orig_cseq_i is not None and int(snap.committed_seq) != exp_orig_cseq_i)
+                ):
+                    return 0
+                if (not snap.conv_wire) or (not snap.tools):
+                    if parent_committed:
+                        self._retire_d2_wave_for_committed_turn(
+                            hard_epoch=he_i,
+                            turn_seq=ts_i,
+                            expected_cancel_ver=start_cver,
+                            reason=supersede_reason,
+                            replacing_req_id=pre_parent_req_id,
+                            replacing_code=pre_parent_code,
+                            replacing_committed_seq=exp_cseq_i,
+                        )
+                    return 0
+                # CAG safety guard: Never let caller lower the motion authentication floor below authoritative `snap.motion_seq`!
+                supplied_min_ms = (
+                    _strict_int(parent_min_motion_seq) if parent_min_motion_seq is not None else int(snap.motion_seq)
+                )
+                if supplied_min_ms is None or supplied_min_ms < 0:
+                    if parent_committed:
+                        self._retire_d2_wave_for_committed_turn(
+                            hard_epoch=he_i,
+                            turn_seq=ts_i,
+                            expected_cancel_ver=start_cver,
+                            reason=supersede_reason,
+                            replacing_req_id=pre_parent_req_id,
+                            replacing_code=pre_parent_code,
+                            replacing_committed_seq=exp_cseq_i,
+                        )
+                    return 0
+                raw_min_ms = max(int(snap.motion_seq), supplied_min_ms)
+
+                # CAG safety guard: Reconcile planned arm targets with authenticated `snap.arms_tcp`:
+                # - Reject if targeted arms expand beyond `snap.arms_tcp`.
+                # - For an unqualified absolute `goto` (`pred_tcp is not None`, `not pred_arms_tcp_targeted`) when
+                #   `snap.arms_tcp` has 1 arm, map `pred_tcp` onto that sole arm so promotion validates the moved endpoint;
+                #   when `snap.arms_tcp` has >=2 arms, fail closed (ambiguous target arm on multi-arm robot!).
+                full_pred_arms_tcp: Optional[Dict[str, Tuple[float, float, float]]] = None
+                eff_targeted_arms_fs = targeted_arms_fs
+                if snap.arms_tcp:
+                    if pred_arms_tcp_targeted and not set(pred_arms_tcp_targeted.keys()).issubset(set(snap.arms_tcp.keys())):
+                        if parent_committed:
+                            self._retire_d2_wave_for_committed_turn(
+                                hard_epoch=he_i,
+                                turn_seq=ts_i,
+                                expected_cancel_ver=start_cver,
+                                reason=supersede_reason,
+                                replacing_req_id=pre_parent_req_id,
+                                replacing_code=pre_parent_code,
+                                replacing_committed_seq=exp_cseq_i,
+                            )
+                        return 0
+                    if (not pred_arms_tcp_targeted) and pred_tcp is not None:
+                        if len(snap.arms_tcp) == 1:
+                            sole_arm = next(iter(snap.arms_tcp.keys()))
+                            full_pred_arms_tcp = {sole_arm: pred_tcp}
+                            eff_targeted_arms_fs = frozenset({sole_arm})
+                        else:
+                            if parent_committed:
+                                self._retire_d2_wave_for_committed_turn(
+                                    hard_epoch=he_i,
+                                    turn_seq=ts_i,
+                                    expected_cancel_ver=start_cver,
+                                    reason=supersede_reason,
+                                    replacing_req_id=pre_parent_req_id,
+                                    replacing_code=pre_parent_code,
+                                    replacing_committed_seq=exp_cseq_i,
+                                )
+                            return 0
+                    else:
+                        full_pred_arms_tcp = dict(snap.arms_tcp)
+                        if pred_arms_tcp_targeted:
+                            full_pred_arms_tcp.update(pred_arms_tcp_targeted)
+                elif pred_arms_tcp_targeted:
+                    if parent_committed:
+                        self._retire_d2_wave_for_committed_turn(
+                            hard_epoch=he_i,
+                            turn_seq=ts_i,
+                            expected_cancel_ver=start_cver,
+                            reason=supersede_reason,
+                            replacing_req_id=pre_parent_req_id,
+                            replacing_code=pre_parent_code,
+                            replacing_committed_seq=exp_cseq_i,
+                        )
+                    return 0
+                pred_hold, pred_arms_hold = _derive_expected_holding(
+                    canon_actions,
+                    snap.arms_holding,
+                    holding_at_spawn=snap.holding,
+                    branch_type="depth2_chained",
+                    active_code=pre_parent_code,
+                    allow_planned_release=bool(self.config.allow_planned_release_handoff),
+                    single_arm_topology=bool(self.config.single_arm_topology),
+                    allow_depth2=True,
+                )
+
+                pre_exp_arms_tcp = dict(full_pred_arms_tcp) if full_pred_arms_tcp else None
+                pre_arms_tcp_trig = dict(snap.arms_tcp) if snap.arms_tcp else None
+                pre_arms_hold_trig = dict(snap.arms_holding) if snap.arms_holding else None
+                pre_exp_arms_hold = dict(pred_arms_hold) if pred_arms_hold else None
+
+                # CAG safety guard: Strict 1-way DAG `_state_lock -> _d2_lock`; accept benign camera-frame
+                # refreshes when all semantic snapshot fields (epoch/turn/committed_seq/soft_epoch/holding/TCP/code)
+                # match `snap`, and never terminally tombstone on snapshot-refresh contention!
+                retry_on_refresh = False
+                with self.scheduler._state_lock:
+                    live_now = self.scheduler._live_snap
+                    if (
+                        self.scheduler._closed
+                        or self.scheduler._context_invalidated
+                        or live_now is None
+                        or live_now.hard_epoch != he_i
+                        or not _turn_ok_for(int(live_now.turn_seq), parent_committed)
+                        or (exp_cseq_i is not None and int(live_now.committed_seq) != exp_cseq_i)
+                        or ((not parent_committed) and exp_orig_ts_i is not None and int(live_now.turn_seq) != exp_orig_ts_i)
+                        or ((not parent_committed) and exp_orig_cseq_i is not None and int(live_now.committed_seq) != exp_orig_cseq_i)
+                    ):
+                        return 0
+                    benign_refresh_ok = (
+                        (live_now is snap)
+                        or (
+                            int(live_now.committed_seq) == int(snap.committed_seq)
+                            and int(live_now.turn_seq) == int(snap.turn_seq)
+                            and int(live_now.motion_seq) == int(snap.motion_seq)
+                            and live_now.holding == snap.holding
+                            and live_now.arms_holding == snap.arms_holding
+                            and live_now.tcp_xyz == snap.tcp_xyz
+                            and live_now.arms_tcp == snap.arms_tcp
+                            and live_now.active_code == snap.active_code
+                        )
+                    )
+                    if (not benign_refresh_ok) or (int(self.scheduler._soft_epoch) != cur_soft_ep):
+                        retry_on_refresh = True
+                    else:
+                        snap = live_now
+                        raw_min_ms = max(int(live_now.motion_seq), supplied_min_ms)
+                        with self._d2_lock:
+                            if self._d2_closed or self._d2_cancel_ver != start_cver:
+                                return 0
+                            if pre_s1_stop_event is not None and pre_s1_stop_event.is_set():
+                                return 0
+                            req_wm = (he_i, ts_i)
+                            # CAG safety guard: Committed registrations strictly require an exact
+                            # matching `(req_id, code, committed_seq)` authenticated reservation from `on_cag_turn_committed`!
+                            pre_exec_triple = (pre_parent_req_id, pre_parent_code.strip(), int(live_now.committed_seq))
+                            if parent_committed:
+                                raw_live_ac_reg = getattr(live_now, "active_code", "")
+                                live_ac_reg = raw_live_ac_reg.strip() if (type(raw_live_ac_reg) is str) else ""
+                                if (
+                                    (not live_ac_reg)
+                                    or live_ac_reg != pre_parent_code.strip()
+                                    or self._d2_executed_parent_by_turn.get(req_wm) != pre_exec_triple
+                                ):
+                                    return 0
+                                # CAG safety guard: For committed registrations (incl. speculative upgrades), require
+                                # `live_now.motion_seq` to still equal the authenticated commit motion floor; if motion
+                                # already advanced, retire the unfinished reservation atomically instead of installing
+                                # an inflated `parent_min_motion_seq`!
+                                res_meta_reg = self._d2_reserved_cver.get(req_wm)
+                                eff_auth_mseq = int(res_meta_reg[1]) if res_meta_reg is not None else supplied_min_ms
+                                if int(live_now.motion_seq) != supplied_min_ms or int(live_now.motion_seq) != eff_auth_mseq:
+                                    if req_wm > self._d2_committed_watermark:
+                                        self._d2_reserved_cver.pop(req_wm, None)
+                                        self._d2_terminal_watermark = max(self._d2_terminal_watermark, req_wm)
+                                        cur_adv = self._d2_active_parent
+                                        if (
+                                            cur_adv is not None
+                                            and (
+                                                int(cur_adv.expected_parent_hard_epoch),
+                                                int(cur_adv.expected_parent_turn_seq),
+                                            )
+                                            == req_wm
+                                            and not cur_adv.parent_committed
+                                        ):
+                                            distinct_adv: Set[str] = (
+                                                {r.cand.req_id for recs in self._d2_quarantine.values() for r in recs}
+                                                | set(self._d2_inflight_futures.keys())
+                                                | set(self._d2_inflight_tasks.keys())
+                                                | set(self._d2_inflight_stops.keys())
+                                            )
+                                            self._d2_gen += 1
+                                            self._d2_active_parent = None
+                                            self._d2_quarantine.clear()
+                                            for ev_adv in self._d2_inflight_stops.values():
+                                                try:
+                                                    ev_adv.set()
+                                                except Exception:
+                                                    pass
+                                            self._d2_inflight_stops.clear()
+                                            self._d2_inflight_spawn_ts.clear()
+                                            expired_futs_to_cancel.extend(self._d2_inflight_futures.values())
+                                            self._d2_inflight_futures.clear()
+                                            expired_tasks_to_cancel.extend(self._d2_inflight_tasks.values())
+                                            self._d2_inflight_tasks.clear()
+                                            if distinct_adv:
+                                                self._record_d2_drop_locked(supersede_reason, len(distinct_adv))
+                                    return 0
+                            # CAG safety guard: Per-turn terminal watermark blocks ALL same/older-turn registrations
+                            # after retirement, drop, empty-wave failure, or promotion detachment — WITHOUT blocking newer turns!
+                            if req_wm <= self._d2_terminal_watermark:
+                                return 0
+                            if parent_committed:
+                                if req_wm < self._d2_committed_watermark:
+                                    return 0
+                            else:
+                                if req_wm <= self._d2_committed_watermark:
+                                    return 0
+                            cur_p = self._d2_active_parent
+                            # CAG safety: Scope active-parent protection to watermarks!
+                            # 1) Never supersede a strictly newer active parent (committed OR uncommitted), and
+                            #    terminally fence a rejected committed turn.
+                            # 2) Never let an uncommitted speculative registration supersede a same-turn committed parent,
+                            #    while allowing strictly newer speculative registrations to supersede an older committed parent!
+                            # CAG safety guard: Retire epoch-, soft-epoch-, turn-, or committed_seq-stale active waves
+                            # BEFORE applying committed-parent protection so an obsolete committed wave can NEVER block
+                            # subsequent speculative registrations!
+                            if cur_p is not None and (
+                                cur_p.expected_parent_hard_epoch < he_i
+                                or (
+                                    cur_p.expected_parent_hard_epoch == he_i
+                                    and cur_p.expected_parent_soft_epoch != cur_soft_ep
+                                )
+                                or (
+                                    cur_p.parent_committed
+                                    and (
+                                        cur_p.expected_parent_turn_seq != int(live_now.turn_seq)
+                                        or cur_p.expected_parent_committed_seq != int(live_now.committed_seq)
+                                    )
+                                )
+                            ):
+                                stale_ep_ids: Set[str] = (
+                                    {r.cand.req_id for recs in self._d2_quarantine.values() for r in recs}
+                                    | set(self._d2_inflight_futures.keys())
+                                    | set(self._d2_inflight_tasks.keys())
+                                    | set(self._d2_inflight_stops.keys())
+                                )
+                                self._d2_gen += 1
+                                self._d2_active_parent = None
+                                self._d2_quarantine.clear()
+                                for ev_se in self._d2_inflight_stops.values():
+                                    try:
+                                        ev_se.set()
+                                    except Exception:
+                                        pass
+                                self._d2_inflight_stops.clear()
+                                self._d2_inflight_spawn_ts.clear()
+                                expired_futs_to_cancel.extend(self._d2_inflight_futures.values())
+                                self._d2_inflight_futures.clear()
+                                expired_tasks_to_cancel.extend(self._d2_inflight_tasks.values())
+                                self._d2_inflight_tasks.clear()
+                                if stale_ep_ids:
+                                    self._record_d2_drop_locked("parent_epoch_or_turn", len(stale_ep_ids))
+                                cur_p = None
+                            # CAG safety guard: Prune/retire TTL-expired committed waves BEFORE committed-parent
+                            # protection so an expired committed wave can never block newer speculative registrations!
+                            if cur_p is not None and cur_p.parent_committed:
+                                now_pr = time.monotonic()
+                                max_ttl_pr = float(self.config.depth2_max_ttl_s)
+                                eff_done_ttl_pr = min(float(self.config.ttl_s), max_ttl_pr)
+                                q_pr = self._d2_quarantine.get(cur_p.parent_req_id)
+                                q_any_exp = False
+                                if q_pr:
+                                    for qr_p in q_pr:
+                                        qc_p = qr_p.cand
+                                        if not (
+                                            math.isfinite(qc_p.done_ts)
+                                            and 0.0 < qc_p.done_ts <= now_pr
+                                            and (now_pr - qc_p.done_ts) <= eff_done_ttl_pr
+                                            and math.isfinite(qc_p.spawn_ts)
+                                            and 0.0 < qc_p.spawn_ts <= now_pr
+                                            and (now_pr - qc_p.spawn_ts) <= max_ttl_pr
+                                        ):
+                                            q_any_exp = True
+                                            break
+                                if q_any_exp:
+                                    rem_pr_ids: Set[str] = (
+                                        {r.cand.req_id for r in (q_pr or ())}
+                                        | set(self._d2_inflight_futures.keys())
+                                        | set(self._d2_inflight_tasks.keys())
+                                        | set(self._d2_inflight_stops.keys())
+                                    )
+                                    self._d2_quarantine.pop(cur_p.parent_req_id, None)
+                                    for ev_pr in self._d2_inflight_stops.values():
+                                        try:
+                                            ev_pr.set()
+                                        except Exception:
+                                            pass
+                                    self._d2_inflight_stops.clear()
+                                    self._d2_inflight_spawn_ts.clear()
+                                    expired_futs_to_cancel.extend(self._d2_inflight_futures.values())
+                                    self._d2_inflight_futures.clear()
+                                    expired_tasks_to_cancel.extend(self._d2_inflight_tasks.values())
+                                    self._d2_inflight_tasks.clear()
+                                    if rem_pr_ids:
+                                        self._record_d2_drop_locked("ttl_expired", len(rem_pr_ids))
+                                    self._retire_if_empty_locked(cur_p.d2_gen)
+                                    cur_p = self._d2_active_parent
+                                else:
+                                    inf_pr_ids = list(
+                                        set(self._d2_inflight_futures.keys())
+                                        | set(self._d2_inflight_tasks.keys())
+                                        | set(self._d2_inflight_stops.keys())
+                                    )
+                                    exp_inf_n = 0
+                                    for iid_p in inf_pr_ids:
+                                        sp_p = self._d2_inflight_spawn_ts.get(iid_p, cur_p.created_ts)
+                                        if (
+                                            (not math.isfinite(sp_p))
+                                            or sp_p <= 0.0
+                                            or sp_p > now_pr
+                                            or (now_pr - sp_p) > max_ttl_pr
+                                        ):
+                                            ev_ip = self._d2_inflight_stops.pop(iid_p, None)
+                                            if ev_ip is not None:
+                                                try:
+                                                    ev_ip.set()
+                                                except Exception:
+                                                    pass
+                                            self._d2_inflight_spawn_ts.pop(iid_p, None)
+                                            f_ip = self._d2_inflight_futures.pop(iid_p, None)
+                                            if f_ip is not None:
+                                                expired_futs_to_cancel.append(f_ip)
+                                            t_ip = self._d2_inflight_tasks.pop(iid_p, None)
+                                            if t_ip is not None:
+                                                expired_tasks_to_cancel.append(t_ip)
+                                            exp_inf_n += 1
+                                    if exp_inf_n > 0:
+                                        self._record_d2_drop_locked("ttl_expired", exp_inf_n)
+                                    self._retire_if_empty_locked(cur_p.d2_gen)
+                                    cur_p = self._d2_active_parent
+                            if cur_p is not None:
+                                cur_wm_reg = (cur_p.expected_parent_hard_epoch, cur_p.expected_parent_turn_seq)
+                                if cur_wm_reg > req_wm:
+                                    if parent_committed:
+                                        self._d2_terminal_watermark = max(self._d2_terminal_watermark, req_wm)
+                                    return 0
+                                # CAG safety guard: An uncommitted speculative registration MUST NEVER supersede ANY active
+                                # committed parent (regardless of turn) — never destroy committed quarantined work before
+                                # the speculative prediction actually commits!
+                                if (not parent_committed) and cur_p.parent_committed:
+                                    return 0
+                            # CAG safety guard: Apply the EXACT same comprehensive plan/holding/topology/baseline reuse predicate
+                            # to BOTH committed and uncommitted waves!
+                            if (
+                                cur_p is not None
+                                and cur_p.parent_req_id == pre_parent_req_id
+                                and cur_p.parent_code == pre_parent_code
+                                and cur_p.expected_parent_hard_epoch == he_i
+                                and cur_p.expected_parent_turn_seq == ts_i
+                                and cur_p.expected_parent_soft_epoch == cur_soft_ep
+                            ):
+                                reuse_ok = self._can_reuse_uncommitted_d2_parent(
+                                    cur_p,
+                                    snap,
+                                    cur_soft_ep,
+                                    pred_hold,
+                                    pred_arms_hold,
+                                    canon_actions=canon_actions,
+                                    pred_tcp=pred_tcp,
+                                    pred_arms_tcp_targeted=full_pred_arms_tcp,
+                                    targeted_arms_fs=eff_targeted_arms_fs,
+                                    parent_committed=bool(parent_committed),
+                                    expired_futs_out=expired_futs_to_cancel,
+                                    expired_tasks_out=expired_tasks_to_cancel,
+                                )
+                                if (not reuse_ok) and cur_p.parent_committed:
+                                    # CAG safety guard: Retire an already-committed parent immediately if TTL pruning emptied it!
+                                    self._retire_if_empty_locked(cur_p.d2_gen)
+                                if parent_committed:
+                                    if reuse_ok:
+                                        # CAG safety guard: Duplicate same-turn commit on an already-committed parent is strictly
+                                        # idempotent (preserve original `parent_min_motion_seq` and `parent_rev`!).
+                                        if cur_p.parent_committed:
+                                            return 0
+                                        self._d2_committed_watermark = max(self._d2_committed_watermark, req_wm)
+                                        self._d2_reserved_cver.pop(req_wm, None)
+                                        self._record_d2_executed_parent_locked(
+                                            req_wm, pre_parent_req_id, pre_parent_code, int(snap.committed_seq)
+                                        )
+                                        cur_p.parent_committed = True
+                                        cur_p.parent_min_motion_seq = eff_auth_mseq
+                                        cur_p.parent_commit_tcp = snap.tcp_xyz
+                                        cur_p.parent_commit_arms_tcp = pre_arms_tcp_trig
+                                        cur_p.expected_parent_committed_seq = int(snap.committed_seq)
+                                        cur_p.parent_rev += 1
+                                        return 0
+                                elif reuse_ok:
+                                    return 0
+                            # CAG safety guard: Once a committed wave has been installed for `req_wm`, NEVER clobber!
+                            if parent_committed and req_wm == self._d2_committed_watermark:
+                                if self._d2_executed_parent_by_turn.get(req_wm) != pre_exec_triple:
+                                    self._record_d2_executed_parent_locked(req_wm, "", "", -1)
+                                    self._d2_terminal_watermark = max(self._d2_terminal_watermark, req_wm)
+                                    if cur_p is not None and (
+                                        int(cur_p.expected_parent_hard_epoch),
+                                        int(cur_p.expected_parent_turn_seq),
+                                    ) == req_wm:
+                                        distinct_conf: Set[str] = (
+                                            {r.cand.req_id for recs in self._d2_quarantine.values() for r in recs}
+                                            | set(self._d2_inflight_futures.keys())
+                                            | set(self._d2_inflight_tasks.keys())
+                                            | set(self._d2_inflight_stops.keys())
+                                        )
+                                        self._d2_gen += 1
+                                        self._d2_active_parent = None
+                                        self._d2_quarantine.clear()
+                                        for ev in self._d2_inflight_stops.values():
+                                            try:
+                                                ev.set()
+                                            except Exception:
+                                                pass
+                                        self._d2_inflight_stops.clear()
+                                        self._d2_inflight_spawn_ts.clear()
+                                        expired_futs_to_cancel.extend(self._d2_inflight_futures.values())
+                                        self._d2_inflight_futures.clear()
+                                        expired_tasks_to_cancel.extend(self._d2_inflight_tasks.values())
+                                        self._d2_inflight_tasks.clear()
+                                        if distinct_conf:
+                                            self._record_d2_drop_locked(supersede_reason, len(distinct_conf))
+                                return 0
+
+                            p_ctx = _Depth2ParentContext(
+                                parent_req_id=pre_parent_req_id,
+                                parent_code=pre_parent_code,
+                                parent_actions=canon_actions,
+                                parent_expected_tcp=pred_tcp,
+                                parent_expected_arms_tcp=pre_exp_arms_tcp,
+                                parent_tcp_at_trigger=snap.tcp_xyz,
+                                parent_arms_tcp_at_trigger=pre_arms_tcp_trig,
+                                parent_holding_at_trigger=snap.holding,
+                                parent_arms_holding_at_trigger=pre_arms_hold_trig,
+                                parent_expected_holding=pred_hold,
+                                parent_expected_arms_holding=pre_exp_arms_hold,
+                                expected_parent_hard_epoch=he_i,
+                                expected_parent_turn_seq=ts_i,
+                                parent_committed=bool(parent_committed),
+                                d2_gen=self._d2_gen + 1,
+                                expected_parent_soft_epoch=cur_soft_ep,
+                                parent_min_motion_seq=raw_min_ms,
+                                parent_rev=0,
+                                parent_targeted_arms=eff_targeted_arms_fs,
+                                expected_parent_committed_seq=(int(snap.committed_seq) if parent_committed else None),
+                                trigger_turn_seq=int(snap.turn_seq),
+                                trigger_committed_seq=int(snap.committed_seq),
+                            )
+                            p_prompt_ctx = _Depth2ParentContext(
+                                parent_req_id=pre_parent_req_id,
+                                parent_code=pre_parent_code,
+                                parent_actions=canon_actions,
+                                parent_expected_tcp=pred_tcp,
+                                parent_expected_arms_tcp=(dict(pre_exp_arms_tcp) if pre_exp_arms_tcp else None),
+                                parent_tcp_at_trigger=snap.tcp_xyz,
+                                parent_arms_tcp_at_trigger=(dict(pre_arms_tcp_trig) if pre_arms_tcp_trig else None),
+                                parent_holding_at_trigger=snap.holding,
+                                parent_arms_holding_at_trigger=(dict(pre_arms_hold_trig) if pre_arms_hold_trig else None),
+                                parent_expected_holding=pred_hold,
+                                parent_expected_arms_holding=(dict(pre_exp_arms_hold) if pre_exp_arms_hold else None),
+                                expected_parent_hard_epoch=he_i,
+                                expected_parent_turn_seq=ts_i,
+                                parent_committed=bool(parent_committed),
+                                d2_gen=self._d2_gen + 1,
+                                expected_parent_soft_epoch=cur_soft_ep,
+                                parent_min_motion_seq=raw_min_ms,
+                                parent_rev=0,
+                                parent_targeted_arms=eff_targeted_arms_fs,
+                                expected_parent_committed_seq=(int(snap.committed_seq) if parent_committed else None),
+                                trigger_turn_seq=int(snap.turn_seq),
+                                trigger_committed_seq=int(snap.committed_seq),
+                            )
+                            new_stops: Dict[str, threading.Event] = {}
+                            new_spawn_ts: Dict[str, float] = {}
+                            reg_spawn_ts = time.monotonic()
+                            wave_reg_ts = reg_spawn_ts
+                            seq_base = self._d2_seq
+                            for si, stop_ev in enumerate(pre_stop_events):
+                                req_id = f"d2-{seq_base + si + 1:04d}-s{si}"
+                                new_stops[req_id] = stop_ev
+                                new_spawn_ts[req_id] = reg_spawn_ts
+                                jobs_to_launch.append((req_id, si, stop_ev, p_prompt_ctx))
+                            # CAG safety guard: Pre-build `unlaunched` BEFORE mutating shared engine state (zero post-install alloc!)
+                            unlaunched = dict(new_stops)
+
+                            # Commit supersession & atomic new-wave installation in one exception-free dict swap!
+                            if (
+                                cur_p is not None
+                                or self._d2_quarantine
+                                or self._d2_inflight_futures
+                                or self._d2_inflight_tasks
+                                or self._d2_inflight_stops
+                            ):
+                                if cur_p is not None and cur_p.parent_committed:
+                                    # CAG safety guard: Atomically advance terminal watermark when superseding an older committed parent!
+                                    self._d2_terminal_watermark = max(
+                                        self._d2_terminal_watermark,
+                                        (int(cur_p.expected_parent_hard_epoch), int(cur_p.expected_parent_turn_seq)),
+                                    )
+                                distinct_sup: Set[str] = (
+                                    {r.cand.req_id for recs in self._d2_quarantine.values() for r in recs}
+                                    | set(self._d2_inflight_futures.keys())
+                                    | set(self._d2_inflight_tasks.keys())
+                                    | set(self._d2_inflight_stops.keys())
+                                )
+                                self._d2_quarantine.clear()
+                                for ev in self._d2_inflight_stops.values():
+                                    try:
+                                        ev.set()
+                                    except Exception:
+                                        pass
+                                self._d2_inflight_stops.clear()
+                                self._d2_inflight_spawn_ts.clear()
+                                futs_to_cancel = list(self._d2_inflight_futures.values())
+                                self._d2_inflight_futures.clear()
+                                tasks_to_cancel = list(self._d2_inflight_tasks.values())
+                                self._d2_inflight_tasks.clear()
+                                if distinct_sup:
+                                    self._record_d2_drop_locked(supersede_reason, len(distinct_sup))
+
+                            if parent_committed:
+                                self._d2_committed_watermark = max(self._d2_committed_watermark, req_wm)
+                                self._d2_reserved_cver.pop(req_wm, None)
+                                self._record_d2_executed_parent_locked(
+                                    req_wm, pre_parent_req_id, pre_parent_code, int(snap.committed_seq)
+                                )
+                            self._d2_gen += 1
+                            my_gen = self._d2_gen
+                            self._d2_seq = seq_base + n_slots
+                            self._d2_active_parent = p_ctx
+                            self._d2_inflight_stops.update(new_stops)
+                            self._d2_inflight_spawn_ts.update(new_spawn_ts)
+                            self._d2_spawned += n_slots
+                            reg_installed = True
+                if not retry_on_refresh:
+                    break
+        finally:
+            self._cancel_d2_handles(expired_futs_to_cancel, expired_tasks_to_cancel)
+
+        if not reg_installed or snap is None:
+            # CAG safety guard: Never terminally tombstone a valid committed chain solely because rapid benign
+            # frame-refresh contention exhausted the 3-attempt registration loop!
+            if parent_committed and (not retry_on_refresh):
+                self._retire_d2_wave_for_committed_turn(
+                    hard_epoch=he_i,
+                    turn_seq=ts_i,
+                    expected_cancel_ver=start_cver,
+                    reason=supersede_reason,
+                    replacing_req_id=pre_parent_req_id,
+                    replacing_code=pre_parent_code,
+                    replacing_committed_seq=exp_cseq_i,
+                )
+            return 0
+
+        # CAG safety guard: Enter cleanup-protected `try:` immediately with ZERO intervening allocations!
+        launched = 0
+        try:
+            self._cancel_d2_handles(futs_to_cancel, tasks_to_cancel)
+            # guard & safety guard & safety guard: Post-registration Pre-S1 staleness check (`bump_cancel_ver=False`!)
+            if expected_pre_s1_gen is not None or pre_s1_stop_event is not None:
+                pre_s1_stale = bool(pre_s1_stop_event is not None and pre_s1_stop_event.is_set())
+                if (not pre_s1_stale) and expected_pre_s1_gen is not None:
+                    with self._inmotion_lock:
+                        if self._inmotion_closed or self._pre_s1_gen != expected_pre_s1_gen:
+                            pre_s1_stale = True
+                if pre_s1_stale:
+                    self.drop_depth2(
+                        "parent_not_committed",
+                        expected_gen=my_gen,
+                        require_uncommitted=True,
+                        bump_cancel_ver=False,
+                    )
+                    with self._d2_lock:
+                        upgraded_to_committed = bool(
+                            (not self._d2_closed)
+                            and self._d2_gen == my_gen
+                            and self._d2_active_parent is not None
+                            and self._d2_active_parent.parent_committed
+                        )
+                    if not upgraded_to_committed:
+                        unlaunched.clear()
+                        return 0
+
+            # CAG safety guard: Verify scheduler soft/hard epoch, authoritative turn freshness, AND
+            # exact committed_seq once committed (reading active parent so speculative upgrades remain supported)!
+            with self.scheduler._state_lock:
+                with self._d2_lock:
+                    ap_post = (
+                        self._d2_active_parent
+                        if (self._d2_gen == my_gen and self._d2_active_parent is not None)
+                        else None
+                    )
+                    cur_comm_post = bool(parent_committed or (ap_post is not None and ap_post.parent_committed))
+                    exp_cseq_post = (
+                        ap_post.expected_parent_committed_seq
+                        if (ap_post is not None and ap_post.parent_committed)
+                        else (int(snap.committed_seq) if parent_committed else None)
+                    )
+                live_ts_post = int(self.scheduler._live_snap.turn_seq)
+                live_cseq_post = int(self.scheduler._live_snap.committed_seq)
+                turn_ok_post = (live_ts_post == ts_i) if cur_comm_post else (live_ts_post in (ts_i - 1, ts_i))
+                cseq_ok_post = (not cur_comm_post) or (exp_cseq_post is not None and live_cseq_post == exp_cseq_post)
+                sched_stale_post = (
+                    self.scheduler._closed
+                    or self.scheduler._context_invalidated
+                    or self.scheduler._live_snap.hard_epoch != he_i
+                    or int(self.scheduler._soft_epoch) != cur_soft_ep
+                    or (not turn_ok_post)
+                    or (not cseq_ok_post)
+                )
+            if sched_stale_post:
+                self.drop_depth2("parent_epoch_or_turn", expected_gen=my_gen, bump_cancel_ver=False)
+                unlaunched.clear()
+                return 0
+
+            for req_id, si, stop_ev, p_ctx in jobs_to_launch:
+                # CAG safety guard: Preserve authoritative reservation TTL origin (`wave_reg_ts`); abort before
+                # submission if reservation has already exceeded `depth2_max_ttl_s`!
+                if (time.monotonic() - wave_reg_ts) > float(self.config.depth2_max_ttl_s):
+                    stop_ev.set()
+                    with self._d2_lock:
+                        if self._d2_gen == p_ctx.d2_gen and req_id in self._d2_inflight_stops:
+                            self._d2_inflight_stops.pop(req_id, None)
+                            self._d2_inflight_futures.pop(req_id, None)
+                            self._d2_inflight_spawn_ts.pop(req_id, None)
+                            self._record_d2_drop_locked("ttl_expired", 1)
+                            self._retire_if_empty_locked(p_ctx.d2_gen)
+                    unlaunched.pop(req_id, None)
+                    continue
+                eff_d2_max_tok = (
+                    int(self.config.depth2_max_tokens)
+                    if int(getattr(self.config, "depth2_max_tokens", 0) or 0) > 0
+                    else int(self.config.bg_max_tokens)
+                )
+                d2_slot = SlotSpec(
+                    slot_id=100 + si,
+                    branch_type="depth2_chained",
+                    enable_thinking=False,
+                    reasoning_effort=None,
+                    max_tokens=eff_d2_max_tok,
+                    allow_fast_nominal_override=True,
+                    allow_perception_relocalize=False,
+                    scenario_label="nominal_success",
+                    scenario_prompt="Depth-2 speculative continuation after queued action completes cleanly.",
+                    temperature=(0.2 if si == 0 else 0.4),
+                )
+                ep_url, model_name, api_key = self.scheduler._pick_endpoint(d2_slot)
+                if not ep_url or not model_name:
+                    stop_ev.set()
+                    with self._d2_lock:
+                        self._mark_d2_slot_failed_locked(req_id, p_ctx.d2_gen)
+                    unlaunched.pop(req_id, None)
+                    continue
+
+                d2_snap = self._build_depth2_virtual_snapshot(snap, p_ctx, slot_idx=si)
+                tool_name = _extract_primary_tool_name(d2_snap.tools)
+                allowed_tools = _extract_allowed_tool_names(d2_snap.tools)
+                # CAG safety guard: Re-verify ownership, reservation TTL (fresh monotonic clock INSIDE lock!),
+                # and full scheduler/turn freshness atomically under `_state_lock -> _d2_lock` right before submission!
+                slot_abort_reason: Optional[str] = None
+                with self.scheduler._state_lock:
+                    with self._d2_lock:
+                        still_own_pre = (
+                            (not self._d2_closed)
+                            and (not stop_ev.is_set())
+                            and self._d2_gen == p_ctx.d2_gen
+                            and req_id in self._d2_inflight_stops
+                            and self._d2_active_parent is not None
+                            and self._d2_active_parent.parent_req_id == p_ctx.parent_req_id
+                        )
+                        if not still_own_pre:
+                            slot_abort_reason = "__not_owned__"
+                        else:
+                            now_pre = time.monotonic()
+                            if (now_pre - wave_reg_ts) > float(self.config.depth2_max_ttl_s):
+                                self._d2_inflight_stops.pop(req_id, None)
+                                self._d2_inflight_futures.pop(req_id, None)
+                                self._d2_inflight_spawn_ts.pop(req_id, None)
+                                self._record_d2_drop_locked("ttl_expired", 1)
+                                self._retire_if_empty_locked(p_ctx.d2_gen)
+                                slot_abort_reason = "__dropped__"
+                            else:
+                                cur_comm_pre = bool(parent_committed or self._d2_active_parent.parent_committed)
+                                live_ts_pre = int(self.scheduler._live_snap.turn_seq)
+                                live_cseq_pre = int(self.scheduler._live_snap.committed_seq)
+                                exp_cseq_pre = (
+                                    self._d2_active_parent.expected_parent_committed_seq
+                                    if self._d2_active_parent.parent_committed
+                                    else (int(snap.committed_seq) if parent_committed else None)
+                                )
+                                cseq_ok_pre = (not cur_comm_pre) or (
+                                    exp_cseq_pre is not None and live_cseq_pre == exp_cseq_pre
+                                )
+                                if (
+                                    self.scheduler._closed
+                                    or self.scheduler._context_invalidated
+                                    or self.scheduler._live_snap.hard_epoch != he_i
+                                    or int(self.scheduler._soft_epoch) != cur_soft_ep
+                                    or not _turn_ok_for(live_ts_pre, cur_comm_pre)
+                                    or (not cseq_ok_pre)
+                                ):
+                                    self._d2_inflight_stops.pop(req_id, None)
+                                    self._d2_inflight_futures.pop(req_id, None)
+                                    self._d2_inflight_spawn_ts.pop(req_id, None)
+                                    self._record_d2_drop_locked("parent_epoch_or_turn", 1)
+                                    self._retire_if_empty_locked(p_ctx.d2_gen)
+                                    slot_abort_reason = "__dropped__"
+                if slot_abort_reason is not None:
+                    stop_ev.set()
+                    unlaunched.pop(req_id, None)
+                    continue
+                rec = _InFlightRecord(
+                    req_id=req_id,
+                    slot_id=d2_slot.slot_id,
+                    branch_type="depth2_chained",
+                    obs_epoch=d2_snap.obs_epoch,
+                    hard_epoch=p_ctx.expected_parent_hard_epoch,
+                    spawn_ts=wave_reg_ts,
+                    turn_seq=p_ctx.expected_parent_turn_seq,
+                    soft_epoch=p_ctx.expected_parent_soft_epoch,
+                    enable_thinking=False,
+                    effort_tier="nothink",
+                )
+
+                def _make_d2_coro(
+                    for_own_loop: bool,
+                    *,
+                    _req_id: str = req_id,
+                    _stop_ev: threading.Event = stop_ev,
+                    _p_ctx: _Depth2ParentContext = p_ctx,
+                    _d2_slot: SlotSpec = d2_slot,
+                    _d2_snap: LiveObsSnapshot = d2_snap,
+                    _rec: _InFlightRecord = rec,
+                    _ep_url: str = ep_url,
+                    _model_name: str = model_name,
+                    _api_key: str = api_key,
+                    _tool_name: str = tool_name,
+                    _allowed_tools: Tuple[str, ...] = allowed_tools,
+                ) -> Any:
+                    async def _run_d2() -> None:
+                        acquired = False
+                        own_client: Optional[httpx.AsyncClient] = None
+                        try:
+                            if _stop_ev.is_set():
+                                return
+                            # CAG safety guard: Worker-entry freshness & TTL check BEFORE acquiring admission or HTTP!
+                            with self.scheduler._state_lock:
+                                with self._d2_lock:
+                                    own_entry = (
+                                        (not self._d2_closed)
+                                        and (not _stop_ev.is_set())
+                                        and self._d2_gen == _p_ctx.d2_gen
+                                        and _req_id in self._d2_inflight_stops
+                                        and self._d2_active_parent is not None
+                                        and self._d2_active_parent.parent_req_id == _p_ctx.parent_req_id
+                                    )
+                                    if not own_entry:
+                                        return
+                                    cur_comm_e = bool(self._d2_active_parent.parent_committed)
+                                    live_ts_e = int(self.scheduler._live_snap.turn_seq)
+                                    live_cseq_e = int(self.scheduler._live_snap.committed_seq)
+                                    exp_cseq_e = self._d2_active_parent.expected_parent_committed_seq
+                                    turn_ok_e = (
+                                        (live_ts_e == _p_ctx.expected_parent_turn_seq)
+                                        if cur_comm_e
+                                        else (live_ts_e in (_p_ctx.expected_parent_turn_seq - 1, _p_ctx.expected_parent_turn_seq))
+                                    )
+                                    cseq_ok_e = (not cur_comm_e) or (
+                                        exp_cseq_e is not None and live_cseq_e == exp_cseq_e
+                                    )
+                                    sched_ok_e = (
+                                        (not self.scheduler._closed)
+                                        and (not self.scheduler._context_invalidated)
+                                        and self.scheduler._live_snap.hard_epoch == _p_ctx.expected_parent_hard_epoch
+                                        and int(self.scheduler._soft_epoch) == _p_ctx.expected_parent_soft_epoch
+                                        and turn_ok_e
+                                        and cseq_ok_e
+                                    )
+                                    now_e = time.monotonic()
+                                    ttl_ok_e = (
+                                        math.isfinite(_rec.spawn_ts)
+                                        and 0.0 < _rec.spawn_ts <= now_e
+                                        and (now_e - _rec.spawn_ts) <= float(self.config.depth2_max_ttl_s)
+                                    )
+                                    if not sched_ok_e:
+                                        self._d2_inflight_futures.pop(_req_id, None)
+                                        self._d2_inflight_tasks.pop(_req_id, None)
+                                        self._d2_inflight_stops.pop(_req_id, None)
+                                        self._d2_inflight_spawn_ts.pop(_req_id, None)
+                                        self._record_d2_drop_locked("parent_epoch_or_turn", 1)
+                                        self._retire_if_empty_locked(_p_ctx.d2_gen)
+                                        return
+                                    if not ttl_ok_e:
+                                        self._d2_inflight_futures.pop(_req_id, None)
+                                        self._d2_inflight_tasks.pop(_req_id, None)
+                                        self._d2_inflight_stops.pop(_req_id, None)
+                                        self._d2_inflight_spawn_ts.pop(_req_id, None)
+                                        self._record_d2_drop_locked("ttl_expired", 1)
+                                        self._retire_if_empty_locked(_p_ctx.d2_gen)
+                                        return
+                                    # CAG safety guard: Register running `(loop, task)` BEFORE admission/HTTP so
+                                    # `drop_depth2` can immediately cancel an active HTTP stream even if it races
+                                    # before `_submit_inmotion_task` registers the outer future!
+                                    cur_task_e = asyncio.current_task()
+                                    if cur_task_e is not None:
+                                        self._d2_inflight_tasks[_req_id] = (asyncio.get_running_loop(), cur_task_e)
+                            _adm_obj = self.scheduler._admission
+                            _try_acq = getattr(_adm_obj, "try_acquire", None) if _adm_obj is not None else None
+                            if callable(_try_acq):
+                                try:
+                                    acquired = bool(_try_acq(_ep_url, "bg"))
+                                except Exception:
+                                    acquired = False
+                                if not acquired:
+                                    with self._d2_lock:
+                                        self._mark_d2_slot_failed_locked(_req_id, _p_ctx.d2_gen)
+                                    return
+                            if _stop_ev.is_set():
+                                return
+                            client: Optional[httpx.AsyncClient] = None
+                            if not for_own_loop:
+                                client = getattr(self.scheduler, "_async_client", None)
+                            if client is None:
+                                # guard: NEVER wrap/close scheduler's `_async_transport` in a temporary `own_client`!
+                                if self.scheduler._async_transport is not None:
+                                    with self._d2_lock:
+                                        self._mark_d2_slot_failed_locked(_req_id, _p_ctx.d2_gen)
+                                    return
+                                ckw: Dict[str, Any] = {
+                                    "timeout": None,
+                                    "trust_env": False,
+                                    "follow_redirects": False,
+                                    "verify": (
+                                        ssl.create_default_context(cafile=str(Path(self.scheduler._ca_file).expanduser()))
+                                        if self.scheduler._ca_file
+                                        else True
+                                    ),
+                                }
+                                own_client = httpx.AsyncClient(**ckw)
+                                client = own_client
+
+                            # CAG safety guard: Bound HTTP stream timeout strictly by remaining `depth2_max_ttl_s` so
+                            # expired Depth-2 requests never occupy vLLM GPU slots until full `request_timeout_s`!
+                            rem_d2_ttl = float(self.config.depth2_max_ttl_s) - max(0.0, time.monotonic() - _rec.spawn_ts)
+                            if rem_d2_ttl <= 0.05:
+                                with self._d2_lock:
+                                    if self._d2_gen == _p_ctx.d2_gen and _req_id in self._d2_inflight_stops:
+                                        self._d2_inflight_futures.pop(_req_id, None)
+                                        self._d2_inflight_tasks.pop(_req_id, None)
+                                        self._d2_inflight_stops.pop(_req_id, None)
+                                        self._d2_inflight_spawn_ts.pop(_req_id, None)
+                                        self._record_d2_drop_locked("ttl_expired", 1)
+                                        self._retire_if_empty_locked(_p_ctx.d2_gen)
+                                return
+                            eff_d2_http_to = min(float(self.config.request_timeout_s), rem_d2_ttl)
+                            try:
+                                (
+                                    t_first_tok,
+                                    content_parts,
+                                    reasoning_parts,
+                                    tc_acc,
+                                    finish_reason,
+                                    raw_usage,
+                                    saw_done,
+                                    used_rgb_ts,
+                                    used_syn_no_rgb,
+                                ) = await asyncio.wait_for(
+                                    self.scheduler._stream_slot_http(
+                                        client,
+                                        _rec,
+                                        _d2_slot,
+                                        _d2_snap,
+                                        _ep_url,
+                                        _model_name,
+                                        _api_key,
+                                        _tool_name,
+                                        skip_synthetic_turn=True,
+                                    ),
+                                    timeout=eff_d2_http_to,
+                                )
+                            except asyncio.TimeoutError:
+                                if (time.monotonic() - _rec.spawn_ts) >= (float(self.config.depth2_max_ttl_s) - 0.05):
+                                    with self._d2_lock:
+                                        if self._d2_gen == _p_ctx.d2_gen and _req_id in self._d2_inflight_stops:
+                                            self._d2_inflight_futures.pop(_req_id, None)
+                                            self._d2_inflight_tasks.pop(_req_id, None)
+                                            self._d2_inflight_stops.pop(_req_id, None)
+                                            self._d2_inflight_spawn_ts.pop(_req_id, None)
+                                            self._record_d2_drop_locked("ttl_expired", 1)
+                                            self._retire_if_empty_locked(_p_ctx.d2_gen)
+                                    return
+                                raise
+                            if _stop_ev.is_set():
+                                return
+                            if not saw_done or finish_reason not in ("stop", "tool_calls"):
+                                raise RuntimeError("incomplete_or_truncated_stream")
+                            done_ts = time.monotonic()
+                            parsed_calls: List[Dict[str, Any]] = []
+                            for ti in sorted(tc_acc.keys()):
+                                ent = tc_acc[ti]
+                                nm = str(ent["name"] or "").strip()
+                                if not nm or nm not in _allowed_tools:
+                                    raise RuntimeError("disallowed_tool_name")
+                                raw_args = ent["arguments"]
+                                arg_obj = json.loads(raw_args) if raw_args.strip() else None
+                                if (
+                                    not isinstance(arg_obj, dict)
+                                    or not isinstance(arg_obj.get("code"), str)
+                                    or not arg_obj["code"].strip()
+                                ):
+                                    raise RuntimeError("invalid_tool_call_args")
+                                parsed_calls.append(
+                                    {
+                                        "id": ent["id"] or f"{_req_id}_tc{ti}",
+                                        "type": "function",
+                                        "function": {"name": nm, "arguments": json.dumps(arg_obj, ensure_ascii=False)},
+                                    }
+                                )
+                            full_text = "".join(content_parts)
+                            full_reas = "".join(reasoning_parts)
+                            usage = read_usage(raw_usage) if raw_usage else {}
+                            prompt_tok = int(usage.get("prompt", 0) or raw_usage.get("prompt_tokens", 0) or 0)
+                            comp_tok = int(usage.get("completion", 0) or raw_usage.get("completion_tokens", 0) or 0)
+                            det = raw_usage.get("completion_tokens_details") or {}
+                            reas_tok = int(
+                                (det.get("reasoning_tokens") if isinstance(det, dict) else 0)
+                                or usage.get("reasoning", 0)
+                                or 0
+                            )
+                            norm_usage = {"prompt": prompt_tok, "completion": comp_tok, "reasoning": reas_tok}
+                            raw_msg: Dict[str, Any] = {"role": "assistant", "content": full_text}
+                            if full_reas:
+                                raw_msg["reasoning_content"] = full_reas
+                            if parsed_calls:
+                                raw_msg["tool_calls"] = parsed_calls
+                            reply = Reply(
+                                text=full_text,
+                                calls=parsed_calls,
+                                finish_reason=finish_reason,
+                                usage=norm_usage,
+                                reasoning=(full_reas or None),
+                                attempts=1,
+                                seconds=max(0.0, done_ts - _rec.spawn_ts),
+                                raw_message=raw_msg,
+                            )
+                            code = _extract_code_from_reply(reply, allowed_tool_names=_allowed_tools)
+                            if not reply.calls and code:
+                                if _tool_name not in _allowed_tools:
+                                    raise RuntimeError("disallowed_tool_name")
+                                syn_args = json.dumps({"code": code}, ensure_ascii=False)
+                                if len(syn_args.encode("utf-8", "replace")) > _MAX_TOOL_CALL_ARGS_BYTES:
+                                    raise RuntimeError("tool_call_args_too_large")
+                                syn_call = {
+                                    "id": f"{_req_id}_tc0",
+                                    "type": "function",
+                                    "function": {"name": _tool_name, "arguments": syn_args},
+                                }
+                                reply.calls = [syn_call]
+                                reply.raw_message["tool_calls"] = [syn_call]
+                            if not code or _classify_code_kind(code) != "action":
+                                raise RuntimeError("d2_non_action")
+                            trigger, _has_trig = _extract_visual_trigger(code)
+                            actions = list(extract_structured_actions(code))
+                            if not actions:
+                                raise RuntimeError("d2_empty_actions")
+                            cand = CAGCandidate(
+                                req_id=_req_id,
+                                slot_id=_d2_slot.slot_id,
+                                model=_model_name,
+                                endpoint=_sanitize_url(_ep_url),
+                                branch_type="depth2_chained",
+                                scenario_label="nominal_success",
+                                obs_epoch=_d2_snap.obs_epoch,
+                                hard_epoch=_p_ctx.expected_parent_hard_epoch,
+                                motion_seq=_d2_snap.motion_seq,
+                                turn_seq=_p_ctx.expected_parent_turn_seq,
+                                spawn_ts=_rec.spawn_ts,
+                                first_tok_ts=t_first_tok,
+                                done_ts=done_ts,
+                                obs_ts=_d2_snap.obs_ts,
+                                rgb_ts=used_rgb_ts,
+                                used_synthetic_no_rgb=bool(used_syn_no_rgb),
+                                expected_tcp=_extract_first_goto_xyz(actions),
+                                tcp_at_spawn=_d2_snap.tcp_xyz,
+                                arms_tcp_at_spawn=(dict(_d2_snap.arms_tcp) if _d2_snap.arms_tcp else None),
+                                holding_at_spawn=_d2_snap.holding,
+                                arms_holding_at_spawn=(dict(_d2_snap.arms_holding) if _d2_snap.arms_holding else None),
+                                expected_holding=None,
+                                expected_arms_holding=None,
+                                trigger=trigger,
+                                code=code,
+                                reply=reply,
+                                kind="action",
+                                actions=actions,
+                                prompt_tokens=prompt_tok,
+                                completion_tokens=comp_tok,
+                                reasoning_tokens=reas_tok,
+                                effort_tier="nothink",
+                                parent_req_id=_p_ctx.parent_req_id,
+                            )
+                            q_rec = _Depth2Record(
+                                parent_req_id=_p_ctx.parent_req_id,
+                                d2_gen=_p_ctx.d2_gen,
+                                cand=cand,
+                                allowed_tool_names=_allowed_tools,
+                                soft_epoch=_p_ctx.expected_parent_soft_epoch,
+                            )
+                            # CAG safety guard & safety guard: Strict 1-way DAG `_state_lock -> _d2_lock`; atomically record
+                            # scheduler-invalidated drop if this slot is still owned!
+                            with self.scheduler._state_lock:
+                                with self._d2_lock:
+                                    cur_comm_q = bool(
+                                        self._d2_active_parent is not None and self._d2_active_parent.parent_committed
+                                    )
+                                    live_ts_q = int(self.scheduler._live_snap.turn_seq)
+                                    live_cseq_q = int(self.scheduler._live_snap.committed_seq)
+                                    exp_cseq_q = (
+                                        self._d2_active_parent.expected_parent_committed_seq
+                                        if self._d2_active_parent is not None
+                                        else None
+                                    )
+                                    turn_ok_q = (
+                                        (live_ts_q == _p_ctx.expected_parent_turn_seq)
+                                        if cur_comm_q
+                                        else (live_ts_q in (_p_ctx.expected_parent_turn_seq - 1, _p_ctx.expected_parent_turn_seq))
+                                    )
+                                    cseq_ok_q = (not cur_comm_q) or (
+                                        exp_cseq_q is not None and live_cseq_q == exp_cseq_q
+                                    )
+                                    sched_ok_q = (
+                                        (not self.scheduler._closed)
+                                        and (not self.scheduler._context_invalidated)
+                                        and self.scheduler._live_snap.hard_epoch == _p_ctx.expected_parent_hard_epoch
+                                        and int(self.scheduler._soft_epoch) == _p_ctx.expected_parent_soft_epoch
+                                        and turn_ok_q
+                                        and cseq_ok_q
+                                    )
+                                    slot_still_owned = (
+                                        (not self._d2_closed)
+                                        and (not _stop_ev.is_set())
+                                        and self._d2_gen == _p_ctx.d2_gen
+                                        and _req_id in self._d2_inflight_stops
+                                        and self._d2_active_parent is not None
+                                        and self._d2_active_parent.parent_req_id == _p_ctx.parent_req_id
+                                    )
+                                    if slot_still_owned:
+                                        self._d2_inflight_futures.pop(_req_id, None)
+                                        self._d2_inflight_tasks.pop(_req_id, None)
+                                        self._d2_inflight_stops.pop(_req_id, None)
+                                        self._d2_inflight_spawn_ts.pop(_req_id, None)
+                                        now_q = time.monotonic()
+                                        max_ttl_q = float(self.config.depth2_max_ttl_s)
+                                        eff_done_ttl_q = min(float(self.config.ttl_s), max_ttl_q)
+                                        ttl_ok_q = (
+                                            math.isfinite(_rec.spawn_ts)
+                                            and 0.0 < _rec.spawn_ts <= now_q
+                                            and (now_q - _rec.spawn_ts) <= max_ttl_q
+                                            and math.isfinite(done_ts)
+                                            and 0.0 < done_ts <= now_q
+                                            and (now_q - done_ts) <= eff_done_ttl_q
+                                        )
+                                        if not sched_ok_q:
+                                            self._record_d2_drop_locked("parent_epoch_or_turn", 1)
+                                            # CAG safety guard: Retire empty parent after scheduler-invalidated drop!
+                                            self._retire_if_empty_locked(_p_ctx.d2_gen)
+                                        elif not ttl_ok_q:
+                                            # CAG safety guard: Never admit already-expired candidates into quarantine!
+                                            self._record_d2_drop_locked("ttl_expired", 1)
+                                            self._retire_if_empty_locked(_p_ctx.d2_gen)
+                                        else:
+                                            self._d2_quarantine.setdefault(_p_ctx.parent_req_id, []).append(q_rec)
+                        except asyncio.CancelledError:
+                            # CAG safety guard: Account for independent cancellation while this slot is still owned!
+                            with self._d2_lock:
+                                self._mark_d2_slot_failed_locked(_req_id, _p_ctx.d2_gen)
+                            raise
+                        except Exception:
+                            with self._d2_lock:
+                                if not _stop_ev.is_set():
+                                    self._mark_d2_slot_failed_locked(_req_id, _p_ctx.d2_gen)
+                        finally:
+                            try:
+                                if own_client is not None:
+                                    try:
+                                        await own_client.aclose()
+                                    except Exception:
+                                        pass
+                            finally:
+                                if acquired and _adm_obj is not None:
+                                    _rel_adm = getattr(_adm_obj, "release", None)
+                                    if callable(_rel_adm):
+                                        try:
+                                            _rel_adm(_ep_url, "bg")
+                                        except Exception:
+                                            pass
+                                with self._d2_lock:
+                                    if self._d2_gen == _p_ctx.d2_gen and _req_id in self._d2_inflight_stops:
+                                        self._mark_d2_slot_failed_locked(_req_id, _p_ctx.d2_gen)
+                                    else:
+                                        self._d2_inflight_futures.pop(_req_id, None)
+                                        self._d2_inflight_tasks.pop(_req_id, None)
+                                        self._d2_inflight_stops.pop(_req_id, None)
+                                        self._d2_inflight_spawn_ts.pop(_req_id, None)
+
+                    return _run_d2()
+
+                fut = self._submit_inmotion_task(_make_d2_coro)
+                if fut is None:
+                    stop_ev.set()
+                    with self._d2_lock:
+                        self._mark_d2_slot_failed_locked(req_id, p_ctx.d2_gen)
+                    unlaunched.pop(req_id, None)
+                    continue
+
+                def _on_d2_fut_done(
+                    _f: Any, *, _rid: str = req_id, _gen: int = p_ctx.d2_gen
+                ) -> None:
+                    # CAG safety guard: Reclaim reservation if future was cancelled/failed before coroutine entry!
+                    with self._d2_lock:
+                        if self._d2_gen == _gen and _rid in self._d2_inflight_stops:
+                            self._mark_d2_slot_failed_locked(_rid, _gen)
+
+                try:
+                    fut.add_done_callback(_on_d2_fut_done)
+                except Exception:
+                    pass
+                stale_cancel = False
+                stale_task_c: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = None
+                with self._d2_lock:
+                    if self._d2_closed or self._d2_gen != p_ctx.d2_gen or stop_ev.is_set():
+                        stale_cancel = True
+                        self._d2_inflight_stops.pop(req_id, None)
+                        self._d2_inflight_spawn_ts.pop(req_id, None)
+                        stale_task_c = self._d2_inflight_tasks.pop(req_id, None)
+                    else:
+                        if (not fut.done()) and (req_id in self._d2_inflight_stops):
+                            self._d2_inflight_futures[req_id] = fut
+                        launched += 1
+                unlaunched.pop(req_id, None)
+                if stale_cancel:
+                    stop_ev.set()
+                    self._cancel_d2_handles([fut], ([stale_task_c] if stale_task_c is not None else []))
+            return launched
+        finally:
+            if unlaunched:
+                with self._d2_lock:
+                    for rem_id, rem_ev in unlaunched.items():
+                        try:
+                            rem_ev.set()
+                        except Exception:
+                            pass
+                        self._mark_d2_slot_failed_locked(rem_id, my_gen)
+            if launched == 0 and my_gen > 0:
+                with self._d2_lock:
+                    self._retire_if_empty_locked(my_gen)
+
+    def on_cag_turn_committed(
+        self,
+        cand: Optional[CAGCandidate],
+        *,
+        turn_seq: int,
+        wall_saved_s: float = 0.0,
+        expected_hard_epoch: Optional[int] = None,
+        expected_committed_seq: Optional[int] = None,
+    ) -> int:
+        """Called when a CAG hit commits at `turn_seq`; records `d2_hits` and launches/commits Depth-2 for `cand`."""
+        if not (self.enabled and self.config.depth2_chain_enabled):
+            return 0
+        # CAG safety: Capture cancellation version at entry!
+        with self._d2_lock:
+            commit_cver = int(self._d2_cancel_ver)
+            d2_closed = bool(self._d2_closed)
+        if d2_closed:
+            return 0
+        ts_i = _strict_int(turn_seq)
+        if ts_i is None or ts_i <= 0:
+            return 0
+        exp_he_oc: Optional[int] = _strict_int(expected_hard_epoch) if expected_hard_epoch is not None else None
+        if expected_hard_epoch is not None and exp_he_oc is None:
+            return 0
+        exp_cseq_oc: Optional[int] = _strict_int(expected_committed_seq) if expected_committed_seq is not None else None
+        if expected_committed_seq is not None and exp_cseq_oc is None:
+            return 0
+        # CAG safety guard: Require explicit `expected_hard_epoch` on `cand=None` revocations AND explicit
+        # `expected_committed_seq >= 0` on ALL calls (both `cand is not None` and `cand is None`) so no delayed callback
+        # can ever borrow or revoke a later same-turn commit!
+        if cand is None and exp_he_oc is None:
+            return 0
+        if exp_cseq_oc is None or exp_cseq_oc < 0:
+            return 0
+        early_futs_to_cancel: List[concurrent.futures.Future[Any]] = []
+        early_tasks_to_cancel: List[Tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = []
+        early_pool_evicted: List[_PoolEntry] = []
+        early_revoked = False
+        invalid_d2_id = False
+        invalid_prov = False
+        skip_d2_trigger = False
+        commit_min_mseq = 0
+        with self.scheduler._state_lock:
+            if self.scheduler._closed or self.scheduler._context_invalidated:
+                return 0
+            snap = self.scheduler._live_snap
+            if snap is None or snap.turn_seq != ts_i:
+                return 0
+            if exp_he_oc is not None and int(snap.hard_epoch) != exp_he_oc:
+                return 0
+            if int(snap.committed_seq) != exp_cseq_oc:
+                return 0
+            wm_commit = (int(snap.hard_epoch), ts_i)
+            c_cseq_commit = int(snap.committed_seq)
+            rev_key_commit = (int(snap.hard_epoch), ts_i, c_cseq_commit)
+            auth_commit_mseq = self.scheduler._commit_motion_floor_by_key.get(rev_key_commit)
+            commit_floor_missing = auth_commit_mseq is None
+            commit_min_mseq = int(auth_commit_mseq) if auth_commit_mseq is not None else -1
+            motion_advanced_since_commit = bool(
+                auth_commit_mseq is not None and int(snap.motion_seq) != int(auth_commit_mseq)
+            )
+            c_rid_commit = _plain_str(getattr(cand, "req_id", "")) if cand is not None else ""
+            raw_code_commit = getattr(cand, "code", "") if cand is not None else ""
+            c_code_commit = raw_code_commit.strip() if (type(raw_code_commit) is str) else ""
+            raw_snap_ac_commit = getattr(snap, "active_code", "")
+            snap_ac_commit = raw_snap_ac_commit.strip() if (type(raw_snap_ac_commit) is str) else ""
+            code_matches_snap_commit = bool(c_code_commit and snap_ac_commit and c_code_commit == snap_ac_commit)
+            c_exec_triple = (c_rid_commit, c_code_commit, c_cseq_commit)
+            with self.pool._lock:
+                with self._d2_lock:
+                    if self._d2_closed or self._d2_cancel_ver != commit_cver:
+                        return 0
+                    # CAG safety guard: Detect Depth-2 identity safely (type-checked `branch_type`
+                    # so unhashable values NEVER raise TypeError!) BEFORE evaluating candidate turn provenance so a
+                    # mutated `branch_type` can NEVER bypass strict Depth-2 `c_ts == ts_i - 1` provenance!
+                    raw_bt_commit = getattr(cand, "branch_type", "") if cand is not None else ""
+                    is_d2_cand_commit = bool(
+                        cand is not None
+                        and (
+                            (type(raw_bt_commit) is str and raw_bt_commit in _DEPTH2_BRANCH_TYPES)
+                            or c_rid_commit.startswith("d2-")
+                            or c_rid_commit in self._d2_ever_promoted_rids
+                        )
+                    )
+                    cand_prov_ok = True
+                    if cand is not None:
+                        c_he_chk = _strict_int(getattr(cand, "hard_epoch", None))
+                        cand_prov_ok = bool(
+                            c_he_chk == snap.hard_epoch
+                            and self._cand_turn_provenance_ok(cand, ts_i, is_d2_override=is_d2_cand_commit)
+                        )
+                    prev_exec_c = self._d2_executed_parent_by_turn.get(wm_commit)
+                    # CAG safety guard: Reject provenance-invalid callbacks FIRST, then handle exact-replay
+                    # idempotence, then authenticate Depth-2 promoted identity BEFORE `is_conflict_commit` can bump
+                    # `_d2_cancel_ver`/tombstone/drain/cancel active workers (so an unauthenticated/revoked Depth-2
+                    # callback can NEVER revoke a valid committed parent!).
+                    is_exact_replay_c = (
+                        cand is not None
+                        and cand_prov_ok
+                        and prev_exec_c is not None
+                        and prev_exec_c == c_exec_triple
+                    )
+                    inelig_replay_c = (
+                        cand is not None
+                        and cand_prov_ok
+                        and (wm_commit[0], wm_commit[1], c_rid_commit, c_code_commit, c_cseq_commit)
+                        in self._d2_ineligible_retired
+                    )
+                    # CAG safety guard: Distinguish an unfinished authenticated reservation (e.g. after 3-attempt
+                    # `retry_on_refresh` exhaustion) from a completed/terminal/revoked/cancelled registration, AND store
+                    # the original commit's motion floor so retries retire if `snap.motion_seq` already advanced!
+                    res_meta_c = self._d2_reserved_cver.get(wm_commit)
+                    res_base_ok_c = (
+                        is_exact_replay_c
+                        and code_matches_snap_commit
+                        and (not inelig_replay_c)
+                        and (rev_key_commit not in self._d2_revoked_commits)
+                        and wm_commit > self._d2_committed_watermark
+                        and wm_commit > self._d2_terminal_watermark
+                        and res_meta_c is not None
+                        and res_meta_c[0] == commit_cver
+                    )
+                    is_pending_retry_c = False
+                    if res_base_ok_c and res_meta_c is not None:
+                        orig_res_mseq = int(res_meta_c[1])
+                        if int(snap.motion_seq) == orig_res_mseq:
+                            is_pending_retry_c = True
+                            commit_min_mseq = orig_res_mseq
+                        else:
+                            # CAG safety guard: Motion already advanced past original reservation floor — retire
+                            # reservation AND clean up any matching uncommitted wave/quarantine/workers!
+                            self._d2_reserved_cver.pop(wm_commit, None)
+                            self._d2_terminal_watermark = max(self._d2_terminal_watermark, wm_commit)
+                            cur_adv_c = self._d2_active_parent
+                            if (
+                                cur_adv_c is not None
+                                and (
+                                    int(cur_adv_c.expected_parent_hard_epoch),
+                                    int(cur_adv_c.expected_parent_turn_seq),
+                                )
+                                == wm_commit
+                                and not cur_adv_c.parent_committed
+                            ):
+                                distinct_adv_c: Set[str] = (
+                                    {r.cand.req_id for recs in self._d2_quarantine.values() for r in recs}
+                                    | set(self._d2_inflight_futures.keys())
+                                    | set(self._d2_inflight_tasks.keys())
+                                    | set(self._d2_inflight_stops.keys())
+                                )
+                                self._d2_gen += 1
+                                self._d2_active_parent = None
+                                self._d2_quarantine.clear()
+                                for ev_adv_c in self._d2_inflight_stops.values():
+                                    try:
+                                        ev_adv_c.set()
+                                    except Exception:
+                                        pass
+                                self._d2_inflight_stops.clear()
+                                self._d2_inflight_spawn_ts.clear()
+                                early_futs_to_cancel.extend(self._d2_inflight_futures.values())
+                                self._d2_inflight_futures.clear()
+                                early_tasks_to_cancel.extend(self._d2_inflight_tasks.values())
+                                self._d2_inflight_tasks.clear()
+                                if distinct_adv_c:
+                                    self._record_d2_drop_locked("parent_not_committed", len(distinct_adv_c))
+                    d2_hit_key_commit: Optional[Tuple[str, str, int, int, int]] = None
+                    if cand is not None and not cand_prov_ok:
+                        invalid_prov = True
+                    elif inelig_replay_c or (is_exact_replay_c and not is_pending_retry_c):
+                        invalid_prov = True
+                    elif rev_key_commit in self._d2_revoked_commits:
+                        # CAG safety guard: Normalized 3-tuple `(hard_epoch, turn_seq, committed_seq)`
+                        # revocation idempotence so duplicate pre-/post-commit callbacks never re-bump `_d2_cancel_ver`
+                        # while a genuinely newer same-turn commit `(H, T, C+1)` still triggers full revocation!
+                        invalid_prov = True
+                    elif is_pending_retry_c:
+                        pass
+                    else:
+                        d2_revoke_only_conflict = False
+                        if cand is not None and is_d2_cand_commit:
+                            c_he_d2 = _strict_int(getattr(cand, "hard_epoch", None))
+                            # CAG safety guard: Require exact 5-tuple `(req_id, code, hard_epoch, target_turn_seq,
+                            # expected_exec_committed_seq)` continuity with promotion. If a sibling was purged by
+                            # ineligible retirement, recognize its revocation-only auth record strictly for authoritative
+                            # revocation (never allowing execution, hit accounting, or registration!).
+                            cand_pk_d2 = (c_rid_commit, c_code_commit, int(snap.hard_epoch), ts_i, c_cseq_commit)
+                            if (not c_rid_commit) or (not c_code_commit) or c_he_d2 != snap.hard_epoch:
+                                invalid_d2_id = True
+                            elif cand_pk_d2 in self._d2_promoted_id_set:
+                                d2_hit_key_commit = cand_pk_d2
+                            elif cand_pk_d2 in self._d2_revoke_only_promoted_id_set:
+                                self._d2_revoke_only_promoted_id_set.discard(cand_pk_d2)
+                                d2_revoke_only_conflict = True
+                            else:
+                                invalid_d2_id = True
+                        if not invalid_d2_id:
+                            is_conflict_commit = (
+                                (cand is None)
+                                or d2_revoke_only_conflict
+                                or (prev_exec_c is not None and prev_exec_c != c_exec_triple)
+                                or (wm_commit == self._d2_committed_watermark and prev_exec_c != c_exec_triple)
+                            )
+                            if is_conflict_commit:
+                                # CAG safety guard: Full atomic revocation — record
+                                # `(hard_epoch, turn_seq)` revocation key, bump `_d2_cancel_ver`, tombstone `(H, T)`,
+                                # advance terminal watermark, purge promoted keys up to `(H, T+1)`, drain pool Depth-2,
+                                # AND cancel BOTH same-turn waves AND any speculative descendant wave at `(H, T+1)`!
+                                if rev_key_commit not in self._d2_revoked_commits:
+                                    self._d2_revoked_commits_q.append(rev_key_commit)
+                                    self._d2_revoked_commits.add(rev_key_commit)
+                                    while len(self._d2_revoked_commits_q) > 512:
+                                        old_rk = self._d2_revoked_commits_q.popleft()
+                                        self._d2_revoked_commits.discard(old_rk)
+                                self._d2_cancel_ver += 1
+                                self._record_d2_executed_parent_locked(wm_commit, "", "", -1)
+                                self._d2_terminal_watermark = max(self._d2_terminal_watermark, wm_commit)
+                                self._purge_promoted_ids_locked(max_wm=(wm_commit[0], wm_commit[1] + 1))
+                                early_pool_evicted = self.pool.drain_depth2_locked(max_wm=(wm_commit[0], wm_commit[1] + 1))
+                                if early_pool_evicted:
+                                    self._record_d2_drop_locked("parent_not_committed", len(early_pool_evicted))
+                                cur_c = self._d2_active_parent
+                                if cur_c is not None and (
+                                    (
+                                        int(cur_c.expected_parent_hard_epoch),
+                                        int(cur_c.expected_parent_turn_seq),
+                                    )
+                                    <= (wm_commit[0], wm_commit[1] + 1)
+                                    or (
+                                        (not cur_c.parent_committed)
+                                        and int(cur_c.expected_parent_hard_epoch) == wm_commit[0]
+                                    )
+                                ):
+                                    distinct_c: Set[str] = (
+                                        {r.cand.req_id for recs in self._d2_quarantine.values() for r in recs}
+                                        | set(self._d2_inflight_futures.keys())
+                                        | set(self._d2_inflight_tasks.keys())
+                                        | set(self._d2_inflight_stops.keys())
+                                    )
+                                    self._d2_gen += 1
+                                    self._d2_active_parent = None
+                                    self._d2_quarantine.clear()
+                                    for ev in self._d2_inflight_stops.values():
+                                        try:
+                                            ev.set()
+                                        except Exception:
+                                            pass
+                                    self._d2_inflight_stops.clear()
+                                    self._d2_inflight_spawn_ts.clear()
+                                    early_futs_to_cancel = list(self._d2_inflight_futures.values())
+                                    self._d2_inflight_futures.clear()
+                                    early_tasks_to_cancel = list(self._d2_inflight_tasks.values())
+                                    self._d2_inflight_tasks.clear()
+                                    if distinct_c:
+                                        self._record_d2_drop_locked("parent_not_committed", len(distinct_c))
+                                early_revoked = True
+                            else:
+                                if (
+                                    prev_exec_c is None
+                                    and cand is not None
+                                    and c_rid_commit
+                                    and wm_commit > self._d2_terminal_watermark
+                                    and wm_commit > self._d2_committed_watermark
+                                ):
+                                    # CAG safety guard: Require BOTH an
+                                    # authenticated `update_conversation_context(committed=True)` motion floor AND exact
+                                    # normalized code equality with `snap.active_code` before reserving or upgrading a
+                                    # committed parent (keeping authoritative revocations independent)!
+                                    if commit_floor_missing or (not code_matches_snap_commit):
+                                        skip_d2_trigger = True
+                                    elif motion_advanced_since_commit:
+                                        self._record_d2_executed_parent_locked(wm_commit, c_rid_commit, c_code_commit, c_cseq_commit)
+                                        self._d2_reserved_cver.pop(wm_commit, None)
+                                        self._d2_terminal_watermark = max(self._d2_terminal_watermark, wm_commit)
+                                        cur_adv_init = self._d2_active_parent
+                                        if (
+                                            cur_adv_init is not None
+                                            and (
+                                                int(cur_adv_init.expected_parent_hard_epoch),
+                                                int(cur_adv_init.expected_parent_turn_seq),
+                                            )
+                                            == wm_commit
+                                            and not cur_adv_init.parent_committed
+                                        ):
+                                            distinct_ai: Set[str] = (
+                                                {r.cand.req_id for recs in self._d2_quarantine.values() for r in recs}
+                                                | set(self._d2_inflight_futures.keys())
+                                                | set(self._d2_inflight_tasks.keys())
+                                                | set(self._d2_inflight_stops.keys())
+                                            )
+                                            self._d2_gen += 1
+                                            self._d2_active_parent = None
+                                            self._d2_quarantine.clear()
+                                            for ev_ai in self._d2_inflight_stops.values():
+                                                try:
+                                                    ev_ai.set()
+                                                except Exception:
+                                                    pass
+                                            self._d2_inflight_stops.clear()
+                                            self._d2_inflight_spawn_ts.clear()
+                                            early_futs_to_cancel.extend(self._d2_inflight_futures.values())
+                                            self._d2_inflight_futures.clear()
+                                            early_tasks_to_cancel.extend(self._d2_inflight_tasks.values())
+                                            self._d2_inflight_tasks.clear()
+                                            if distinct_ai:
+                                                self._record_d2_drop_locked("parent_not_committed", len(distinct_ai))
+                                        skip_d2_trigger = True
+                                    else:
+                                        self._record_d2_executed_parent_locked(wm_commit, c_rid_commit, c_code_commit, c_cseq_commit)
+                                        self._d2_reserved_cver[wm_commit] = (commit_cver, commit_min_mseq)
+                                elif commit_floor_missing or motion_advanced_since_commit or (cand is not None and not code_matches_snap_commit):
+                                    skip_d2_trigger = True
+                                if (
+                                    not (commit_floor_missing or (cand is not None and not code_matches_snap_commit))
+                                    and d2_hit_key_commit is not None
+                                    and d2_hit_key_commit in self._d2_promoted_id_set
+                                ):
+                                    ws_f = _strict_finite_float(wall_saved_s)
+                                    self._d2_promoted_id_set.discard(d2_hit_key_commit)
+                                    self._d2_hits += 1
+                                    if ws_f is not None and ws_f > 0.0:
+                                        self._d2_wall_saved_s += ws_f
+        for ev_p in early_pool_evicted:
+            self.pool._record_evict(ev_p, "parent_not_committed")
+        if early_futs_to_cancel or early_tasks_to_cancel:
+            self._cancel_d2_handles(early_futs_to_cancel, early_tasks_to_cancel)
+        if early_revoked or invalid_prov or invalid_d2_id or skip_d2_trigger or cand is None:
+            return 0
+        return self.trigger_depth2_for_parent(
+            cand,
+            parent_committed=True,
+            expected_hard_epoch=snap.hard_epoch,
+            expected_turn_seq=ts_i,
+            parent_min_motion_seq=commit_min_mseq,
+            expected_cancel_ver=commit_cver,
+            supersede_reason="parent_not_committed",
+            expected_committed_seq=c_cseq_commit,
+        )
+
+    def _has_ready_pre_s1_for_arrival(self, hard_epoch: int, motion_seq: int) -> bool:
+        """CAG (spec Tip 1): Leaf-lock check (acquires ONLY `_inmotion_lock`) for an already-completed
+        Pre-Arrival S1 hit matching `(hard_epoch, motion_seq)` so `depth2_promote_join_s` never stalls 0ms Pre-S1 hits."""
+        with self._inmotion_lock:
+            h = self._pre_s1_handle
+            return bool(
+                h is not None
+                and (not h.stop_event.is_set())
+                and int(h.hard_epoch) == int(hard_epoch)
+                and int(h.motion_seq) == int(motion_seq)
+                and h.done_event.is_set()
+                and h.selected_cand is not None
+            )
+
+    def promote_depth2_if_clean(
+        self,
+        *,
+        live_snap: Optional[LiveObsSnapshot],
+        active_code: str = "",
+        active_actions: Sequence[Mapping[str, Any]] = (),
+        post_state_info: Optional[Mapping[str, Any]] = None,
+        tool_completion_ok: Optional[bool] = None,
+        prefer_recovery: bool = False,
+        executed_parent_req_id: Optional[str] = None,
+        deadline: Optional[float] = None,
+        stop: Optional[Callable[[], bool]] = None,
+    ) -> int:
+        """Transactionally promote ready quarantined Depth-2 (`t+2`) candidates into `self.pool` ONLY if parent `C1` completed cleanly.
+
+        Design contract (latency-optimal, atomic across ready batch):
+        - Any still-in-flight slower Depth-2 slots are cancelled immediately (`promotion_pending_cancelled`) with zero extra wait.
+        - All already-quarantined ready Depth-2 entries are staged and committed atomically (all-or-nothing across the ready batch).
+        - Caller MUST affirmatively supply `executed_parent_req_id` matching the executed parent (fail-closed on `None`/empty).
+        - Still requires full live RGB Visual S1 verification before serving `t+2`.
+        - On ANY divergence (epoch/turn/tool/outcome/drift/holding/concurrent invalidation), executes O(1) `replace_from` drop.
+        """
+        if not (self.enabled and self.config.depth2_chain_enabled):
+            return 0
+        # CAG safety guard: Require originating `live_snap` to establish invocation-to-parent ownership BEFORE any
+        # destructive `drop_depth2`! Capture `(auth_snap, parent)` atomically in strict 1-way DAG (`_state_lock -> _d2_lock`).
+        if live_snap is None:
+            return 0
+        inv_wm = (int(live_snap.hard_epoch), int(live_snap.turn_seq))
+        with self.scheduler._state_lock:
+            sched_closed = bool(self.scheduler._closed)
+            sched_inv = bool(self.scheduler._context_invalidated)
+            auth_snap = self.scheduler._live_snap
+            cur_soft_ep = int(self.scheduler._soft_epoch)
+            with self._d2_lock:
+                if self._d2_closed or self._d2_active_parent is None:
+                    return 0
+                # CAG safety guard: Snapshot an immutable copy of parent + its `parent_rev` under `_d2_lock`!
+                parent = copy.deepcopy(self._d2_active_parent)
+                my_gen = parent.d2_gen
+                my_rev = int(parent.parent_rev)
+                start_cancel_ver = self._d2_cancel_ver
+                p_req_id = parent.parent_req_id
+                p_committed = bool(parent.parent_committed)
+                p_code = parent.parent_code
+                p_he = parent.expected_parent_hard_epoch
+                p_ts = parent.expected_parent_turn_seq
+                p_soft_ep = int(parent.expected_parent_soft_epoch)
+                p_min_mseq = int(parent.parent_min_motion_seq)
+                auth_exec_parent_id = self._d2_executed_parent_by_turn.get((p_he, p_ts))
+
+        def _snap_semantically_matches_ref(newer_s: Any, older_s: Any) -> bool:
+            if newer_s is older_s:
+                return newer_s is not None and (newer_s.is_in_motion is False)
+            if newer_s is None or older_s is None:
+                return False
+            if (newer_s.is_in_motion is not False) or (older_s.is_in_motion is not False):
+                return False
+            n_ac = newer_s.active_code.strip() if type(newer_s.active_code) is str else ""
+            o_ac = older_s.active_code.strip() if type(older_s.active_code) is str else ""
+            return (
+                int(newer_s.hard_epoch) == int(older_s.hard_epoch)
+                and int(newer_s.turn_seq) == int(older_s.turn_seq)
+                and int(newer_s.committed_seq) == int(older_s.committed_seq)
+                and int(newer_s.motion_seq) == int(older_s.motion_seq)
+                and int(newer_s.obs_epoch) >= int(older_s.obs_epoch)
+                and int(newer_s.last_motion_outcome_seq) == int(older_s.last_motion_outcome_seq)
+                and newer_s.last_motion_reached == older_s.last_motion_reached
+                and newer_s.last_motion_blocked == older_s.last_motion_blocked
+                and n_ac == o_ac
+                and newer_s.holding == older_s.holding
+                and newer_s.arms_holding == older_s.arms_holding
+                and newer_s.tcp_xyz == older_s.tcp_xyz
+                and newer_s.arms_tcp == older_s.arms_tcp
+            )
+
+        # CAG safety guard: Evaluate authoritative committed-parent invalidation FIRST (before
+        # `(p_he, p_ts) > inv_wm`) so even a delayed caller from `T-1` retires an already-invalidated committed parent
+        # `(my_gen, my_rev)` cleanly outside `_state_lock`, while keeping a pure no-op for valid newer parents!
+        committed_parent_invalidated = bool(
+            p_committed
+            and (
+                sched_closed
+                or sched_inv
+                or auth_snap is None
+                or auth_snap.hard_epoch != p_he
+                or auth_snap.turn_seq != p_ts
+                or cur_soft_ep != p_soft_ep
+                or parent.expected_parent_committed_seq is None
+                or int(auth_snap.committed_seq) != int(parent.expected_parent_committed_seq)
+            )
+        )
+        if committed_parent_invalidated:
+            self.drop_depth2("parent_epoch_or_turn", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+        if (p_he, p_ts) > inv_wm:
+            return 0
+        if auth_snap is None or auth_snap.is_in_motion is not False or (not _snap_semantically_matches_ref(auth_snap, live_snap)):
+            return 0
+
+        if prefer_recovery:
+            self.drop_depth2("parent_mid_preempt", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+        if not p_committed:
+            # CAG safety guard & safety guard: Never let a stale uncommitted observation destroy a newly committed wave
+            # OR bump `_d2_cancel_ver` against an in-progress authoritative commit!
+            self.drop_depth2(
+                "parent_not_committed",
+                expected_gen=my_gen,
+                expected_rev=my_rev,
+                require_uncommitted=True,
+                bump_cancel_ver=False,
+            )
+            return 0
+        # CAG safety guard: Authenticate exact executed `(parent_req_id, parent_code, committed_seq)`!
+        if parent.expected_parent_committed_seq is None:
+            self.drop_depth2("parent_epoch_or_turn", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+        p_exec_triple = (p_req_id, p_code.strip(), int(parent.expected_parent_committed_seq))
+        if auth_exec_parent_id != p_exec_triple:
+            self.drop_depth2("parent_epoch_or_turn", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+        # CAG safety guard: Caller MUST affirmatively supply the actually executed `executed_parent_req_id`
+        # (fail closed whenever `None`, non-str, empty, or mismatched!).
+        if (
+            type(executed_parent_req_id) is not str
+            or (not executed_parent_req_id)
+            or executed_parent_req_id != p_req_id
+        ):
+            self.drop_depth2("parent_epoch_or_turn", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+        if tool_completion_ok is not True:
+            self.drop_depth2("parent_tool_incomplete", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+
+        if (
+            sched_closed
+            or sched_inv
+            or auth_snap.hard_epoch != p_he
+            or auth_snap.turn_seq != p_ts
+            or cur_soft_ep != p_soft_ep
+            or parent.expected_parent_committed_seq is None
+            or int(auth_snap.committed_seq) != int(parent.expected_parent_committed_seq)
+        ):
+            self.drop_depth2("parent_epoch_or_turn", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+        auth_ac_s = auth_snap.active_code.strip() if type(auth_snap.active_code) is str else ""
+        p_code_s = p_code.strip() if type(p_code) is str else ""
+        if auth_ac_s != p_code_s:
+            self.drop_depth2("parent_epoch_or_turn", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+        if type(active_code) is str and active_code.strip() != "" and active_code.strip() != auth_ac_s:
+            self.drop_depth2("parent_epoch_or_turn", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+
+        # guard & guard: Unconditionally require a NEW authenticated completed motion (`motion_seq > max(0, p_min_mseq)`)!
+        if (
+            auth_snap.motion_seq <= 0
+            or auth_snap.motion_seq <= p_min_mseq
+            or auth_snap.last_motion_outcome_seq != auth_snap.motion_seq
+        ):
+            self.drop_depth2("parent_motion_outcome", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+        m_blk, m_rch, orig_he, orig_ms = _unpack_authenticated_motion_outcome(
+            self.scheduler.latest_motion_outcome(auth_snap.hard_epoch, auth_snap.motion_seq)
+        )
+        if (
+            orig_he != auth_snap.hard_epoch
+            or orig_ms != auth_snap.motion_seq
+            or m_blk is not False
+            or m_rch is not True
+        ):
+            self.drop_depth2("parent_motion_outcome", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+
+        # guard & safety guard: Strict fail-closed TCP drift gate across COMPLETE per-arm map (targeted AND untargeted arms!)
+        max_drift = float(self.config.depth2_max_drift_m)
+        live_tcp = auth_snap.tcp_xyz
+        live_arms_tcp = auth_snap.arms_tcp
+        if parent.parent_expected_arms_tcp:
+            if not live_arms_tcp or set(live_arms_tcp.keys()) != set(parent.parent_expected_arms_tcp.keys()):
+                self.drop_depth2("parent_tcp_drift", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+                return 0
+            for ak, exp_pt in parent.parent_expected_arms_tcp.items():
+                cur_pt = live_arms_tcp.get(ak)
+                dist = _d2_xyz_dist(cur_pt, exp_pt)
+                if dist is None or dist > max_drift:
+                    self.drop_depth2("parent_tcp_drift", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+                    return 0
+        elif live_arms_tcp:
+            self.drop_depth2("parent_tcp_drift", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+        elif parent.parent_expected_tcp is not None:
+            dist = _d2_xyz_dist(live_tcp, parent.parent_expected_tcp)
+            if dist is None or dist > max_drift:
+                self.drop_depth2("parent_tcp_drift", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+                return 0
+        elif parent.parent_arms_tcp_at_trigger:
+            if not live_arms_tcp or set(live_arms_tcp.keys()) != set(parent.parent_arms_tcp_at_trigger.keys()):
+                self.drop_depth2("parent_tcp_drift", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+                return 0
+            for ak, base_pt in parent.parent_arms_tcp_at_trigger.items():
+                cur_pt = live_arms_tcp.get(ak)
+                dist = _d2_xyz_dist(cur_pt, base_pt)
+                if dist is None or dist > max_drift:
+                    self.drop_depth2("parent_tcp_drift", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+                    return 0
+        elif parent.parent_tcp_at_trigger is not None:
+            dist = _d2_xyz_dist(live_tcp, parent.parent_tcp_at_trigger)
+            if dist is None or dist > max_drift:
+                self.drop_depth2("parent_tcp_drift", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+                return 0
+        else:
+            self.drop_depth2("parent_tcp_drift", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+
+        # CAG safety guard: Also enforce commit-time baseline (in addition to immutable prompt-time endpoints above)
+        # for untargeted arms & gripper-only parents reused across speculative Pre-S1 -> commit!
+        if parent.parent_commit_arms_tcp:
+            if not live_arms_tcp or set(live_arms_tcp.keys()) != set(parent.parent_commit_arms_tcp.keys()):
+                self.drop_depth2("parent_tcp_drift", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+                return 0
+            for ak, c_pt in parent.parent_commit_arms_tcp.items():
+                if ak in parent.parent_targeted_arms:
+                    continue
+                dist_c = _d2_xyz_dist(live_arms_tcp.get(ak), c_pt)
+                if dist_c is None or dist_c > max_drift:
+                    self.drop_depth2("parent_tcp_drift", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+                    return 0
+        if (
+            parent.parent_expected_tcp is None
+            and not parent.parent_expected_arms_tcp
+            and parent.parent_commit_tcp is not None
+        ):
+            dist_ct = _d2_xyz_dist(live_tcp, parent.parent_commit_tcp)
+            if dist_ct is None or dist_ct > max_drift:
+                self.drop_depth2("parent_tcp_drift", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+                return 0
+
+        # Holding consistency gate on C1 (reuses exact fail-closed `_holding_flipped` + AST planned-release verifier!)
+        single_arm_topo = bool(self.config.single_arm_topology)
+        planned_rel: Optional[frozenset[str]] = None
+        if self.config.allow_planned_release_handoff and type(p_code) is str:
+            planned_rel = _extract_planned_release_arms_from_ast(p_code, allow_single_arm=single_arm_topo)
+        proxy_parent = CAGCandidate(
+            req_id=p_req_id,
+            slot_id=0,
+            model="",
+            endpoint="",
+            branch_type="depth2_chained",
+            scenario_label="nominal_success",
+            obs_epoch=auth_snap.obs_epoch,
+            hard_epoch=p_he,
+            motion_seq=auth_snap.motion_seq,
+            turn_seq=p_ts,
+            spawn_ts=parent.created_ts,
+            first_tok_ts=None,
+            done_ts=parent.created_ts,
+            obs_ts=auth_snap.obs_ts,
+            expected_tcp=parent.parent_expected_tcp,
+            tcp_at_spawn=parent.parent_tcp_at_trigger,
+            holding_at_spawn=parent.parent_holding_at_trigger,
+            arms_holding_at_spawn=(
+                dict(parent.parent_arms_holding_at_trigger)
+                if parent.parent_arms_holding_at_trigger is not None
+                else None
+            ),
+            expected_holding=parent.parent_expected_holding,
+            expected_arms_holding=(
+                dict(parent.parent_expected_arms_holding)
+                if parent.parent_expected_arms_holding is not None
+                else None
+            ),
+            trigger="",
+            code=p_code,
+            reply=Reply(text="", calls=[], finish_reason="tool_calls", usage={}),
+            kind="action",
+        )
+        if CandidatePool._holding_flipped(
+            proxy_parent,
+            auth_snap.holding,
+            auth_snap.arms_holding,
+            planned_release_arms=planned_rel,
+            single_arm_topology=single_arm_topo,
+            allow_depth2=True,
+        ):
+            self.drop_depth2("parent_holding_mismatch", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+
+        def _snap_semantically_matches_auth(cur_s: Any) -> bool:
+            return _snap_semantically_matches_ref(cur_s, auth_snap)
+
+        # CAG: Optional bounded post-validation join wait (`CAG_DEPTH2_PROMOTE_JOIN_S`, default 0.0) strictly
+        # AFTER all clean-arrival checks pass, strictly when quarantine is empty and at least 1 Depth-2 future is
+        # still in-flight, and skipping immediately when a 0ms Pre-S1 or Depth-1 candidate is already ready!
+        did_promote_wait = False
+        join_cfg_s = float(getattr(self.config, "depth2_promote_join_s", 0.0) or 0.0)
+        if join_cfg_s > 0.0 and not (stop is not None and stop()):
+            eff_join_s = join_cfg_s
+            if deadline is not None:
+                dl_f = _strict_finite_float(deadline)
+                eff_join_s = 0.0 if dl_f is None else min(eff_join_s, max(0.0, dl_f - time.monotonic() - 0.5))
+            if eff_join_s > 0.01:
+                has_ready_d1_or_pres1 = self._has_ready_pre_s1_for_arrival(p_he, auth_snap.motion_seq)
+                if not has_ready_d1_or_pres1:
+                    try:
+                        has_ready_d1_or_pres1 = int(self.pool.count_healthy_ready(auth_snap).get("ready_total", 0)) > 0
+                    except Exception:
+                        has_ready_d1_or_pres1 = False
+                if not has_ready_d1_or_pres1:
+                    pending_to_wait: List[concurrent.futures.Future[Any]] = []
+                    with self._d2_lock:
+                        if (
+                            (not self._d2_closed)
+                            and self._d2_gen == my_gen
+                            and self._d2_cancel_ver == start_cancel_ver
+                            and self._d2_active_parent is not None
+                            and self._d2_active_parent.parent_req_id == p_req_id
+                            and self._d2_active_parent.parent_rev == my_rev
+                            and not self._d2_quarantine.get(p_req_id)
+                        ):
+                            pending_to_wait = [f for f in self._d2_inflight_futures.values() if not f.done()]
+                    if pending_to_wait:
+                        t_pw0 = time.monotonic()
+                        t_pw_end = t_pw0 + eff_join_s
+                        while True:
+                            if (stop is not None and stop()) or self._d2_closed or self.scheduler._closed:
+                                break
+                            with self._d2_lock:
+                                if (
+                                    self._d2_closed
+                                    or self._d2_gen != my_gen
+                                    or self._d2_cancel_ver != start_cancel_ver
+                                    or bool(self._d2_quarantine.get(p_req_id))
+                                ):
+                                    break
+                                cur_pf = [f for f in self._d2_inflight_futures.values() if not f.done()]
+                                if not cur_pf:
+                                    break
+                            rem_pw = t_pw_end - time.monotonic()
+                            if rem_pw <= 0.0:
+                                break
+                            concurrent.futures.wait(
+                                cur_pf,
+                                timeout=min(0.05, rem_pw),
+                                return_when=concurrent.futures.FIRST_COMPLETED,
+                            )
+                        waited_s = max(0.0, time.monotonic() - t_pw0)
+                        did_promote_wait = True
+                        with self._d2_lock:
+                            self._d2_promote_wait_count += 1
+                            self._d2_promote_wait_total_s += waited_s
+
+        # Atomically detach quarantined records for this exact `(p_req_id, my_gen, my_rev, start_cancel_ver)` and retire parent wave
+        futs_to_cancel: List[concurrent.futures.Future[Any]] = []
+        tasks_to_cancel: List[Tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = []
+        ready_recs: List[_Depth2Record] = []
+        reval_failed_det = False
+        stopped_before_det = bool(stop is not None and stop())
+        with self.scheduler._state_lock:
+            if (
+                stopped_before_det
+                or self.scheduler._closed
+                or self.scheduler._context_invalidated
+                or (not _snap_semantically_matches_auth(self.scheduler._live_snap))
+                or int(self.scheduler._soft_epoch) != p_soft_ep
+            ):
+                reval_failed_det = True
+            else:
+                with self._d2_lock:
+                    if (
+                        self._d2_closed
+                        or self._d2_gen != my_gen
+                        or self._d2_cancel_ver != start_cancel_ver
+                        or self._d2_active_parent is None
+                        or self._d2_active_parent.parent_req_id != p_req_id
+                        or self._d2_active_parent.parent_rev != my_rev
+                        or self._d2_executed_parent_by_turn.get((p_he, p_ts)) != p_exec_triple
+                    ):
+                        return 0
+                    ready_recs = list(self._d2_quarantine.pop(p_req_id, ()))
+                    # CAG safety guard: Account for any unfinished pending slots cancelled on promotion!
+                    ready_ids = {r.cand.req_id for r in ready_recs}
+                    pending_ids = (
+                        set(self._d2_inflight_futures.keys())
+                        | set(self._d2_inflight_tasks.keys())
+                        | set(self._d2_inflight_stops.keys())
+                    ) - ready_ids
+                    if pending_ids:
+                        self._record_d2_drop_locked("promotion_pending_cancelled", len(pending_ids))
+                    self._d2_gen += 1
+                    # CAG safety guard: Advance per-turn `_d2_terminal_watermark` atomically with promotion detachment so NO
+                    # pre- or post-detachment duplicate same-turn registration can resurrect this wave, while allowing concurrent
+                    # speculative registration for `(H, T+1)` (which only bumps `_d2_gen`, not `_d2_cancel_ver`) without discarding
+                    # this valid ready `t+2` batch!
+                    p_wm_det = (int(p_he), int(p_ts))
+                    self._d2_terminal_watermark = max(self._d2_terminal_watermark, p_wm_det)
+                    self._d2_active_parent = None
+                    self._d2_quarantine.clear()
+                    for ev in self._d2_inflight_stops.values():
+                        try:
+                            ev.set()
+                        except Exception:
+                            pass
+                    self._d2_inflight_stops.clear()
+                    self._d2_inflight_spawn_ts.clear()
+                    futs_to_cancel = list(self._d2_inflight_futures.values())
+                    self._d2_inflight_futures.clear()
+                    tasks_to_cancel = list(self._d2_inflight_tasks.values())
+                    self._d2_inflight_tasks.clear()
+
+        if reval_failed_det:
+            # CAG safety guard: Retire captured generation cleanly outside `_state_lock` so stale committed parent
+            # never remains active and blocks subsequent speculative registration!
+            self.drop_depth2("parent_epoch_or_turn", expected_gen=my_gen, expected_rev=my_rev, bump_cancel_ver=False)
+            return 0
+
+        self._cancel_d2_handles(futs_to_cancel, tasks_to_cancel)
+
+        if not ready_recs:
+            return 0
+
+        # CAG safety guard & safety guard: Stage ALL candidates invisibly BEFORE acquiring locks
+        # (ZERO visibility window!), enforcing `eff_done_ttl = min(ttl_s, depth2_max_ttl_s)` on completion age
+        # consistently with `_can_reuse_uncommitted_d2_parent`!
+        max_ttl = float(self.config.depth2_max_ttl_s)
+        eff_done_ttl = min(float(self.config.ttl_s), max_ttl)
+        staged_prepared: List[Tuple[Dict[str, Any], float, float]] = []
+        ttl_drops = 0
+        soft_drops = 0
+        prep_drops = 0
+        for rec in ready_recs:
+            if int(rec.soft_epoch) != p_soft_ep:
+                soft_drops += 1
+                continue
+            c = rec.cand
+            now_stage = time.monotonic()
+            if (
+                (not math.isfinite(c.done_ts))
+                or c.done_ts <= 0.0
+                or c.done_ts > now_stage
+                or (now_stage - c.done_ts) > eff_done_ttl
+                or (not math.isfinite(c.spawn_ts))
+                or c.spawn_ts <= 0.0
+                or c.spawn_ts > now_stage
+                or (now_stage - c.spawn_ts) > max_ttl
+            ):
+                ttl_drops += 1
+                continue
+            # Preserve original `obs_ts`, `rgb_ts`, and `used_synthetic_no_rgb` provenance (guard & guard)!
+            promoted_cand = CAGCandidate(
+                req_id=c.req_id,
+                slot_id=c.slot_id,
+                model=c.model,
+                endpoint=c.endpoint,
+                branch_type="depth2_chained",
+                scenario_label=c.scenario_label,
+                obs_epoch=auth_snap.obs_epoch,
+                hard_epoch=auth_snap.hard_epoch,
+                motion_seq=auth_snap.motion_seq,
+                turn_seq=auth_snap.turn_seq,
+                spawn_ts=c.spawn_ts,
+                first_tok_ts=c.first_tok_ts,
+                done_ts=c.done_ts,
+                obs_ts=c.obs_ts,
+                rgb_ts=c.rgb_ts,
+                used_synthetic_no_rgb=bool(c.used_synthetic_no_rgb),
+                expected_tcp=c.expected_tcp,
+                tcp_at_spawn=auth_snap.tcp_xyz,
+                arms_tcp_at_spawn=(dict(auth_snap.arms_tcp) if auth_snap.arms_tcp else None),
+                holding_at_spawn=auth_snap.holding,
+                arms_holding_at_spawn=(dict(auth_snap.arms_holding) if auth_snap.arms_holding else None),
+                expected_holding=None,
+                expected_arms_holding=None,
+                trigger=c.trigger,
+                code=c.code,
+                reply=c.reply,
+                kind="action",
+                prompt_tokens=c.prompt_tokens,
+                completion_tokens=c.completion_tokens,
+                reasoning_tokens=c.reasoning_tokens,
+                effort_tier=c.effort_tier,
+                parent_req_id=p_req_id,
+            )
+            base_kw, _prep_reason = self.pool._prepare_admit_entry(
+                promoted_cand,
+                allowed_tool_names=set(rec.allowed_tool_names) if rec.allowed_tool_names else None,
+                allow_depth2_promotion=True,
+            )
+            if base_kw is None:
+                prep_drops += 1
+            else:
+                staged_prepared.append((base_kw, float(c.done_ts), float(c.spawn_ts)))
+
+        if ttl_drops or soft_drops or prep_drops:
+            # CAG safety guard: Atomic all-or-nothing across the ready quarantined batch (slower in-flight
+            # siblings were already cancelled above by design) — if ANY ready entry fails soft-epoch, TTL, or
+            # admission staging, abort the ENTIRE ready batch (zero partial publication!).
+            aborted_staged = len(staged_prepared)
+            staged_prepared.clear()
+            with self._d2_lock:
+                if ttl_drops:
+                    self._record_d2_drop_locked("ttl_expired", ttl_drops)
+                if soft_drops:
+                    self._record_d2_drop_locked("parent_epoch_or_turn", soft_drops)
+                if prep_drops:
+                    self._record_d2_drop_locked("admit_rejected", prep_drops)
+                if aborted_staged > 0:
+                    abort_reason = (
+                        "parent_epoch_or_turn"
+                        if soft_drops
+                        else ("ttl_expired" if ttl_drops else "admit_rejected")
+                    )
+                    self._record_d2_drop_locked(abort_reason, aborted_staged)
+            return 0
+
+        if not staged_prepared:
+            return 0
+
+        # Transactional all-or-nothing publication of the ready batch in strict 1-way DAG: `scheduler._state_lock -> pool._lock -> _d2_lock`!
+        promoted = 0
+        evicted_cap: List[_PoolEntry] = []
+        with self.scheduler._state_lock:
+            with self.pool._lock:
+                with self._d2_lock:
+                    pub_ok = (
+                        (stop is None or not stop())
+                        and (not self._d2_closed)
+                        and self._d2_cancel_ver == start_cancel_ver
+                        and self._d2_terminal_watermark == (p_he, p_ts)
+                        and self._d2_executed_parent_by_turn.get((p_he, p_ts)) == p_exec_triple
+                        and (not self.scheduler._closed)
+                        and (not self.scheduler._context_invalidated)
+                        and int(self.scheduler._soft_epoch) == p_soft_ep
+                        and _snap_semantically_matches_auth(self.scheduler._live_snap)
+                    )
+                    if not pub_ok:
+                        self._record_d2_drop_locked("parent_epoch_or_turn", len(staged_prepared))
+                    else:
+                        now_pub = time.monotonic()
+                        final_batch: List[Dict[str, Any]] = []
+                        pub_ttl_drops = 0
+                        for base_kw, d_ts, s_ts in staged_prepared:
+                            if (
+                                d_ts > now_pub
+                                or (now_pub - d_ts) > eff_done_ttl
+                                or s_ts > now_pub
+                                or (now_pub - s_ts) > max_ttl
+                            ):
+                                pub_ttl_drops += 1
+                            else:
+                                final_batch.append(base_kw)
+                        if pub_ttl_drops:
+                            # CAG safety guard: Strict all-or-nothing batch publication — abort entire batch if any member expired!
+                            self._record_d2_drop_locked("ttl_expired", len(staged_prepared))
+                            final_batch.clear()
+                        if final_batch:
+                            ins_n, rej_n, evicted_cap = self.pool._commit_prepared_entries_locked(
+                                final_batch, protect_batch=True
+                            )
+                            if ins_n > 0:
+                                self._d2_promoted += ins_n
+                                if did_promote_wait:
+                                    self._d2_promote_wait_hits += 1
+                                promoted = ins_n
+                                # CAG safety guard: Track bounded FIFO promoted 5-tuple
+                                # `(req_id, code, hard_epoch, target_turn_seq, expected_exec_committed_seq)` ONLY for
+                                # entries actually admitted!
+                                target_t2 = int(auth_snap.turn_seq) + 1
+                                expected_exec_cseq = int(auth_snap.committed_seq) + 1
+                                for b_kw in final_batch:
+                                    b_rid = str(b_kw["req_id"])
+                                    if b_rid not in self.pool._entries:
+                                        continue
+                                    if b_rid not in self._d2_ever_promoted_rids:
+                                        self._d2_ever_promoted_rids_q.append(b_rid)
+                                        self._d2_ever_promoted_rids.add(b_rid)
+                                        while len(self._d2_ever_promoted_rids_q) > 1024:
+                                            old_erid = self._d2_ever_promoted_rids_q.popleft()
+                                            self._d2_ever_promoted_rids.discard(old_erid)
+                                    b_code_p = str(b_kw.get("code", "") or "").strip()
+                                    pk = (b_rid, b_code_p, int(auth_snap.hard_epoch), target_t2, expected_exec_cseq)
+                                    if pk not in self._d2_promoted_id_set:
+                                        self._d2_promoted_ids.append(pk)
+                                        self._d2_promoted_id_set.add(pk)
+                                        while len(self._d2_promoted_ids) > 512:
+                                            old_pk = self._d2_promoted_ids.popleft()
+                                            self._d2_promoted_id_set.discard(old_pk)
+                            if rej_n > 0:
+                                self._record_d2_drop_locked("admit_rejected", rej_n)
+        for ev in evicted_cap:
+            self.pool._record_evict(ev, "pool_cap")
+        return promoted
 
     def write_timeline(self, ep_dir: Path) -> Path:
         return self.timeline.write_jsonl(ep_dir)
 
     def close(self) -> None:
         self.cancel_pre_arrival_s1("cancel_close")
+        # CAG safety guard: Preserve 100% default-OFF parity (zero `_d2_lock` acquisition/mutation when Depth-2 OFF!)
+        if self.config.depth2_chain_enabled:
+            with self._d2_lock:
+                self._d2_closed = True
+                self._d2_cancel_ver += 1
+            self.drop_depth2("engine_closed")
         self._reset_inmotion_watchdog("close")
         bg_to_close: Any = None
         fb_exec: Optional[concurrent.futures.ThreadPoolExecutor] = None
@@ -6852,7 +10488,7 @@ class CAGEngine:
             self._watchdog_inflight_gen = 0
         # guard: Close forked bg Local-S1 client BEFORE clearing reference and BEFORE stopping scheduler loop!
         # Runs fallback ONLY when `submit_background_coro` returned None or raised before scheduling (NEVER starts
-        # a second concurrent `close()` if a scheduled close timed out!), and clears `_bg_local_s1` ONLY on success!
+        # a second concurrent `close` if a scheduled close timed out!), and clears `_bg_local_s1` ONLY on success!
         if bg_to_close is not None and hasattr(bg_to_close, "close"):
             bg_closed_ok = False
             scheduled_on_sched = False
@@ -6974,6 +10610,8 @@ class CAGEngine:
             "cag_stagger_s": float(self.config.stagger_s),
             "cag_macro_chunk": bool(self.config.macro_chunk),
             "cag_macro_chunk_libero": bool(self.config.macro_chunk_libero),
+            "cag_safe_macro_chunk_v2": bool(self.config.safe_macro_chunk_v2),
+            "cag_safe_macro_tiebreak_margin": float(self.config.safe_macro_chunk_tiebreak_margin),
             "cag_bg_effort_mix_enabled": bool(self.config.bg_effort_mix_enabled),
             "cag_mid_motion_dispatch_s": float(self.config.mid_motion_dispatch_s),
             "cag_rolling_live_fresh": bool(self.config.rolling_live_fresh),
@@ -7008,6 +10646,35 @@ class CAGEngine:
             "inmotion_visual_max_p_anom": round(float(vis_max_p_anom), 4),
             "inmotion_visual_p_anom_ge_50": int(vis_p_anom_ge_50),
         }
+        # CAG safety guard: Expose Depth-2 telemetry & acquire `_d2_lock` ONLY when Depth-2 is enabled (100% default-OFF parity!)
+        if self.config.depth2_chain_enabled:
+            with self._d2_lock:
+                d2_spawned = self._d2_spawned
+                d2_promoted = self._d2_promoted
+                d2_dropped_reasons = dict(self._d2_dropped_reasons)
+                d2_hits = self._d2_hits
+                d2_wall_saved_s = self._d2_wall_saved_s
+                d2_failed = self._d2_failed
+                d2_pw_count = self._d2_promote_wait_count
+                d2_pw_hits = self._d2_promote_wait_hits
+                d2_pw_total_s = self._d2_promote_wait_total_s
+            out.update(
+                {
+                    "cag_depth2_chain_enabled": True,
+                    "cag_depth2_slots": int(self.config.depth2_slots),
+                    "cag_depth2_promote_join_s": round(float(self.config.depth2_promote_join_s), 3),
+                    "cag_depth2_max_tokens": int(self.config.depth2_max_tokens),
+                    "d2_spawned": int(d2_spawned),
+                    "d2_promoted": int(d2_promoted),
+                    "d2_dropped_reasons": d2_dropped_reasons,
+                    "d2_hits": int(d2_hits),
+                    "d2_wall_saved_s": round(float(d2_wall_saved_s), 3),
+                    "d2_failed": int(d2_failed),
+                    "d2_promote_wait_count": int(d2_pw_count),
+                    "d2_promote_wait_hits": int(d2_pw_hits),
+                    "d2_promote_wait_total_s": round(float(d2_pw_total_s), 3),
+                }
+            )
         out.update(self.scheduler.stats())
         out.update(self.pool.stats())
         out.update(self.consumer.stats())

@@ -1,6 +1,6 @@
 """Unified clean `robodive_v3` episode runner (`--mode baseline | v3`, 0-line `hexashell/` diff).
 
-Executes upstream `hexashell.runtime.episode.Episode(session, settings, result_dir).run()` directly
+Executes upstream `hexashell.runtime.episode.Episode(session, settings, result_dir).run` directly
 with ZERO legacy `robodive_v2/duplex` or `StreamingGateway` interception:
 - `--mode baseline`: verbatim upstream HexaShell `Episode` + `local_vllm_parity_context`.
 - `--mode v3`: injects `robodive_v3.gateway.AgenticRtcGateway` via scoped `patch_episode_gateway`,
@@ -145,7 +145,9 @@ _MACRO_CHUNK_SCOPES_VAR: contextvars.ContextVar[Tuple[Tuple[int, str], ...]] = c
 
 
 @contextlib.contextmanager
-def local_vllm_parity_context(settings: Any, *, macro_chunk_prompt: bool = False) -> Iterator[None]:
+def local_vllm_parity_context(
+    settings: Any, *, macro_chunk_prompt: bool = False, safe_macro_v2_prompt: bool = False
+) -> Iterator[None]:
     """Ensure identical official SenseNova-RoboRSI-27B sampling & API cheatsheet for both baseline and v3.
     RUN-guard: Uses identity-tagged `ContextVar` scope stack (even on non-local early return!) + lock-protected
     refcounted global patch install/restore so nested, concurrent, and out-of-order exits never leak or corrupt."""
@@ -156,7 +158,11 @@ def local_vllm_parity_context(settings: Any, *, macro_chunk_prompt: bool = False
 
     scope_id = next(_PARITY_SCOPE_SEQ)
     macro_guidance = ""
-    if is_local and macro_chunk_prompt:
+    if is_local and safe_macro_v2_prompt:
+        from .cag_pool import SAFE_MACRO_CHUNK_V2_GUIDANCE
+
+        macro_guidance = SAFE_MACRO_CHUNK_V2_GUIDANCE
+    elif is_local and macro_chunk_prompt:
         from .cag_pool import MACRO_CHUNK_LIBERO_GUIDANCE
 
         macro_guidance = MACRO_CHUNK_LIBERO_GUIDANCE
@@ -261,7 +267,7 @@ def resolve_endpoints(
                     if isinstance(item, str):
                         u = item.strip()
                     elif isinstance(item, Mapping):
-                        # #39 fleet-wide fix: accept BOTH "url" and "base_url" (used by A800/5000P/Yinhe configs!)
+                        # spec fleet-wide fix: accept BOTH "url" and "base_url" (used by A800/5000P/Yinhe configs!)
                         u = str(item.get("url") or item.get("base_url") or "").strip()
                     if u and u not in urls:
                         urls.append(u)
@@ -332,7 +338,7 @@ def _is_recoverable_partial_move(
     exc_raised: bool = False,
 ) -> bool:
     """Return True ONLY for a non-exception, non-early-stopped partial physical move (`reached=False` or `blocked=True`)
-    where the robot actually moved and did not drop, refuse, or report hard-failure markers in `why`/`notes` (v3.8.1 `#577`/`#582`)."""
+    where the robot actually moved and did not drop, refuse, or report hard-failure markers in `why`/`notes` (v3.8.1 `spec`/`spec`)."""
     if exc_raised or early_stopped or res is None:
         return False
     if bool(getattr(res, "early_stopped", False)):
@@ -360,8 +366,8 @@ def _is_recoverable_partial_move(
 
 
 _MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "arc", "push_arc"})
-# #38 Gate-2 guardrail: passive read-only status/geometry queries do NOT discover new objects or mutate sim,
-# so they preserve warm in-flight S2/contingency waves during a motion cell (`goto(); print(robot.state())`).
+# spec Gate-2 guardrail: passive read-only status/geometry queries do NOT discover new objects or mutate sim,
+# so they preserve warm in-flight S2/contingency waves during a motion cell (`goto; print(robot.state)`).
 _PASSIVE_READONLY_OPS = frozenset({"state", "image", "task", "camera"})
 _PERCEPTION_OPS = frozenset({"find", "measure", "look_crop", "to_world", "to_pixel", "things", "look"})
 _EARLY_S2_AST_MOTION_OPS = frozenset({"goto", "gripper", "both", "home", "arc", "push_arc", "hand"})
@@ -672,7 +678,7 @@ class RoboticProgressLedger:
 
 
 class _InFlightPreempt(Exception):
-    """Internal control-flow signal raised cleanly after `Driver.transmit()` when in-flight S1 or Mid-Preempt v2 aborts a move."""
+    """Internal control-flow signal raised cleanly after `Driver.transmit` when in-flight S1 or Mid-Preempt v2 aborts a move."""
 
     def __init__(
         self,
@@ -763,7 +769,7 @@ class PreemptibleSessionProxy:
         self._early_s2_lock = threading.Lock()
         self._early_s2_gen: int = 0
         self._early_s2_triggered_key: Tuple[int, int, int] = (-1, -1, -1)
-        # CAG module: Opt-in True In-Motion Visual S1 Discrimination (default OFF for 100% backward parity)
+        # CAG Track 8B: Opt-in True In-Motion Visual S1 Discrimination (default OFF for 100% backward parity)
         self._inmotion_pre_s1_enabled: bool = _env_bool("RTC_CAG_INMOTION_PRE_S1", False)
         self._inmotion_pre_s1_lead_s: float = max(0.1, min(2.0, _env_float("RTC_CAG_INMOTION_PRE_S1_LEAD_S", 0.6)))
         self._inmotion_visual_preempt_enabled: bool = _env_bool("RTC_CAG_INMOTION_VISUAL_PREEMPT", False)
@@ -866,7 +872,7 @@ class PreemptibleSessionProxy:
             return float(self._inmotion_pre_s1_lead_s)
 
     def _get_inmotion_pre_s1_max_rem_d(self, cag: Any = None, *, lead_s: Optional[float] = None) -> float:
-        """Pre-Arrival S1: Scale Pre-Arrival S1 launch distance gate cleanly with `pre_s1_lead` (clamped `[0.055, 0.14]`m)."""
+        """CAG: Scale Pre-Arrival S1 launch distance gate cleanly with `pre_s1_lead` (clamped `[0.055, 0.14]`m)."""
         eff_lead = self._get_inmotion_pre_s1_lead_s(cag) if lead_s is None else float(lead_s)
         if not math.isfinite(eff_lead):
             return 0.055
@@ -988,13 +994,13 @@ class PreemptibleSessionProxy:
         max_if_depth: int = _EARLY_S2_AST_MAX_IF_DEPTH,
         max_paths: int = _EARLY_S2_AST_MAX_PATHS,
     ) -> bool:
-        """CAG.5B + CAG.1B (Strict Bounded Terminal-Branch Allowlist — Fail-Closed):
+        """CAG + CAG (Strict Bounded Terminal-Branch Allowlist — Fail-Closed):
         Returns True ONLY when `active_code` consists strictly of allowlisted `ast.Expr` / `ast.Assign` / `ast.Pass`
         and bounded perception-free `ast.If` statements (<=256 AST nodes, expr depth <=16, default if-depth <=3 &
         paths <=8; capped <=5 / <=16 for Pre-Arrival S1 linear `if m.ok:` chains) with zero loops/try/defs,
-        zero callable/receiver rebinding, allowlisted result/state data attrs + zero-arg `robot.state()` attrs only
+        zero callable/receiver rebinding, allowlisted result/state data attrs + zero-arg `robot.state` attrs only
         (never arbitrary `@property` like `robot.things`), exact-arity scalar `math.*`, at most 1 non-`look`
-        robot call inside `print(...)`, trailing-only plain `look()` (`tile=<bool>`, `grid=False` only — `grid=True`
+        robot call inside `print(...)`, trailing-only plain `look` (`tile=<bool>`, `grid=False` only — `grid=True`
         remains fail-closed!), ZERO `ast.If` branching after `call_idx`, and EVERY path reaching `call_idx` terminates
         its motion sequence at `call_idx` with `'goto'`.
         When `allow_prior_perception=True` (Pre-Arrival S1 ONLY — never Early Live-S2), strictly top-level
@@ -1091,7 +1097,7 @@ class PreemptibleSessionProxy:
             if isinstance(expr, ast.Attribute):
                 # B-02 + CAG + CAG: Forbid arbitrary `@property` side-effects (`robot.things`, unknown objs);
                 # allow ONLY `math.pi`/`math.e`, allowlisted pure data fields on locally-assigned robot result vars,
-                # OR zero-arg read-only `robot.state().<attr>` / `robot.state().<left|right>.<attr>`!
+                # OR zero-arg read-only `robot.state.<attr>` / `robot.state.<left|right>.<attr>`!
                 if isinstance(expr.value, ast.Name):
                     if expr.value.id == "math" and expr.attr in _EARLY_S2_AST_MATH_CONSTS:
                         return True
@@ -1157,7 +1163,7 @@ class PreemptibleSessionProxy:
             assigned_names: Set[str],
             safe_result_vars: Set[str],
         ) -> bool:
-            """CAG.1B: Strictly allowlisted top-level pre-motion perception expression
+            """CAG: Strictly allowlisted top-level pre-motion perception expression
             (`look`/`find`/`measure`/`to_world`/`to_pixel`, plus pure values / subscripting / nested `measure(find(...)[0])`).
             NEVER allows motion ops, unknown calls, `*args`/`**kwargs`, or arbitrary `@property`."""
             if depth > _EARLY_S2_AST_MAX_DEPTH:
@@ -1263,7 +1269,7 @@ class PreemptibleSessionProxy:
             rc = _parse_robot_call(node, assigned_names, safe_result_vars)
             if rc is not None:
                 return rc
-            # CAG: Allow pure read-only `robot.state().left` / `robot.state().holding` / `robot.state().left.holding`
+            # CAG: Allow pure read-only `robot.state.left` / `robot.state.holding` / `robot.state.left.holding`
             if isinstance(node, ast.Attribute) and node.attr in _EARLY_S2_AST_STATE_ATTRS:
                 inner = node.value
                 rc_in = _parse_robot_call(inner, assigned_names, safe_result_vars)
@@ -1291,13 +1297,13 @@ class PreemptibleSessionProxy:
             motion_ops: List[str] = st[2]
             seen_look: bool = st[3]
             if cname == "look":
-                # B-04: Plain `look()` allowed ONLY AFTER >=1 real motion primitive!
+                # B-04: Plain `look` allowed ONLY AFTER >=1 real motion primitive!
                 if len(motion_ops) < 1:
                     return False
                 st[3] = True
                 return True
             if cname in _EARLY_S2_AST_MOTION_OPS and not is_dry:
-                # B-04: Reject ANY motion primitive after a `look()`!
+                # B-04: Reject ANY motion primitive after a `look`!
                 if seen_look:
                     return False
                 motion_ops.append(cname)
@@ -1430,9 +1436,9 @@ class PreemptibleSessionProxy:
         tcp: Optional[Tuple[float, float, float]],
         call_idx: Optional[int] = None,
     ) -> bool:
-        """CAG guard <-> guard + CAG module hook: When `RTC_CAG_EARLY_LIVE_S2=1`, `0.0 <= eta_rem_s <= 0.8s`,
+        """CAG guard <-> guard + CAG Track 7.3B hook: When `RTC_CAG_EARLY_LIVE_S2=1`, `0.0 <= eta_rem_s <= 0.8s`,
         this is the final static `goto` in a clean perception-free cell, and CAG predicts a likely miss,
-        notify module gateway to speculatively pre-launch Live-S2 once per `(hard_epoch, turn_seq, motion_seq)`."""
+        notify Track 7A gateway to speculatively pre-launch Live-S2 once per `(hard_epoch, turn_seq, motion_seq)`."""
         if cag_live is None or not self._is_early_live_s2_enabled():
             return False
         # RUN-guard: Reject bool, non-finite, or negative ETA sentinels before clamping!
@@ -1537,7 +1543,7 @@ class PreemptibleSessionProxy:
         arm: Optional[str],
         call_idx: Optional[int] = None,
     ) -> bool:
-        """CAG module (A1): Speculatively launch Local-S1 pre-arrival selection once per
+        """CAG Track 8B (A1): Speculatively launch Local-S1 pre-arrival selection once per
         `(hard_epoch, turn_seq, motion_seq)` when `RTC_CAG_INMOTION_PRE_S1=1`, `0.0 <= eta_rem_s <= lead_s`,
         `expected_target_xyz` is finite, and `_is_final_early_s2_motion_in_cell` confirms final `goto`."""
         if cag_live is None or not self._is_inmotion_pre_s1_enabled(cag_live):
@@ -1563,7 +1569,7 @@ class PreemptibleSessionProxy:
             return False
         tgt_3 = (float(expected_target_xyz[0]), float(expected_target_xyz[1]), float(expected_target_xyz[2]))
         # guard: Capture cancellation generation BEFORE reading snapshot (outside `_pre_s1_launch_lock` so
-        # `latest_snapshot()` never nests under `_pre_s1_launch_lock`, and any concurrent cancel aborts reservation).
+        # `latest_snapshot` never nests under `_pre_s1_launch_lock`, and any concurrent cancel aborts reservation).
         with self._pre_s1_lock:
             gen = self._pre_s1_gen
         try:
@@ -1643,7 +1649,7 @@ class PreemptibleSessionProxy:
 
     def _cancel_pre_arrival_s1(self, cag_live: Any = None, *, reason: str = "") -> None:
         # guard: Hold `_pre_s1_launch_lock` across BOTH gen/key invalidation AND `cancel_fn(...)`
-        # so Cancel A's `cancel_fn()` ALWAYS completes before any newer Launch B can execute!
+        # so Cancel A's `cancel_fn` ALWAYS completes before any newer Launch B can execute!
         with self._pre_s1_launch_lock:
             with self._pre_s1_lock:
                 self._pre_s1_gen += 1
@@ -1798,7 +1804,7 @@ class PreemptibleSessionProxy:
         pre_arms_holding: Optional[Mapping[str, Optional[bool]]] = None,
         is_dual: bool = False,
     ) -> bool:
-        """CAG module (Fail-Closed): Return True if `grip_val` may change holding state,
+        """CAG Track 7.2B (Fail-Closed): Return True if `grip_val` may change holding state,
         False ONLY when `grip_val is None` OR provably a no-op hold-state command on the exact moving arm!
         HexaShell polarity (`hexashell/motion/driver.py:parse_opening`):
           - Open: 'open'/'opened' or numeric 1 / 1.0 -> no-op ONLY when effective holding is strictly False.
@@ -1846,7 +1852,7 @@ class PreemptibleSessionProxy:
         return eff_h is not True
 
     def _released_arms_for_op(self, op: str, args: tuple, kwargs: Mapping[str, Any], arm: Optional[str]) -> Set[str]:
-        """P1-B2: Return ONLY the specific arm(s) explicitly commanded to open (never exempt untouched arm on dual-arm!)."""
+        """guard: Return ONLY the specific arm(s) explicitly commanded to open (never exempt untouched arm on dual-arm!)."""
         norm_op = str(op or "").strip().lower()
         is_open = False
         g_kw = str(kwargs.get("grip") or "").strip().lower()
@@ -1877,7 +1883,7 @@ class PreemptibleSessionProxy:
         post_arms_holding: Optional[Mapping[str, Optional[bool]]],
         released_arms: Set[str],
     ) -> bool:
-        """P1-B2: Check arm-specific unexpected holding drop (opening `left` MUST still abort if `right` drops!)."""
+        """guard: Check arm-specific unexpected holding drop (opening `left` MUST still abort if `right` drops!)."""
         if pre_arms_holding and post_arms_holding:
             for ak, pv in pre_arms_holding.items():
                 if pv is True and post_arms_holding.get(ak) is False and str(ak) not in released_arms:
@@ -1962,7 +1968,7 @@ class PreemptibleSessionProxy:
                 and (not _is_session_over(self._session))
             ):
                 eff_rel = set(released_arms or ())
-                # P1-B3-R2: Honor chunk-loop forced_abort_reason so contradictory final res.holding can NEVER erase the latch!
+                # guard: Honor chunk-loop forced_abort_reason so contradictory final res.holding can NEVER erase the latch!
                 abort_reason = str(forced_abort_reason or "").strip()
                 if not abort_reason and _mid_preempt_on:
                     if self._is_not_executed_result(res):
@@ -2127,7 +2133,7 @@ class PreemptibleSessionProxy:
     ) -> None:
         if prep is None:
             return
-        # v3.8.1 (#577): If an earlier sub-motion in THIS SAME cell ended in a partial move where
+        # v3.8.1 : If an earlier sub-motion in THIS SAME cell ended in a partial move where
         # wave invalidation was deferred, strictly invalidate that stale wave now before sub-motion 2 starts fresh!
         cur_tseq = int(getattr(prep, "_current_turn_seq", 0))
         if self._partial_move_turn_seq == cur_tseq and cur_tseq >= 0:
@@ -2137,9 +2143,9 @@ class PreemptibleSessionProxy:
                 prep.invalidate_wave()
             except Exception:
                 pass
-        # Cell-level wave lifecycle (#36) & v3.8 Early-Launch MC handoff (#472 guard):
+        # Cell-level wave lifecycle  & v3.8 Early-Launch MC handoff (spec guard):
         # Single atomic check-and-confirm keeps warm/early wave alive across sub-motions without race windows;
-        # falls through to `start_wave()` if no live/ready wave exists for the current turn!
+        # falls through to `start_wave` if no live/ready wave exists for the current turn!
         if not force_restart:
             conf_fn = getattr(prep, "confirm_motion_started", None)
             if callable(conf_fn):
@@ -2343,7 +2349,7 @@ class PreemptibleSessionProxy:
             snap = orig_transmit(joints)
             steps_taken += 1
             steps_since_progress += 1
-            # CAG module (A2): Strict O(1) non-blocking poll of Mid-Motion Visual Watchdog EVERY physics step!
+            # CAG Track 8B (A2): Strict O(1) non-blocking poll of Mid-Motion Visual Watchdog EVERY physics step!
             cag_poll = cag if cag is not None else self._get_cag()
             if (
                 cag_poll is not None
@@ -2454,7 +2460,7 @@ class PreemptibleSessionProxy:
                             is_cag_mid_preempt=True,
                             mid_preempt_reason=full_reason,
                         )
-                # CAG guard (Early Live-S2) + CAG module (Pre-Arrival In-Motion S1 + Visual Watchdog)
+                # CAG guard (Early Live-S2) + CAG Track 8B (Pre-Arrival In-Motion S1 + Visual Watchdog)
                 # + Unified CAG -> In-Motion Switch Bridge (gated on CAG_UNIFIED_INMOTION_BRIDGE!)
                 if cag_live is not None and not _is_session_over(self._session):
                     early_s2_on = (not has_grip_arg) and (not pending_unexpected_drop) and self._is_early_live_s2_enabled()
@@ -2530,7 +2536,7 @@ class PreemptibleSessionProxy:
                                         )
                                     except Exception:
                                         self._cancel_pre_arrival_s1(cag_live, reason="pre_s1_error")
-                            # CAG module (A2): Throttled Mid-Motion Visual Watchdog submission for long motions ONLY!
+                            # CAG Track 8B (A2): Throttled Mid-Motion Visual Watchdog submission for long motions ONLY!
                             # guard: Persist `(motion_seq, last_ts)` on `self` across macro-chunks of the same logical motion!
                             # guard: Strictly require authoritative `active_mseq == snap.motion_seq`!
                             if (
@@ -2914,9 +2920,9 @@ class PreemptibleSessionProxy:
         args: tuple,
         kwargs: Mapping[str, Any],
     ) -> Optional[Tuple[Optional[str], Optional[Tuple[float, float, float]], Tuple[float, float, float]]]:
-        """CAG.1B: Extract `(arm, base_xyz_or_none, delta_xyz)` for `goto(..., by=(dx, dy, dz))`.
+        """CAG: Extract `(arm, base_xyz_or_none, delta_xyz)` for `goto(..., by=(dx, dy, dz))`.
         Matches BOTH `hexashell/robot/proxy.py` (`args=(arm, None)` or `(arm, base_xyz)`) and direct calls
-        (`args=(arm,)` / `args=()` / `args=(None,)`). Strictly fail-closed on `arm='both'`, duplicate arm/xyz
+        (`args=(arm,)` / `args=` / `args=(None,)`). Strictly fail-closed on `arm='both'`, duplicate arm/xyz
         collisions, non-3D/Thing base targets, booleans, or non-finite values."""
         delta = self._coerce_finite_xyz3(kwargs.get("by"))
         if delta is None:
@@ -3222,12 +3228,12 @@ class PreemptibleSessionProxy:
         if streamer is None and prep is None and cag is None:
             return self._session.dispatch(name, args, kwargs)
 
-        # Wave-v3.3/v3.4 (#38/#42/#52/#53):
-        # 1. Post-motion plain `robot.look()` inside a motion cell (no crop/zoom/marks/masks/grid; returns NO 3D coords,
+        # Wave-v3.3/v3.4 :
+        # 1. Post-motion plain `robot.look` inside a motion cell (no crop/zoom/marks/masks/grid; returns NO 3D coords,
         #    only refreshes RGB images that S1 Decision2 already sees!) preserves warm S2/contingency waves & publishes fresh RGB.
         # 2. Passive read-only queries (`state`/`image`/`task`/`camera`) preserve warm waves.
-        # 3. Pure perception `look()`, annotated/cropped `look(...)`, coordinate discovery ops (`find`/`measure`/
-        #    `look_crop`/`to_world`/`to_pixel`/`things`), `wait`, and failed `look()` ALWAYS reset `_cell_motion_idx` & hard-flush!
+        # 3. Pure perception `look`, annotated/cropped `look(...)`, coordinate discovery ops (`find`/`measure`/
+        #    `look_crop`/`to_world`/`to_pixel`/`things`), `wait`, and failed `look` ALWAYS reset `_cell_motion_idx` & hard-flush!
         if op not in _MOTION_OPS:
             if (
                 op == "look"
@@ -3249,11 +3255,11 @@ class PreemptibleSessionProxy:
                     (self._partial_move_turn_seq == prep_tseq and prep_tseq >= 0)
                     or bool(callable(has_pm_fn) and has_pm_fn(prep_tseq))
                 )
-                # #582 guard: Never preserve a partial-move wave across ANY post-motion `look()`!
+                # spec guard: Never preserve a partial-move wave across ANY post-motion `look`!
                 if (not partial_active) and self._cell_turn_seq == cur_tseq and self._cell_motion_idx > 0:
-                    # CAG module: `hexashell/robot/proxy.py:look()` ALWAYS passes all 7 kwargs
+                    # CAG Track 7.5B: `hexashell/robot/proxy.py:look` ALWAYS passes all 7 kwargs
                     # (`grid`, `marks`, `masks`, `crop`, `zoom`, `tile`, `note`). Preserve Early Live-S2 ONLY
-                    # for plain `look()` / `look('cam', tile=<bool>)` with strictly default/inactive values
+                    # for plain `look` / `look('cam', tile=<bool>)` with strictly default/inactive values
                     # for all other keys (`grid` must be False/None, `marks/masks/crop/zoom/note` must be None)!
                     _allowed_look_keys = frozenset({"tile", "grid", "marks", "masks", "crop", "zoom", "note"})
                     _tile_val = kwargs.get("tile", False)
@@ -3288,7 +3294,7 @@ class PreemptibleSessionProxy:
                 self._cancel_speculative_handles(reason=f"in_cell_op:{op}", cag_live=cag)
                 self._cell_motion_idx = 0
                 self._partial_move_turn_seq = -1
-                # P1-B1: NEVER clear same-cell abort latch on intervening non-motion ops in the SAME committed turn!
+                # guard: NEVER clear same-cell abort latch on intervening non-motion ops in the SAME committed turn!
                 cur_cag_tseq = int(getattr(cag, "_current_turn_seq", -2)) if cag is not None else -2
                 if self._cag_cell_aborted_turn_seq != cur_cag_tseq:
                     self._cag_cell_aborted_turn_seq = -1
@@ -3312,7 +3318,7 @@ class PreemptibleSessionProxy:
                 self._push_progress_ledger(cag, snap_p)
             return res_non_motion
 
-        # Hyper-Fluid Mid-Motion Fail-Fast Abort (`CAG_MID_PREEMPT=1`, P1-B1):
+        # Hyper-Fluid Mid-Motion Fail-Fast Abort (`CAG_MID_PREEMPT=1`, guard):
         # Strictly bound to committed `turn_seq` (no `_cell_motion_idx > 0` bypass, survives intervening non-motion ops)!
         if (
             cag is not None
@@ -3810,7 +3816,7 @@ class PreemptibleSessionProxy:
         last_move: Any = None
         early_stopped = False
         exc_raised = False
-        # P1-B3-R1: Rolling per-chunk holding state catches mid-chunk False -> True -> False drops!
+        # guard: Rolling per-chunk holding state catches mid-chunk False -> True -> False drops!
         chunk_prev_h: Optional[bool] = pre_h_c
         chunk_prev_ah: Optional[Dict[str, Optional[bool]]] = dict(pre_ah_c) if pre_ah_c else None
         try:
@@ -3843,8 +3849,8 @@ class PreemptibleSessionProxy:
                     )
                     chunk_args: tuple = (arm, wp) if (self._is_dual and arm is not None) else (wp,)
                     chunk_drop_latch = [False]
-                    # Early Live-S2 (strictly `<= 0.055m`, 5mm below `0.06m` `consume_drift` cap)
-                    # + Pre-Arrival S1 (Pre-Arrival In-Motion S1: lead-scaled `[0.055, 0.14]m` pre-final-chunk trigger!).
+                    # CAG Track 7.5B (Early Live-S2: strictly `<= 0.055m`, 5mm below `0.06m` `consume_drift`)
+                    # + CAG/8.3 Track 8B (Pre-Arrival In-Motion S1: lead-scaled `[0.055, 0.14]m` pre-final-chunk trigger!).
                     _early_on_ch = self._is_early_live_s2_enabled()
                     _pre_s1_on_ch = self._is_inmotion_pre_s1_enabled(cag)
                     if (
@@ -4013,10 +4019,10 @@ class PreemptibleSessionProxy:
 
                     if streamer is not None and hasattr(streamer, "record_micro_chunk"):
                         streamer.record_micro_chunk()
-                    # P1-B2-R1, P1-B3-R1/R2, P1-B5: Compute blocked/dropped FIRST so a failed release chunk NEVER suppresses holding-drop detection!
+                    # guard, guard/R2, guard: Compute blocked/dropped FIRST so a failed release chunk NEVER suppresses holding-drop detection!
                     ch_blocked = bool(getattr(last_move, "blocked", False))
                     ch_dropped = bool(getattr(last_move, "dropped", False))
-                    # R-guard & P1-B2-R1: Preserve latched mid-transport drop unconditionally; require positive `reached=True` + terminal TCP < 2cm for release!
+                    # R-guard & guard: Preserve latched mid-transport drop unconditionally; require positive `reached=True` + terminal TCP < 2cm for release!
                     ch_at_target = self._is_at_terminal_target(last_move, arm, tuple(wp))
                     ch_clean_release = bool(
                         chunk_rel_arms
@@ -4053,7 +4059,7 @@ class PreemptibleSessionProxy:
                     if _is_session_over(self._session) or ch_dropped or ch_blocked:
                         stopped = True
                         break
-                    # P1-B2-R1 & R-guard: Record release exemption ONLY after chunk completes cleanly with `reached=True` + terminal TCP < 2cm!
+                    # guard & R-guard: Record release exemption ONLY after chunk completes cleanly with `reached=True` + terminal TCP < 2cm!
                     if ch_clean_release:
                         executed_rel_arms_c.update(chunk_rel_arms)
                     if streamer is not None or cag is not None:
@@ -4350,7 +4356,7 @@ async def _aclose_decision2_client(client: Any) -> bool:
 
 
 async def aclose_pending_decision2_clients(clients: Sequence[Any] = ()) -> bool:
-    """RUN-P1-04a: Drain all explicit & pending scheduled close futures via asyncio.wait (wrap_future passed
+    """RUN-guard: Drain all explicit & pending scheduled close futures via asyncio.wait (wrap_future passed
     directly as Future, stopped foreign loops serialized per loop, individual cancellations isolated)."""
     all_ok = True
     cur_loop = asyncio.get_running_loop()
@@ -4398,7 +4404,7 @@ async def aclose_pending_decision2_clients(clients: Sequence[Any] = ()) -> bool:
 
 
 def _close_decision2_client_sync(client: Any) -> str:
-    """RUN-P1-04b: Execute S1 client cleanup without cross-loop worker threads; isolates CancelledError so
+    """RUN-guard: Execute S1 client cleanup without cross-loop worker threads; isolates CancelledError so
     subsequent clients in finally: still get closed."""
     if client is None or not hasattr(client, "close"):
         return "closed"
@@ -4760,7 +4766,12 @@ def run_episode(
             return gw
 
         use_macro_libero_prompt = (eff_mode != "baseline") and _env_bool("CAG_MACRO_CHUNK_LIBERO", False)
-        with local_vllm_parity_context(settings, macro_chunk_prompt=use_macro_libero_prompt):
+        use_safe_macro_v2_prompt = (eff_mode != "baseline") and _env_bool("RTC_SAFE_MACRO_CHUNK_V2", False)
+        with local_vllm_parity_context(
+            settings,
+            macro_chunk_prompt=use_macro_libero_prompt,
+            safe_macro_v2_prompt=use_safe_macro_v2_prompt,
+        ):
             with patch_episode_gateway(_gateway_factory):
                 ep = Episode(ep_session, settings, Path(result_dir))
                 ep.run()

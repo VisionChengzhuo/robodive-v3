@@ -1,3 +1,4 @@
+import os
 """Wave-4 0-Token Real-Astra Replay & Speedup Regression Suite (<2s CPU).
 
 Replays real GPT-6.2-Astra code cells recorded across LIBERO-Pro 2.0 (`l2_astra_lp2_48_sync`)
@@ -57,8 +58,8 @@ def test_replay_real_astra_cells_zero_syntax_error_all_chunkings() -> None:
 
     # Also sample up to 60 real cells directly from frozen permanent baselines on disk (0 tokens!)
     for base_dir in (
-        Path("/ytech_m2v8_hdd/tcz/robodive-v2/runs/l2_astra_lp2_48_sync"),
-        Path("/ytech_m2v8_hdd/tcz/robodive-v2/runs/l2_astra_rd_34_sync"),
+        Path(os.environ.get("ROBODIVE_REPLAY_LP2_DIR", "/nonexistent/replay_lp2")),
+        Path(os.environ.get("ROBODIVE_REPLAY_RD_DIR", "/nonexistent/replay_rd")),
     ):
         if not base_dir.is_dir():
             continue

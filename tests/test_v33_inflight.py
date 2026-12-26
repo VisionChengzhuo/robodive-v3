@@ -4,7 +4,7 @@
 - True mid-motion RoboDojo live RGB sampling + immediate `early_stop`/`switch` preemption (zero settle-step tax)
 - `slow_thinking` escalation (explicit Decision2 + consecutive early-stop escalation)
 - S1-confidence-gated prefetch rejection (`none_replan` / low confidence -> live S2 fallback)
-- All 5 `@verifier` (#8) audit fixes + all 4 `@5kpro-eval` (#12) RoboDojo dual-arm fixes
+- All 5 `audit` (#8) audit fixes + all 4 `dual-arm evaluation`  RoboDojo dual-arm fixes
 - Clean telemetry counters & Track-2 (`S2-Serves-S1`) integration hooks
 """
 
@@ -433,7 +433,7 @@ def test_v33_slow_thinking_escalation_and_low_conf_prefetch_rejection() -> None:
         gw.streamer._interpret_in_motion_verdict(es_v, [], source="inflight_bg", obs_ts=2.0)
         assert gw.streamer.telemetry()["inflight_slow_thinking"] == 1
 
-        # Stub Gateway.ask (super().ask) to inspect reasoning_effort during slow_thinking turn
+        # Stub Gateway.ask (super.ask) to inspect reasoning_effort during slow_thinking turn
         def _fake_super_ask(self_gw: Any, messages: Any, tools: Any, **kw: Any) -> Reply:
             seen_efforts.append(str(self_gw.reasoning_effort))
             return Reply(
@@ -460,7 +460,7 @@ def test_v33_slow_thinking_escalation_and_low_conf_prefetch_rejection() -> None:
 
 
 def test_v33_verifier_bug1_headstart_never_stalls_live_perception() -> None:
-    """@verifier Bug #1: 1 head-start action in Case B must NOT stall live fast-perception turns."""
+    """audit Bug #1: 1 head-start action in Case B must NOT stall live fast-perception turns."""
     call_n = {"n": 0}
 
     def s2_handler(req: httpx.Request) -> httpx.Response:
@@ -497,8 +497,8 @@ def test_v33_verifier_bug1_headstart_never_stalls_live_perception() -> None:
 
 
 def test_v33_verifier_bugs2_3_4_and_robodojo_dual_arm_fixes() -> None:
-    """Verify @verifier Bugs #2, #3, #4 and @5kpro-eval (#12) RoboDojo dual-arm fixes."""
-    # 1. @5kpro-eval #2 + @verifier #17.4: home/both classified as "action"; wait() classified as "wait" (NEVER action, NEVER fast-perc!)
+    """Verify audit Bugs #2, #3, #4 and dual-arm evaluation  RoboDojo dual-arm fixes."""
+    # 1. dual-arm evaluation #2 + audit spec.4: home/both classified as "action"; wait classified as "wait" (NEVER action, NEVER fast-perc!)
     for code_str in ("robot.home()", "robot.both(left=dict(by=(0,0,0.1)))"):
         rep = Reply(
             text="",
@@ -515,7 +515,7 @@ def test_v33_verifier_bugs2_3_4_and_robodojo_dual_arm_fixes() -> None:
     )
     assert classify_reply(rep_wait).kind == "wait", "wait() must classify as 'wait', not 'action' or 'perception'!"
 
-    # 2. @5kpro-eval #4: variable arm extraction + dual-arm IK returns None when arm is unknown
+    # 2. dual-arm evaluation #4: variable arm extraction + dual-arm IK returns None when arm is unknown
     rep_var_arm = Reply(
         text="",
         calls=[{"id": "c", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": "arm = 'left'\nrobot.goto(arm, [0.2, 0.3, 0.4])"})}}],
@@ -558,7 +558,7 @@ def test_v33_verifier_bugs2_3_4_and_robodojo_dual_arm_fixes() -> None:
     assert ik_fn((0.2, 0.3, 0.4), None, arm="left")["ok"] is True
     assert dual_ik_calls[0][0][0] == "left"
 
-    # 3. @5kpro-eval #3: Dual-arm overlay projects BOTH left and right TCPs when candidates mix arms + D2 tags [arm=...]
+    # 3. dual-arm evaluation #3: Dual-arm overlay projects BOTH left and right TCPs when candidates mix arms + D2 tags [arm=...]
     seen_pts: List[Tuple[float, float, float]] = []
     orig_disp = ds.dispatch
 
@@ -584,7 +584,7 @@ def test_v33_verifier_bugs2_3_4_and_robodojo_dual_arm_fixes() -> None:
     p_im = build_in_motion_payload("dual task", "goto(left, [0.1,0.3,0.3])", [], overlay_rgb=np.zeros((16, 16, 3), dtype=np.uint8))
     assert "slow_thinking" in p_im["questions"]["select_in_motion"]["criteria"]
 
-    # 4. @verifier Bug #2 (all non-motion ops flush pool) & Bug #3 (dual-arm gripper arm + Grip return + summary)
+    # 4. audit Bug #2 (all non-motion ops flush pool) & Bug #3 (dual-arm gripper arm + Grip return + summary)
     stops: List[Tuple[bool, bool]] = []
     eval_calls: List[Dict[str, Any]] = []
 
@@ -629,7 +629,7 @@ def test_v33_verifier_bugs2_3_4_and_robodojo_dual_arm_fixes() -> None:
         assert hasattr(grip_es, attr), f"Early-stop Grip missing attribute {attr!r}"
     assert grip_es.arm == "left" and grip_es.steps == 0 and grip_es.refused is True
 
-    # 5. @verifier Bug #4: switch bookkeeping in dist > chunk_m counts between-call switch & passes updated angles/obs_ts to start_motion
+    # 5. audit Bug #4: switch bookkeeping in dist > chunk_m counts between-call switch & passes updated angles/obs_ts to start_motion
     starts_meta: List[Tuple[float, Any, Any]] = []
     gotos_long: List[List[float]] = []
 
@@ -729,7 +729,7 @@ def test_v33_hooks_and_early_stop_saved_telemetry() -> None:
         assert tel["inflight_early_stop_steps_saved"] == 12
         assert tel["wall_saved_s"] >= 1.5
 
-        # prefetch_selector_fn hook short-circuits ask() cleanly
+        # prefetch_selector_fn hook short-circuits ask cleanly
         r_mc = gw.ask(_msgs(), NATIVE_TOOLS, deadline=time.monotonic() + 5.0)
         assert "0.33" in r_mc.calls[0]["function"]["arguments"]
     finally:
@@ -791,9 +791,9 @@ def test_v33_summarize_aggregates_inflight_and_wall_saved_metrics(tmp_path) -> N
 
 
 def test_v33_gate1_p1_1_2_stale_target_watermark_and_pure_bg_probes() -> None:
-    """#17 P1 #1 & #2:
-    - update_active_motion() advances motion_seq & clears stale pending preemption so old probes are discarded.
-    - Pure bg probes never mutate counters/streak/pool before confirm_preemption().
+    """spec P1 #1 & #2:
+    - update_active_motion advances motion_seq & clears stale pending preemption so old probes are discarded.
+    - Pure bg probes never mutate counters/streak/pool before confirm_preemption.
     - Newer continue_active (T2) clears older unapplied early_stop (T1) and blocks late T1 from overriding T2."""
     gw = AgenticRtcGateway("http://ep0:18400/v1", "dummy", "sensenova-roborosi-27b", k=1, async_rtc_enabled=False)
     st = AsyncTrajectoryStreamer(
@@ -833,7 +833,7 @@ def test_v33_gate1_p1_1_2_stale_target_watermark_and_pure_bg_probes() -> None:
             st._pending_preempt = None
         assert st.poll_preemption(clear=False) is None
 
-        # 2. update_active_motion() updates active target, increments motion_seq, and invalidates stale pending preemption
+        # 2. update_active_motion updates active target, increments motion_seq, and invalidates stale pending preemption
         with st._preempt_lock:
             st._pending_preempt = d1
         new_mseq = st.update_active_motion((0.45, 0.05, 0.25), (85.0, 5.0, 0.0), active_obs_ts=t_base + 6.0, active_summary="goto([0.45, 0.05, 0.25])")
@@ -851,7 +851,7 @@ def test_v33_gate1_p1_1_2_stale_target_watermark_and_pure_bg_probes() -> None:
 
 
 def test_v33_gate1_p1_3_rejected_switch_never_aborts_as_early_stop() -> None:
-    """#17 P1 #3: A rejected switch (IK unreachable or switch budget exhausted) must NEVER abort a valid move as early_stop."""
+    """spec P1 #3: A rejected switch (IK unreachable or switch budget exhausted) must NEVER abort a valid move as early_stop."""
 
     class _FakeDriver:
         def __init__(self) -> None:
@@ -941,13 +941,13 @@ def test_v33_gate1_p1_3_rejected_switch_never_aborts_as_early_stop() -> None:
 
 
 def test_v33_gate1_p1_4_5_6_7_wait_no_fast_return_prefetch_gate_early_stop_move_and_no_stale_rgb() -> None:
-    """#17 P1 #4, #5, #6, #7 + P2 #16:
-    - #4: Fast robot.wait() NEVER fast-returns ahead of slower goto() action!
+    """spec P1 #4, #5, #6, #7 + P2 spec:
+    - #4: Fast robot.wait NEVER fast-returns ahead of slower goto action!
     - #5: Prefetch never bypasses Decision2 when overlay is None or Decision2 ties (below margin) -> live S2 fallback!
     - #6: Chunk-boundary early_stop returns Move(reached=False, blocked=True, ok=False) (NOT intermediate reached=True!).
-    - #7: publish_obs() never stamps fresh obs_ts onto stale recycled RGB/projectors!
-    - #16: tool_choice='none' (compaction) never consumes slow_thinking_request!"""
-    # P1 #4: Fast wait() vs slower goto()
+    - #7: publish_obs never stamps fresh obs_ts onto stale recycled RGB/projectors!
+    - spec: tool_choice='none' (compaction) never consumes slow_thinking_request!"""
+    # P1 #4: Fast wait vs slower goto
     call_idx = {"n": 0}
 
     def handler_wait(req: httpx.Request) -> httpx.Response:
@@ -1008,7 +1008,7 @@ def test_v33_gate1_p1_4_5_6_7_wait_no_fast_return_prefetch_gate_early_stop_move_
         gw.streamer.publish_obs(LatestObsSlot(obs_ts=201.0, primary_rgb=rgb2, projectors=None))
         assert gw.streamer.latest_obs().obs_ts == 201.0 and gw.streamer.latest_obs().projectors is None
 
-        # P2 #16: tool_choice="none" must NOT consume pending slow_thinking_request!
+        # P2 spec: tool_choice="none" must NOT consume pending slow_thinking_request!
         with gw.streamer._preempt_lock:
             gw.streamer._slow_thinking_requested = True
         from hexashell.runtime.llm import Gateway as BaseGateway
@@ -1066,7 +1066,7 @@ def test_v33_gate1_p1_4_5_6_7_wait_no_fast_return_prefetch_gate_early_stop_move_
 
 
 def test_v33_gate1_final_kw_arm_switch_and_include_none_replan() -> None:
-    """#23: keyword goto(arm='left', xyz=...) drops 'arm' kwarg on switch; live BoK sends include_none_replan=False while prefetch sends True."""
+    """spec: keyword goto(arm='left', xyz=...) drops 'arm' kwarg on switch; live BoK sends include_none_replan=False while prefetch sends True."""
     # 1. Keyword arm="left" switch never passes duplicate arm kwarg
     dispatched: List[Tuple[tuple, dict]] = []
 

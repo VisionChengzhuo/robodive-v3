@@ -1,7 +1,7 @@
-"""Wave-7 Track 7B unit & integration tests (#1185):
-- P0-1: Honest cross-turn vs intra-turn fluidity, CAG handoff rate, candidate_ready_rate, multi_candidate_rate, in_motion_switch_count
-- P0-3: Unified CAG Pool -> In-Motion Monitor Bridge (`CAG_UNIFIED_INMOTION_BRIDGE=1`) + `predict_likely_miss(eta_rem_s)` & Track 7A early-S2 hook
-- P0-4: Phase-Diverse Multi-Stage Candidates (`CAG_PHASE_DIVERSE_SLOTS=1`, zero redundant live_fresh_fast clones)."""
+"""CAG Track 7B unit & integration tests :
+- guard: Honest cross-turn vs intra-turn fluidity, CAG handoff rate, candidate_ready_rate, multi_candidate_rate, in_motion_switch_count
+- guard: Unified CAG Pool -> In-Motion Monitor Bridge (`CAG_UNIFIED_INMOTION_BRIDGE=1`) + `predict_likely_miss(eta_rem_s)` & Track 7A early-S2 hook
+- guard: Phase-Diverse Multi-Stage Candidates (`CAG_PHASE_DIVERSE_SLOTS=1`, zero redundant live_fresh_fast clones)."""
 from __future__ import annotations
 
 import json
@@ -209,7 +209,7 @@ def test_w7b_p04_phase_diverse_slots_zero_clones_and_valid_effort_tiers() -> Non
         assert len(slots) == 5
         branches = [s.branch_type for s in slots]
         labels = [s.scenario_label for s in slots]
-        # Wave-7.1 BUG-3: 4 fast NoThink (<=224 tok) 100%-eligible semantically-diverse action slots + s4 phase recovery!
+        # CAG BUG-3: 4 fast NoThink (<=224 tok) 100%-eligible semantically-diverse action slots + s4 phase recovery!
         assert len(set(labels)) == 5, f"Duplicate labels in {phase}: {labels}"
         assert branches[0] == "contingency_nominal" and labels[0] == "nominal_continuation"
         assert branches[1] == "live_fresh_fast" and labels[1] == "fine_local_adjust"
@@ -482,16 +482,16 @@ def test_w7b_p03_runner_proxy_unified_between_call_switch_and_early_s2_prelaunch
 
 
 def test_w7b_astra_r2_closures() -> None:
-    """Explicit regression coverage for all Wave-7 Track 7B Astra R2 closures
-    (POOL-P1-01/02, ENG-P0-01/02/03, ENG-P1-01/02/03/04/05, RUN-P0-01, RUN-P1-01/03/04)."""
+    """Explicit regression coverage for all CAG Track 7B Astra safety closures
+    (POOL-guard/02, ENG-guard/02/03, ENG-guard/02/03/04/05, RUN-guard, RUN-guard/03/04)."""
     import asyncio
 
-    # POOL-P1-01: strict type(...) is bool (reject "0", "false", NaN, 1)
+    # POOL-guard: strict type(...) is bool (reject "0", "false", NaN, 1)
     cfg_bad = CAGConfig(unified_inmotion_bridge="0", phase_diverse_slots=float("nan"))  # type: ignore[arg-type]
     assert cfg_bad.unified_inmotion_bridge is False
     assert cfg_bad.phase_diverse_slots is False
 
-    # POOL-P1-02: negative & NaN deltas MUST stay None (never clamped to fake 0.0s < 2s!)
+    # POOL-guard: negative & NaN deltas MUST stay None (never clamped to fake 0.0s < 2s!)
     tl = CAGTimelineLogger(ep_t0=100.0)
     tl.log_s0(event="motion", cell_idx=1, turn_seq=1, motion_seq=1, op="goto", t_start=100.0, t_end=105.0, steps=10, source="live_s2_bok")
     tl.log_s0(event="motion", cell_idx=2, turn_seq=2, motion_seq=2, op="goto", t_start=104.0, t_end=106.0, steps=10, source="cag_fresh")  # negative delta
@@ -500,7 +500,7 @@ def test_w7b_astra_r2_closures() -> None:
     assert cm["cross_turn_gap_count"] == 0
     assert cm["cross_turn_gap_lt_2s"] == 0.0
 
-    # ENG-P0-01/02/03 + ENG-P1-01/02/03/05
+    # ENG-guard/02/03 + ENG-guard/02/03/05
     cfg = CAGConfig(enabled=True, unified_inmotion_bridge=True, s1_timeout_s=0.12, live_fresh_min_prob=0.80, live_fresh_min_margin=0.30)
 
     class _SlowOrBadS1:
@@ -520,7 +520,7 @@ def test_w7b_astra_r2_closures() -> None:
     eng = CAGEngine(cfg, endpoints=["http://127.0.0.1:18400/v1"], model="m", api_key="EMPTY", decision2_client=s1, ik_check_fn=None)
     try:
         _wait_loop_ready(eng)
-        # ENG-P1-01: reset_consec() clears _last_commit_tcp and _last_holding!
+        # ENG-guard: reset_consec clears _last_commit_tcp and _last_holding!
         with eng.consumer._lock:
             eng.consumer._last_commit_tcp = (0.1, 0.2, 0.3)
             eng.consumer._last_holding = True
@@ -536,25 +536,25 @@ def test_w7b_astra_r2_closures() -> None:
         c1 = _make_cand("r2-c1", "# TRIGGER: ok\nrobot.goto('right', (0.16, 0.24, 0.30))", hard_epoch=snap.hard_epoch, obs_epoch=snap.obs_epoch)
         assert eng.pool.admit(c1, allowed_tool_names={"python"})[0]
 
-        # ENG-P0-01: fail-closed when ik_check_fn is None!
+        # ENG-guard: fail-closed when ik_check_fn is None!
         assert eng.inspect_in_motion_switch(active_target=(0.1, 0.2, 0.3), arm="right", ik_check_fn=None) is None
 
-        # ENG-P1-03: explicit invalid arm string rejected (never collapsed to None!)
+        # ENG-guard: explicit invalid arm string rejected (never collapsed to None!)
         assert eng.inspect_in_motion_switch(active_target=(0.1, 0.2, 0.3), arm="center", ik_check_fn=lambda *a, **k: {"ok": True}) is None
 
-        # ENG-P0-03: missing none_replan OR >1.0 prob rejected!
+        # ENG-guard: missing none_replan OR >1.0 prob rejected!
         s1.mode = "missing_none_replan"
         assert eng.inspect_in_motion_switch(active_target=(0.1, 0.2, 0.3), arm="right", ik_check_fn=lambda *a, **k: {"ok": True}) is None
         s1.mode = "gt1"
         assert eng.inspect_in_motion_switch(active_target=(0.1, 0.2, 0.3), arm="right", ik_check_fn=lambda *a, **k: {"ok": True}) is None
 
-        # ENG-P0-02: slow S1 exceeding 0.12s deadline is cancelled & returns None!
+        # ENG-guard: slow S1 exceeding 0.12s deadline is cancelled & returns None!
         s1.mode = "slow"
         t0 = time.monotonic()
         assert eng.inspect_in_motion_switch(active_target=(0.1, 0.2, 0.3), arm="right", ik_check_fn=lambda *a, **k: {"ok": True}) is None
         assert (time.monotonic() - t0) < 0.30
 
-        # ENG-P1-05: inflight_arrival_counts respects allow_fresh/allow_stale!
+        # ENG-guard: inflight_arrival_counts respects allow_fresh/allow_stale!
         with eng.scheduler._state_lock:
             eng.scheduler._armed = True
             eng.scheduler._inflight["nom-1"] = _InFlightRecord(
@@ -568,7 +568,7 @@ def test_w7b_astra_r2_closures() -> None:
     finally:
         eng.close()
 
-    # RUN-P0-01 + RUN-P1-01 + RUN-P1-04: default OFF skips early S2; negative ETA rejected; estimator exception fails safe!
+    # RUN-guard + RUN-guard + RUN-guard: default OFF skips early S2; negative ETA rejected; estimator exception fails safe!
     cancels: List[str] = []
     prelaunches: List[float] = []
 
@@ -601,8 +601,8 @@ def test_w7b_astra_r2_closures() -> None:
 
 
 def test_w7b_astra_r3_final_six_closures() -> None:
-    """Explicit regression coverage for all 6 final R3 Astra closures (#1200)."""
-    # 1) POOL-P1-02: NaN t_end clears _last_motion_end_ts so next motion does NOT fabricate a gap from prev motion!
+    """Explicit regression coverage for all 6 final safety Astra closures ."""
+    # 1) POOL-guard: NaN t_end clears _last_motion_end_ts so next motion does NOT fabricate a gap from prev motion!
     tl = CAGTimelineLogger(ep_t0=100.0)
     tl.log_s0(event="motion", cell_idx=1, turn_seq=1, motion_seq=1, op="goto", t_start=100.0, t_end=101.0, steps=5, source="live_s2_bok")
     tl.log_s0(event="motion", cell_idx=2, turn_seq=2, motion_seq=2, op="goto", t_start=102.0, t_end=float("nan"), steps=5, source="cag_fresh")
@@ -612,7 +612,7 @@ def test_w7b_astra_r3_final_six_closures() -> None:
     assert m["cross_turn_gap_count"] == 1
     assert abs(m["cross_turn_gap_p50"] - 1.0) < 1e-4
 
-    # 2) ENG-P0-01 (exec_ang returned + exact len==3) + ENG-P0-02 (bounded sync blocking rejected on timeout) + ENG-P0-03 (dup key / extra key / bad prob mass)
+    # 2) ENG-guard (exec_ang returned + exact len==3) + ENG-guard (bounded sync blocking rejected on timeout) + ENG-guard (dup key / extra key / bad prob mass)
     cfg = CAGConfig(enabled=True, unified_inmotion_bridge=True, s1_timeout_s=0.10, live_fresh_min_prob=0.80, live_fresh_min_margin=0.30)
 
     class _EdgeS1:
@@ -641,20 +641,20 @@ def test_w7b_astra_r3_final_six_closures() -> None:
         c1 = _make_cand("r3-c1", "# TRIGGER: ok\nrobot.goto('right', (0.16, 0.24, 0.30))", hard_epoch=snap.hard_epoch, obs_epoch=snap.obs_epoch)
         assert eng.pool.admit(c1, allowed_tool_names={"python"})[0]
 
-        # ENG-P0-01: reject 4-element active_angles
+        # ENG-guard: reject 4-element active_angles
         assert eng.inspect_in_motion_switch(active_target=(0.1, 0.2, 0.3), active_angles=(0.0, 0.0, 0.0, 1.0), arm="right") is None  # type: ignore[arg-type]
 
-        # ENG-P0-03: reject bad prob mass, dup normalized keys, extra keys!
+        # ENG-guard: reject bad prob mass, dup normalized keys, extra keys!
         for bad_mode in ("bad_mass", "dup_norm", "extra_key"):
             s1.mode = bad_mode
             assert eng.inspect_in_motion_switch(active_target=(0.1, 0.2, 0.3), active_angles=(0.0, 90.0, 0.0), arm="right") is None
 
-        # ENG-P0-01: valid switch returns exact exec_ang=(0.0, 90.0, 0.0) that IK verified (NOT None)!
+        # ENG-guard: valid switch returns exact exec_ang=(0.0, 90.0, 0.0) that IK verified (NOT None)!
         s1.mode = "ok"
         sw = eng.inspect_in_motion_switch(active_target=(0.1, 0.2, 0.3), active_angles=(0.0, 90.0, 0.0), arm="right")
         assert sw is not None and sw["angles"] == (0.0, 90.0, 0.0) and sw["arm"] == "right"
 
-        # ENG-P0-02: slow sync blocking S1 is bounded by deadline_mono and returns None!
+        # ENG-guard: slow sync blocking S1 is bounded by deadline_mono and returns None!
         class _SlowSyncS1:
             config = SimpleNamespace(backend="local_vllm")
             def select_contingency(self, *a: Any, **k: Any) -> SelectionVerdict:
@@ -670,7 +670,7 @@ def test_w7b_astra_r3_final_six_closures() -> None:
     finally:
         eng.close()
 
-    # 3) RUN-P1-02 & RUN-P1-03: post-motion drop cancels early S2; _validate_unified_cag_switch enforces arm, holding, len==3, arm-aware IK!
+    # 3) RUN-guard & RUN-guard: post-motion drop cancels early S2; _validate_unified_cag_switch enforces arm, holding, len==3, arm-aware IK!
     cancels: List[str] = []
 
     class _GwTrack:
@@ -694,12 +694,12 @@ def test_w7b_astra_r3_final_six_closures() -> None:
         sess, streamer_getter=lambda: None, gateway_getter=lambda: _GwTrack(),
         ik_check_fn=lambda pt, ang: {"ok": True}, chunk_m=0.0, max_chunks=1,
     )
-    # RUN-P1-03(a): omitted "arm" when eff_arm="right" -> rejected!
+    # RUN-guard(a): omitted "arm" when eff_arm="right" -> rejected!
     assert proxy_noarm_ik._validate_unified_cag_switch(
         {"action": "switch", "target_xyz": (0.15, 0.2, 0.3)},
         arm="right", switches_done=0, pre_holding=True, pre_arms_holding={"right": True}, cur_angles=None,
     ) is None
-    # RUN-P1-03(d): dual-arm IK TypeError MUST NOT drop arm="right" -> rejected!
+    # RUN-guard(d): dual-arm IK TypeError MUST NOT drop arm="right" -> rejected!
     assert proxy_noarm_ik._validate_unified_cag_switch(
         {"action": "switch", "arm": "right", "target_xyz": (0.15, 0.2, 0.3)},
         arm="right", switches_done=0, pre_holding=True, pre_arms_holding={"right": True}, cur_angles=None,
@@ -709,12 +709,12 @@ def test_w7b_astra_r3_final_six_closures() -> None:
         sess, streamer_getter=lambda: None, gateway_getter=lambda: _GwTrack(),
         ik_check_fn=lambda pt, ang, arm=None: {"ok": arm == "right"}, chunk_m=0.0, max_chunks=1,
     )
-    # RUN-P1-03(c): 4-element angles rejected!
+    # RUN-guard(c): 4-element angles rejected!
     assert proxy_arm_ik._validate_unified_cag_switch(
         {"action": "switch", "arm": "right", "target_xyz": (0.15, 0.2, 0.3), "angles": (0.0, 0.0, 0.0, float("nan"))},
         arm="right", switches_done=0, pre_holding=True, pre_arms_holding={"right": True}, cur_angles=None,
     ) is None
-    # RUN-P1-03(b): indeterminate holding (None) fails closed!
+    # RUN-guard(b): indeterminate holding (None) fails closed!
     assert proxy_arm_ik._validate_unified_cag_switch(
         {"action": "switch", "arm": "right", "target_xyz": (0.15, 0.2, 0.3)},
         arm="right", switches_done=0, pre_holding=True, pre_arms_holding=None, cur_angles=None,
@@ -725,7 +725,7 @@ def test_w7b_astra_r3_final_six_closures() -> None:
         arm="right", switches_done=0, pre_holding=True, pre_arms_holding={"right": True}, cur_angles=None,
     ) is not None
 
-    # RUN-P1-02: post-motion unexpected holding drop cancels early S2 even when mid_preempt_enabled=False!
+    # RUN-guard: post-motion unexpected holding drop cancels early S2 even when mid_preempt_enabled=False!
     sess.holding_now = False
     dummy_cag = SimpleNamespace(
         config=SimpleNamespace(mid_preempt_enabled=False),
@@ -741,8 +741,8 @@ def test_w7b_astra_r3_final_six_closures() -> None:
 
 
 def test_w7b_astra_r4_overflow_and_between_call_early_stop_cancel() -> None:
-    """Explicit regression coverage for POOL-P1-02 (OverflowError 10**400) and RUN-P1-05 (between-call early_stop/slow_thinking)."""
-    # POOL-P1-02: OverflowError on huge int t_end resets _last_motion_end_ts = None (no fabricated gap!)
+    """Explicit regression coverage for POOL-guard (OverflowError 10**400) and RUN-guard (between-call early_stop/slow_thinking)."""
+    # POOL-guard: OverflowError on huge int t_end resets _last_motion_end_ts = None (no fabricated gap!)
     tl = CAGTimelineLogger(ep_t0=100.0)
     tl.log_s0(event="motion", cell_idx=1, turn_seq=1, motion_seq=1, op="goto", t_start=100.0, t_end=101.0, steps=5, source="live_s2_bok")
     tl.log_s0(event="motion", cell_idx=2, turn_seq=2, motion_seq=2, op="goto", t_start=102.0, t_end=10**400, steps=5, source="cag_fresh")  # type: ignore[arg-type]
@@ -751,7 +751,7 @@ def test_w7b_astra_r4_overflow_and_between_call_early_stop_cancel() -> None:
     assert m["cross_turn_gap_count"] == 1
     assert abs(m["cross_turn_gap_p50"] - 1.0) < 1e-4
 
-    # RUN-P1-05: BOTH atomic & chunked between-call early_stop / slow_thinking cancel early S2 before stopping motion!
+    # RUN-guard: BOTH atomic & chunked between-call early_stop / slow_thinking cancel early S2 before stopping motion!
     events: List[str] = []
 
     class _GwCancel:
@@ -798,7 +798,7 @@ def test_w7b_astra_r4_overflow_and_between_call_early_stop_cancel() -> None:
 
 
 def test_w71b_bug1_snapshot_outcome_and_bug2_short_goto_gripper_bridge_priority() -> None:
-    """Wave-7.1 Track 7.1B regressions (#1246):
+    """CAG Track 7.1B regressions :
     - BUG-1: LiveObsSnapshot exposes authoritative last_motion_reached/blocked/outcome_seq, synced by record_motion_outcome
       and strictly cleared on new motion start, new committed turn, invalidate_hard, and invalidate_perception_soft.
     - BUG-2A: Short <=5.5cm single-primitive goto AND gripper trigger Early Live-S2 safely; >5.5cm moves do not.
@@ -952,9 +952,9 @@ def test_w71b_bug1_snapshot_outcome_and_bug2_short_goto_gripper_bridge_priority(
 
 
 def test_w71b_r2_p1_01_02_and_f1_f2_f3_closures() -> None:
-    """Explicit regression coverage for W7.1 R2 Astra closures (#1248):
-    - P1-01: committed=True with empty active_code clears stale motion outcome; uncommitted same-turn preserves it.
-    - P1-02: publish_live_obs with is_in_motion=None while already in motion + incremented motion_seq clears prior outcome.
+    """Explicit regression coverage for CAG safety Astra closures :
+    - guard: committed=True with empty active_code clears stale motion outcome; uncommitted same-turn preserves it.
+    - guard: publish_live_obs with is_in_motion=None while already in motion + incremented motion_seq clears prior outcome.
     - F2: post-launch exception in _start_motion_safe cancels early S2; aborted-cell tail skip cancels early S2.
     - F3: legacy streamer early_stop still halts motion even when CAG_UNIFIED_INMOTION_BRIDGE=1."""
     cfg = CAGConfig(enabled=True, unified_inmotion_bridge=True, mid_preempt_enabled=True)
@@ -966,13 +966,13 @@ def test_w71b_r2_p1_01_02_and_f1_f2_f3_closures() -> None:
         eng.scheduler.record_motion_outcome(motion_seq=1, duration_s=0.3, exec_status="ok", reached=True, blocked=False, origin_hard_epoch=s1.hard_epoch)
         assert eng.scheduler.latest_snapshot().last_motion_reached is True
 
-        # P1-01: uncommitted same-turn refresh preserves outcome; committed=True with empty active_code clears it!
+        # guard: uncommitted same-turn refresh preserves outcome; committed=True with empty active_code clears it!
         eng.scheduler.update_conversation_context(_make_conv(), _make_tools(), turn_seq=1, active_code="", committed=False)
         assert eng.scheduler.latest_snapshot().last_motion_reached is True
         eng.scheduler.update_conversation_context(_make_conv(), _make_tools(), turn_seq=1, active_code="", committed=True)
         assert eng.scheduler.latest_snapshot().last_motion_reached is None
 
-        # P1-02: is_in_motion=None while prev.is_in_motion=True + incremented motion_seq=2 clears prior outcome!
+        # guard: is_in_motion=None while prev.is_in_motion=True + incremented motion_seq=2 clears prior outcome!
         eng.scheduler.publish_live_obs(primary_rgb=rgb, tcp_xyz=(0.1, 0.2, 0.3), holding=False, motion_seq=1, is_in_motion=True)
         eng.scheduler.record_motion_outcome(motion_seq=1, duration_s=0.3, exec_status="ok", reached=True, blocked=False, origin_hard_epoch=s1.hard_epoch)
         assert eng.scheduler.latest_snapshot().last_motion_reached is True
@@ -1047,7 +1047,7 @@ def test_w71b_r2_p1_01_02_and_f1_f2_f3_closures() -> None:
 
 
 def test_w72b_grip_will_change_holding_and_early_s2_unblock() -> None:
-    """Wave-7.2 Track 7.2B Fix 1 (#1273):
+    """CAG Track 7.2B Fix 1 :
     - No-op hold-state `grip=` ('open'/1.0 while holding=False; 'close'/0.0 while holding=True) unblocks Early Live-S2
       on BOTH single-arm (LIBERO) AND dual-arm (RoboDojo).
     - Real grasps ('close' while holding=False), releases ('open' while holding=True), partial numeric (0.5),
@@ -1163,7 +1163,7 @@ def test_w72b_grip_will_change_holding_and_early_s2_unblock() -> None:
 
 
 def test_w72b_streaming_progress_aware_fast_join(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Wave-7.2 Track 7.2B Fix 2 (#1273):
+    """CAG Track 7.2B Fix 2 :
     - Default `CAG_STREAMING_JOIN_CAP_S` is 0.0 (zero regression).
     - When `CAG_STREAMING_JOIN_CAP_S=2.2` (capped at 2.5s) AND >=1 healthy same-epoch/turn NoThink
       non-recovery slot has emitted `first_tok` (or elapsed >= 0.5 * median done dur), `FastJoin` extends
@@ -1272,10 +1272,10 @@ def test_w72b_streaming_progress_aware_fast_join(monkeypatch: pytest.MonkeyPatch
 
 
 def test_w72b_r2_p1_closures_rel_arms_est_live_and_obs_epoch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Wave-7.2 Track 7.2B R2 Astra P1 regressions (#1278):
-    - runner P1-1: unchunked `goto` switch clears `rel_arms_g` atomically when popping `grip`.
-    - cag_engine P1-01: `estimated_live_s2_s` of 0 / -1 / None / NaN MUST NOT extend join wait.
-    - cag_engine P1-02: obsolete `obs_epoch` inflight slots MUST NOT extend join wait (both allow_stale=False & True)."""
+    """CAG Track 7.2B safety Astra P1 regressions :
+    - runner guard: unchunked `goto` switch clears `rel_arms_g` atomically when popping `grip`.
+    - cag_engine guard: `estimated_live_s2_s` of 0 / -1 / None / NaN MUST NOT extend join wait.
+    - cag_engine guard: obsolete `obs_epoch` inflight slots MUST NOT extend join wait (both allow_stale=False & True)."""
     from robodive_v3.cag_engine import _InFlightRecord
 
     monkeypatch.setenv("CAG_STREAMING_JOIN_CAP_S", "2.2")
@@ -1291,7 +1291,7 @@ def test_w72b_r2_p1_closures_rel_arms_est_live_and_obs_epoch(monkeypatch: pytest
         assert snap is not None and snap.obs_epoch >= 10
         now = time.monotonic()
 
-        # P1-01: healthy streaming slot present, BUT estimated_live_s2_s in (0.0, -1.0, None, nan) -> MUST NOT extend!
+        # guard: healthy streaming slot present, BUT estimated_live_s2_s in (0.0, -1.0, None, nan) -> MUST NOT extend!
         with eng.scheduler._state_lock:
             eng.scheduler._inflight["nt-ok"] = _InFlightRecord(
                 req_id="nt-ok", slot_id=0, branch_type="contingency_nominal", obs_epoch=snap.obs_epoch,
@@ -1306,7 +1306,7 @@ def test_w72b_r2_p1_closures_rel_arms_est_live_and_obs_epoch(monkeypatch: pytest
             )
         assert eng.consumer.stats()["cag_streaming_join_extended"] == 0
 
-        # P1-02 (allow_stale=True): obsolete obs_epoch=1 when snap.obs_epoch>=10 -> MUST NOT extend!
+        # guard (allow_stale=True): obsolete obs_epoch=1 when snap.obs_epoch>=10 -> MUST NOT extend!
         with eng.scheduler._state_lock:
             eng.scheduler._inflight.clear()
             eng.scheduler._inflight["nt-old-ep"] = _InFlightRecord(
@@ -1317,7 +1317,7 @@ def test_w72b_r2_p1_closures_rel_arms_est_live_and_obs_epoch(monkeypatch: pytest
         eng.consumer.select_or_join(turn_seq=5, active_code="robot.goto((0.1,0.2,0.3))", estimated_live_s2_s=12.0)
         assert eng.consumer.stats()["cag_streaming_join_extended"] == 0
 
-        # P1-02 (allow_stale=False -> fresh-only): obs_epoch == snap.obs_epoch - 1 MUST NOT extend!
+        # guard (allow_stale=False -> fresh-only): obs_epoch == snap.obs_epoch - 1 MUST NOT extend!
         with eng.consumer._lock:
             eng.consumer._stale_consec = eng.config.max_stale_consec
         with eng.scheduler._state_lock:
@@ -1330,7 +1330,7 @@ def test_w72b_r2_p1_closures_rel_arms_est_live_and_obs_epoch(monkeypatch: pytest
         eng.consumer.select_or_join(turn_seq=5, active_code="robot.goto((0.1,0.2,0.3))", estimated_live_s2_s=12.0)
         assert eng.consumer.stats()["cag_streaming_join_extended"] == 0
 
-        # Runner P1-1: verify unchunked switch resets planned_release_arms (rel_arms_g) to empty set on 2nd hook entry!
+        # Runner guard: verify unchunked switch resets planned_release_arms (rel_arms_g) to empty set on 2nd hook entry!
         seen_planned_rel: List[set] = []
 
         class _HookProbeProxy(PreemptibleSessionProxy):
@@ -1375,9 +1375,9 @@ def test_w72b_r2_p1_closures_rel_arms_est_live_and_obs_epoch(monkeypatch: pytest
 
 
 def test_w73b_ast_final_motion_gate_and_in_cell_cancel() -> None:
-    """Wave-7.3 Track 7.3B (#1316):
+    """CAG Track 7.3B :
     - Read-only AST gate `_is_final_early_s2_motion_in_cell` allows Early Live-S2 ONLY on the final `goto`
-      in a clean perception-free straight-line cell (plain `look()` and `dry_run=True` handled accurately).
+      in a clean perception-free straight-line cell (plain `look` and `dry_run=True` handled accurately).
     - Rejects non-final motion, trailing `gripper`/`goto`, ANY perception op (`find`/`measure`/`to_world`/
       `to_pixel`/`look_crop`/annotated `look(crop=...)`/`wait`/`finish`), loops/branches/try/helper-defs/boolops
       wrapping non-safe calls, dynamic indirection (`getattr`/`dispatch`/`**kwargs`), and unknown bare helpers.
@@ -1406,7 +1406,7 @@ def test_w73b_ast_final_motion_gate_and_in_cell_cancel() -> None:
     assert fn("robot.goto((0.1, 0.2, 0.3))\nmin(items, key=robot.find)", 0) is False
     assert fn("0 > 1 > robot.goto((0.2, 0.2, 0.3))\nrobot.goto((0.1, 0.2, 0.3))", 0) is False
     assert fn("robot.goto(robot.gripper('open'))", 0) is False
-    # B-04: Pre-motion `look()`, `look(*args)`, and any `look` kwarg REJECTED!
+    # B-04: Pre-motion `look`, `look(*args)`, and any `look` kwarg REJECTED!
     assert fn("robot.look('head')\nrobot.goto((0.1, 0.2, 0.3))", 0) is False
     assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look(*args)", 0) is False
     assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look('head', 'wrist')", 0) is False
@@ -1502,7 +1502,7 @@ def test_w73b_ast_final_motion_gate_and_in_cell_cancel() -> None:
         proxy.dispatch("find", ("cup",), {})
         assert "cancel:in_cell_op:find" in gw_events
 
-        # Turn 2: `goto(); find()` cell -> goto MUST NOT prelaunch at all!
+        # Turn 2: `goto; find` cell -> goto MUST NOT prelaunch at all!
         gw_events.clear()
         eng.scheduler.update_conversation_context(
             _make_conv(), _make_tools(), turn_seq=2,
@@ -1515,11 +1515,11 @@ def test_w73b_ast_final_motion_gate_and_in_cell_cancel() -> None:
 
 
 def test_w73b_r3_hardened_ast_look_parity_passive_exc_and_concurrency(caplog: pytest.LogCaptureFixture) -> None:
-    """Wave-7.3 Track 7.3B R3 regressions (#1333):
-    - B-01: Reject motion & `look` inside `print(...)`; allow passive `robot.state()` inside `print(...)`.
-    - B-04: Reject motion after `look()`, bare `Name` arg to `look(cam)`, and runtime non-plain `look(123)` cancels Early S2.
+    """CAG Track 7.3B safety regressions :
+    - B-01: Reject motion & `look` inside `print(...)`; allow passive `robot.state` inside `print(...)`.
+    - B-04: Reject motion after `look`, bare `Name` arg to `look(cam)`, and runtime non-plain `look(123)` cancels Early S2.
     - B-02/N-01/N-02/N-03: Reject arbitrary `ast.Attribute`, `np`/`numpy` ufuncs, wrong-arity `math.*`, >256 AST nodes,
-      deep >16 nesting, and shadowed bare call `state = robot.state(); state()`.
+      deep >16 nesting, and shadowed bare call `state = robot.state; state`.
     - N-04: Passive-op exception cancels Early Live-S2 before raising.
     - N-05/N-06: Concurrent cancel during prelaunch immediately cancels the late launch via generation token; cancel error logs warning."""
     import logging
@@ -1642,16 +1642,16 @@ def test_w73b_r3_hardened_ast_look_parity_passive_exc_and_concurrency(caplog: py
 
 
 def test_w731_ast_print_goto_r_var_and_look_tile_parity() -> None:
-    """Wave-7.3.1 (#1357) regressions:
+    """CAG  regressions:
     - `r = robot.goto(...); print(r)` allowed (while `r.goto(...)` still rejected!).
     - Single robot call inside `print(...)` allowed (`print(robot.goto(...))`, `print('lbl', robot.goto(...))`),
       while 2 robot calls inside `print(...)`, `print(robot.look(...))`, trailing `print(robot.gripper(...))`,
-      or `print(robot.goto(...))` after `look()` remain strictly REJECTED.
+      or `print(robot.goto(...))` after `look` remain strictly REJECTED.
     - Plain `look('all', tile=True/False)` allowed in BOTH AST & runtime; non-bool `tile=1`, dynamic `tile=flag`,
       or `crop=...` remain strictly REJECTED/cancelled."""
     fn = PreemptibleSessionProxy._is_final_early_s2_motion_in_cell
 
-    # Positive idioms unlocked by W7.3.1
+    # Positive idioms unlocked by CAG
     assert fn("r = robot.goto((0.1, 0.2, 0.3))\nprint(r)", 0) is True
     assert fn("print('over caddy', robot.goto((0.1, 0.2, 0.3), pitch=90, yaw=0, grip='open'))", 0) is True
     assert fn("robot.goto((0.1, 0.2, 0.3))\nrobot.look('all', tile=True)", 0) is True
@@ -1711,13 +1711,13 @@ def test_w731_ast_print_goto_r_var_and_look_tile_parity() -> None:
 
 
 def test_w75b_look_7key_kwargs_and_owner_parity() -> None:
-    """Wave-7.5 Track 7.5B (#1441/#1442/#1445):
-    - `hexashell/robot/proxy.py:look()` ALWAYS dispatches all 7 kwargs (`grid`, `marks`, `masks`, `crop`, `zoom`, `tile`, `note`).
+    """CAG Track 7.5B :
+    - `hexashell/robot/proxy.py:look` ALWAYS dispatches all 7 kwargs (`grid`, `marks`, `masks`, `crop`, `zoom`, `tile`, `note`).
       Plain `look('head')` / `look('all', tile=True)` with default inactive values MUST preserve Early Live-S2 (0 cancels!).
     - `grid=True`, `note='x'`, `crop=...` MUST cancel Early Live-S2 (`in_cell_op:look`) & reset `_cell_motion_idx = 0`.
-    - Non-bool `tile=1`, non-bool `grid=0`, non-None falsy `crop=()` / `marks=[]` / `zoom=0` / `note=""`, or unknown kwargs MUST cancel (`non_plain_look`).
+    - Non-bool `tile=1`, non-bool `grid=0`, non-None falsy `crop=` / `marks=[]` / `zoom=0` / `note=""`, or unknown kwargs MUST cancel (`non_plain_look`).
     - `owner` parity: when `unified_inmotion_bridge=True` and a legacy `streamer` has stale `_current_turn_seq=0` while `cag._current_turn_seq=5`,
-      trailing plain `look()` matches `cag._current_turn_seq` (matching `L2449`/`L2662`) and preserves Early Live-S2!"""
+      trailing plain `look` matches `cag._current_turn_seq` (matching `L2449`/`L2662`) and preserves Early Live-S2!"""
     cfg = CAGConfig(enabled=True, unified_inmotion_bridge=True)
     eng = CAGEngine(
         cfg,
@@ -1770,7 +1770,7 @@ def test_w75b_look_7key_kwargs_and_owner_parity() -> None:
         proxy._cell_turn_seq = 5
         proxy._cell_motion_idx = 1
 
-        # Exact 7-key dict dispatched by hexashell/robot/proxy.py:look()
+        # Exact 7-key dict dispatched by hexashell/robot/proxy.py:look
         hex_plain_false = dict(grid=False, marks=None, masks=None, crop=None, zoom=None, tile=False, note=None)
         hex_plain_true = dict(grid=False, marks=None, masks=None, crop=None, zoom=None, tile=True, note=None)
         proxy.dispatch("look", ("head",), hex_plain_false)
@@ -1816,9 +1816,9 @@ def test_w75b_look_7key_kwargs_and_owner_parity() -> None:
 
 
 def test_w75b_ast_terminal_if_state_attrs_and_fail_closed() -> None:
-    """Wave-7.5 Track 7.5B (#1441/#1442/#1445):
+    """CAG Track 7.5B :
     - Unlocks real LIBERO & RoboDojo perception-free terminal-branch `if` grasp-then-lift cells,
-      safe `robot.state().left`/`.holding` reads, and explicit default `look(..., grid=False)`.
+      safe `robot.state.left`/`.holding` reads, and explicit default `look(..., grid=False)`.
     - Strictly fails closed on `grid=True`, `robot.things`, unknown object attrs, reassigned result vars,
       ambiguous diamond branches, perception in any branch, post-`call_idx` `if`, `in`/`not in`, depth > 3, paths > 8."""
     fn = PreemptibleSessionProxy._is_final_early_s2_motion_in_cell
@@ -1838,7 +1838,7 @@ def test_w75b_ast_terminal_if_state_attrs_and_fail_closed() -> None:
     assert fn(libero_if1, 1) is False
     assert fn(libero_if1, 2) is True
 
-    # 2. Real A800 LIBERO nested `if m.ok: ... if g.holding:` + `robot.state().holding`
+    # 2. Real A800 LIBERO nested `if m.ok: ... if g.holding:` + `robot.state.holding`
     libero_if2 = (
         "m=robot.goto((0.532,0.171,0.09), pitch=90, yaw=-40, grip='open', speed=0.15)\n"
         "print(m)\n"
@@ -1855,7 +1855,7 @@ def test_w75b_ast_terminal_if_state_attrs_and_fail_closed() -> None:
     assert fn(libero_if2, 1) is False
     assert fn(libero_if2, 2) is True
 
-    # 3. Real 5kpro RoboDojo dual-arm `if g1.holding and g2.holding:` & `g.width_m < 0.05`
+    # 3. Real dual-arm RoboDojo dual-arm `if g1.holding and g2.holding:` & `g.width_m < 0.05`
     rd_dual = (
         "g1=robot.gripper('left','close'); g2=robot.gripper('right','close')\n"
         "print(g1); print(g2)\n"
@@ -1878,7 +1878,7 @@ def test_w75b_ast_terminal_if_state_attrs_and_fail_closed() -> None:
     assert fn(rd_width, 1) is False
     assert fn(rd_width, 2) is True
 
-    # 4. Read-only `robot.state().left` / `s.left.holding` and explicit default `grid=False`
+    # 4. Read-only `robot.state.left` / `s.left.holding` and explicit default `grid=False`
     assert fn("robot.goto('left',(-0.075,-0.221,0.94),pitch=90,yaw=133)\nprint(robot.state().left)", 0) is True
     assert fn("s = robot.state()\nrobot.goto((0.1,0.2,0.3))\nprint(s.left.holding)", 0) is True
     assert fn("robot.goto((0.1,0.2,0.3))\nrobot.look('head', grid=False)", 0) is True
@@ -1906,7 +1906,7 @@ def test_w75b_ast_terminal_if_state_attrs_and_fail_closed() -> None:
 
 
 def test_w75b_macro_chunk_prefinal_early_s2() -> None:
-    """Wave-7.5 Track 7.5B (#1442/#1444):
+    """CAG Track 7.5B :
     When `CAG_MACRO_CHUNK=1` (chunk_m > 0, max_chunks >= 2) and no `driver.transmit` step hook exists:
     - Does NOT prelaunch on non-final chunk (`step_i < n_chunks`).
     - DOES prelaunch cleanly right before final chunk (`step_i == n_chunks`) when live remaining distance <= 0.055m.

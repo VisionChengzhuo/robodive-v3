@@ -10,6 +10,7 @@ import ast
 import asyncio
 import base64
 import concurrent.futures
+import contextlib
 import copy
 import inspect
 import io
@@ -102,6 +103,25 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def _callable_accepts_kwarg(fn: Any, kw: str) -> Optional[bool]:
+    """CAG safety guard: Inspect callable signature once; returns `True`/`False` when inspectable,
+    `None` for opaque/failing callables (never swallowing `CancelledError`)."""
+    if fn is None or not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+        raise
+    except Exception:
+        return None
+    for p in sig.parameters.values():
+        if p.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if p.name == kw and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+            return True
+    return False
+
+
 def _normalize_chat_url(base_url: str) -> str:
     u = str(base_url or "").strip().rstrip("/")
     if not u or u.endswith("/chat/completions"):
@@ -135,7 +155,7 @@ def _call_func_name(call: ast.Call) -> str:
 
 
 def _safe_eval_ast(node: ast.AST, env: Mapping[str, Any], *, depth: int = 0) -> Any:
-    """Strictly read-only static AST evaluator (zero eval(), zero side effects, bounded depth)."""
+    """Strictly read-only static AST evaluator (zero eval, zero side effects, bounded depth)."""
     if depth > 12:
         return None
     if isinstance(node, ast.Constant):
@@ -321,7 +341,7 @@ def _code_has_wait(code: str) -> bool:
 
 
 def _parse_ctx_overflow_max_tokens(err_text: str, cur_max_tokens: int) -> Optional[int]:
-    """Parse vLLM HTTP 400 context-length overflow error and compute a safe shrunk `max_tokens` (#117/#119/#120)."""
+    """Parse vLLM HTTP 400 context-length overflow error and compute a safe shrunk `max_tokens` ."""
     txt = str(err_text or "")
     low = txt.lower()
     is_ctx = ("maximum context length" in low) or (
@@ -337,12 +357,12 @@ def _parse_ctx_overflow_max_tokens(err_text: str, cur_max_tokens: int) -> Option
             ctx_lim = int(m.group(1))
             in_tok = int(m.group(2))
             avail = ctx_lim - in_tok - 128
-            # #189/#190: Never shrink max_tokens below 1536 (prevents 79-405 tok length truncations);
+            # spec: Never shrink max_tokens below 1536 (prevents 79-405 tok length truncations);
             # let HTTP 400 bubble cleanly to HexaShell to trigger fast enable_thinking=False compaction!
             if avail < 1536:
                 return None
             shrunk = min(4096, avail)
-            # #123: Real vLLM reports an early-exit lower bound ("at least N input tokens") when actual prompt is larger;
+            # spec: Real vLLM reports an early-exit lower bound ("at least N input tokens") when actual prompt is larger;
             # cap shrunk to <= max(1536, cur_max_tokens // 2) so retry aggressively clears the overflow!
             if "at least" in low and cur_max_tokens > 1536:
                 shrunk = min(shrunk, max(1536, cur_max_tokens // 2))
@@ -386,7 +406,7 @@ def _analyze_python_code(
             if _call_func_name(node).lower() not in _ACTION_CALL_NAMES:
                 continue
             kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
-            # #119/#120/#123: `goto(..., dry_run=True)` (constant or bool variable) is a read-only IK probe, NOT a physical action!
+            # spec: `goto(..., dry_run=True)` (constant or bool variable) is a read-only IK probe, NOT a physical action!
             dr_node = kw_map.get("dry_run")
             dr_val = (
                 dr_node.value
@@ -498,6 +518,7 @@ class _ClassifiedReply:
     angles_deg: Optional[Tuple[float, float, float]] = None
     arm: Optional[str] = None
     ik_result: Optional[Dict[str, Any]] = None
+    ik_attempted: bool = False
     arrived_at: float = 0.0
     event: Dict[str, Any] = field(default_factory=dict)
 
@@ -816,7 +837,7 @@ def _is_direct_readonly_state_call(call: ast.Call) -> bool:
 def _parse_simple_non_contact_goto(
     code: str,
 ) -> Optional[Tuple[str, Tuple[float, float, float], bool, Optional[Tuple[float, float, float]]]]:
-    """Strict positive-allowlist AST verifier (guard / guard).
+    """Strict positive-allowlist AST verifier (guard).
 
     Returns `(canonical_arm, ast_xyz, has_orient_arg, ast_angles)` ONLY when the ENTIRE cell is provably
     straight-line `Expr`/`Assign` code (no `AnnAssign`, no reserved-name shadowing, no unresolved `Name`)
@@ -1139,6 +1160,141 @@ def _select_action_unbiased(
     return None, False
 
 
+def _select_action_safe_macro_tiebreak(
+    verdict: Any,
+    action_cands: Sequence[Any],
+    sel_opt: Optional[int],
+    *,
+    idle_min_prob: float,
+    tiebreak_margin: float,
+) -> Optional[Tuple[int, bool]]:
+    """CAG: Accuracy-preserving BoK Visual S1 tiebreak favoring verified safe 2-4 primitive
+    macro-chunks ONLY on genuine below-margin S1 ties (`sel_opt is None`), requiring promoted macro
+    to satisfy `idle_min_prob` itself and handling exact ties index-independently."""
+    n_cands = len(action_cands)
+    if (
+        sel_opt is not None
+        or n_cands <= 1
+        or verdict is None
+        or bool(getattr(verdict, "timed_out", False))
+        or isinstance(tiebreak_margin, bool)
+        or isinstance(idle_min_prob, bool)
+        or not isinstance(tiebreak_margin, (int, float))
+        or not isinstance(idle_min_prob, (int, float))
+    ):
+        return None
+    try:
+        tb_raw_f = float(tiebreak_margin)
+        min_prom_p = float(idle_min_prob)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(tb_raw_f) and tb_raw_f > 0.0 and math.isfinite(min_prom_p)):
+        return None
+    probs = getattr(verdict, "probs", None)
+    if not isinstance(probs, Mapping):
+        return None
+    cand_probs: Dict[int, float] = {}
+    p_none: Optional[float] = None
+    seen_keys: set[str] = set()
+    for k, v in probs.items():
+        if type(k) is not str or isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        try:
+            fv = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not (math.isfinite(fv) and 0.0 <= fv <= 1.0):
+            return None
+        # guard: Require exact canonical keys (`"none_replan"` or exact `f"cand_{ci}"`, no case/leading-zero drift)
+        # so caller `probs.get(f"cand_{sel_opt}")` matches 1-to-1!
+        if not k or k in seen_keys:
+            return None
+        seen_keys.add(k)
+        if k == "none_replan":
+            p_none = fv
+        elif k.startswith("cand_"):
+            suffix = k[5:]
+            if not suffix.isascii() or not suffix.isdigit() or (len(suffix) > 1 and suffix.startswith("0")):
+                return None
+            ci = int(suffix)
+            if 0 <= ci < n_cands and ci not in cand_probs:
+                cand_probs[ci] = fv
+            else:
+                return None
+        else:
+            return None
+    if len(cand_probs) != n_cands:
+        return None
+    eff_p_none = 0.0 if p_none is None else p_none
+    if eff_p_none >= 0.25 or abs((sum(cand_probs.values()) + eff_p_none) - 1.0) > 1e-3:
+        return None
+
+    # guard: Validate exact canonical `verdict.choice` belongs to the max-probability tie set, then treat it as
+    # top candidate and rank remaining alternatives independently of index order!
+    raw_choice = getattr(verdict, "choice", None)
+    if type(raw_choice) is not str or not raw_choice.startswith("cand_"):
+        return None
+    c_suf = raw_choice[5:]
+    if not c_suf.isascii() or not c_suf.isdigit() or (len(c_suf) > 1 and c_suf.startswith("0")):
+        return None
+    best_idx = int(c_suf)
+    if best_idx not in cand_probs:
+        return None
+    # guard: Include `eff_p_none` in `max_p` so a candidate never beats an argmax `none_replan`!
+    max_p = max(eff_p_none, max(cand_probs.values()))
+    p_best = cand_probs[best_idx]
+    if p_best < max_p - 1e-9 or p_best < eff_p_none or p_best < min_prom_p:
+        return None
+    others = sorted(((j, pj) for j, pj in cand_probs.items() if j != best_idx), key=lambda kv: (-kv[1], kv[0]))
+    if not others:
+        return None
+
+    from robodive_v3.cag_pool import classify_safe_macro_chunk
+
+    tb_m = min(0.25, tb_raw_f)
+    top_code = str(getattr(action_cands[best_idx], "code", "") or "")
+    top_safe, top_n = classify_safe_macro_chunk(top_code)
+    if top_safe:
+        # Case B (symmetry rescue, guard): Index-independent — evaluate ALL runner-ups tied at max runner-up prob
+        # within 1e-9 unconditionally regardless of whether `best_idx == 0` or `!= 0`!
+        runner_up_p = others[0][1]
+        if runner_up_p >= (p_best - tb_m - 1e-9):
+            for sec_idx, p_sec in others:
+                if p_sec < runner_up_p - 1e-9:
+                    break
+                sec_code = str(getattr(action_cands[sec_idx], "code", "") or "")
+                sec_safe, sec_n = classify_safe_macro_chunk(sec_code)
+                if (not sec_safe) and sec_n == 1:
+                    return best_idx, (best_idx != 0)
+        return None
+    if top_n != 1:
+        return None
+
+    qual_macros: List[Tuple[float, int, int]] = []
+    for j, pj in others:
+        # guard: Promoted macro MUST itself satisfy `idle_min_prob`, beat/tie `eff_p_none`, and lie within `tb_m` of `p_best`!
+        if pj < min_prom_p or pj < eff_p_none or pj < (p_best - tb_m - 1e-9):
+            continue
+        alt_code = str(getattr(action_cands[j], "code", "") or "")
+        alt_safe, alt_n = classify_safe_macro_chunk(alt_code)
+        if not alt_safe:
+            continue
+        qual_macros.append((pj, -abs(alt_n - 3), j))
+    if not qual_macros:
+        return None
+    # guard: Index-independent promotion — abstain cleanly when >=2 distinct macros tie on (prob, len_score) within 1e-9!
+    max_mp = max(x[0] for x in qual_macros)
+    top_p_macros = [x for x in qual_macros if x[0] >= max_mp - 1e-9]
+    max_len_score = max(x[1] for x in top_p_macros)
+    best_tied = [x for x in top_p_macros if x[1] == max_len_score]
+    if len(best_tied) != 1:
+        return None
+    win_p, win_score, best_alt_idx = best_tied[0]
+    if any(j != best_alt_idx and score >= win_score and abs(pj - win_p) <= 1e-9 for pj, score, j in qual_macros):
+        return None
+    return best_alt_idx, (best_alt_idx != 0)
+
+
 def _reasoning_depth_key(c: _ClassifiedReply) -> Tuple[int, int, int, float]:
     """Monotonic reasoning-depth sort key (tokens -> chars -> completion -> earlier arrival tie-break)."""
     usage = c.reply.usage or {}
@@ -1364,7 +1520,7 @@ def _summarize_action_code_ast(
     history_env: Optional[Mapping[str, Any]] = None,
     max_len: int = 160,
 ) -> str:
-    """CAG (#1038): Extract canonical AST `goto`/`gripper`/`both`/`home` summary (NEVER truncated `# comment` line-0!)."""
+    """CAG : Extract canonical AST `goto`/`gripper`/`both`/`home` summary (NEVER truncated `# comment` line-0!)."""
     src = str(code or "").strip()
     if not src:
         return ""
@@ -1419,7 +1575,7 @@ def _summarize_action_code_ast(
 
 
 def _classify_prev_turn_kind(messages: Sequence[Mapping[str, Any]]) -> str:
-    """Task-agnostic classification of the most recent assistant REPL tool turn for Smart K=1 routing (#257/#259).
+    """Task-agnostic classification of the most recent assistant REPL tool turn for Smart K=1 routing .
 
     Returns one of: `"start"`, `"action"`, `"measure"`, `"to_world"`, `"find_only"`, `"look_only"`, `"other_perc"`.
     """
@@ -1517,7 +1673,7 @@ def _extract_task(messages: Sequence[Mapping[str, Any]]) -> str:
 
 @dataclass
 class _EarlyLiveS2Handle:
-    """In-flight speculative Early Live-S2 BoK pre-launch handle (CAG guard)."""
+    """In-flight speculative Early Live-S2 BoK pre-launch handle (CAG Track 7A guard)."""
 
     launch_id: int
     turn_seq: int
@@ -1548,6 +1704,7 @@ class _EarlyHeadStartContext:
     saved_s: float
     expected_turn_seq: int
     validate_fn: Callable[[], Optional[str]]
+    cag_cas: Optional[Tuple[int, int, int]] = None
     released: bool = False
     rejected_recorded: bool = False
 
@@ -1750,8 +1907,12 @@ class AgenticRtcGateway(Gateway):
         compaction_max_tokens: Optional[int] = None,
         smart_k1_enabled: Optional[bool] = None,
         turn1_deep_anchor: Optional[bool] = None,
+        turn1_wait_s: Optional[float] = None,
+        turn1_require_high: Optional[bool] = None,
+        bok_fast_if_high_s: Optional[float] = None,
         fast_perc_enabled: Optional[bool] = None,
         fast_perc_allow_deep_streak: Optional[bool] = None,
+        fast_perc_escalate_wait: Optional[bool] = None,
         cag_preserve_trailing_look: Optional[bool] = None,
         early_launch_mc: Optional[bool] = None,
         keep_mc_on_partial_move: Optional[bool] = None,
@@ -1782,7 +1943,7 @@ class AgenticRtcGateway(Gateway):
         self._endpoints: List[str] = eps or [self.url]
         self._endpoint_cursor: int = 0
 
-        # #237/#238/#239/#259 v3.6.1 defaults: Smart K=1 on pre-perc turns + K=3/M=3, exact median-of-3 perc harvest
+        # spec v3.6.1 defaults: Smart K=1 on pre-perc turns + K=3/M=3, exact median-of-3 perc harvest
         # (PERC_ORDER=2, PERC_WAIT=3.0s), NO_SHALLOW_CANCEL=1 (ACTION_HARVEST=6.0s, deepest_reas cand_0, BoK 0.30/0.65)!
         self._no_shallow_cancel = _env_bool("RTC_V36_NO_SHALLOW_CANCEL", True)
         self._smart_k1_enabled = (
@@ -1790,14 +1951,33 @@ class AgenticRtcGateway(Gateway):
             if smart_k1_enabled is not None
             else _env_bool("RTC_V361_SMART_K1", True)
         )
-        # #431/#433 v3.7.3 Turn-1 Deep-CoT Anti-Lock-In: exempt Turn 1 ("start", _native_rtc_turns == 0)
+        # spec v3.7.3 Turn-1 Deep-CoT Anti-Lock-In: exempt Turn 1 ("start", _native_rtc_turns == 0)
         # from SMART_K1=1, race up to 3 Turn-1 candidates, and pick deepest reasoning to prevent episode-long shallow-CoT lock-in!
         self._turn1_deep_anchor = (
             bool(turn1_deep_anchor)
             if turn1_deep_anchor is not None
             else _env_bool("RTC_V373_TURN1_DEEP_ANCHOR", True)
         )
-        # #468/#469 v3.8 opt-in silky levers (default False -> zero drift to v3.7.3):
+        # CAG Track A opt-in levers (ALL default 0/False -> 100% bit-identical to CAG when unset):
+        if turn1_wait_s is not None and not isinstance(turn1_wait_s, bool):
+            raw_t1w = _as_finite_float(turn1_wait_s)
+            self._turn1_wait_s = max(0.0, min(15.0, raw_t1w)) if raw_t1w is not None else 0.0
+        else:
+            raw_t1w = _env_float("RTC_TURN1_WAIT_S", 0.0, minimum=0.0)
+            self._turn1_wait_s = max(0.0, min(15.0, raw_t1w)) if math.isfinite(raw_t1w) else 0.0
+        self._turn1_require_high = (
+            bool(turn1_require_high)
+            if turn1_require_high is not None
+            else _env_bool("RTC_TURN1_REQUIRE_HIGH", False)
+        )
+        if bok_fast_if_high_s is not None and not isinstance(bok_fast_if_high_s, bool):
+            raw_fh = _as_finite_float(bok_fast_if_high_s)
+            self._bok_fast_if_high_s = max(0.0, min(15.0, raw_fh)) if raw_fh is not None else 0.0
+        else:
+            raw_fh = _env_float("RTC_BOK_FAST_IF_HIGH_S", 0.0, minimum=0.0)
+            self._bok_fast_if_high_s = max(0.0, min(15.0, raw_fh)) if math.isfinite(raw_fh) else 0.0
+        self._bok_fast_if_high_exits = 0
+        # spec v3.8 opt-in silky levers (default False -> zero drift to v3.7.3):
         # 1) RTC_V38_FAST_PERC=1 slashes non-Turn-1 read-only perception dead-air while keeping Turn-1 Anchor & Action K=5 BoK intact!
         # 2) RTC_MC_EARLY_LAUNCH=1 launches MC wave immediately at action return (before REPL parse/dispatch), gated by motion_confirmed!
         self._fast_perc_enabled = (
@@ -1807,11 +1987,17 @@ class AgenticRtcGateway(Gateway):
         )
         self._fast_perc_order_v38 = _env_int("RTC_V38_FAST_PERC_ORDER", 1, minimum=1)
         self._fast_perc_wait_s_v38 = _env_float("RTC_V38_FAST_PERC_WAIT_S", 1.5, minimum=0.0)
-        # opt-in levers (default False -> 100% bit-identical to CAG when unset):
+        # CAG opt-in levers (default False -> 100% bit-identical to CAG when unset):
         self._fast_perc_allow_deep_streak = (
             bool(fast_perc_allow_deep_streak)
             if fast_perc_allow_deep_streak is not None
             else _env_bool("RTC_FAST_PERC_ALLOW_DEEP_STREAK", False)
+        )
+        # CAG Track A opt-in (default False -> 100% `bf007c3` default-OFF parity even when `fast_perc_enabled=True`):
+        self._fast_perc_escalate_wait = (
+            bool(fast_perc_escalate_wait)
+            if fast_perc_escalate_wait is not None
+            else _env_bool("RTC_FAST_PERC_ESCALATE_WAIT", False)
         )
         self._cag_preserve_trailing_look = (
             bool(cag_preserve_trailing_look)
@@ -1823,7 +2009,7 @@ class AgenticRtcGateway(Gateway):
             if early_launch_mc is not None
             else _env_bool("RTC_MC_EARLY_LAUNCH", False)
         )
-        # #577 v3.8.1 opt-in: keep warm MC wave alive on cell-final recoverable partial moves (Move short of target / BLOCKED)
+        # spec v3.8.1 opt-in: keep warm MC wave alive on cell-final recoverable partial moves (Move short of target / BLOCKED)
         # so S1 can immediately pick Option B (misalignment adjust) / Option C (contact retry).
         self._keep_mc_on_partial_move = (
             bool(keep_mc_on_partial_move)
@@ -1875,11 +2061,11 @@ class AgenticRtcGateway(Gateway):
         if self._fallback_strategy not in ("fastest", "median_reas", "deepest_reas"):
             self._fallback_strategy = "deepest_reas"
         self._terminal_consensus_window_s = max(0.0, float(terminal_consensus_window_s)) if terminal_consensus_window_s is not None else _env_float("RTC_TERMINAL_CONSENSUS_WINDOW_S", 6.0, minimum=0.0)
-        # #431/#433 v3.7.3 4-choice calibrated Local-S1 BoK defaults (0.25 / 0.60, env-overridable)
+        # spec v3.7.3 4-choice calibrated Local-S1 BoK defaults (0.25 / 0.60, env-overridable)
         self._idle_margin = max(0.0, float(idle_margin)) if idle_margin is not None else _env_float("RTC_BEST_OF_K_IDLE_MARGIN", 0.25, minimum=0.0)
         self._idle_min_prob = max(0.0, float(idle_min_prob)) if idle_min_prob is not None else _env_float("RTC_BEST_OF_K_IDLE_MIN_PROB", 0.60, minimum=0.0)
         self._bok_timeout_s = max(0.5, float(bok_timeout_s)) if bok_timeout_s is not None else _env_float("RTC_DECISION2_BOK_TIMEOUT_S", 10.0, minimum=0.5)
-        # CAG guard (guard): Default OFF (0.0) for strict zero-regression parity; opt-in via RTC_BOK_FALLBACK_BUDGET_S=2.0
+        # CAG Track 7A guard (guard): Default OFF (0.0) for strict zero-regression parity; opt-in via RTC_BOK_FALLBACK_BUDGET_S=2.0
         if bok_fallback_budget_s is not None and not isinstance(bok_fallback_budget_s, bool):
             raw_fb_b = _as_finite_float(bok_fallback_budget_s)
             self._bok_fallback_budget_s = max(0.0, min(5.0, raw_fb_b)) if raw_fb_b is not None else 0.0
@@ -1893,7 +2079,7 @@ class AgenticRtcGateway(Gateway):
             raw_grace = _env_float("CAG_BOK_SOLO_GRACE_S", 1.5, minimum=0.0)
             self._bok_solo_grace_s = max(0.0, min(5.0, raw_grace)) if math.isfinite(raw_grace) else 1.5
 
-        # CAG guard: Speculative Early Live-S2 Pre-Launch (default OFF -> 0 drift to CAG!)
+        # CAG Track 7A guard: Speculative Early Live-S2 Pre-Launch (default OFF -> 0 drift to CAG!)
         self._early_live_s2_enabled = (
             bool(early_live_s2_enabled)
             if early_live_s2_enabled is not None
@@ -1935,7 +2121,7 @@ class AgenticRtcGateway(Gateway):
         )
         self._early_s2_transport_factory = early_s2_transport_factory
 
-        # CAG: Multi-Effort + Diverse-Strategy Parallel BoK (default OFF -> 0 drift to CAG dd2b07a!)
+        # CAG Track A: Multi-Effort + Diverse-Strategy Parallel BoK (default OFF -> 0 drift to CAG dd2b07a!)
         self._multi_effort_enabled = (
             bool(multi_effort_enabled)
             if multi_effort_enabled is not None
@@ -1995,6 +2181,8 @@ class AgenticRtcGateway(Gateway):
         self._decision2_init_error = str(decision2_init_error or "")
         self._render_overlay_fn = render_overlay_fn
         self._ik_check_fn = ik_check_fn
+        self._ik_check_sig_fn: Any = None
+        self._ik_check_accepts_arm: Optional[bool] = None
         self._ik_prescreen_enabled = bool(ik_prescreen_enabled) if ik_prescreen_enabled is not None else _env_bool("RTC_NATIVE_IK_PRESCREEN", True)
         self._result_dir: Optional[Path] = Path(result_dir) if result_dir is not None else None
 
@@ -2016,6 +2204,7 @@ class AgenticRtcGateway(Gateway):
         self._action_bok_c0_chosen = 0
         self._action_bok_below_margin = 0
         self._action_bok_overruled_fastest = 0
+        self._bok_safe_macro_tiebreak_wins = 0
         self._action_bok_primary_failures = 0
         self._action_bok_fallback_calls = 0
         self._action_bok_fallback_ok = 0
@@ -2024,6 +2213,7 @@ class AgenticRtcGateway(Gateway):
         self._early_s2_lock = threading.Lock()
         self._early_s2_closed = False
         self._in_live_ask = False
+        self._in_live_ask_count = 0
         self._early_s2_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._early_live_s2_handle: Optional[_EarlyLiveS2Handle] = None
         self._early_live_s2_consuming: Optional[_EarlyLiveS2Handle] = None
@@ -2104,6 +2294,26 @@ class AgenticRtcGateway(Gateway):
         self._progress_ledger_last_outcome: str = ""
         self._last_tools: Tuple[Dict[str, Any], ...] = ()
         self._turn_seq: int = 0
+        self._turn_epoch: int = 0
+        self._committed_turn_seq: int = 0
+        self._committed_messages: Tuple[Dict[str, Any], ...] = ()
+        self._committed_tools: Tuple[Dict[str, Any], ...] = ()
+        self._committed_task_txt: str = ""
+        self._committed_active_code: str = ""
+        self._committed_context_delivered: bool = True
+        self._post_commit_owner_active: bool = False
+        self._committed_last_cag_req_id: Optional[str] = None
+        self._committed_last_cag_turn_seq: int = 0
+        self._committed_last_cag_hard_epoch: Optional[int] = None
+        self._provisional_turn_token: Optional[Tuple[int, int]] = None
+        self._cag_commit_lock = threading.Lock()
+        self._cag_commit_owner_tid: Optional[int] = None
+        self._cag_live_pause_depth: int = 0
+        self._cag_live_pause_tokens: Set[Tuple[int, int]] = set()
+        self._cag_resume_pending: bool = False
+        self._last_executed_cag_req_id: Optional[str] = None
+        self._last_executed_cag_turn_seq: int = 0
+        self._last_executed_cag_hard_epoch: Optional[int] = None
         self._render_contingency_overlay_fn = (
             render_contingency_overlay_fn if render_contingency_overlay_fn is not None else render_overlay_fn
         )
@@ -2187,6 +2397,8 @@ class AgenticRtcGateway(Gateway):
             )
         else:
             self._streamer = None
+        self._streamer_context_unsynced: bool = False
+        self._preparer_context_unsynced: bool = False
 
     def telemetry(self) -> Dict[str, Any]:
         with self._tier_stats_lock:
@@ -2261,6 +2473,7 @@ class AgenticRtcGateway(Gateway):
             "action_bok_c0_chosen": self._action_bok_c0_chosen,
             "action_bok_below_margin": self._action_bok_below_margin,
             "action_bok_overruled_fastest": self._action_bok_overruled_fastest,
+            "bok_safe_macro_tiebreak_wins": self._bok_safe_macro_tiebreak_wins,
             "action_bok_primary_failures": self._action_bok_primary_failures,
             "action_bok_fallback_calls": self._action_bok_fallback_calls,
             "action_bok_fallback_ok": self._action_bok_fallback_ok,
@@ -2310,6 +2523,8 @@ class AgenticRtcGateway(Gateway):
             "bok_solo_grace_rescued": self._bok_solo_grace_rescued,
             "bok_multi_effort_enabled": self._multi_effort_enabled,
             "bok_deep_grace_s": round(self._bok_deep_grace_s, 3),
+            "bok_fast_if_high_s": round(self._bok_fast_if_high_s, 3),
+            "bok_fast_if_high_exits": int(self._bok_fast_if_high_exits),
             "bok_consensus_m": round(self._bok_consensus_m, 4),
             "bok_effort_tier_selected": tier_selected_snap,
             "bok_effort_tier_arrived": tier_arrived_snap,
@@ -2342,6 +2557,8 @@ class AgenticRtcGateway(Gateway):
             "mc_bok_reuse_merges": self._mc_bok_reuse_merges,
             "smart_k1_turns": self._smart_k1_turns,
             "turn1_deep_anchor": self._turn1_deep_anchor,
+            "turn1_wait_s": round(self._turn1_wait_s, 3),
+            "turn1_require_high": bool(self._turn1_require_high),
             "turn1_deep_anchor_reas_tok": self._turn1_deep_anchor_reas_tok,
             "fast_perc_enabled": self._fast_perc_enabled,
             "early_launch_mc": self._early_launch_mc,
@@ -2416,7 +2633,7 @@ class AgenticRtcGateway(Gateway):
         return self._cag_engine
 
     def set_progress_ledger(self, ledger: Optional[Mapping[str, Any]]) -> None:
-        """CAG/CAG (guard): Strictly sanitize & freeze episode progress ledger via `_sanitize_progress_ledger` before storing or forwarding."""
+        """CAG (guard): Strictly sanitize & freeze episode progress ledger via `_sanitize_progress_ledger` before storing or forwarding."""
         sanitized_snap: Optional[Mapping[str, Any]] = None
         sanitized_outcome = ""
         if isinstance(ledger, Mapping):
@@ -2474,7 +2691,7 @@ class AgenticRtcGateway(Gateway):
             return self._event_loop.run_until_complete(coro)
 
     def _shutdown_early_live_s2(self) -> None:
-        """guard / guard: Atomically signal stop_event inside _early_s2_lock for active & consuming handles and join worker."""
+        """guard: Atomically signal stop_event inside _early_s2_lock for active & consuming handles and join worker."""
         with self._early_s2_lock:
             self._early_s2_closed = True
             handles = [h for h in (self._early_live_s2_handle, self._early_live_s2_consuming) if h is not None]
@@ -2564,7 +2781,7 @@ class AgenticRtcGateway(Gateway):
         except RuntimeError:
             running_loop = None
 
-        # GW-guard & guard: Initialize loop locals upfront & wait for any in-flight stopped-owner batch!
+        # GW-guard & GW-guard: Initialize loop locals upfront & wait for any in-flight stopped-owner batch!
         loop: Optional[asyncio.AbstractEventLoop] = None
         loop_alive = False
         loop_stopped = False
@@ -2712,7 +2929,7 @@ class AgenticRtcGateway(Gateway):
         super().close()
 
     async def aclose(self) -> None:
-        """guard & guard: Async cleanup with guaranteed off-loop Early Live-S2 worker termination,
+        """GW-guard/b/c & guard: Async cleanup with guaranteed off-loop Early Live-S2 worker termination,
         atomic cid reservation, serialized stopped-owner-loop batch, and Future-safe asyncio.wait draining."""
         await asyncio.to_thread(self._shutdown_early_live_s2)
         async def _await_res(aw: Any) -> None:
@@ -2738,7 +2955,7 @@ class AgenticRtcGateway(Gateway):
             if not cf.done():
                 cf.set_exception(exc if isinstance(exc, Exception) else RuntimeError(type(exc).__name__))
 
-        # GW-guard: Wait for any in-flight stopped-owner batch before inspecting loop.is_running() or claiming clients!
+        # GW-guard: Wait for any in-flight stopped-owner batch before inspecting loop.is_running or claiming clients!
         batch_gate: Optional[concurrent.futures.Future[None]] = None
         pre_existing: List[concurrent.futures.Future[None]] = []
         claimed: List[Tuple[int, Any, concurrent.futures.Future[None]]] = []
@@ -2795,7 +3012,7 @@ class AgenticRtcGateway(Gateway):
                             stopped_owner_batch.append((cid, res, cf))
                         elif loop_running:
                             # GW-guard: Owner-loop cfut completion callback exclusively owns settling (cid, cf);
-                            # waiter CancelledError during shield() NEVER pops the reservation while cfut is live!
+                            # waiter CancelledError during shield NEVER pops the reservation while cfut is live!
                             cfut = asyncio.run_coroutine_threadsafe(_await_res(res), loop)
                             owner_driven_cids.add(cid)
 
@@ -2916,7 +3133,7 @@ class AgenticRtcGateway(Gateway):
         finally:
             if not gate_handed_off:
                 _release_batch_gate()
-            # GW-guard: If aclose() exits early (e.g. CancelledError mid-loop), settle EVERY unstarted reservation!
+            # GW-guard: If aclose exits early (e.g. CancelledError mid-loop), settle EVERY unstarted reservation!
             for u_cid, _, u_cf in claimed:
                 if u_cid not in started_cids and not u_cf.done():
                     _finish_err(u_cid, u_cf, asyncio.CancelledError())
@@ -2982,6 +3199,11 @@ class AgenticRtcGateway(Gateway):
         messages: list[dict],
         deadline: float,
         stop: Callable[[], bool] = lambda: False,
+        *,
+        _accounting_out: Optional[List[Callable[[], None]]] = None,
+        _log_out: Optional[List[Dict[str, Any]]] = None,
+        _expected_turn_seq: Optional[int] = None,
+        _expected_turn_epoch: Optional[int] = None,
     ) -> Tuple[Optional[Reply], List[_ClassifiedReply]]:
         """Wave-v3.3 Zero-Bypass Visual BoK Prefetch / Head-Start Merge:
         - Case A (>= prefetch_min_bok_cands fresh post-motion ACTION cands): full IK + Visual BoK -> (Reply, [])
@@ -2991,34 +3213,79 @@ class AgenticRtcGateway(Gateway):
             try:
                 hook_res = self._prefetch_selector_fn(messages, deadline, stop=stop)
                 if isinstance(hook_res, tuple) and len(hook_res) == 2 and (hook_res[0] is not None or hook_res[1]):
-                    return hook_res
+                    if stop():
+                        return None, []
+                    hook_reply, hook_hs = hook_res
+                    if hook_reply is not None:
+                        hook_cls = classify_reply(hook_reply, history_env=_extract_history_bindings(messages))
+                        hook_kind = hook_cls.kind
+                        hook_sec = float(getattr(hook_reply, "seconds", 0.0) or 0.0)
+
+                        def _apply_hook_pf_counters() -> None:
+                            self._prefetch_hits += 1
+                            self._prefetch_bok_hits += 1
+                            est_full = (
+                                hook_sec
+                                if hook_sec > 0.05
+                                else ((self._llm_race_wall_s / float(self._native_rtc_turns)) if self._native_rtc_turns > 0 else 4.0)
+                            )
+                            self._overlap_saved_s += max(0.0, min(15.0, est_full))
+                            self._native_rtc_turns += 1
+                            if hook_kind == "perception":
+                                self._perception_turns += 1
+                                self._consec_perception_turns += 1
+                                self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
+                            else:
+                                self._action_turns += 1
+                                self._consec_perception_turns = 0
+
+                        if _accounting_out is not None:
+                            _accounting_out.append(_apply_hook_pf_counters)
+                        else:
+                            _apply_hook_pf_counters()
+                    return hook_reply, hook_hs
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                raise
             except Exception:
                 pass
-        if self._streamer is None:
+        if self._streamer is None or self._streamer_context_unsynced:
+            return None, []
+        with self._conv_lock:
+            if self._provisional_turn_token is not None:
+                return None, []
+            pf_req_ts = self._turn_seq
+            pf_cur_ep = self._turn_epoch
+        if (_expected_turn_seq is not None and pf_req_ts != _expected_turn_seq) or (
+            _expected_turn_epoch is not None and pf_cur_ep != _expected_turn_epoch
+        ):
             return None, []
         if stop():
-            self._streamer.cancel_draining()
+            self._cleanup_streamer_if_turn_current(
+                expected_turn_seq=pf_req_ts, expected_turn_epoch=pf_cur_ep, clear_pool=False
+            )
             return None, []
         fresh = self._streamer.get_fresh_candidates(
             max_age_s=self._prefetch_max_age_s,
-            required_turn_seq=self._turn_seq,
+            required_turn_seq=pf_req_ts,
             limit=3,
         )
         wait_s = 0.0
         if not fresh and self._inflight_drain_s > 0.0:
             drain_budget = min(self._inflight_drain_s, max(0.0, deadline - time.monotonic() - 1.0))
-            if drain_budget > 0.0 and self._streamer.has_hot_inflight(required_turn_seq=self._turn_seq):
+            if drain_budget > 0.0 and self._streamer.has_hot_inflight(required_turn_seq=pf_req_ts):
                 t_wait = time.monotonic()
                 fresh = self._streamer.wait_for_fresh_candidates(
                     timeout_s=drain_budget,
                     max_age_s=self._prefetch_max_age_s,
-                    required_turn_seq=self._turn_seq,
+                    required_turn_seq=pf_req_ts,
                     limit=3,
                     stop=stop,
                 )
                 wait_s = max(0.0, time.monotonic() - t_wait)
         if stop() or not fresh:
-            self._streamer.cancel_draining()
+            self._cleanup_streamer_if_turn_current(
+                expected_turn_seq=pf_req_ts, expected_turn_epoch=pf_cur_ep, clear_pool=False
+            )
             return None, []
         # Convert fresh candidates to _ClassifiedReply for unified IK + Decision2 visual verification
         wrapped: List[_ClassifiedReply] = []
@@ -3041,15 +3308,16 @@ class AgenticRtcGateway(Gateway):
         if not actions:
             # Case C: perception-only bg candidates — discard cleanly (never serve blind perception!)
             self._prefetch_discarded_stale += len(wrapped)
-            self._streamer.cancel_draining()
-            self._streamer.clear_pool()
+            self._cleanup_streamer_if_turn_current(
+                expected_turn_seq=pf_req_ts, expected_turn_epoch=pf_cur_ep, clear_pool=True
+            )
             return None, []
 
-        # #94/#95 Anti-Replay & Per-Arm Gripper-Holding Safety Gate for AsyncTrajectoryStreamer prefetch too!
+        # spec Anti-Replay & Per-Arm Gripper-Holding Safety Gate for AsyncTrajectoryStreamer prefetch too!
         st_tseq = int(getattr(self._streamer, "_current_turn_seq", -1))
         st_active_code = (
             str(getattr(self._streamer, "_active_reply_code", "") or "").strip()
-            if st_tseq == self._turn_seq
+            if st_tseq == pf_req_ts
             else ""
         )
         post_info = self._collect_post_state_info(messages)
@@ -3104,33 +3372,39 @@ class AgenticRtcGateway(Gateway):
                 filtered_actions.append(c)
             actions = filtered_actions
             if not actions:
-                self._streamer.cancel_draining()
-                self._streamer.clear_pool()
+                self._cleanup_streamer_if_turn_current(
+                    expected_turn_seq=pf_req_ts, expected_turn_epoch=pf_cur_ep, clear_pool=True
+                )
                 return None, []
 
         # Run IK pre-screen on prefetched action candidates
-        surv = self._run_ik_prescreen(actions)
+        surv = self._run_ik_prescreen(actions, strict_w86_ik=False)
         if surv and all(isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False for c in surv):
             self._prefetch_discarded_stale += len(actions)
-            self._streamer.cancel_draining()
-            self._streamer.clear_pool()
+            self._cleanup_streamer_if_turn_current(
+                expected_turn_seq=pf_req_ts, expected_turn_epoch=pf_cur_ep, clear_pool=True
+            )
             return None, []
 
         if len(surv) < self._prefetch_min_bok_cands:
             # Case B: fewer than min_bok_cands (e.g. 1 raw candidate) -> NEVER bypass Ord/BoK!
             # Inject as head-start candidate(s) into live race harvest pool!
-            self._streamer.cancel_draining()
-            self._streamer.clear_pool()
-            self._prefetch_headstart_merges += 1
+            self._cleanup_streamer_if_turn_current(
+                expected_turn_seq=pf_req_ts, expected_turn_epoch=pf_cur_ep, clear_pool=True
+            )
+            for _pf_c in surv:
+                _pf_c.event["prefetch_headstart"] = True
             return None, surv
 
         # Case A: >= prefetch_min_bok_cands fresh post-motion ACTION cands -> S1 confidence-gated Visual BoK!
         # NEVER bypass S1 visual verification when `prefetch_min_bok_cands >= 2`.
         if (self._decision2_client is None and self._bok_fallback_client is None) or len(surv) < 2:
             if self._prefetch_min_bok_cands >= 2:
-                self._streamer.cancel_draining()
-                self._streamer.clear_pool()
-                self._prefetch_headstart_merges += 1
+                self._cleanup_streamer_if_turn_current(
+                    expected_turn_seq=pf_req_ts, expected_turn_epoch=pf_cur_ep, clear_pool=True
+                )
+                for _pf_c in surv[:1]:
+                    _pf_c.event["prefetch_headstart"] = True
                 return None, surv[:1]
             chosen = surv[0]
         else:
@@ -3141,27 +3415,45 @@ class AgenticRtcGateway(Gateway):
                     deadline=deadline,
                     allow_reject_none=True,
                     min_conf_for_accept=self._prefetch_min_conf,
+                    _strict_w86_ik=False,
                 )
             )
-            if chosen is None:
-                # S1 rejected all prefetched candidates (`none_replan`), tie/low-confidence, or no overlay -> live S2!
-                self._prefetch_low_conf_rejects += 1
-                self._streamer.cancel_draining()
-                self._streamer.clear_pool()
+            if chosen is None or stop():
+                # S1 rejected all prefetched candidates (`none_replan`), tie/low-confidence, stopped, or no overlay -> live S2!
+                if chosen is None:
+                    self._prefetch_low_conf_rejects += 1
+                self._cleanup_streamer_if_turn_current(
+                    expected_turn_seq=pf_req_ts, expected_turn_epoch=pf_cur_ep, clear_pool=True
+                )
                 return None, []
 
-        self._streamer.cancel_draining()
-        self._streamer.clear_pool()
-        self._prefetch_hits += 1
-        self._prefetch_bok_hits += 1
+        self._cleanup_streamer_if_turn_current(
+            expected_turn_seq=pf_req_ts, expected_turn_epoch=pf_cur_ep, clear_pool=True
+        )
         cand_sec = float(getattr(chosen.reply, "seconds", 0.0) or 0.0)
-        est_full = cand_sec if cand_sec > 0.05 else ((self._llm_race_wall_s / float(self._native_rtc_turns)) if self._native_rtc_turns > 0 else 4.0)
-        self._overlap_saved_s += max(0.0, min(15.0, est_full - wait_s))
-        self._native_rtc_turns += 1
-        self._action_turns += 1
-        self._consec_perception_turns = 0
-        if chosen.event:
-            self.log(chosen.event)
+        pf_ev = dict(chosen.event) if chosen.event else None
+
+        def _apply_pf_hit_counters() -> None:
+            self._prefetch_hits += 1
+            self._prefetch_bok_hits += 1
+            est_full = (
+                cand_sec
+                if cand_sec > 0.05
+                else ((self._llm_race_wall_s / float(self._native_rtc_turns)) if self._native_rtc_turns > 0 else 4.0)
+            )
+            self._overlap_saved_s += max(0.0, min(15.0, est_full - wait_s))
+            self._native_rtc_turns += 1
+            self._action_turns += 1
+            self._consec_perception_turns = 0
+
+        if _accounting_out is not None:
+            _accounting_out.append(_apply_pf_hit_counters)
+            if _log_out is not None and pf_ev:
+                _log_out.append(pf_ev)
+        else:
+            _apply_pf_hit_counters()
+            if pf_ev:
+                self.log(pf_ev)
         return chosen.reply, []
 
     @classmethod
@@ -3188,15 +3480,15 @@ class AgenticRtcGateway(Gateway):
         allow_mid_preempt: bool = False,
         preserve_trailing_look: bool = False,
     ) -> str:
-        """F05/#53/v3.8.1: Detect if the just-executed cell raised an error/blocked/dropped or emitted perception stdout.
+        """F05/spec/v3.8.1: Detect if the just-executed cell raised an error/blocked/dropped or emitted perception stdout.
 
         Audited against real HexaShell LIBERO-Pro 2.0 `cells.jsonl`:
         - Plain post-motion `Move: at ...`, `Grip: ...`, `[picture attached: agentview, wrist, side by side]`,
-          `state()`, and `camera()` outputs pass cleanly so S1 can select from the warm contingency wave.
+          `state`, and `camera` outputs pass cleanly so S1 can select from the warm contingency wave.
         - Real HexaShell exceptions (`Traceback (cell lines):`), hard failures (`dropped`/`not executed`/`refused`),
           3D perception outputs (`Thing#`, `Mask#`, `Spot (`), and cropped/annotated looks (`(crop)`/`(grid)`/`(marks)`)
           ALWAYS strictly reject so live S2 always reads the new stdout.
-        - When `allow_partial_move=True` (opt-in `RTC_MC_KEEP_ON_PARTIAL_MOVE=1` AND `prep.has_partial_move_wave()`),
+        - When `allow_partial_move=True` (opt-in `RTC_MC_KEEP_ON_PARTIAL_MOVE=1` AND `prep.has_partial_move_wave`),
           non-exception partial-move markers (`short of target`, `blocked`, `"reached": false`, `"ok": false`) are
           permitted so S1 can immediately select Option B/C recovery branches.
         """
@@ -3295,7 +3587,7 @@ class AgenticRtcGateway(Gateway):
                 return "perception"
             return ""
         if has_look_annot or has_pic_tag:
-            # (`CAG_PRESERVE_TRAILING_LOOK=1`):
+            # CAG R4 (`CAG_PRESERVE_TRAILING_LOOK=1`):
             # - guard: Strictly reject ALL failure/partial-move markers (incl. whitespace-tolerant JSON) regardless of `allow_partial_move`.
             # - guard & guard: Full-line `^...$` positive allowlist matching ONLY exact recognized successful HexaShell
             #   motion stdout lines BEFORE standalone trailing `[picture attached: ...]` line(s) (plain or annotated).
@@ -3394,9 +3686,23 @@ class AgenticRtcGateway(Gateway):
                 return "perception"
         return ""
 
+    @property
+    def reasoning_effort(self) -> Optional[str]:
+        """CAG safety guard: Thread-local slow-thinking effort overlay without mutating shared base effort."""
+        tl = getattr(self, "_thread_local", None)
+        if tl is not None:
+            st_ov = getattr(tl, "slow_thinking_effort_override", None)
+            if isinstance(st_ov, str) and st_ov.strip():
+                return st_ov
+        return getattr(self, "_base_reasoning_effort", None)
+
+    @reasoning_effort.setter
+    def reasoning_effort(self, value: Optional[str]) -> None:
+        self._base_reasoning_effort = value
+
     def body(self, messages: Any, tools: Any, tool_choice: str = "auto") -> Dict[str, Any]:
-        """Override Gateway.body() with thread-local compaction guard (`enable_thinking=False` + `<=2048`),
-        normal tool-turn `max_tokens <= 4096` cap, and 400 context-overflow shrink override (#79/#119/#120)."""
+        """Override Gateway.body with thread-local compaction guard (`enable_thinking=False` + `<=2048`),
+        normal tool-turn `max_tokens <= 4096` cap, and 400 context-overflow shrink override ."""
         out = dict(super().body(messages, tools, tool_choice))
         override = getattr(self._thread_local, "compaction_override", None)
         if isinstance(override, Mapping):
@@ -3422,7 +3728,7 @@ class AgenticRtcGateway(Gateway):
                         cur_mt = 0
                     out["max_tokens"] = min(cur_mt, cap_int) if cur_mt > 0 else cap_int
         elif self._max_tokens_cap > 0 and self._k > 1:
-            # #119/#120: Cap normal tool-turn max_tokens (default 4096) on parallel runs (preserving k=1 exact baseline parity!)
+            # spec: Cap normal tool-turn max_tokens (default 4096) on parallel runs (preserving k=1 exact baseline parity!)
             try:
                 cur_mt = int(out.get("max_tokens") or 0)
             except (TypeError, ValueError):
@@ -3437,37 +3743,65 @@ class AgenticRtcGateway(Gateway):
                 ctx_int = 0
             if ctx_int > 0:
                 out["max_tokens"] = ctx_int
+        cag_cfg_b = getattr(self._cag_engine, "config", None) if self._cag_engine is not None else None
+        safe_v2_on_b = bool(getattr(cag_cfg_b, "safe_macro_chunk_v2", False))
         if (
             self._cag_engine is not None
             and getattr(self._cag_engine, "enabled", False)
-            and getattr(getattr(self._cag_engine, "config", None), "macro_chunk", False)
+            and (safe_v2_on_b or getattr(cag_cfg_b, "macro_chunk", False))
             and tools
             and tool_choice != "none"
             and not isinstance(override, Mapping)
         ):
-            from robodive_v3.cag_engine import MACRO_CHUNK_GUIDANCE
+            from robodive_v3.cag_pool import MACRO_CHUNK_GUIDANCE, SAFE_MACRO_CHUNK_V2_GUIDANCE
 
+            eff_macro_txt = SAFE_MACRO_CHUNK_V2_GUIDANCE.strip() if safe_v2_on_b else MACRO_CHUNK_GUIDANCE
             msgs_in = out.get("messages")
-            if isinstance(msgs_in, list) and msgs_in:
+            # guard: Content-authoritative deduplication — inspect actual outgoing system messages
+            # (works cleanly across worker threads and preserves 100% vLLM prefix-cache reuse when present).
+            already_in_sys = False
+            if safe_v2_on_b and isinstance(msgs_in, list):
+                for _m in msgs_in:
+                    if not isinstance(_m, Mapping) or str(_m.get("role") or "").strip().lower() != "system":
+                        continue
+                    _sc = _m.get("content")
+                    if isinstance(_sc, str) and eff_macro_txt in _sc:
+                        already_in_sys = True
+                        break
+                    if isinstance(_sc, list):
+                        _blk_texts: List[str] = []
+                        for _blk in _sc:
+                            if isinstance(_blk, Mapping) and isinstance(_blk.get("text"), str):
+                                _bt = _blk["text"]
+                                if eff_macro_txt in _bt:
+                                    already_in_sys = True
+                                    break
+                                _blk_texts.append(_bt)
+                        if not already_in_sys and _blk_texts:
+                            if eff_macro_txt in "".join(_blk_texts) or eff_macro_txt in "\n".join(_blk_texts):
+                                already_in_sys = True
+                        if already_in_sys:
+                            break
+            if not already_in_sys and isinstance(msgs_in, list) and msgs_in:
                 msgs_copy = list(msgs_in)
                 last_m = msgs_copy[-1]
                 if isinstance(last_m, Mapping) and str(last_m.get("role") or "").strip().lower() == "user":
                     tail_u = dict(last_m)
                     prev_c = tail_u.get("content")
                     if isinstance(prev_c, list):
-                        tail_u["content"] = list(prev_c) + [{"type": "text", "text": MACRO_CHUNK_GUIDANCE}]
+                        tail_u["content"] = list(prev_c) + [{"type": "text", "text": eff_macro_txt}]
                     elif isinstance(prev_c, str) and prev_c:
-                        tail_u["content"] = prev_c + "\n" + MACRO_CHUNK_GUIDANCE
+                        tail_u["content"] = prev_c + "\n" + eff_macro_txt
                     else:
-                        tail_u["content"] = MACRO_CHUNK_GUIDANCE
+                        tail_u["content"] = eff_macro_txt
                     msgs_copy[-1] = tail_u
                 else:
-                    msgs_copy.append({"role": "user", "content": MACRO_CHUNK_GUIDANCE})
+                    msgs_copy.append({"role": "user", "content": eff_macro_txt})
                 out["messages"] = msgs_copy
         return out
 
     def _collect_post_state_info(self, messages: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-        """Collect authoritative live post-motion TCP, gripper holding state, and concise tool feedback (#85/#86)."""
+        """Collect authoritative live post-motion TCP, gripper holding state, and concise tool feedback ."""
         info: Dict[str, Any] = {}
         if self._state_reader_fn is not None:
             try:
@@ -3523,23 +3857,39 @@ class AgenticRtcGateway(Gateway):
         messages: list[dict],
         deadline: float,
         stop: Callable[[], bool] = lambda: False,
+        *,
+        _accounting_out: Optional[List[Callable[[], None]]] = None,
+        _log_out: Optional[List[Dict[str, Any]]] = None,
+        _expected_turn_seq: Optional[int] = None,
+        _expected_turn_epoch: Optional[int] = None,
     ) -> Tuple[Optional[Reply], str, List[_ClassifiedReply]]:
         """Wave-v3.4/v3.5 S2-Serves-S1 fast multiple-choice selection over pre-computed contingency options."""
         prep = self._contingency_preparer
-        if prep is None or not getattr(prep, "enabled", False):
+        if prep is None or not getattr(prep, "enabled", False) or self._preparer_context_unsynced:
+            return None, "", []
+        with self._conv_lock:
+            if self._provisional_turn_token is not None:
+                return None, "", []
+            mc_req_ts = self._turn_seq
+            mc_cur_ep = self._turn_epoch
+        if (_expected_turn_seq is not None and mc_req_ts != _expected_turn_seq) or (
+            _expected_turn_epoch is not None and mc_cur_ep != _expected_turn_epoch
+        ):
             return None, "", []
         has_pm_fn = getattr(prep, "has_partial_move_wave", None)
         allow_partial = bool(
             self._keep_mc_on_partial_move
             and callable(has_pm_fn)
-            and has_pm_fn(self._turn_seq)
+            and has_pm_fn(mc_req_ts)
         )
         if self._has_trailing_tool_error_or_perception(messages, allow_partial_move=allow_partial):
-            prep.invalidate_wave()
+            self._invalidate_preparer_wave_if_turn_current(
+                expected_turn_seq=mc_req_ts, expected_turn_epoch=mc_cur_ep
+            )
             return None, "", []
         post_state_info = self._collect_post_state_info(messages)
         sel_kwargs: Dict[str, Any] = {
-            "required_turn_seq": self._turn_seq,
+            "required_turn_seq": mc_req_ts,
             "task_description": _extract_task(messages),
             "ik_check_fn": (self._ik_check_fn if self._ik_prescreen_enabled else None),
             "overlay_fn": self._render_contingency_overlay_fn,
@@ -3570,7 +3920,7 @@ class AgenticRtcGateway(Gateway):
         if res is None:
             return None, "", []
         if not res.hit or res.chosen_option is None:
-            # #72/#74 Zero-Waste MC->BoK Reuse: ONLY reuse IK-valid action options on S1 timeout / HTTP_429 /
+            # spec Zero-Waste MC->BoK Reuse: ONLY reuse IK-valid action options on S1 timeout / HTTP_429 /
             # below-threshold (already filtered by ContingencyPreparer; NEVER on explicit s1_replan/s1_replan_veto!).
             # Cap so at least 2 fresh live racers (e.g. 1x low + 1x medium) ALWAYS run alongside reused MC option(s).
             reusable = list(getattr(res, "fallback_action_options", ()) or ())
@@ -3609,31 +3959,43 @@ class AgenticRtcGateway(Gateway):
                     return None, "", reused_wrapped
             return None, "", []
         opt = res.chosen_option
-        self._overlap_saved_s += max(0.0, float(res.wall_saved_s))
-        self._native_rtc_turns += 1
-        if opt.kind == "action":
-            self._action_turns += 1
-            self._consec_perception_turns = 0
-        elif opt.kind == "perception":
-            self._perception_turns += 1
-            self._consec_perception_turns += 1
-            if self._consec_perception_turns > self._consec_perc_max:
-                self._consec_perc_max = self._consec_perception_turns
-        self.log(
-            {
-                "kind": "request",
-                "attempt": 1,
-                "status": 200,
-                "seconds": round(res.wait_drain_s + res.s1_latency_ms / 1000.0, 3),
-                "usage": opt.reply.usage or {},
-                "native_rtc": True,
-                "contingency_hit": True,
-                "mc_option_id": opt.option_id,
-                "mc_scenario": opt.scenario_label,
-                "mc_s1_ms": round(res.s1_latency_ms, 1),
-                "mc_saved_s": round(res.wall_saved_s, 3),
-            }
-        )
+        mc_ws_f = max(0.0, float(getattr(res, "wall_saved_s", 0.0) or 0.0))
+        mc_wd_f = float(getattr(res, "wait_drain_s", 0.0) or 0.0)
+        mc_s1_ms_f = float(getattr(res, "s1_latency_ms", 0.0) or 0.0)
+        mc_kind = getattr(opt, "kind", "action")
+        mc_log_ev = {
+            "kind": "request",
+            "attempt": 1,
+            "status": 200,
+            "seconds": round(mc_wd_f + mc_s1_ms_f / 1000.0, 3),
+            "usage": opt.reply.usage or {},
+            "native_rtc": True,
+            "contingency_hit": True,
+            "mc_option_id": opt.option_id,
+            "mc_scenario": opt.scenario_label,
+            "mc_s1_ms": round(mc_s1_ms_f, 1),
+            "mc_saved_s": round(mc_ws_f, 3),
+        }
+
+        def _apply_mc_hit_counters() -> None:
+            self._overlap_saved_s += mc_ws_f
+            self._native_rtc_turns += 1
+            if mc_kind == "action":
+                self._action_turns += 1
+                self._consec_perception_turns = 0
+            elif mc_kind == "perception":
+                self._perception_turns += 1
+                self._consec_perception_turns += 1
+                if self._consec_perception_turns > self._consec_perc_max:
+                    self._consec_perc_max = self._consec_perception_turns
+
+        if _accounting_out is not None:
+            _accounting_out.append(_apply_mc_hit_counters)
+            if _log_out is not None:
+                _log_out.append(mc_log_ev)
+        else:
+            _apply_mc_hit_counters()
+            self.log(mc_log_ev)
         return opt.reply, opt.code, []
 
     def _maybe_early_launch_mc(
@@ -3645,7 +4007,7 @@ class AgenticRtcGateway(Gateway):
         *,
         stop: Callable[[], bool] = lambda: False,
     ) -> None:
-        """v3.8 (#469): Fire MC wave immediately on action commit (before REPL parse/dispatch) for +0.3-0.8s head-start.
+        """v3.8 : Fire MC wave immediately on action commit (before REPL parse/dispatch) for +0.3-0.8s head-start.
 
         The early wave is tagged `early_launched=True, motion_confirmed=False`; `PreemptibleSessionProxy` confirms
         it when physical motion starts, and `select_or_fallback` discards unconfirmed waves with 0ms wait.
@@ -3653,7 +4015,7 @@ class AgenticRtcGateway(Gateway):
         if not self._early_launch_mc or stop():
             return
         prep = self._contingency_preparer
-        if prep is None or not getattr(prep, "enabled", False):
+        if prep is None or not getattr(prep, "enabled", False) or self._preparer_context_unsynced:
             return
         if cls_reply.kind != "action" or not str(cls_reply.code or "").strip():
             return
@@ -3676,6 +4038,8 @@ class AgenticRtcGateway(Gateway):
                                 cur_tcp = pt
                         if isinstance(st_info.get("arms_tcp"), Mapping) and st_info["arms_tcp"]:
                             is_dual = True
+                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                    raise
                 except Exception:
                     pass
             hist_env = _extract_history_bindings(conv_wire)
@@ -3720,8 +4084,526 @@ class AgenticRtcGateway(Gateway):
             b_started = prep.start_wave(slot, ctx, action_summary=summary, early_launch=True)
             if b_started and int(b_started) > 0:
                 self._mc_early_launches += 1
+        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+            raise
         except Exception:
             pass
+
+    @staticmethod
+    def _warn_safe(msg: str, *args: Any) -> None:
+        """CAG safety guard: Best-effort warning logger that NEVER swallows `CancelledError`."""
+        try:
+            logging.getLogger(__name__).warning(msg, *args)
+        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+            raise
+        except Exception:
+            pass
+
+    @contextlib.contextmanager
+    def _acquire_cag_commit_lock(self):
+        """CAG safety guard: Non-reentrant commit lock with same-thread reentrancy detection across ALL commit/drop sites
+        so synchronous callbacks (e.g. `drop_depth2`, `self.log`, `update_context`) can NEVER deadlock."""
+        tid = threading.get_ident()
+        with self._conv_lock:
+            if self._cag_commit_owner_tid == tid:
+                raise GatewayError("reentrant ask() during active CAG commit", "reentrant_commit")
+        with self._cag_commit_lock:
+            with self._conv_lock:
+                self._cag_commit_owner_tid = tid
+            try:
+                yield
+            finally:
+                with self._conv_lock:
+                    if self._cag_commit_owner_tid == tid:
+                        self._cag_commit_owner_tid = None
+
+    def _drop_depth2_if_turn_current(
+        self,
+        reason: str,
+        *,
+        expected_turn_seq: Optional[int] = None,
+        expected_turn_epoch: Optional[int] = None,
+        cag_override: Any = None,
+    ) -> bool:
+        """CAG safety guard: Serialize Depth-2 drop under `_acquire_cag_commit_lock` and guard by
+        BOTH `expected_turn_seq` AND `expected_turn_epoch`!"""
+        cag = cag_override if cag_override is not None else self._cag_engine
+        if cag is None or not hasattr(cag, "drop_depth2"):
+            return False
+        with self._acquire_cag_commit_lock():
+            if expected_turn_seq is not None or expected_turn_epoch is not None:
+                with self._conv_lock:
+                    if expected_turn_seq is not None and self._turn_seq != expected_turn_seq:
+                        return False
+                    if expected_turn_epoch is not None and self._turn_epoch != expected_turn_epoch:
+                        return False
+            try:
+                cag.drop_depth2(reason)
+                return True
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                raise
+            except Exception as exc_d:
+                self._warn_safe("drop_depth2(%s) failed (%s)", reason, type(exc_d).__name__)
+                return False
+
+    def _claim_next_turn_seq(
+        self,
+        expected_base_turn_seq: int,
+        *,
+        expected_base_turn_epoch: Optional[int] = None,
+        drop_d2_reason: Optional[str] = None,
+        last_msgs_snap: Optional[Tuple[Dict[str, Any], ...]] = None,
+        last_tools_snap: Optional[Tuple[Dict[str, Any], ...]] = None,
+        provisional: bool = False,
+        _commit_locked: bool = False,
+    ) -> Tuple[int, int]:
+        """CAG safety guard: Atomically verify `(self._turn_seq, self._turn_epoch)`
+        under `_acquire_cag_commit_lock -> _conv_lock` and return immutable ownership token `(new_ts, claim_ep)` so
+        rollback ABA can NEVER let a superseded provisional claim commit or erase a newer claim!"""
+        lock_cm = contextlib.nullcontext() if _commit_locked else self._acquire_cag_commit_lock()
+        with lock_cm:
+            try:
+                self._retry_pending_cag_resume_locked()
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                raise
+            except Exception as exc_rr:
+                self._warn_safe("claim retry_pending_cag_resume failed (%s)", type(exc_rr).__name__)
+            with self._conv_lock:
+                if (
+                    self._provisional_turn_token is not None
+                    or self._turn_seq != expected_base_turn_seq
+                    or (expected_base_turn_epoch is not None and self._turn_epoch != expected_base_turn_epoch)
+                ):
+                    raise GatewayError("stale concurrent ask superseded by newer commit", "superseded")
+            if drop_d2_reason is not None and self._cag_engine is not None and hasattr(self._cag_engine, "drop_depth2"):
+                try:
+                    self._cag_engine.drop_depth2(drop_d2_reason)
+                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                    raise
+                except Exception as exc_d:
+                    self._warn_safe("drop_depth2(%s) failed (%s)", drop_d2_reason, type(exc_d).__name__)
+                    raise GatewayError("Depth-2 cleanup failed before turn claim", "superseded") from exc_d
+            with self._conv_lock:
+                # CAG safety guard: Re-verify BOTH `_turn_seq` AND `_turn_epoch` AFTER `drop_depth2`!
+                if self._turn_seq != expected_base_turn_seq or (
+                    expected_base_turn_epoch is not None and self._turn_epoch != expected_base_turn_epoch
+                ):
+                    raise GatewayError("stale concurrent ask superseded by newer commit", "superseded")
+                if self._provisional_turn_token is None:
+                    self._committed_turn_seq = self._turn_seq
+                    self._committed_messages = self._last_messages
+                    self._committed_tools = self._last_tools
+                    self._committed_last_cag_req_id = self._last_executed_cag_req_id
+                    self._committed_last_cag_turn_seq = self._last_executed_cag_turn_seq
+                    self._committed_last_cag_hard_epoch = self._last_executed_cag_hard_epoch
+                self._turn_seq += 1
+                self._turn_epoch += 1
+                new_ts = self._turn_seq
+                claim_ep = self._turn_epoch
+                if last_msgs_snap is not None:
+                    self._last_messages = last_msgs_snap
+                if last_tools_snap is not None:
+                    self._last_tools = last_tools_snap
+                self._last_executed_cag_req_id = None
+                self._last_executed_cag_turn_seq = new_ts
+                self._last_executed_cag_hard_epoch = None
+                if provisional:
+                    self._provisional_turn_token = (new_ts, claim_ep)
+                else:
+                    self._provisional_turn_token = None
+                    self._committed_turn_seq = new_ts
+                    self._committed_messages = self._last_messages
+                    self._committed_tools = self._last_tools
+                    self._committed_last_cag_req_id = self._last_executed_cag_req_id
+                    self._committed_last_cag_turn_seq = self._last_executed_cag_turn_seq
+                    self._committed_last_cag_hard_epoch = self._last_executed_cag_hard_epoch
+                return new_ts, claim_ep
+
+    def _mark_turn_committed_locked(
+        self,
+        turn_seq: int,
+        last_msgs_snap: Tuple[Dict[str, Any], ...],
+        last_tools_snap: Tuple[Dict[str, Any], ...],
+        claim_epoch: Optional[int] = None,
+        task_txt: Optional[str] = None,
+        active_code: Optional[str] = None,
+    ) -> None:
+        if claim_epoch is None or self._provisional_turn_token == (turn_seq, claim_epoch):
+            self._provisional_turn_token = None
+        self._committed_turn_seq = turn_seq
+        self._committed_messages = last_msgs_snap
+        self._committed_tools = last_tools_snap
+        self._committed_last_cag_req_id = self._last_executed_cag_req_id
+        self._committed_last_cag_turn_seq = self._last_executed_cag_turn_seq
+        self._committed_last_cag_hard_epoch = self._last_executed_cag_hard_epoch
+        if task_txt is not None:
+            self._committed_task_txt = str(task_txt)
+        if active_code is not None:
+            self._committed_active_code = str(active_code)
+        self._committed_context_delivered = False
+        self._post_commit_owner_active = True
+        self._turn_epoch += 1
+
+    def _cleanup_streamer_if_turn_current(
+        self,
+        *,
+        expected_turn_seq: int,
+        expected_turn_epoch: int,
+        clear_pool: bool = True,
+    ) -> None:
+        """CAG safety guard: Gate destructive streamer cleanup on ownership revalidation under commit lock."""
+        st = self._streamer
+        if st is None:
+            return
+        with self._acquire_cag_commit_lock():
+            with self._conv_lock:
+                if (
+                    self._provisional_turn_token is not None
+                    or self._turn_seq != expected_turn_seq
+                    or self._turn_epoch != expected_turn_epoch
+                ):
+                    return
+            try:
+                st.cancel_draining()
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                raise
+            except Exception as exc_cd:
+                self._warn_safe("streamer cancel_draining failed (%s)", type(exc_cd).__name__)
+            if clear_pool:
+                try:
+                    st.clear_pool()
+                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                    raise
+                except Exception as exc_cp:
+                    self._warn_safe("streamer clear_pool failed (%s)", type(exc_cp).__name__)
+
+    def _invalidate_preparer_wave_if_turn_current(
+        self,
+        *,
+        expected_turn_seq: int,
+        expected_turn_epoch: int,
+    ) -> None:
+        """CAG safety guard: Gate destructive contingency wave invalidation on ownership revalidation under commit lock."""
+        prep = self._contingency_preparer
+        if prep is None or not hasattr(prep, "invalidate_wave"):
+            return
+        with self._acquire_cag_commit_lock():
+            with self._conv_lock:
+                if (
+                    self._provisional_turn_token is not None
+                    or self._turn_seq != expected_turn_seq
+                    or self._turn_epoch != expected_turn_epoch
+                ):
+                    return
+            try:
+                prep.invalidate_wave()
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                raise
+            except Exception as exc_iw:
+                self._warn_safe("preparer invalidate_wave failed (%s)", type(exc_iw).__name__)
+
+    def _sync_streamer_context_isolated(
+        self,
+        msgs: Tuple[Dict[str, Any], ...],
+        tools: Tuple[Dict[str, Any], ...],
+        *,
+        task_txt: str,
+        turn_seq: int,
+        active_code: str,
+        cancel_and_clear: bool = False,
+    ) -> None:
+        """CAG safety guard: Isolate streamer cleanup and context restoration in separate `try/except` blocks;
+        on `CancelledError` or ordinary restoration failure mark `_streamer_context_unsynced = True`."""
+        st = self._streamer
+        if st is None:
+            return
+        if cancel_and_clear:
+            try:
+                st.cancel_draining()
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                self._streamer_context_unsynced = True
+                raise
+            except Exception as exc_cd:
+                self._warn_safe("streamer cancel_draining failed (%s)", type(exc_cd).__name__)
+            try:
+                st.clear_pool()
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                self._streamer_context_unsynced = True
+                raise
+            except Exception as exc_cp:
+                self._warn_safe("streamer clear_pool failed (%s)", type(exc_cp).__name__)
+        try:
+            st.update_context(
+                msgs,
+                tools,
+                task_description=task_txt,
+                turn_seq=turn_seq,
+                active_reply_code=active_code,
+            )
+            self._streamer_context_unsynced = False
+        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+            self._streamer_context_unsynced = True
+            raise
+        except Exception as exc_uc:
+            self._streamer_context_unsynced = True
+            self._warn_safe("streamer update_context failed (%s); marking unsynced", type(exc_uc).__name__)
+            try:
+                st.cancel_draining()
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                raise
+            except Exception:
+                pass
+            try:
+                st.clear_pool()
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                raise
+            except Exception:
+                pass
+
+    def _sync_preparer_context_isolated(
+        self,
+        msgs: Tuple[Dict[str, Any], ...],
+        tools: Tuple[Dict[str, Any], ...],
+        *,
+        task_txt: str,
+        turn_seq: int,
+        active_code: str,
+        reset_consec: bool = False,
+        s2_latency_s: Optional[float] = None,
+        invalidate_first: bool = False,
+    ) -> None:
+        """CAG safety guard: Isolate contingency preparer cleanup/reset and context update in separate
+        `try/except` blocks; on `CancelledError` or ordinary failure mark `_preparer_context_unsynced = True`."""
+        prep = self._contingency_preparer
+        if prep is None:
+            return
+        if invalidate_first and hasattr(prep, "invalidate_wave"):
+            try:
+                prep.invalidate_wave()
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                self._preparer_context_unsynced = True
+                raise
+            except Exception as exc_iw:
+                self._warn_safe("preparer invalidate_wave failed (%s)", type(exc_iw).__name__)
+        if reset_consec and hasattr(prep, "reset_consec_hits"):
+            try:
+                prep.reset_consec_hits()
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                self._preparer_context_unsynced = True
+                raise
+            except Exception as exc_rc:
+                self._warn_safe("preparer reset_consec_hits failed (%s)", type(exc_rc).__name__)
+        uc_kw: Dict[str, Any] = {
+            "task_description": task_txt,
+            "turn_seq": turn_seq,
+            "active_reply_code": active_code,
+        }
+        if s2_latency_s is not None:
+            uc_kw["s2_latency_s"] = s2_latency_s
+        try:
+            prep.update_context(msgs, tools, **uc_kw)
+            self._preparer_context_unsynced = False
+        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+            self._preparer_context_unsynced = True
+            raise
+        except Exception as exc_pc:
+            self._preparer_context_unsynced = True
+            self._warn_safe("preparer update_context failed (%s); marking unsynced", type(exc_pc).__name__)
+            if hasattr(prep, "invalidate_wave"):
+                try:
+                    prep.invalidate_wave()
+                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                    raise
+                except Exception:
+                    pass
+
+    def _abort_post_commit_cancelled_locked(
+        self,
+        *,
+        owned_cag: Optional[Tuple[Optional[int], Optional[int], Optional[int]]],
+        reason: str = "live_commit_aborted",
+        invalidate_producers: bool = True,
+    ) -> None:
+        """CAG safety guard: On post-finalization CancelledError before reply delivery, mark committed
+        context undelivered and BOTH producers unsynced BEFORE cleanup, independently execute every producer/scheduler
+        invalidation even if an earlier call raises CancelledError, and propagate any nested cancellation."""
+        with self._conv_lock:
+            self._committed_context_delivered = False
+        if invalidate_producers:
+            if self._contingency_preparer is not None:
+                self._preparer_context_unsynced = True
+            if self._streamer is not None:
+                self._streamer_context_unsynced = True
+        ab_cancel_exc: Optional[BaseException] = None
+        if invalidate_producers:
+            if self._contingency_preparer is not None and hasattr(self._contingency_preparer, "invalidate_wave"):
+                try:
+                    self._contingency_preparer.invalidate_wave()
+                except (asyncio.CancelledError, concurrent.futures.CancelledError) as exc_iw_c:
+                    if ab_cancel_exc is None:
+                        ab_cancel_exc = exc_iw_c
+                except Exception:
+                    pass
+            if self._streamer is not None:
+                try:
+                    self._streamer.cancel_draining()
+                except (asyncio.CancelledError, concurrent.futures.CancelledError) as exc_cd_c:
+                    if ab_cancel_exc is None:
+                        ab_cancel_exc = exc_cd_c
+                except Exception:
+                    pass
+                try:
+                    self._streamer.clear_pool()
+                except (asyncio.CancelledError, concurrent.futures.CancelledError) as exc_cp_c:
+                    if ab_cancel_exc is None:
+                        ab_cancel_exc = exc_cp_c
+                except Exception:
+                    pass
+        if self._cag_engine is not None and owned_cag is not None:
+            try:
+                self._invalidate_scheduler_if_owned(
+                    self._get_cag_scheduler(),
+                    reason,
+                    expected_hard_epoch=owned_cag[0],
+                    expected_turn_seq=owned_cag[1],
+                    expected_committed_seq=owned_cag[2],
+                )
+            except (asyncio.CancelledError, concurrent.futures.CancelledError) as exc_is_c:
+                if ab_cancel_exc is None:
+                    ab_cancel_exc = exc_is_c
+            except Exception:
+                pass
+        if ab_cancel_exc is not None:
+            raise ab_cancel_exc
+
+    def _get_cag_scheduler(self, cag: Any = None) -> Any:
+        """CAG safety guard: Safe scheduler accessor returning `None` when CAG engine or scheduler is absent."""
+        eng = self._cag_engine if cag is None else cag
+        if eng is None:
+            return None
+        return getattr(eng, "scheduler", None)
+
+    def _retry_pending_cag_resume_locked(self) -> None:
+        """CAG safety guard: Retry any pending CAG scheduler resume when live-pause depth is zero under commit lock."""
+        if self._cag_resume_pending and self._cag_live_pause_depth == 0:
+            sched_r = self._get_cag_scheduler()
+            if sched_r is not None and hasattr(sched_r, "resume_after_live_s2"):
+                sched_r.resume_after_live_s2()
+            self._cag_resume_pending = False
+
+    def _release_cag_live_pause_locked(self, token: Tuple[int, int]) -> None:
+        """CAG safety guard: Idempotently release a provisional claim token's CAG live-pause contribution
+        under commit lock, and retry any pending `_cag_resume_pending` when pause depth is zero."""
+        had_tok = token in self._cag_live_pause_tokens
+        if had_tok:
+            self._cag_live_pause_tokens.discard(token)
+            self._cag_live_pause_depth = len(self._cag_live_pause_tokens)
+        if self._cag_live_pause_depth == 0 and (had_tok or self._cag_resume_pending):
+            sched_r = self._get_cag_scheduler()
+            if sched_r is not None and hasattr(sched_r, "resume_after_live_s2"):
+                self._cag_resume_pending = True
+                sched_r.resume_after_live_s2()
+            self._cag_resume_pending = False
+
+    def _rollback_turn_claim(self, claimed_token: Tuple[int, int]) -> None:
+        # CAG safety guard: Only the exact CURRENT provisional `(turn_seq, claim_epoch)` token owner can
+        # restore committed state; run cleanup & restoration in separate `try/except` blocks and mark any producer whose
+        # restoration fails as unsynced/disabled until its next successful `update_context`!
+        cur_tid_rb = threading.get_ident()
+        with self._conv_lock:
+            already_owned = self._cag_commit_owner_tid == cur_tid_rb
+        rb_cm = contextlib.nullcontext() if already_owned else self._acquire_cag_commit_lock()
+        with rb_cm:
+            restored: Optional[Tuple[int, Tuple[Dict[str, Any], ...], Tuple[Dict[str, Any], ...], str, str, bool]] = None
+            with self._conv_lock:
+                c_ts, c_ep = claimed_token
+                if (
+                    self._provisional_turn_token == claimed_token
+                    and self._turn_seq == c_ts
+                    and self._turn_epoch == c_ep
+                ):
+                    self._provisional_turn_token = None
+                    self._turn_seq = self._committed_turn_seq
+                    self._last_messages = self._committed_messages
+                    self._last_tools = self._committed_tools
+                    self._last_executed_cag_req_id = self._committed_last_cag_req_id
+                    self._last_executed_cag_turn_seq = self._committed_last_cag_turn_seq
+                    self._last_executed_cag_hard_epoch = self._committed_last_cag_hard_epoch
+                    self._turn_epoch += 1
+                    restored = (
+                        self._committed_turn_seq,
+                        self._committed_messages,
+                        self._committed_tools,
+                        self._committed_task_txt,
+                        self._committed_active_code,
+                        self._committed_context_delivered,
+                    )
+            if restored is not None:
+                r_ts, r_msgs, r_tools, r_task, r_code, r_delivered = restored
+                # CAG safety guard: Release any live-pause contribution owned by the rolled-back/superseded
+                # token; republish committed context ONLY when `_committed_context_delivered` is True (if the prior
+                # committed turn aborted before delivery, keep producers unsynced & cleared instead of republishing!).
+                rb_cancel_exc: Optional[BaseException] = None
+                try:
+                    self._release_cag_live_pause_locked(claimed_token)
+                except (asyncio.CancelledError, concurrent.futures.CancelledError) as exc_rp_c:
+                    rb_cancel_exc = exc_rp_c
+                except Exception as exc_rp:
+                    self._warn_safe("rollback release_cag_live_pause failed (%s)", type(exc_rp).__name__)
+                if r_delivered:
+                    try:
+                        self._sync_streamer_context_isolated(
+                            r_msgs,
+                            r_tools,
+                            task_txt=r_task,
+                            turn_seq=r_ts,
+                            active_code=r_code,
+                            cancel_and_clear=True,
+                        )
+                    except (asyncio.CancelledError, concurrent.futures.CancelledError) as exc_sc:
+                        if rb_cancel_exc is None:
+                            rb_cancel_exc = exc_sc
+                    try:
+                        self._sync_preparer_context_isolated(
+                            r_msgs,
+                            r_tools,
+                            task_txt=r_task,
+                            turn_seq=r_ts,
+                            active_code=r_code,
+                            invalidate_first=True,
+                        )
+                    except (asyncio.CancelledError, concurrent.futures.CancelledError) as exc_pc:
+                        if rb_cancel_exc is None:
+                            rb_cancel_exc = exc_pc
+                else:
+                    if self._streamer is not None:
+                        self._streamer_context_unsynced = True
+                        try:
+                            self._streamer.cancel_draining()
+                        except (asyncio.CancelledError, concurrent.futures.CancelledError) as exc_sc1:
+                            if rb_cancel_exc is None:
+                                rb_cancel_exc = exc_sc1
+                        except Exception:
+                            pass
+                        try:
+                            self._streamer.clear_pool()
+                        except (asyncio.CancelledError, concurrent.futures.CancelledError) as exc_sc2:
+                            if rb_cancel_exc is None:
+                                rb_cancel_exc = exc_sc2
+                        except Exception:
+                            pass
+                    if self._contingency_preparer is not None:
+                        self._preparer_context_unsynced = True
+                        if hasattr(self._contingency_preparer, "invalidate_wave"):
+                            try:
+                                self._contingency_preparer.invalidate_wave()
+                            except (asyncio.CancelledError, concurrent.futures.CancelledError) as exc_pc1:
+                                if rb_cancel_exc is None:
+                                    rb_cancel_exc = exc_pc1
+                            except Exception:
+                                pass
+                if rb_cancel_exc is not None:
+                    raise rb_cancel_exc
 
     def _try_consume_cag(
         self,
@@ -3729,128 +4611,344 @@ class AgenticRtcGateway(Gateway):
         deadline: float,
         stop: Callable[[], bool] = lambda: False,
     ) -> Tuple[Optional[Reply], str, str, List[_ClassifiedReply]]:
-        """Clock-2 CAG zero-wait / pre-selected / in-flight-join visual selection (preserves Turn-1 Deep-CoT Anchor)."""
+        """Clock-2 CAG zero-wait / pre-selected / in-flight-join visual selection (4-tuple compatibility wrapper).
+        CAG safety guard: Drops uncommitted Depth-2 state on direct wrapper hits since caller does not invoke `on_cag_turn_committed`."""
+        reply, code, source, hs_list, _cand, _ws = self._try_consume_cag_with_meta(
+            messages, deadline, stop=stop, _drop_d2_on_hit=True
+        )
+        return reply, code, source, hs_list
+
+    def _try_consume_cag_with_meta(
+        self,
+        messages: list[dict],
+        deadline: float,
+        stop: Callable[[], bool] = lambda: False,
+        *,
+        _accounting_out: Optional[List[Callable[[], None]]] = None,
+        _log_out: Optional[List[Dict[str, Any]]] = None,
+        _drop_d2_on_hit: bool = False,
+        _d2_dropped_ok_out: Optional[List[bool]] = None,
+        _sel_turn_seq_out: Optional[List[int]] = None,
+        _sel_hard_epoch_out: Optional[List[int]] = None,
+        _sel_committed_seq_out: Optional[List[int]] = None,
+        _expected_base_turn_seq: Optional[int] = None,
+        _expected_base_turn_epoch: Optional[int] = None,
+    ) -> Tuple[Optional[Reply], str, str, List[_ClassifiedReply], Any, float]:
+        """Clock-2 CAG zero-wait / pre-selected / in-flight-join visual selection returning local `(reply, code, source, hs, cand, wall_saved_s)`."""
         cag = self._cag_engine
-        if cag is None or not getattr(cag, "enabled", False):
-            return None, "", "", []
-        if self._native_rtc_turns < 1:
-            return None, "", "", []
-        mid_preempted = False
-        if hasattr(cag, "consume_mid_preempt_flag"):
-            mid_preempted, _mp_reason = cag.consume_mid_preempt_flag()
-        # Hard-invalidate on real Python exceptions; soft-invalidate zero-motion perception stdout (still returning None so live S2 consumes fresh 3D coords)!
-        trailing_status = self._classify_trailing_tool_status(
-            messages,
-            allow_partial_move=True,
-            allow_mid_preempt=mid_preempted,
-            preserve_trailing_look=self._cag_preserve_trailing_look,
-        )
-        if trailing_status == "error":
-            if hasattr(cag, "cancel_pre_arrival_s1"):
-                try:
-                    cag.cancel_pre_arrival_s1("cancel_exception")
-                except Exception as exc:
-                    logging.getLogger(__name__).warning("cancel_pre_arrival_s1(error) failed (%s)", type(exc).__name__)
-            cag.scheduler.invalidate_hard("trailing_error_or_perception")
-            cag.consumer.reset_consec()
-            return None, "", "", []
-        if trailing_status == "perception":
-            if hasattr(cag, "cancel_pre_arrival_s1"):
-                try:
-                    cag.cancel_pre_arrival_s1("cancel_non_motion")
-                except Exception as exc:
-                    logging.getLogger(__name__).warning("cancel_pre_arrival_s1(perception) failed (%s)", type(exc).__name__)
-            if hasattr(cag.scheduler, "invalidate_perception_soft"):
-                cag.scheduler.invalidate_perception_soft("trailing_perception_stdout")
-            else:
-                cag.scheduler.invalidate_hard("trailing_error_or_perception")
-            cag.consumer.reset_consec()
-            return None, "", "", []
-
-        post_state = self._collect_post_state_info(messages)
-        history_env = _extract_history_bindings(messages)
-        snap = cag.scheduler.latest_snapshot()
-        if snap is None:
-            return None, "", "", []
-        est_s2 = (
-            sorted(self._cag_s2_latencies)[len(self._cag_s2_latencies) // 2]
-            if self._cag_s2_latencies
-            else 5.0
-        )
-        sel_kwargs: Dict[str, Any] = {
-            "turn_seq": self._turn_seq + 1,
-            "active_code": snap.active_code,
-            "active_actions": snap.active_actions,
-            "post_state_info": post_state,
-            "history_env": history_env,
-            "estimated_live_s2_s": est_s2,
-            "deadline": deadline,
-            "stop": stop,
-        }
-        _accepts_prefer_rec = False
-        _accepts_tool_ok = False
+        # CAG safety guard: Use caller's entry `(turn_seq, turn_epoch)` when provided so a stalled ask
+        # can NEVER rebase onto a newer committed turn OR invalidate a newly committed turn sharing the same sequence!
+        if _expected_base_turn_seq is not None and _expected_base_turn_epoch is not None:
+            base_turn_seq_cag = int(_expected_base_turn_seq)
+            base_turn_epoch_cag: Optional[int] = int(_expected_base_turn_epoch)
+        elif _expected_base_turn_seq is not None:
+            base_turn_seq_cag = int(_expected_base_turn_seq)
+            base_turn_epoch_cag = None
+        else:
+            with self._conv_lock:
+                base_turn_seq_cag = self._turn_seq
+                base_turn_epoch_cag = self._turn_epoch
+        d2_handled = False
+        d2_drop_confirmed = False
+        d2_drop_reason = "parent_not_committed"
         try:
-            import inspect as _inspect
-
-            _sel_sig = _inspect.signature(cag.consumer.select_or_join)
-            _has_varkw = any(
-                p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sel_sig.parameters.values()
+            sched = self._get_cag_scheduler(cag)
+            if cag is None or not getattr(cag, "enabled", False) or sched is None:
+                d2_handled = True
+                return None, "", "", [], None, 0.0
+            if self._native_rtc_turns < 1:
+                return None, "", "", [], None, 0.0
+            # CAG safety guard: Verify `_committed_context_delivered`, `_provisional_turn_token`,
+            # `_turn_seq`, AND `_turn_epoch` under `_acquire_cag_commit_lock` BEFORE consuming `mid_preempt` or
+            # admitting/promoting ANY speculative CAG action!
+            mid_preempted = False
+            with self._acquire_cag_commit_lock():
+                with self._conv_lock:
+                    ctx_undelivered = not self._committed_context_delivered
+                    turn_mismatch_cag = (
+                        self._provisional_turn_token is not None
+                        or self._turn_seq != base_turn_seq_cag
+                        or (base_turn_epoch_cag is not None and self._turn_epoch != base_turn_epoch_cag)
+                    )
+                if ctx_undelivered or turn_mismatch_cag:
+                    if ctx_undelivered and (not turn_mismatch_cag) and hasattr(cag, "drop_depth2"):
+                        try:
+                            cag.drop_depth2("cag_commit_aborted")
+                        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                            raise
+                        except Exception:
+                            pass
+                    d2_handled = True
+                    return None, "", "", [], None, 0.0
+                if hasattr(cag, "consume_mid_preempt_flag"):
+                    mid_preempted, _mp_reason = cag.consume_mid_preempt_flag()
+            # Hard-invalidate on real Python exceptions; soft-invalidate zero-motion perception stdout (still returning None so live S2 consumes fresh 3D coords)!
+            trailing_status = self._classify_trailing_tool_status(
+                messages,
+                allow_partial_move=True,
+                allow_mid_preempt=mid_preempted,
+                preserve_trailing_look=self._cag_preserve_trailing_look,
             )
-            _accepts_prefer_rec = ("prefer_recovery" in _sel_sig.parameters) or _has_varkw
-            _accepts_tool_ok = ("tool_completion_ok" in _sel_sig.parameters) or _has_varkw
-        except Exception:
+            if trailing_status == "error":
+                d2_drop_reason = "parent_trailing_error"
+                # CAG safety guard: Guard `cancel_pre_arrival_s1`, Depth-2 drop, AND invalidation by `(turn_seq, turn_epoch)`!
+                with self._acquire_cag_commit_lock():
+                    with self._conv_lock:
+                        still_cur_err = (self._turn_seq == base_turn_seq_cag) and (
+                            base_turn_epoch_cag is None or self._turn_epoch == base_turn_epoch_cag
+                        )
+                    if still_cur_err:
+                        if hasattr(cag, "cancel_pre_arrival_s1"):
+                            try:
+                                cag.cancel_pre_arrival_s1("cancel_exception")
+                            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                raise
+                            except Exception as exc:
+                                self._warn_safe("cancel_pre_arrival_s1(error) failed (%s)", type(exc).__name__)
+                        if hasattr(cag, "drop_depth2"):
+                            try:
+                                cag.drop_depth2("parent_trailing_error")
+                                d2_handled = True
+                                d2_drop_confirmed = True
+                            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                raise
+                            except Exception as exc_d:
+                                self._warn_safe("drop_depth2(trailing_error) failed (%s)", type(exc_d).__name__)
+                        sched_err = self._get_cag_scheduler(cag)
+                        if sched_err is not None and sched_err is sched:
+                            sched_err.invalidate_hard("trailing_error_or_perception")
+                        cag.consumer.reset_consec()
+                    else:
+                        d2_handled = True
+                return None, "", "", [], None, 0.0
+            if trailing_status == "perception":
+                d2_drop_reason = "parent_trailing_perception"
+                # CAG safety guard: Guard `cancel_pre_arrival_s1`, Depth-2 drop, AND invalidation by `(turn_seq, turn_epoch)`!
+                with self._acquire_cag_commit_lock():
+                    with self._conv_lock:
+                        still_cur_perc = (self._turn_seq == base_turn_seq_cag) and (
+                            base_turn_epoch_cag is None or self._turn_epoch == base_turn_epoch_cag
+                        )
+                    if still_cur_perc:
+                        if hasattr(cag, "cancel_pre_arrival_s1"):
+                            try:
+                                cag.cancel_pre_arrival_s1("cancel_non_motion")
+                            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                raise
+                            except Exception as exc:
+                                self._warn_safe("cancel_pre_arrival_s1(perception) failed (%s)", type(exc).__name__)
+                        if hasattr(cag, "drop_depth2"):
+                            try:
+                                cag.drop_depth2("parent_trailing_perception")
+                                d2_handled = True
+                                d2_drop_confirmed = True
+                            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                raise
+                            except Exception as exc_d:
+                                self._warn_safe("drop_depth2(trailing_perception) failed (%s)", type(exc_d).__name__)
+                        sched_perc = self._get_cag_scheduler(cag)
+                        if sched_perc is not None and sched_perc is sched:
+                            if hasattr(sched_perc, "invalidate_perception_soft"):
+                                sched_perc.invalidate_perception_soft("trailing_perception_stdout")
+                            else:
+                                sched_perc.invalidate_hard("trailing_error_or_perception")
+                        cag.consumer.reset_consec()
+                    else:
+                        d2_handled = True
+                return None, "", "", [], None, 0.0
+
+            post_state = self._collect_post_state_info(messages)
+            history_env = _extract_history_bindings(messages)
+            sched_cur = self._get_cag_scheduler(cag)
+            if (
+                self._cag_engine is not cag
+                or not getattr(cag, "enabled", False)
+                or sched_cur is None
+                or sched_cur is not sched
+            ):
+                d2_drop_reason = "parent_epoch_or_turn"
+                return None, "", "", [], None, 0.0
+            snap = sched_cur.latest_snapshot()
+            if snap is None or bool(getattr(sched_cur, "_context_invalidated", False)):
+                d2_drop_reason = "parent_epoch_or_turn"
+                return None, "", "", [], None, 0.0
+            _raw_snap_he = getattr(snap, "hard_epoch", None)
+            sel_snap_he: Optional[int] = _raw_snap_he if (type(_raw_snap_he) is int and _raw_snap_he >= 0) else None
+            _raw_snap_ts = getattr(snap, "turn_seq", None)
+            sel_snap_ts: Optional[int] = _raw_snap_ts if (type(_raw_snap_ts) is int and _raw_snap_ts >= 0) else None
+            _raw_snap_cseq = getattr(snap, "committed_seq", None)
+            sel_snap_cseq: Optional[int] = _raw_snap_cseq if (type(_raw_snap_cseq) is int and _raw_snap_cseq >= 0) else None
+            # CAG safety guard: Validate ALL THREE ownership fields (`turn_seq`, `hard_epoch`,
+            # `committed_seq`) with nonnegative exact `int` bounds for real schedulers (and `turn_seq`/`hard_epoch`
+            # when explicitly present on mock snapshots), failing closed to live inference on invalid metadata!
+            _is_real_cag_sched = hasattr(sched_cur, "_state_lock") and hasattr(sched_cur, "_live_snap")
+            if _is_real_cag_sched:
+                if sel_snap_ts is None or sel_snap_he is None or sel_snap_cseq is None:
+                    d2_drop_reason = "parent_epoch_or_turn"
+                    return None, "", "", [], None, 0.0
+            elif hasattr(snap, "turn_seq") and (sel_snap_ts is None or sel_snap_he is None):
+                d2_drop_reason = "parent_epoch_or_turn"
+                return None, "", "", [], None, 0.0
+            if _expected_base_turn_seq is not None and sel_snap_ts is not None and sel_snap_ts != base_turn_seq_cag:
+                d2_drop_reason = "parent_epoch_or_turn"
+                return None, "", "", [], None, 0.0
+            # CAG safety guard: Snapshot `_cag_s2_latencies` once before median computation (zero concurrent IndexError!)
+            _cag_lats = list(self._cag_s2_latencies)
+            est_s2 = (
+                sorted(_cag_lats)[len(_cag_lats) // 2]
+                if _cag_lats
+                else 5.0
+            )
+            sel_next_turn_seq = base_turn_seq_cag + 1
+            sel_kwargs: Dict[str, Any] = {
+                "turn_seq": sel_next_turn_seq,
+                "active_code": snap.active_code,
+                "active_actions": snap.active_actions,
+                "post_state_info": post_state,
+                "history_env": history_env,
+                "estimated_live_s2_s": est_s2,
+                "deadline": deadline,
+                "stop": stop,
+            }
             _accepts_prefer_rec = False
             _accepts_tool_ok = False
-            # G-guard: If signature inspection fails, fail closed by cancelling any pending Pre-Arrival S1 handle
-            # and skipping CAG consumption cleanly so execution falls back to Live BoK!
-            if hasattr(cag, "cancel_pre_arrival_s1"):
-                try:
-                    cag.cancel_pre_arrival_s1("cancel_other")
-                except Exception as exc_c:
-                    logging.getLogger(__name__).warning("cancel_pre_arrival_s1(sig_err) failed (%s)", type(exc_c).__name__)
-            return None, "", "", []
-        if _accepts_prefer_rec:
-            sel_kwargs["prefer_recovery"] = mid_preempted
-        if _accepts_tool_ok:
-            # G-guard: Fail closed (`tool_completion_ok = False`) on any inspection/parsing error!
             try:
-                _host_ok = bool(
-                    getattr(snap, "motion_seq", 0) > 0
-                    and getattr(snap, "last_motion_outcome_seq", 0) == getattr(snap, "motion_seq", 0)
-                    and getattr(snap, "is_in_motion", True) is False
-                    and getattr(snap, "last_motion_reached", None) is True
-                    and getattr(snap, "last_motion_blocked", None) is False
+                import inspect as _inspect
+
+                _sel_sig = _inspect.signature(cag.consumer.select_or_join)
+                _has_varkw = any(
+                    p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sel_sig.parameters.values()
                 )
-                sel_kwargs["tool_completion_ok"] = bool(
-                    self._has_positive_post_motion_tool_completion(
-                        messages,
-                        allow_host_verified_neutral_only=_host_ok,
+                _accepts_prefer_rec = ("prefer_recovery" in _sel_sig.parameters) or _has_varkw
+                _accepts_tool_ok = ("tool_completion_ok" in _sel_sig.parameters) or _has_varkw
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                raise
+            except Exception:
+                _accepts_prefer_rec = False
+                _accepts_tool_ok = False
+                # G-guard: If signature inspection fails, fail closed by cancelling any pending Pre-Arrival S1 / Depth-2
+                # and skipping CAG consumption cleanly so execution falls back to Live BoK!
+                d2_drop_reason = "parent_epoch_or_turn"
+                with self._acquire_cag_commit_lock():
+                    with self._conv_lock:
+                        still_cur_sig = (self._turn_seq == base_turn_seq_cag) and (
+                            base_turn_epoch_cag is None or self._turn_epoch == base_turn_epoch_cag
+                        )
+                    if still_cur_sig and hasattr(cag, "cancel_pre_arrival_s1"):
+                        try:
+                            cag.cancel_pre_arrival_s1("cancel_other")
+                        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                            raise
+                        except Exception as exc_c:
+                            self._warn_safe("cancel_pre_arrival_s1(sig_err) failed (%s)", type(exc_c).__name__)
+                    elif not still_cur_sig:
+                        d2_handled = True
+                return None, "", "", [], None, 0.0
+            if _accepts_prefer_rec:
+                sel_kwargs["prefer_recovery"] = mid_preempted
+            if _accepts_tool_ok:
+                # G-guard: Fail closed (`tool_completion_ok = False`) on any inspection/parsing error!
+                try:
+                    _host_ok = bool(
+                        getattr(snap, "motion_seq", 0) > 0
+                        and getattr(snap, "last_motion_outcome_seq", 0) == getattr(snap, "motion_seq", 0)
+                        and getattr(snap, "is_in_motion", True) is False
+                        and getattr(snap, "last_motion_reached", None) is True
+                        and getattr(snap, "last_motion_blocked", None) is False
                     )
-                )
-            except Exception as exc:
-                logging.getLogger(__name__).warning("tool_completion_ok check failed (%s); failing closed", type(exc).__name__)
-                sel_kwargs["tool_completion_ok"] = False
-        res = cag.consumer.select_or_join(**sel_kwargs)
-        if res.hit and res.chosen is not None:
-            ch = res.chosen
-            ch_kind = str(getattr(ch, "kind", "action") or "action")
-            self._native_rtc_turns += 1
-            if ch_kind == "perception":
-                self._perception_turns += 1
-                self._consec_perception_turns += 1
-                self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
-            else:
-                self._action_turns += 1
-                self._consec_perception_turns = 0
-            self._overlap_saved_s += res.wall_saved_s
-            self._total_prompt_tokens += int(ch.prompt_tokens)
-            self._total_completion_tokens += int(ch.completion_tokens)
-            self.log(
-                {
+                    sel_kwargs["tool_completion_ok"] = bool(
+                        self._has_positive_post_motion_tool_completion(
+                            messages,
+                            allow_host_verified_neutral_only=_host_ok,
+                        )
+                    )
+                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                    raise
+                except Exception as exc:
+                    self._warn_safe("tool_completion_ok check failed (%s); failing closed", type(exc).__name__)
+                    sel_kwargs["tool_completion_ok"] = False
+
+            if hasattr(cag, "promote_depth2_if_clean"):
+                # CAG safety guard: Serialize promotion & verify turn ownership (`self._turn_seq == base_turn_seq_cag`
+                # and `snap.turn_seq == base_turn_seq_cag`) so a superseded ask can NEVER promote a newer turn's wave!
+                with self._acquire_cag_commit_lock():
+                    with self._conv_lock:
+                        turn_still_owned_prom = (self._turn_seq == base_turn_seq_cag) and (
+                            base_turn_epoch_cag is None or self._turn_epoch == base_turn_epoch_cag
+                        )
+                        last_cag_rid = self._last_executed_cag_req_id
+                        last_cag_ts = self._last_executed_cag_turn_seq
+                        last_cag_he = self._last_executed_cag_hard_epoch
+                    if not turn_still_owned_prom:
+                        d2_handled = True
+                        return None, "", "", [], None, 0.0
+                    if sel_snap_ts is not None and sel_snap_ts == base_turn_seq_cag:
+                        try:
+                            prom_kw: Dict[str, Any] = {
+                                "live_snap": snap,
+                                "active_code": snap.active_code,
+                                "active_actions": snap.active_actions,
+                                "post_state_info": post_state,
+                                "tool_completion_ok": sel_kwargs.get("tool_completion_ok", False),
+                                "prefer_recovery": mid_preempted,
+                            }
+                            if _callable_accepts_kwarg(cag.promote_depth2_if_clean, "executed_parent_req_id") is not False:
+                                if (
+                                    last_cag_rid is not None
+                                    and last_cag_ts == sel_snap_ts
+                                    and sel_snap_he is not None
+                                    and last_cag_he == sel_snap_he
+                                ):
+                                    prom_kw["executed_parent_req_id"] = last_cag_rid
+                                else:
+                                    prom_kw["executed_parent_req_id"] = ""
+                            if _callable_accepts_kwarg(cag.promote_depth2_if_clean, "deadline") is not False:
+                                prom_kw["deadline"] = deadline
+                            if _callable_accepts_kwarg(cag.promote_depth2_if_clean, "stop") is not False:
+                                prom_kw["stop"] = stop
+                            cag.promote_depth2_if_clean(**prom_kw)
+                        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                            raise
+                        except Exception as exc:
+                            self._warn_safe("promote_depth2_if_clean failed (%s)", type(exc).__name__)
+                            prom_drop_ok = False
+                            if hasattr(cag, "drop_depth2"):
+                                try:
+                                    cag.drop_depth2("parent_epoch_or_turn")
+                                    prom_drop_ok = True
+                                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                    raise
+                                except Exception as exc_d:
+                                    self._warn_safe("drop_depth2(promote_err) failed (%s)", type(exc_d).__name__)
+                            # CAG safety guard: Fail closed if promotion cleanup failed so no partially promoted
+                            # candidate can ever be selected by `select_or_join`!
+                            if not prom_drop_ok:
+                                self._invalidate_scheduler_if_owned(
+                                    sched_cur,
+                                    "d2_promote_cleanup_failed",
+                                    expected_hard_epoch=sel_snap_he,
+                                    expected_turn_seq=sel_snap_ts,
+                                    expected_committed_seq=sel_snap_cseq,
+                                )
+                                d2_drop_reason = "parent_exception"
+                                return None, "", "", [], None, 0.0
+            res = cag.consumer.select_or_join(**sel_kwargs)
+            if res.hit and res.chosen is not None:
+                ch = res.chosen
+                # Stage fallible conversions & log event BEFORE mutating turn counters (CAG safety guard)!
+                ch_ws = float(getattr(res, "wall_saved_s", 0.0) or 0.0)
+                ch_kind = str(getattr(ch, "kind", "action") or "action")
+                p_tok_i = int(getattr(ch, "prompt_tokens", 0) or 0)
+                c_tok_i = int(getattr(ch, "completion_tokens", 0) or 0)
+                s1_ms_f = float(getattr(res, "s1_latency_ms", 0.0) or 0.0)
+                wait_join_f = float(getattr(res, "wait_join_s", 0.0) or 0.0)
+                conf_f = float(getattr(res, "conf", 0.0) or 0.0)
+                margin_f = float(getattr(res, "margin", 0.0) or 0.0)
+                log_ev = {
                     "kind": "request",
                     "attempt": 1,
                     "status": 200,
-                    "seconds": round((res.s1_latency_ms / 1000.0) + res.wait_join_s, 4),
+                    "seconds": round((s1_ms_f / 1000.0) + wait_join_f, 4),
                     "usage": ch.reply.usage or {},
                     "native_rtc": True,
                     "cag_hit": True,
@@ -3859,27 +4957,131 @@ class AgenticRtcGateway(Gateway):
                     "cag_source": res.source,
                     "cag_req_id": ch.req_id,
                     "cag_branch_type": ch.branch_type,
-                    "cag_conf": round(res.conf, 4),
-                    "cag_margin": round(res.margin, 4),
-                    "cag_s1_ms": round(res.s1_latency_ms, 2),
-                    "cag_wait_join_s": round(res.wait_join_s, 3),
-                    "cag_saved_s": round(res.wall_saved_s, 3),
+                    "cag_conf": round(conf_f, 4),
+                    "cag_margin": round(margin_f, 4),
+                    "cag_s1_ms": round(s1_ms_f, 2),
+                    "cag_wait_join_s": round(wait_join_f, 3),
+                    "cag_saved_s": round(ch_ws, 3),
                 }
-            )
-            return ch.reply, ch.code, res.source, []
 
-        hs_list: List[_ClassifiedReply] = []
-        for idx, cand in enumerate(res.reusable_candidates or []):
-            cls_c = classify_reply(
-                cand.reply,
-                racer_idx=-(idx + 1),
-                endpoint_url=cand.endpoint,
-                history_env=history_env,
-                arrived_at=cand.done_ts,
+                def _apply_cag_turn_counters() -> None:
+                    self._native_rtc_turns += 1
+                    if ch_kind == "perception":
+                        self._perception_turns += 1
+                        self._consec_perception_turns += 1
+                        self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
+                    else:
+                        self._action_turns += 1
+                        self._consec_perception_turns = 0
+                    self._overlap_saved_s += ch_ws
+                    self._total_prompt_tokens += p_tok_i
+                    self._total_completion_tokens += c_tok_i
+
+                if _accounting_out is not None:
+                    _accounting_out.append(_apply_cag_turn_counters)
+                    if _log_out is not None:
+                        _log_out.append(log_ev)
+                    if _sel_turn_seq_out is not None:
+                        _sel_turn_seq_out.append(sel_next_turn_seq)
+                    if _sel_hard_epoch_out is not None and sel_snap_he is not None:
+                        _sel_hard_epoch_out.append(sel_snap_he)
+                    if _sel_committed_seq_out is not None and sel_snap_cseq is not None:
+                        _sel_committed_seq_out.append(sel_snap_cseq)
+                else:
+                    _apply_cag_turn_counters()
+                    try:
+                        self.log(log_ev)
+                    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                        raise
+                    except Exception as exc_log:
+                        self._warn_safe("cag hit log failed (%s)", type(exc_log).__name__)
+                if not _drop_d2_on_hit:
+                    d2_handled = True
+                return ch.reply, ch.code, res.source, [], ch, ch_ws
+
+            # Normal CAG miss: drop Depth-2 immediately (serialized & `(turn_seq, turn_epoch)`-guarded!) BEFORE fallback paths!
+            if self._drop_depth2_if_turn_current(
+                "parent_not_committed",
+                expected_turn_seq=base_turn_seq_cag,
+                expected_turn_epoch=base_turn_epoch_cag,
+                cag_override=cag,
+            ):
+                d2_handled = True
+                d2_drop_confirmed = True
+            # CAG safety guard: Re-verify scheduler attachment & full live `(hard_epoch, turn_seq, committed_seq)`
+            # BEFORE reusing miss candidates as live BoK head-start actions!
+            hs_list: List[_ClassifiedReply] = []
+            sched_post = self._get_cag_scheduler(cag)
+            snap_post_miss = (
+                sched_post.latest_snapshot()
+                if (
+                    self._cag_engine is cag
+                    and getattr(cag, "enabled", False)
+                    and sched_post is not None
+                    and sched_post is sched_cur
+                )
+                else None
             )
-            if cls_c.kind == "action":
-                hs_list.append(cls_c)
-        return None, "", "", hs_list
+            _spm_he = getattr(snap_post_miss, "hard_epoch", None) if snap_post_miss is not None else None
+            _spm_ts = getattr(snap_post_miss, "turn_seq", None) if snap_post_miss is not None else None
+            _spm_cs = getattr(snap_post_miss, "committed_seq", None) if snap_post_miss is not None else None
+            miss_he_ok = (
+                snap_post_miss is not None
+                and sched_post is sched_cur
+                and (not bool(getattr(sched_post, "_context_invalidated", False)))
+                and self._valid_ownership_int(sel_snap_he)
+                and self._valid_ownership_int(sel_snap_ts)
+                and sel_snap_ts == base_turn_seq_cag
+                and self._valid_ownership_int(sel_snap_cseq)
+                and self._valid_ownership_int(_spm_he)
+                and _spm_he == sel_snap_he
+                and self._valid_ownership_int(_spm_ts)
+                and _spm_ts == sel_snap_ts
+                and self._valid_ownership_int(_spm_cs)
+                and _spm_cs == sel_snap_cseq
+            )
+            if miss_he_ok:
+                for idx, cand in enumerate(res.reusable_candidates or []):
+                    cand_he_m = getattr(cand, "hard_epoch", None)
+                    if type(cand_he_m) is not int or cand_he_m != sel_snap_he:
+                        continue
+                    # CAG safety guard: Verify candidate turn provenance against current snapshot before stamping
+                    # `(cag_hard_epoch, cag_turn_seq, cag_committed_seq)` so earlier-turn stale candidates can NEVER pass!
+                    cand_ts_m = getattr(cand, "turn_seq", None)
+                    if type(cand_ts_m) is not int or cand_ts_m <= 0:
+                        continue
+                    if hasattr(cag, "_cand_turn_provenance_ok"):
+                        if not cag._cand_turn_provenance_ok(cand, sel_snap_ts + 1):
+                            continue
+                    elif cand_ts_m not in (sel_snap_ts, sel_snap_ts + 1):
+                        continue
+                    cls_c = classify_reply(
+                        cand.reply,
+                        racer_idx=-(idx + 1),
+                        endpoint_url=cand.endpoint,
+                        history_env=history_env,
+                        arrived_at=cand.done_ts,
+                    )
+                    if cls_c.kind == "action":
+                        cls_c.event["cag_hard_epoch"] = sel_snap_he
+                        cls_c.event["cag_turn_seq"] = sel_snap_ts
+                        cls_c.event["cag_committed_seq"] = sel_snap_cseq
+                        hs_list.append(cls_c)
+            return None, "", "", hs_list, None, 0.0
+        except BaseException:
+            d2_drop_reason = "parent_exception"
+            raise
+        finally:
+            if (not d2_handled) and cag is not None and hasattr(cag, "drop_depth2"):
+                if self._drop_depth2_if_turn_current(
+                    d2_drop_reason,
+                    expected_turn_seq=base_turn_seq_cag,
+                    expected_turn_epoch=base_turn_epoch_cag,
+                    cag_override=cag,
+                ):
+                    d2_drop_confirmed = True
+            if _d2_dropped_ok_out is not None and d2_drop_confirmed:
+                _d2_dropped_ok_out.append(True)
 
     def _sync_cag_after_live_turn(
         self,
@@ -3889,44 +5091,443 @@ class AgenticRtcGateway(Gateway):
         task_txt: str,
         cls_reply: _ClassifiedReply,
         el_s: float,
-    ) -> None:
+        turn_seq: Optional[int] = None,
+        expected_turn_epoch: Optional[int] = None,
+        expected_hard_epoch: Optional[int] = None,
+        expected_turn_seq: Optional[int] = None,
+        expected_committed_seq: Optional[int] = None,
+        source: Optional[str] = None,
+        record_latency: bool = True,
+        _commit_locked: bool = False,
+        _post_commit_out: Optional[List[Callable[[], None]]] = None,
+    ) -> Optional[Tuple[Optional[int], Optional[int], Optional[int]]]:
         cag = self._cag_engine
-        if cag is None or not getattr(cag, "enabled", False):
-            return
+        sched = self._get_cag_scheduler(cag)
+        if cag is None or not getattr(cag, "enabled", False) or sched is None:
+            # CAG safety guard: Never silently return when a reused CAG head-start candidate requires epoch verification!
+            if expected_hard_epoch is not None:
+                raise GatewayError("reused CAG candidate invalidated after engine disabled", "superseded")
+            return None
         from robodive_v3.contingency import _extract_code_summary, extract_structured_actions
 
-        self._cag_s2_latencies.append(float(el_s))
-        if len(self._cag_s2_latencies) > 20:
-            self._cag_s2_latencies = self._cag_s2_latencies[-20:]
-        cag.consumer.reset_consec()
-        src_lbl = "live_s2_bok" if cls_reply.kind == "action" else f"live_s2_{cls_reply.kind}"
-        cell_idx = cag.note_cell_committed(turn_seq=self._turn_seq, source=src_lbl)
-        t_now = time.monotonic()
-        _snap_sync = cag.scheduler.latest_snapshot()
-        cag.timeline.log_s0(
-            event="cell",
-            cell_idx=cell_idx,
-            turn_seq=self._turn_seq,
-            motion_seq=int(getattr(_snap_sync, "motion_seq", 0) or 0),
-            op="cell",
-            t_start=max(cag.timeline.ep_t0, t_now - el_s),
-            t_end=t_now,
-            steps=0,
-            source=src_lbl,
+        # CAG safety guard: Serialize live-turn sync under
+        # `_acquire_cag_commit_lock`, verify `(turn_seq, expected_turn_epoch)` token, fail closed on missing atomic
+        # hard_epoch CAS or failed `drop_depth2`, keep timeline logging non-fatal, re-verify post-callback
+        # epoch/turn/committed_seq for reused CAG actions, and invalidate scheduler on any unexpected commit failure!
+        lock_cm = contextlib.nullcontext() if _commit_locked else self._acquire_cag_commit_lock()
+        with lock_cm:
+            try:
+                self._retry_pending_cag_resume_locked()
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                raise
+            except Exception as exc_rr:
+                self._warn_safe("claim retry_pending_cag_resume failed (%s)", type(exc_rr).__name__)
+            with self._conv_lock:
+                cur_ts_sync = self._turn_seq
+                cur_ep_sync = self._turn_epoch
+            eff_ts_sync = cur_ts_sync if turn_seq is None else int(turn_seq)
+            if (turn_seq is not None and eff_ts_sync != cur_ts_sync) or (
+                expected_turn_epoch is not None and cur_ep_sync != expected_turn_epoch
+            ):
+                raise GatewayError("stale live turn superseded by newer commit", "superseded")
+            sched_cur = self._get_cag_scheduler(cag)
+            if (
+                self._cag_engine is not cag
+                or not getattr(cag, "enabled", False)
+                or sched_cur is None
+                or sched_cur is not sched
+            ):
+                if expected_hard_epoch is not None:
+                    raise GatewayError("reused CAG candidate invalidated after scheduler detached", "superseded")
+                return None
+            _snap_sync = sched_cur.latest_snapshot()
+            # CAG safety guard: Require BOTH `_state_lock` AND `_live_snap` for atomic scheduler verification/finalization!
+            is_real_live_sched = bool(
+                hasattr(sched_cur, "_state_lock") and hasattr(sched_cur, "_live_snap")
+            )
+            if expected_hard_epoch is not None:
+                _ss_he = getattr(_snap_sync, "hard_epoch", None) if _snap_sync is not None else None
+                _ss_ts = getattr(_snap_sync, "turn_seq", None) if _snap_sync is not None else None
+                _ss_cs = getattr(_snap_sync, "committed_seq", None) if _snap_sync is not None else None
+                if (
+                    (not self._valid_ownership_int(expected_hard_epoch))
+                    or (expected_turn_seq is not None and not self._valid_ownership_int(expected_turn_seq))
+                    or (expected_committed_seq is not None and not self._valid_ownership_int(expected_committed_seq))
+                    or _snap_sync is None
+                    or bool(getattr(sched_cur, "_closed", False))
+                    or bool(getattr(sched_cur, "_context_invalidated", False))
+                    or (not self._valid_ownership_int(_ss_he))
+                    or _ss_he != expected_hard_epoch
+                    or (expected_turn_seq is not None and ((not self._valid_ownership_int(_ss_ts)) or _ss_ts != expected_turn_seq))
+                    or (
+                        expected_committed_seq is not None
+                        and ((not self._valid_ownership_int(_ss_cs)) or _ss_cs != expected_committed_seq)
+                    )
+                ):
+                    raise GatewayError("stale reused CAG candidate invalidated before live commit", "superseded")
+                if (
+                    (not is_real_live_sched)
+                    or _callable_accepts_kwarg(sched_cur.update_conversation_context, "expected_hard_epoch") is not True
+                    or (
+                        expected_turn_seq is not None
+                        and _callable_accepts_kwarg(sched_cur.update_conversation_context, "expected_turn_seq")
+                        is not True
+                    )
+                    or (
+                        expected_committed_seq is not None
+                        and _callable_accepts_kwarg(
+                            sched_cur.update_conversation_context, "expected_committed_seq"
+                        )
+                        is not True
+                    )
+                ):
+                    raise GatewayError("scheduler lacks atomic CAS for reused CAG candidate", "superseded")
+            code = str(cls_reply.code or "")
+            src_lbl = (
+                str(source)
+                if (source is not None and str(source).strip())
+                else ("live_s2_bok" if cls_reply.kind == "action" else f"live_s2_{cls_reply.kind}")
+            )
+            _skip_abort_inv_live = False
+            # CAG safety guard: Populate `verified_live_owned` ONLY after validating all 3 ownership fields via
+            # `_valid_ownership_int` AND verifying `owned_ts_live == eff_ts_sync` (and `expected_hard_epoch` match),
+            # regardless of CAG feature activation, so abort invalidation NEVER touches a foreign turn's snapshot!
+            owned_he_live: Optional[int] = None
+            owned_ts_live: Optional[int] = None
+            owned_cseq_live: Optional[int] = None
+            verified_live_owned: Optional[Tuple[int, int, int]] = None
+            try:
+                if hasattr(cag, "drop_depth2"):
+                    try:
+                        cag.drop_depth2("parent_not_committed")
+                    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                        raise
+                    except Exception as exc_d2s:
+                        self._warn_safe("drop_depth2(live_sync) failed (%s)", type(exc_d2s).__name__)
+                        raise GatewayError("Depth-2 cleanup failed during live commit", "superseded") from exc_d2s
+                ucc_live_kw: Dict[str, Any] = {
+                    "task_description": task_txt,
+                    "turn_seq": eff_ts_sync,
+                    "active_code": code,
+                    "active_summary": _extract_code_summary(code) if code else "",
+                    "active_actions": extract_structured_actions(code) if code else (),
+                    "committed": True,
+                }
+                if expected_hard_epoch is not None:
+                    ucc_live_kw["expected_hard_epoch"] = int(expected_hard_epoch)
+                if expected_turn_seq is not None:
+                    ucc_live_kw["expected_turn_seq"] = int(expected_turn_seq)
+                if expected_committed_seq is not None:
+                    ucc_live_kw["expected_committed_seq"] = int(expected_committed_seq)
+                if (
+                    self._cag_engine is not cag
+                    or not getattr(cag, "enabled", False)
+                    or self._get_cag_scheduler(cag) is not sched_cur
+                ):
+                    raise GatewayError("CAG scheduler detached during live commit", "superseded")
+                snap_live_out = sched_cur.update_conversation_context(
+                    last_msgs_snap,
+                    last_tools_snap,
+                    **ucc_live_kw,
+                )
+                if expected_hard_epoch is not None and snap_live_out is None:
+                    # CAG safety guard: Scheduler already holds newer authoritative state; do NOT destroy it with `invalidate_hard`!
+                    _skip_abort_inv_live = True
+                    raise GatewayError("stale reused CAG candidate invalidated during live commit", "superseded")
+                if snap_live_out is not None:
+                    _oh = getattr(snap_live_out, "hard_epoch", None)
+                    _ot = getattr(snap_live_out, "turn_seq", None)
+                    _oc = getattr(snap_live_out, "committed_seq", None)
+                    owned_he_live = _oh if self._valid_ownership_int(_oh) else owned_he_live
+                    owned_ts_live = _ot if self._valid_ownership_int(_ot) else owned_ts_live
+                    owned_cseq_live = _oc if self._valid_ownership_int(_oc) else owned_cseq_live
+                if (
+                    self._valid_ownership_int(owned_he_live)
+                    and self._valid_ownership_int(owned_ts_live)
+                    and self._valid_ownership_int(owned_cseq_live)
+                    and owned_ts_live == eff_ts_sync
+                    and (expected_hard_epoch is None or owned_he_live == expected_hard_epoch)
+                ):
+                    verified_live_owned = (owned_he_live, owned_ts_live, owned_cseq_live)
+                _cag_cfg_s = getattr(cag, "config", None)
+                cag_w86_sync = bool(
+                    getattr(_cag_cfg_s, "depth2_chain_enabled", False)
+                    or getattr(_cag_cfg_s, "allow_planned_release_handoff", False)
+                )
+                if (expected_hard_epoch is not None or cag_w86_sync) and verified_live_owned is None:
+                    _skip_abort_inv_live = True
+                    raise GatewayError("missing CAG ownership metadata after live context update", "superseded")
+                cag.consumer.reset_consec()
+                nc_kw: Dict[str, Any] = {"turn_seq": eff_ts_sync, "source": src_lbl}
+                _eff_snap_nc = snap_live_out if snap_live_out is not None else _snap_sync
+                if _eff_snap_nc is not None and _callable_accepts_kwarg(cag.note_cell_committed, "expected_hard_epoch") is True:
+                    _sync_he = getattr(_eff_snap_nc, "hard_epoch", None)
+                    if self._valid_ownership_int(_sync_he):
+                        nc_kw["expected_hard_epoch"] = _sync_he
+                if _eff_snap_nc is not None and _callable_accepts_kwarg(cag.note_cell_committed, "expected_committed_seq") is True:
+                    _sync_cseq = getattr(_eff_snap_nc, "committed_seq", None)
+                    if self._valid_ownership_int(_sync_cseq):
+                        nc_kw["expected_committed_seq"] = _sync_cseq
+                cell_idx = cag.note_cell_committed(**nc_kw)
+                _tel_mseq = int(getattr(_eff_snap_nc, "motion_seq", 0) or 0)
+                _tel_el_s = float(el_s)
+                _tel_t_now = time.monotonic()
+
+                def _emit_live_cag_telemetry() -> None:
+                    if record_latency:
+                        self._cag_s2_latencies.append(_tel_el_s)
+                        if len(self._cag_s2_latencies) > 20:
+                            self._cag_s2_latencies = self._cag_s2_latencies[-20:]
+                    try:
+                        cag.timeline.log_s0(
+                            event="cell",
+                            cell_idx=cell_idx,
+                            turn_seq=eff_ts_sync,
+                            motion_seq=_tel_mseq,
+                            op="cell",
+                            t_start=(max(cag.timeline.ep_t0, _tel_t_now - _tel_el_s) if record_latency else _tel_t_now),
+                            t_end=_tel_t_now,
+                            steps=0,
+                            source=src_lbl,
+                        )
+                    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                        raise
+                    except Exception as exc_tl:
+                        self._warn_safe("live post-commit timeline failed (%s)", type(exc_tl).__name__)
+
+                sched_still_attached = (
+                    self._cag_engine is cag
+                    and getattr(cag, "enabled", False)
+                    and self._get_cag_scheduler(cag) is sched_cur
+                )
+                if sched_still_attached and (self._native_rtc_turns >= 1 or eff_ts_sync >= 1):
+                    sched_cur.arm()
+                # CAG safety guard: Re-verify scheduler attachment & epoch/turn/committed_seq
+                # AFTER post-commit callbacks AND return `verified_live_owned` exclusively (never unverified ownership!).
+                out_cseq_l = getattr(snap_live_out, "committed_seq", None)
+                sched_post_attached = (
+                    self._cag_engine is cag
+                    and getattr(cag, "enabled", False)
+                    and self._get_cag_scheduler(cag) is sched_cur
+                )
+                if expected_hard_epoch is not None:
+                    if not sched_post_attached:
+                        raise GatewayError("CAG scheduler detached during post-commit callbacks", "superseded")
+                    post_snap_l = sched_cur.latest_snapshot()
+                    _pl_he = getattr(post_snap_l, "hard_epoch", None) if post_snap_l is not None else None
+                    _pl_ts = getattr(post_snap_l, "turn_seq", None) if post_snap_l is not None else None
+                    _pl_cs = getattr(post_snap_l, "committed_seq", None) if post_snap_l is not None else None
+                    # CAG Turn-1/non-action live-commit fix: `update_conversation_context` legitimately sets
+                    # `_context_invalidated=True` (without bumping `hard_epoch`) on non-action cells when dual-speed
+                    # cross-turn survival is OFF; verify `post_snap_l.active_code == code` so any `invalidate_hard`
+                    # (which bumps `hard_epoch` AND clears `active_code=""`) still fails closed!
+                    _deep_surv_l = bool(
+                        getattr(_cag_cfg_s, "dual_speed_enabled", False)
+                        and int(getattr(_cag_cfg_s, "deep_max_turn_age", 0) or 0) > 0
+                    )
+                    _allow_non_action_ctx_pause_l = (not _deep_surv_l) and self._cag_is_non_action_code(code)
+                    _ctx_inv_unexpected_l = bool(getattr(sched_cur, "_context_invalidated", False)) and (
+                        (not _allow_non_action_ctx_pause_l)
+                        or str(getattr(post_snap_l, "active_code", "") or "") != code
+                    )
+                    if (
+                        post_snap_l is None
+                        or bool(getattr(sched_cur, "_closed", False))
+                        or _ctx_inv_unexpected_l
+                        or (not self._valid_ownership_int(_pl_he))
+                        or _pl_he != expected_hard_epoch
+                        or (not self._valid_ownership_int(_pl_ts))
+                        or _pl_ts != eff_ts_sync
+                        or (not self._valid_ownership_int(out_cseq_l))
+                        or (not self._valid_ownership_int(_pl_cs))
+                        or _pl_cs != out_cseq_l
+                    ):
+                        _skip_abort_inv_live = True
+                        raise GatewayError("stale reused CAG candidate invalidated during post-commit callbacks", "superseded")
+                elif cag_w86_sync and (not sched_post_attached):
+                    raise GatewayError("CAG scheduler detached during post-commit callbacks", "superseded")
+                # CAG safety guard: Stage latency & timeline emission until atomic finalization succeeds!
+                if _post_commit_out is not None:
+                    _post_commit_out.append(_emit_live_cag_telemetry)
+                else:
+                    _emit_live_cag_telemetry()
+                return verified_live_owned
+            except BaseException:
+                if (not _skip_abort_inv_live) and verified_live_owned is not None:
+                    self._invalidate_scheduler_if_owned(
+                        sched_cur,
+                        "live_commit_aborted",
+                        expected_hard_epoch=verified_live_owned[0],
+                        expected_turn_seq=verified_live_owned[1],
+                        expected_committed_seq=verified_live_owned[2],
+                    )
+                raise
+
+    @staticmethod
+    def _valid_ownership_int(v: Any) -> bool:
+        """CAG safety guard: Exact nonnegative `int` check (rejecting `bool`, `float`, `str`, `None`, and `< 0`)."""
+        return type(v) is int and v >= 0
+
+    @staticmethod
+    def _cag_is_non_action_code(active_code: Optional[str]) -> bool:
+        """True iff `active_code` matches `CAGEngine.update_conversation_context`'s `is_non_action_cell`
+        predicate (non-empty non-action code such as `robot.look`, `robot.find(...)`, `robot.finish`, which
+        legitimately sets/preserves `sched._context_invalidated=True` without bumping `hard_epoch`)."""
+        raw = str(active_code or "").strip()
+        if not raw:
+            return False
+        from robodive_v3.cag_pool import _classify_code_kind
+
+        return _classify_code_kind(raw) != "action"
+
+    def _invalidate_scheduler_if_owned(
+        self,
+        sched: Any,
+        reason: str,
+        *,
+        expected_hard_epoch: Optional[int] = None,
+        expected_turn_seq: Optional[int] = None,
+        expected_committed_seq: Optional[int] = None,
+    ) -> None:
+        """CAG safety guard: Atomically invalidate `sched` ONLY if it still owns the exact snapshot committed by this
+        invocation (using conditional CAS inside `sched._state_lock`), never falling back to unconditional invalidation
+        when ownership cannot be verified."""
+        if sched is None or not hasattr(sched, "invalidate_hard"):
+            return
+        # CAG safety guard: Require ALL THREE ownership fields `(hard_epoch, turn_seq, committed_seq)` as
+        # exact nonnegative ints — never accept bools, negatives, or partial ownership!
+        if (
+            (not self._valid_ownership_int(expected_hard_epoch))
+            or (not self._valid_ownership_int(expected_turn_seq))
+            or (not self._valid_ownership_int(expected_committed_seq))
+        ):
+            return
+        try:
+            if _callable_accepts_kwarg(sched.invalidate_hard, "expected_committed_seq") is True:
+                sched.invalidate_hard(
+                    reason,
+                    expected_hard_epoch=expected_hard_epoch,
+                    expected_turn_seq=expected_turn_seq,
+                    expected_committed_seq=expected_committed_seq,
+                )
+        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+            raise
+        except Exception:
+            pass
+
+    def _finalize_live_turn_atomic(
+        self,
+        turn_seq: int,
+        last_msgs_snap: Tuple[Dict[str, Any], ...],
+        last_tools_snap: Tuple[Dict[str, Any], ...],
+        *,
+        claim_epoch: int,
+        owned_cag: Optional[Tuple[Optional[int], Optional[int], Optional[int]]] = None,
+        req_cag_he: Optional[int] = None,
+        cag_synced: bool = True,
+        task_txt: Optional[str] = None,
+        active_code: Optional[str] = None,
+    ) -> None:
+        """CAG safety guard: Atomically verify live scheduler snapshot & commit gateway turn (`_state_lock -> _conv_lock`).
+
+        - When `req_cag_he is not None` (reused CAG candidate) OR CAG features (`depth2_chain_enabled` or
+          `allow_planned_release_handoff`) are active on `self._cag_engine` (and `cag_synced=True`), fail closed
+          if the scheduler lacks `_state_lock`/`_live_snap` or ownership metadata `(hard_epoch, turn_seq, committed_seq)`
+          is missing/mismatched — NEVER falling back to `_conv_lock` alone!
+        - When CAG features are OFF (default-OFF `bf007c3` parity) and `req_cag_he is None`, commit under `_conv_lock`.
+        """
+        cag = self._cag_engine
+        _cag_cfg = getattr(cag, "config", None) if cag is not None else None
+        cag_w86_cfg = bool(
+            cag_synced
+            and cag is not None
+            and (
+                getattr(_cag_cfg, "depth2_chain_enabled", False)
+                or getattr(_cag_cfg, "allow_planned_release_handoff", False)
+            )
         )
-        code = str(cls_reply.code or "")
-        cag.scheduler.update_conversation_context(
-            last_msgs_snap,
-            last_tools_snap,
-            task_description=task_txt,
-            turn_seq=self._turn_seq,
-            active_code=code,
-            active_summary=_extract_code_summary(code) if code else "",
-            active_actions=extract_structured_actions(code) if code else (),
-            committed=True,
-        )
-        if self._native_rtc_turns >= 1:
-            cag.scheduler.arm()
+        cag_w86_active = bool(cag_w86_cfg and (getattr(cag, "enabled", False) or owned_cag is not None))
+        if req_cag_he is not None or cag_w86_active:
+            sched = getattr(cag, "scheduler", None) if cag is not None else None
+            if not (
+                cag is not None
+                and getattr(cag, "enabled", False)
+                and sched is not None
+                and hasattr(sched, "_state_lock")
+                and hasattr(sched, "_live_snap")
+            ):
+                raise GatewayError(
+                    "scheduler lacks atomic lock+snapshot verification for live commit",
+                    "superseded",
+                )
+            exp_he = owned_cag[0] if owned_cag is not None else None
+            exp_ts = owned_cag[1] if owned_cag is not None else None
+            exp_cseq = owned_cag[2] if owned_cag is not None else None
+            if (
+                (not self._valid_ownership_int(exp_he))
+                or (req_cag_he is not None and ((not self._valid_ownership_int(req_cag_he)) or exp_he != req_cag_he))
+                or (not self._valid_ownership_int(exp_ts))
+                or (not self._valid_ownership_int(turn_seq))
+                or exp_ts != turn_seq
+                or (not self._valid_ownership_int(exp_cseq))
+            ):
+                raise GatewayError(
+                    "missing CAG ownership metadata for Depth-2 live commit",
+                    "superseded",
+                )
+            _act_code_exp = str(active_code or "")
+            _deep_surv_fin = bool(
+                getattr(_cag_cfg, "dual_speed_enabled", False)
+                and int(getattr(_cag_cfg, "deep_max_turn_age", 0) or 0) > 0
+            )
+            # CAG Turn-1/non-action live-commit fix: `update_conversation_context` legitimately sets
+            # `sched._context_invalidated=True` on non-action cells when dual-speed survival is OFF (and preserves a
+            # pre-existing `_context_invalidated=True` across non-action cells on non-CAS live turns when ON). Require
+            # exact `(hard_epoch, turn_seq, committed_seq)` AND `fin_snap.active_code == _act_code_exp` so any real
+            # `invalidate_hard` (which bumps `hard_epoch` AND clears `active_code=""`) STILL fails closed!
+            _allow_non_action_ctx_pause = self._cag_is_non_action_code(_act_code_exp) and (
+                req_cag_he is None or (not _deep_surv_fin)
+            )
+            with sched._state_lock:
+                fin_snap = sched._live_snap
+                _fs_he = getattr(fin_snap, "hard_epoch", None) if fin_snap is not None else None
+                _fs_ts = getattr(fin_snap, "turn_seq", None) if fin_snap is not None else None
+                _fs_cs = getattr(fin_snap, "committed_seq", None) if fin_snap is not None else None
+                _ctx_inv_unexpected = bool(getattr(sched, "_context_invalidated", False)) and (
+                    (not _allow_non_action_ctx_pause)
+                    or str(getattr(fin_snap, "active_code", "") or "") != _act_code_exp
+                )
+                if (
+                    fin_snap is None
+                    or bool(getattr(sched, "_closed", False))
+                    or _ctx_inv_unexpected
+                    or (not self._valid_ownership_int(_fs_he))
+                    or _fs_he != exp_he
+                    or (not self._valid_ownership_int(_fs_ts))
+                    or _fs_ts != turn_seq
+                    or (not self._valid_ownership_int(_fs_cs))
+                    or _fs_cs != exp_cseq
+                ):
+                    raise GatewayError("stale live turn invalidated before commit", "superseded")
+                with self._conv_lock:
+                    self._mark_turn_committed_locked(
+                        turn_seq,
+                        last_msgs_snap,
+                        last_tools_snap,
+                        claim_epoch=claim_epoch,
+                        task_txt=task_txt,
+                        active_code=active_code,
+                    )
+        else:
+            with self._conv_lock:
+                self._mark_turn_committed_locked(
+                    turn_seq,
+                    last_msgs_snap,
+                    last_tools_snap,
+                    claim_epoch=claim_epoch,
+                    task_txt=task_txt,
+                    active_code=active_code,
+                )
 
     def _check_cag_predict_likely_miss(self, eta_rem_s: float) -> bool:
         """Consult `cag_engine.predict_likely_miss(eta_rem_s=...)` (Track 7B contract) or fall back to pool readiness."""
@@ -3957,7 +5558,7 @@ class AgenticRtcGateway(Gateway):
         return True
 
     def _read_cag_hard_epoch(self) -> Optional[int]:
-        """guard / CAG.1: Fail-closed read of CAG scheduler hard_epoch via `latest_snapshot()` (fallback legacy `sched.hard_epoch`)."""
+        """guard / CAG: Fail-closed read of CAG scheduler hard_epoch via `latest_snapshot` (fallback legacy `sched.hard_epoch`)."""
         cag = self._cag_engine
         if cag is None or not getattr(cag, "enabled", False):
             return 0
@@ -3978,7 +5579,7 @@ class AgenticRtcGateway(Gateway):
         return raw if (type(raw) is int and raw >= 0) else None
 
     def _read_cag_epoch_and_motion_seq(self) -> Optional[Tuple[int, int]]:
-        """CAG / guard: Atomic fail-closed read of `(hard_epoch, motion_seq)` strictly from `latest_snapshot()`."""
+        """CAG Track 7.3A / guard: Atomic fail-closed read of `(hard_epoch, motion_seq)` strictly from `latest_snapshot`."""
         cag = self._cag_engine
         if cag is None or not getattr(cag, "enabled", False):
             return (0, 0)
@@ -4101,14 +5702,14 @@ class AgenticRtcGateway(Gateway):
         # Neutral HexaShell metadata lines (never satisfy `found_positive` alone; strictly closed camera-label allowlist!)
         _cam_tok = r"(?:primary|head|agentview|wrist|left_wrist|right_wrist|front|side|top|overhead|eye_in_hand|camera(?:_[0-9]{1,2}|[0-9]{1,2})?)"
         neutral_hex_both_re = re.compile(rf"^\s*Both:\s+{_nonneg_i}\s+steps?\s+together{_steps_left_opt}\s*$")
-        # CAGA: Strictly closed camera allowlist + optional `(WxH)` + trailing `, side by side` (keep `(grid)`/`marks`/`outlines`/`crop` fail-closed!)
+        # CAG: Strictly closed camera allowlist + optional `(WxH)` + trailing `, side by side` (keep `(grid)`/`marks`/`outlines`/`crop` fail-closed!)
         neutral_hex_pic_re = re.compile(
             rf"^\s*\[picture\s+attached:\s+{_cam_tok}(?:\s*,\s*{_cam_tok})*"
             rf"(?:\s+\(\d+x\d+\))?"
             rf"(?:,\s+side\s+by\s+side)?"
             rf"\]\s*$"
         )
-        # CAGA: Strictly anchored read-only `robot.state()` lines (`hexashell/robot/results.py`; rejects `(blocked?)`)
+        # CAG: Strictly anchored read-only `robot.state` lines (`hexashell/robot/results.py`; rejects `(blocked?)`)
         neutral_hex_state_step_re = re.compile(
             rf"^\s*step\s+[1-9]\d*\s+of\s+[1-9]\d*\s+\({_nonneg_i}\s+left\)\s*$"
         )
@@ -4117,7 +5718,7 @@ class AgenticRtcGateway(Gateway):
             rf"\s+gripper\s+(?P<gstate>closed,\s+holding|closed\s+fully\s+\(empty,\s+or\s+something\s+thin\)|open\s+{_nonneg_f})"
             rf"\s+\((?:home|{_nonneg_i}\s+cm\s+/\s+{_nonneg_i}°\s+from\s+home)\)\s*$"
         )
-        # CAGA R2 guard: Strictly anchored harmless kinematic `note:` lines with bounded IK deviation (<= 60mm, <= 30°),
+        # CAG safety guard: Strictly anchored harmless kinematic `note:` lines with bounded IK deviation (<= 60mm, <= 30°),
         # ONLY valid immediately after a positive `Move`!
         _small_mm = r"(?:[0-9]|[1-5][0-9]|60)"
         _small_deg = r"(?:[0-9]|[12][0-9]|30)"
@@ -4142,7 +5743,7 @@ class AgenticRtcGateway(Gateway):
         neutral_hex_footer_re = re.compile(
             rf"^\s*[—-]\s+step\s+{_nonneg_i}\s+of\s+{_nonneg_i}\s*·\s*reply\s+{_nonneg_i}\s+of\s+{_nonneg_i}\s*$"
         )
-        # CAG: For host-verified silent `goto(); look()` completion, require at least 1 executed physics step (`step >= 1`).
+        # CAG: For host-verified silent `goto; look` completion, require at least 1 executed physics step (`step >= 1`).
         pos_step_hex_footer_re = re.compile(
             r"^\s*[—-]\s+step\s+[1-9]\d*\s+of\s+[1-9]\d*\s*·\s*reply\s+[1-9]\d*\s+of\s+[1-9]\d*\s*$"
         )
@@ -4304,7 +5905,7 @@ class AgenticRtcGateway(Gateway):
         found_positive = False
         found_host_verified_neutral = False
         saw_disallowed_neutral = False
-        # CAGA R3 guard: Persist explicit per-arm holding across all trailing tool messages in the turn
+        # CAG safety guard: Persist explicit per-arm holding across all trailing tool messages in the turn
         # and enforce symmetric unnamed ("arm") vs named ("left"/"right") consistency!
         turn_arm_holding: Dict[str, bool] = {}
 
@@ -4503,9 +6104,9 @@ class AgenticRtcGateway(Gateway):
             for key in _EARLY_RGB_KEYS:
                 if key in obs_rgb and obs_rgb[key] is not None:
                     raw_frames.append(obs_rgb[key])
-        elif self._cag_engine is not None and getattr(self._cag_engine, "scheduler", None) is not None:
+        elif (sched_rgb := self._get_cag_scheduler()) is not None:
             try:
-                snap = self._cag_engine.scheduler.latest_snapshot()
+                snap = sched_rgb.latest_snapshot()
                 for attr in ("primary_rgb", "wrist_rgb", "left_wrist_rgb"):
                     v = getattr(snap, attr, None)
                     if v is not None:
@@ -4534,9 +6135,10 @@ class AgenticRtcGateway(Gateway):
 
         # Always check scheduler snapshot for blocked/unreached/corrupt arm maps even when obs_state is provided!
         sched_snap: Any = None
-        if self._cag_engine is not None and getattr(self._cag_engine, "scheduler", None) is not None:
+        sched_obs = self._get_cag_scheduler()
+        if sched_obs is not None:
             try:
-                sched_snap = self._cag_engine.scheduler.latest_snapshot()
+                sched_snap = sched_obs.latest_snapshot()
             except Exception:
                 return True, None, {}, None, {}
         if sched_snap is not None:
@@ -4584,26 +6186,45 @@ class AgenticRtcGateway(Gateway):
                 holding = raw_h
         return blocked, tcp_xyz, arms_tcp, holding, arms_holding
 
-    def cancel_early_live_s2(self, reason: str = "") -> bool:
-        """guard: Atomically signal stop_event & detach BOTH active & consuming handles inside _early_s2_lock."""
-        with self._early_s2_lock:
-            handles: List[_EarlyLiveS2Handle] = []
-            if self._early_live_s2_handle is not None:
-                handles.append(self._early_live_s2_handle)
-                self._early_live_s2_handle = None
-            if self._early_live_s2_consuming is not None:
-                handles.append(self._early_live_s2_consuming)
-                self._early_live_s2_consuming = None
-            for handle in handles:
-                try:
-                    handle.stop_event.set()
-                except Exception:
-                    pass
-            if handles:
-                if str(reason or "").strip().lower() == "cag_hit":
-                    self._early_live_s2_cancelled_cag_hit += 1
-                else:
-                    self._early_live_s2_cancelled_other += 1
+    def cancel_early_live_s2(
+        self,
+        reason: str = "",
+        *,
+        expected_turn_seq: Optional[int] = None,
+        expected_turn_epoch: Optional[int] = None,
+    ) -> bool:
+        """guard / CAG safety guard: Atomically signal stop_event & detach BOTH active & consuming handles inside
+        `_early_s2_lock`. When `expected_turn_seq`/`expected_turn_epoch` are supplied, serialize ownership revalidation
+        under `_acquire_cag_commit_lock` so a superseded ask cannot cancel a newer turn's Early Live-S2 handle."""
+        use_cas = expected_turn_seq is not None or expected_turn_epoch is not None
+        cm = self._acquire_cag_commit_lock() if use_cas else contextlib.nullcontext()
+        with cm:
+            if use_cas:
+                with self._conv_lock:
+                    if (
+                        self._provisional_turn_token is not None
+                        or (expected_turn_seq is not None and self._turn_seq != expected_turn_seq)
+                        or (expected_turn_epoch is not None and self._turn_epoch != expected_turn_epoch)
+                    ):
+                        return False
+            with self._early_s2_lock:
+                handles: List[_EarlyLiveS2Handle] = []
+                if self._early_live_s2_handle is not None:
+                    handles.append(self._early_live_s2_handle)
+                    self._early_live_s2_handle = None
+                if self._early_live_s2_consuming is not None:
+                    handles.append(self._early_live_s2_consuming)
+                    self._early_live_s2_consuming = None
+                for handle in handles:
+                    try:
+                        handle.stop_event.set()
+                    except Exception:
+                        pass
+                if handles:
+                    if str(reason or "").strip().lower() == "cag_hit":
+                        self._early_live_s2_cancelled_cag_hit += 1
+                    else:
+                        self._early_live_s2_cancelled_other += 1
         if not handles:
             return False
         for handle in handles:
@@ -4615,7 +6236,7 @@ class AgenticRtcGateway(Gateway):
         return True
 
     def _record_early_s2_reject(self, reason: str, *, _locked: bool = False) -> None:
-        """CAG: Thread-safe bounded-key rejection counter for Early Live-S2 diagnostics."""
+        """CAG Track 7.2A: Thread-safe bounded-key rejection counter for Early Live-S2 diagnostics."""
         if reason not in _EARLY_S2_REJECT_REASONS:
             return
         if _locked:
@@ -4631,8 +6252,8 @@ class AgenticRtcGateway(Gateway):
         obs_rgb: Optional[Mapping[str, Any]] = None,
         obs_state: Optional[Mapping[str, Any]] = None,
     ) -> bool:
-        """CAG guard: Speculatively pre-launch Live-S2 BoK when motion nears completion (`eta_rem_s <= lead_s`)
-        and CAG predicts a likely miss (`predict_likely_miss()`). Thread-safe, deduped per `(turn_seq, hard_epoch)`, Pure RGB."""
+        """CAG Track 7A guard: Speculatively pre-launch Live-S2 BoK when motion nears completion (`eta_rem_s <= lead_s`)
+        and CAG predicts a likely miss (`predict_likely_miss`). Thread-safe, deduped per `(turn_seq, hard_epoch)`, Pure RGB."""
         if (not self._early_live_s2_enabled) or self._k < 2 or self._native_rtc_turns < 1:
             self._record_early_s2_reject("launch_disabled")
             return False
@@ -4940,6 +6561,11 @@ class AgenticRtcGateway(Gateway):
         stop: Callable[[], bool] = lambda: False,
         *,
         allow_headstart: bool = False,
+        _accounting_out: Optional[List[Callable[[], None]]] = None,
+        _log_out: Optional[List[Dict[str, Any]]] = None,
+        _cag_cas_out: Optional[List[Tuple[int, int, int]]] = None,
+        _expected_turn_seq: Optional[int] = None,
+        _expected_turn_epoch: Optional[int] = None,
     ) -> Tuple[Optional[Reply], List[_ClassifiedReply], Optional[_EarlyHeadStartContext]]:
         """guard/CAG: Strict fail-closed speculative Early Live-S2 consumption.
 
@@ -4949,15 +6575,27 @@ class AgenticRtcGateway(Gateway):
           the `K-1` live BoK race (while cancelling remaining slow Early-S2 stragglers via `drain_done_event`).
         - `0` verified safe action candidates (or any state/epoch/safety/IK failure) -> fail closed `(None, [], None)`.
         """
-        with self._early_s2_lock:
-            if self._early_s2_closed:
-                return None, [], None
-            handle = self._early_live_s2_handle
-            self._early_live_s2_handle = None
-            if handle is None:
-                return None, [], None
-            # guard: Keep handle registered while draining & verifying so cancel_early_live_s2() / shutdown can always cancel it!
-            self._early_live_s2_consuming = handle
+        # CAG safety guard: Serialize ownership verification + handle detachment under `_acquire_cag_commit_lock`
+        # when entry `(turn_seq, turn_epoch)` is provided, releasing locks immediately before awaiting inference!
+        use_early_cas = _expected_turn_seq is not None or _expected_turn_epoch is not None
+        early_cm = self._acquire_cag_commit_lock() if use_early_cas else contextlib.nullcontext()
+        with early_cm:
+            with self._conv_lock:
+                if (
+                    self._provisional_turn_token is not None
+                    or (_expected_turn_seq is not None and self._turn_seq != _expected_turn_seq)
+                    or (_expected_turn_epoch is not None and self._turn_epoch != _expected_turn_epoch)
+                ):
+                    return None, [], None
+            with self._early_s2_lock:
+                if self._early_s2_closed:
+                    return None, [], None
+                handle = self._early_live_s2_handle
+                self._early_live_s2_handle = None
+                if handle is None:
+                    return None, [], None
+                # guard: Keep handle registered while draining & verifying so cancel_early_live_s2 / shutdown can always cancel it!
+                self._early_live_s2_consuming = handle
 
         handed_off_ctx = False
 
@@ -4983,6 +6621,7 @@ class AgenticRtcGateway(Gateway):
 
         consume_entry_ts = time.monotonic()
         last_val_reason: List[str] = [""]
+        pinned_sched_cas: List[Optional[Tuple[int, int, int]]] = [None]
 
         def _val_fail(reason: str) -> None:
             last_val_reason[0] = reason
@@ -4998,6 +6637,7 @@ class AgenticRtcGateway(Gateway):
                     Dict[str, Optional[bool]],
                     Dict[str, Tuple[float, float, float]],
                 ],
+                Optional[Tuple[int, int, int]],
             ]
         ]:
             last_val_reason[0] = ""
@@ -5031,10 +6671,13 @@ class AgenticRtcGateway(Gateway):
             snap_pl: Any = None
             active_code_now = ""
             host_verified_motion_ok = False
+            sched_cas_v: Optional[Tuple[int, int, int]] = None
             if self._cag_engine is not None and getattr(self._cag_engine, "enabled", False):
                 sched_v = getattr(self._cag_engine, "scheduler", None)
                 if sched_v is None:
                     return _val_fail("consume_outcome_seq")
+                if bool(getattr(sched_v, "_closed", False)) or bool(getattr(sched_v, "_context_invalidated", False)):
+                    return _val_fail("consume_epoch_or_turn_mismatch")
                 try:
                     sched_snap_v = sched_v.latest_snapshot()
                 except Exception:
@@ -5042,9 +6685,37 @@ class AgenticRtcGateway(Gateway):
                 if sched_snap_v is None:
                     return _val_fail("consume_outcome_seq")
                 snap_ep = getattr(sched_snap_v, "hard_epoch", _missing)
-                # guard: Require `hard_epoch` unconditionally on `sched_snap_v` itself (never skip when missing!)
-                if type(snap_ep) is not int or snap_ep != handle.hard_epoch:
+                # guard / CAG safety guard: Require exact nonnegative `int` ownership fields unconditionally!
+                if (not self._valid_ownership_int(snap_ep)) or snap_ep != handle.hard_epoch:
                     return _val_fail("consume_epoch_or_turn_mismatch")
+                has_sl_v = hasattr(sched_v, "_state_lock")
+                has_ls_v = hasattr(sched_v, "_live_snap")
+                is_real_sched_v = has_sl_v and has_ls_v
+                if not is_real_sched_v:
+                    # CAG safety guard: Apply the exact same capability policy as `_pin_enabled_cag_cas` — reject
+                    # partial schedulers (e.g. `_live_snap` without `_state_lock`) or CAG opt-in without atomicity!
+                    _cag_cfg_v = getattr(self._cag_engine, "config", None)
+                    _w86_cfg_v = bool(
+                        getattr(_cag_cfg_v, "depth2_chain_enabled", False)
+                        or getattr(_cag_cfg_v, "allow_planned_release_handoff", False)
+                    )
+                    if has_sl_v or has_ls_v or _w86_cfg_v:
+                        return _val_fail("consume_epoch_or_turn_mismatch")
+                if is_real_sched_v:
+                    snap_ts_v = getattr(sched_snap_v, "turn_seq", _missing)
+                    snap_cseq_v = getattr(sched_snap_v, "committed_seq", _missing)
+                    if (
+                        (not self._valid_ownership_int(snap_ts_v))
+                        or snap_ts_v != handle.turn_seq
+                        or (not self._valid_ownership_int(snap_cseq_v))
+                    ):
+                        return _val_fail("consume_epoch_or_turn_mismatch")
+                    cur_cas_v = (snap_ep, snap_ts_v, snap_cseq_v)
+                    if pinned_sched_cas[0] is None:
+                        pinned_sched_cas[0] = cur_cas_v
+                    elif pinned_sched_cas[0] != cur_cas_v:
+                        return _val_fail("consume_epoch_or_turn_mismatch")
+                    sched_cas_v = pinned_sched_cas[0]
                 active_code_now = str(getattr(sched_snap_v, "active_code", "") or "").strip()
                 if not active_code_now or active_code_now != handle.active_code:
                     return _val_fail("consume_outcome_seq")
@@ -5098,7 +6769,7 @@ class AgenticRtcGateway(Gateway):
                     else getattr(sched_snap_v, "last_motion_seq", _missing)
                 )
                 raw_m_seq = getattr(sched_snap_v, "motion_seq", _missing)
-                # guard / guard / CAG: Unconditionally enforce strict positive int sequence parity whenever
+                # guard / CAG: Unconditionally enforce strict positive int sequence parity whenever
                 # `handle.motion_seq > 0` (every CAG-backed handle!) OR any sequence/outcome attr is present!
                 if (
                     handle.motion_seq > 0
@@ -5134,7 +6805,7 @@ class AgenticRtcGateway(Gateway):
                     and raw_exact_outcome_seq == handle.motion_seq
                 )
             else:
-                # CAG R2 guard: A CAG-launched handle (`handle.motion_seq > 0`) MUST fail closed if CAG becomes disabled/unavailable before consume!
+                # CAG safety guard: A CAG-launched handle (`handle.motion_seq > 0`) MUST fail closed if CAG becomes disabled/unavailable before consume!
                 if handle.motion_seq > 0:
                     return _val_fail("consume_outcome_seq")
                 sched_ah_v: Dict[str, Optional[bool]] = {}
@@ -5229,7 +6900,7 @@ class AgenticRtcGateway(Gateway):
             elif not any(hv is True for hv in handle.arms_holding.values()) and post_holding is True:
                 return _val_fail("consume_holding")
             if handle.tcp_xyz is not None:
-                # CAG.2: On dual-arm setups, `handle.tcp_xyz` records the moving arm (e.g. `left`) while
+                # CAG: On dual-arm setups, `handle.tcp_xyz` records the moving arm (e.g. `left`) while
                 # `post_tcp` always aliases the default arm (`right`). Skip scalar comparison ONLY when
                 # `handle.tcp_xyz` is an exact arm-copy alias (`<= 1e-4m`) of an arm `ak` in `handle.arms_tcp`
                 # that stayed within `max_drift`, AND `post_tcp` (if present) is an exact arm-copy alias of `post_at`.
@@ -5250,7 +6921,7 @@ class AgenticRtcGateway(Gateway):
                 if not scalar_covered_by_arms:
                     if post_tcp is None or _xyz_dist_3(handle.tcp_xyz, post_tcp) > max_drift:
                         return _val_fail("consume_drift")
-            return post_info, active_code_now, (post_holding, post_tcp, dict(post_ah), dict(post_at))
+            return post_info, active_code_now, (post_holding, post_tcp, dict(post_ah), dict(post_at)), sched_cas_v
 
         try:
             # 1) Pre-drain validation
@@ -5300,7 +6971,7 @@ class AgenticRtcGateway(Gateway):
             post_drain_val = _validate_fresh_now()
             if post_drain_val is None:
                 return _reject_stale(last_val_reason[0] or "consume_closed_or_stopped")
-            post_info, active_code, post_norm = post_drain_val
+            post_info, active_code, post_norm, _post_sched_cas = post_drain_val
             post_holding, post_tcp, post_ah, post_at = post_norm
 
             actions = [c for c in raw_cands if c.kind == "action"]
@@ -5356,7 +7027,7 @@ class AgenticRtcGateway(Gateway):
             if not actions:
                 return _reject_stale("consume_insufficient_cands")
 
-            actions = self._run_ik_prescreen(actions)
+            actions = self._run_ik_prescreen(actions, strict_w86_ik=False)
             if not actions or all(isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False for c in actions):
                 return _reject_stale("consume_insufficient_cands")
 
@@ -5394,7 +7065,7 @@ class AgenticRtcGateway(Gateway):
                     val_now = _validate_fresh_now(expected_turn_seq=expected_live_turn_seq)
                     if val_now is None:
                         return last_val_reason[0] or "consume_precommit_drift"
-                    _fi, _fc, f_norm = val_now
+                    _fi, _fc, f_norm, _f_cas = val_now
                     f_holding, f_tcp, f_ah, f_at = f_norm
                     if f_holding != post_holding or f_ah != post_ah:
                         return "consume_precommit_drift"
@@ -5420,6 +7091,7 @@ class AgenticRtcGateway(Gateway):
                     saved_s=hs_saved_s,
                     expected_turn_seq=expected_live_turn_seq,
                     validate_fn=_validate_hs_still_fresh,
+                    cag_cas=pinned_sched_cas[0],
                 )
                 handed_off_ctx = True
                 return None, [hs_cand], hs_ctx
@@ -5440,6 +7112,7 @@ class AgenticRtcGateway(Gateway):
                     deadline=deadline,
                     allow_reject_none=True,
                     min_conf_for_accept=self._prefetch_min_conf,
+                    _strict_w86_ik=False,
                 )
             )
             if chosen is None:
@@ -5452,7 +7125,7 @@ class AgenticRtcGateway(Gateway):
             final_val = _validate_fresh_now()
             if final_val is None:
                 return _reject_stale(last_val_reason[0] or "consume_precommit_drift")
-            _final_info, _final_code, final_norm = final_val
+            _final_info, _final_code, final_norm, final_sched_cas = final_val
             final_holding, final_tcp, final_ah, final_at = final_norm
             max_drift_final = min(0.06, self._early_live_s2_max_tcp_drift_m)
             if final_holding != post_holding or final_ah != post_ah:
@@ -5479,19 +7152,33 @@ class AgenticRtcGateway(Gateway):
                     self._record_early_s2_reject("consume_closed_or_stopped", _locked=True)
                     return None, [], None
                 self._early_live_s2_consuming = None
-                self._early_live_s2_hits += 1
-                self._early_live_s2_wall_saved_s += saved_s
-            self._overlap_saved_s += saved_s
-            self._native_rtc_turns += 1
-            self._action_turns += 1
-            self._consec_perception_turns = 0
             usage = chosen.reply.usage or {}
-            self._total_prompt_tokens += int(usage.get("prompt", 0) or 0)
-            self._total_completion_tokens += int(usage.get("completion", 0) or 0)
+            e_ptok_i = int(usage.get("prompt", 0) or 0)
+            e_ctok_i = int(usage.get("completion", 0) or 0)
             ev = dict(chosen.event or {})
             ev["early_live_s2_hit"] = True
             ev["early_live_s2_saved_s"] = round(saved_s, 3)
-            self.log(ev)
+
+            def _apply_early_hit_counters() -> None:
+                with self._early_s2_lock:
+                    self._early_live_s2_hits += 1
+                    self._early_live_s2_wall_saved_s += saved_s
+                self._overlap_saved_s += saved_s
+                self._native_rtc_turns += 1
+                self._action_turns += 1
+                self._consec_perception_turns = 0
+                self._total_prompt_tokens += e_ptok_i
+                self._total_completion_tokens += e_ctok_i
+
+            if _cag_cas_out is not None and pinned_sched_cas[0] is not None:
+                _cag_cas_out.append(pinned_sched_cas[0])
+            if _accounting_out is not None:
+                _accounting_out.append(_apply_early_hit_counters)
+                if _log_out is not None:
+                    _log_out.append(ev)
+            else:
+                _apply_early_hit_counters()
+                self.log(ev)
             return chosen.reply, [], None
         finally:
             try:
@@ -5516,13 +7203,72 @@ class AgenticRtcGateway(Gateway):
         stop: Callable[[], bool] = lambda: False,
         tool_choice: str = "auto",
     ) -> Reply:
+        # CAG safety guard: Refcount `_in_live_ask_count` AND isolate per-invocation thread-local
+        # request overrides (`slow_thinking_effort_override`, `compaction_override`, `ctx_max_tokens_override`)
+        # so a same-thread reentrant `ask` can NEVER inherit an outer call's override!
+        prev_tl_st = getattr(self._thread_local, "slow_thinking_effort_override", None)
+        prev_tl_comp = getattr(self._thread_local, "compaction_override", None)
+        prev_tl_ctx = getattr(self._thread_local, "ctx_max_tokens_override", None)
+        self._thread_local.slow_thinking_effort_override = None
+        self._thread_local.compaction_override = None
+        self._thread_local.ctx_max_tokens_override = None
         with self._early_s2_lock:
+            self._in_live_ask_count += 1
             self._in_live_ask = True
         try:
             return self._ask_impl(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
         finally:
+            self._thread_local.slow_thinking_effort_override = prev_tl_st
+            self._thread_local.compaction_override = prev_tl_comp
+            self._thread_local.ctx_max_tokens_override = prev_tl_ctx
             with self._early_s2_lock:
-                self._in_live_ask = False
+                self._in_live_ask_count = max(0, self._in_live_ask_count - 1)
+                self._in_live_ask = self._in_live_ask_count > 0
+
+    def _pin_enabled_cag_cas(
+        self, *, expected_turn_seq: Optional[int] = None
+    ) -> Tuple[bool, Optional[Tuple[int, int, int]]]:
+        """CAG safety guard: Pin an enabled real CAG scheduler's `(hard_epoch, turn_seq, committed_seq)`
+        CAS tuple BEFORE speculative MC/prefetch selection, requiring exact `ts == expected_turn_seq` parity!"""
+        cag = self._cag_engine
+        if cag is None or not getattr(cag, "enabled", False):
+            return False, None
+        sched = getattr(cag, "scheduler", None)
+        if sched is None:
+            return True, None
+        has_state_lock = hasattr(sched, "_state_lock")
+        has_live_snap = hasattr(sched, "_live_snap")
+        if not (has_state_lock and has_live_snap):
+            # CAG safety guard: Reject enabled schedulers with partial atomic capabilities (e.g. `_live_snap` without
+            # `_state_lock`) or when CAG opt-in flags are enabled; preserve ONLY default-OFF legacy mock schedulers!
+            _cag_cfg_p = getattr(cag, "config", None)
+            _w86_cfg_p = bool(
+                getattr(_cag_cfg_p, "depth2_chain_enabled", False)
+                or getattr(_cag_cfg_p, "allow_planned_release_handoff", False)
+            )
+            if has_state_lock or has_live_snap or _w86_cfg_p:
+                return True, None
+            return False, None
+        with sched._state_lock:
+            snap = getattr(sched, "_live_snap", None)
+            armed = bool(getattr(sched, "armed", False))
+            closed = bool(getattr(sched, "_closed", False))
+            invalidated = bool(getattr(sched, "_context_invalidated", False))
+            if closed or invalidated:
+                return True, None
+            if snap is None:
+                return (armed or self._native_rtc_turns >= 1), None
+            he = getattr(snap, "hard_epoch", None)
+            ts = getattr(snap, "turn_seq", None)
+            cs = getattr(snap, "committed_seq", None)
+            if (
+                self._valid_ownership_int(he)
+                and self._valid_ownership_int(ts)
+                and self._valid_ownership_int(cs)
+                and (expected_turn_seq is None or (self._valid_ownership_int(expected_turn_seq) and ts == expected_turn_seq))
+            ):
+                return True, (he, ts, cs)
+            return True, None
 
     def _ask_impl(
         self,
@@ -5533,142 +7279,839 @@ class AgenticRtcGateway(Gateway):
         stop: Callable[[], bool] = lambda: False,
         tool_choice: str = "auto",
     ) -> Reply:
+        # CAG safety guard: Capture `ask_entry_turn_seq` BEFORE building local snapshots so a stalled
+        # ask can NEVER rebase onto a newer turn during snapshot construction, and fail fast on same-thread reentry!
+        cur_tid = threading.get_ident()
         with self._conv_lock:
-            self._last_messages = tuple(dict(m) for m in messages)
-            self._last_tools = tuple(dict(t) for t in (tools or []))
-            last_msgs_snap = self._last_messages
-            last_tools_snap = self._last_tools
-
-        task_txt = _extract_task(messages)
-
-        slow_thinking_active = False
-        if (
-            self._streamer is not None
-            and tools
-            and tool_choice != "none"
-            and not stop()
-            and hasattr(self._streamer, "consume_slow_thinking_request")
-        ):
-            try:
-                slow_thinking_active = bool(self._streamer.consume_slow_thinking_request())
-            except Exception:
-                slow_thinking_active = False
-
-        if slow_thinking_active:
-            self.cancel_early_live_s2("slow_thinking")
-            if self._cag_engine is not None and hasattr(self._cag_engine, "cancel_pre_arrival_s1"):
-                try:
-                    self._cag_engine.cancel_pre_arrival_s1("cancel_other")
-                except Exception as exc:
-                    logging.getLogger(__name__).warning("cancel_pre_arrival_s1(slow_thinking) failed (%s)", type(exc).__name__)
-            self._turn_seq += 1
-            if self._contingency_preparer is not None:
-                self._contingency_preparer.update_context(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_description=task_txt,
-                    turn_seq=self._turn_seq,
-                    active_reply_code="",
-                )
-            if self._streamer is not None:
-                self._streamer.cancel_draining()
-                self._streamer.clear_pool()
-                self._streamer.update_context(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_description=task_txt,
-                    turn_seq=self._turn_seq,
-                )
-            self._slow_thinking_turns += 1
-            prev_effort = self.reasoning_effort
-            t0 = time.monotonic()
-            try:
-                if self._slow_thinking_effort:
-                    self.reasoning_effort = self._slow_thinking_effort
-                reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
-            finally:
-                el_s = max(0.0, time.monotonic() - t0)
-                self.reasoning_effort = prev_effort
-                self._llm_race_wall_s += el_s
-            self._native_rtc_turns += 1
-            self._total_prompt_tokens += int((reply.usage or {}).get("prompt", 0) or 0)
-            self._total_completion_tokens += int((reply.usage or {}).get("completion", 0) or 0)
-            cls_slow = classify_reply(reply, history_env=_extract_history_bindings(messages))
-            if self._contingency_preparer is not None:
-                if hasattr(self._contingency_preparer, "reset_consec_hits"):
-                    self._contingency_preparer.reset_consec_hits()
-                self._contingency_preparer.update_context(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_description=task_txt,
-                    turn_seq=self._turn_seq,
-                    active_reply_code=cls_slow.code,
-                    s2_latency_s=el_s,
-                )
-                self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_slow, stop=stop)
-            if self._cag_engine is not None:
-                self._sync_cag_after_live_turn(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_txt=task_txt,
-                    cls_reply=cls_slow,
-                    el_s=el_s,
-                )
-            if self._streamer is not None:
-                self._streamer.update_context(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_description=task_txt,
-                    turn_seq=self._turn_seq,
-                    active_reply_code=cls_slow.code,
-                )
-            if cls_slow.kind == "action":
-                self._action_turns += 1
-                self._consec_perception_turns = 0
-            elif cls_slow.kind == "perception":
-                self._perception_turns += 1
-                self._consec_perception_turns += 1
-                self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
-            return reply
-
+            if self._cag_commit_owner_tid == cur_tid:
+                raise GatewayError("reentrant ask() during active CAG commit", "reentrant_commit")
+            if self._post_commit_owner_active:
+                raise GatewayError("concurrent post-commit owner active during ask admission", "superseded")
+            entry_ts_0 = self._turn_seq
+            entry_ep_0 = self._turn_epoch
+            prev_prov_tok = self._provisional_turn_token
+        if prev_prov_tok is not None:
+            # CAG safety guard: Verify stop & exact deadline viability (`1.0s` when parallel inference required,
+            # else `0.1s`) BEFORE superseding an active provisional turn AND recheck under commit lock right before
+            # `_rollback_turn_claim(prev_prov_tok)` so a stopped/non-viable ask can NEVER destroy a viable turn!
+            parallel_required_sup = bool(
+                self._k > 1
+                and tools
+                and tool_choice != "none"
+                and not bool(getattr(self._thread_local, "compaction_override", False))
+            )
+            min_rem_sup = 1.0 if parallel_required_sup else 0.1
+            if stop():
+                raise GatewayError("stopped while waiting for the model", "stopped")
+            if (not math.isfinite(deadline)) or (deadline - time.monotonic()) <= min_rem_sup:
+                raise GatewayError("not enough time before the episode deadline", "deadline")
+            # CAG safety guard: Hold commit lock across verification + rollback + post-rollback admission so if
+            # the provisional owner committed or changed before we rolled it back, we fail closed (`superseded`)
+            # instead of silently rebasing older messages onto a newly committed turn!
+            with self._acquire_cag_commit_lock():
+                if stop():
+                    raise GatewayError("stopped while waiting for the model", "stopped")
+                if (not math.isfinite(deadline)) or (deadline - time.monotonic()) <= min_rem_sup:
+                    raise GatewayError("not enough time before the episode deadline", "deadline")
+                with self._conv_lock:
+                    if self._post_commit_owner_active:
+                        raise GatewayError("concurrent post-commit owner active during ask admission", "superseded")
+                    still_same_prov = (
+                        self._provisional_turn_token == prev_prov_tok
+                        and self._turn_seq == entry_ts_0
+                        and self._turn_epoch == entry_ep_0
+                    )
+                if not still_same_prov:
+                    raise GatewayError("concurrent provisional turn changed before ask admission", "superseded")
+                self._rollback_turn_claim(prev_prov_tok)
+                with self._conv_lock:
+                    if self._provisional_turn_token is not None or self._post_commit_owner_active:
+                        raise GatewayError("concurrent provisional turn active during ask admission", "superseded")
+                    ask_entry_turn_seq = self._turn_seq
+                    ask_entry_turn_epoch = self._turn_epoch
+        else:
+            ask_entry_turn_seq = entry_ts_0
+            ask_entry_turn_epoch = entry_ep_0
+        # CAG safety guard: Reject already-stopped asks BEFORE entering the outer CAG cleanup `try/finally` scope so
+        # a stopped ask NEVER drops the current committed parent's Depth-2 chain without owning the turn!
+        if stop():
+            raise GatewayError("stopped while waiting for the model", "stopped")
+        last_msgs_snap = tuple(dict(m) for m in messages)
+        last_tools_snap = tuple(dict(t) for t in (tools or []))
         cag_head_start: List[_ClassifiedReply] = []
-        if (
-            self._cag_engine is not None
-            and getattr(self._cag_engine, "enabled", False)
-            and tools
-            and tool_choice != "none"
-            and not stop()
-        ):
-            cag_reply, cag_code, cag_source, cag_head_start = self._try_consume_cag(messages, deadline, stop=stop)
-            if cag_reply is not None:
-                from robodive_v3.contingency import _extract_code_summary, extract_structured_actions
+        cag_d2_handled = False
+        cag_d2_dropped_ok: List[bool] = []
+        cag_d2_drop_reason = "parent_not_committed"
+        try:
+            task_txt = _extract_task(messages)
 
-                self.cancel_early_live_s2("cag_hit")
-                self._turn_seq += 1
-                cell_idx = self._cag_engine.note_cell_committed(turn_seq=self._turn_seq, source=cag_source)
-                t_now = time.monotonic()
-                self._cag_engine.timeline.log_s0(
-                    event="cell",
-                    cell_idx=cell_idx,
-                    turn_seq=self._turn_seq,
-                    motion_seq=self._cag_engine.scheduler.latest_snapshot().motion_seq,
-                    op="cell",
-                    t_start=t_now,
-                    t_end=t_now,
-                    steps=0,
-                    source=cag_source,
+            slow_thinking_active = False
+            slow_claim_tok: Optional[Tuple[int, int]] = None
+            slow_turn_seq = 0
+            slow_claim_ep = 0
+            if (
+                self._streamer is not None
+                and tools
+                and tool_choice != "none"
+                and not stop()
+                and hasattr(self._streamer, "consume_slow_thinking_request")
+            ):
+                # CAG safety guard: Perform `consume_slow_thinking_request` AND provisional turn claim
+                # atomically within ONE single commit-lock acquisition so no concurrent ask can steal the turn!
+                try:
+                    with self._acquire_cag_commit_lock():
+                        with self._conv_lock:
+                            slow_req_ok = (
+                                self._provisional_turn_token is None
+                                and self._turn_seq == ask_entry_turn_seq
+                                and self._turn_epoch == ask_entry_turn_epoch
+                                and (not self._streamer_context_unsynced)
+                            )
+                        if slow_req_ok:
+                            try:
+                                slow_thinking_active = bool(self._streamer.consume_slow_thinking_request())
+                            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                raise
+                            except Exception:
+                                slow_thinking_active = False
+                        if slow_thinking_active:
+                            cag_d2_drop_reason = "live_s2_preempt"
+                            slow_turn_seq, slow_claim_ep = self._claim_next_turn_seq(
+                                ask_entry_turn_seq,
+                                expected_base_turn_epoch=ask_entry_turn_epoch,
+                                drop_d2_reason="live_s2_preempt",
+                                last_msgs_snap=last_msgs_snap,
+                                last_tools_snap=last_tools_snap,
+                                provisional=True,
+                                _commit_locked=True,
+                            )
+                            slow_claim_tok = (slow_turn_seq, slow_claim_ep)
+                            cag_d2_handled = True
+                            self.cancel_early_live_s2("slow_thinking")
+                            if self._cag_engine is not None and hasattr(self._cag_engine, "cancel_pre_arrival_s1"):
+                                try:
+                                    self._cag_engine.cancel_pre_arrival_s1("cancel_other")
+                                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                    raise
+                                except Exception as exc:
+                                    self._warn_safe("cancel_pre_arrival_s1(slow_thinking) failed (%s)", type(exc).__name__)
+                            _slow_init_prep_done = False
+                            _slow_init_st_done = False
+                            try:
+                                self._sync_preparer_context_isolated(
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    task_txt=task_txt,
+                                    turn_seq=slow_turn_seq,
+                                    active_code="",
+                                )
+                                _slow_init_prep_done = True
+                                self._sync_streamer_context_isolated(
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    task_txt=task_txt,
+                                    turn_seq=slow_turn_seq,
+                                    active_code="",
+                                    cancel_and_clear=True,
+                                )
+                                _slow_init_st_done = True
+                            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                if (not _slow_init_prep_done) and self._contingency_preparer is not None:
+                                    self._preparer_context_unsynced = True
+                                if (not _slow_init_st_done) and self._streamer is not None:
+                                    self._streamer_context_unsynced = True
+                                raise
+                except BaseException:
+                    if slow_claim_tok is not None:
+                        self._rollback_turn_claim(slow_claim_tok)
+                    raise
+
+            if slow_thinking_active:
+                try:
+                    prev_st_effort = getattr(self._thread_local, "slow_thinking_effort_override", None)
+                    t0 = time.monotonic()
+                    try:
+                        if self._slow_thinking_effort:
+                            self._thread_local.slow_thinking_effort_override = self._slow_thinking_effort
+                        reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+                    finally:
+                        el_s = max(0.0, time.monotonic() - t0)
+                        self._thread_local.slow_thinking_effort_override = prev_st_effort
+                    cls_slow = classify_reply(reply, history_env=_extract_history_bindings(messages))
+                    with self._acquire_cag_commit_lock():
+                        if stop():
+                            raise GatewayError("stopped while waiting for the model", "stopped")
+                        with self._conv_lock:
+                            if self._turn_seq != slow_turn_seq or self._turn_epoch != slow_claim_ep:
+                                raise GatewayError("stale slow-thinking turn superseded by newer commit", "superseded")
+                        # CAG safety guard: Pre-parse token counts, commit scheduler context,
+                        # invalidate scheduler if preparer/streamer fails, then mark committed & apply pure counters!
+                        try:
+                            slow_ptok = int((reply.usage or {}).get("prompt", 0) or 0)
+                        except (TypeError, ValueError, OverflowError):
+                            slow_ptok = 0
+                        try:
+                            slow_ctok = int((reply.usage or {}).get("completion", 0) or 0)
+                        except (TypeError, ValueError, OverflowError):
+                            slow_ctok = 0
+                        slow_owned_cag: Optional[Tuple[Optional[int], Optional[int], Optional[int]]] = None
+                        slow_cag_tel_cbs: List[Callable[[], None]] = []
+                        if self._cag_engine is not None:
+                            slow_owned_cag = self._sync_cag_after_live_turn(
+                                last_msgs_snap,
+                                last_tools_snap,
+                                task_txt=task_txt,
+                                cls_reply=cls_slow,
+                                el_s=el_s,
+                                turn_seq=slow_turn_seq,
+                                expected_turn_epoch=slow_claim_ep,
+                                _commit_locked=True,
+                                _post_commit_out=slow_cag_tel_cbs,
+                            )
+                        try:
+                            self._finalize_live_turn_atomic(
+                                slow_turn_seq,
+                                last_msgs_snap,
+                                last_tools_snap,
+                                claim_epoch=slow_claim_ep,
+                                owned_cag=slow_owned_cag,
+                                task_txt=task_txt,
+                                active_code=cls_slow.code,
+                            )
+                        except BaseException:
+                            if self._cag_engine is not None and slow_owned_cag is not None:
+                                self._invalidate_scheduler_if_owned(
+                                    self._get_cag_scheduler(),
+                                    "live_commit_aborted",
+                                    expected_hard_epoch=slow_owned_cag[0],
+                                    expected_turn_seq=slow_owned_cag[1],
+                                    expected_committed_seq=slow_owned_cag[2],
+                                )
+                            raise
+                        slow_claim_tok = None
+                        # CAG safety guard: Apply ALL pure committed counters (incl. `_llm_race_wall_s`)
+                        # IMMEDIATELY after finalization (before fallible telemetry/producer callbacks)!
+                        self._llm_race_wall_s += el_s
+                        self._slow_thinking_turns += 1
+                        self._native_rtc_turns += 1
+                        self._total_prompt_tokens += slow_ptok
+                        self._total_completion_tokens += slow_ctok
+                        if cls_slow.kind == "action":
+                            self._action_turns += 1
+                            self._consec_perception_turns = 0
+                        elif cls_slow.kind == "perception":
+                            self._perception_turns += 1
+                            self._consec_perception_turns += 1
+                            self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
+                        _slow_prep_done = False
+                        _slow_st_done = False
+                        try:
+                            for tel_cb in slow_cag_tel_cbs:
+                                tel_cb()
+                            self._sync_preparer_context_isolated(
+                                last_msgs_snap,
+                                last_tools_snap,
+                                task_txt=task_txt,
+                                turn_seq=slow_turn_seq,
+                                active_code=cls_slow.code,
+                                reset_consec=True,
+                                s2_latency_s=el_s,
+                            )
+                            _slow_prep_done = True
+                            if not self._preparer_context_unsynced:
+                                try:
+                                    self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_slow, stop=stop)
+                                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                    raise
+                                except Exception as exc_elms:
+                                    self._warn_safe("post-commit slow early launch mc failed (%s)", type(exc_elms).__name__)
+                            self._sync_streamer_context_isolated(
+                                last_msgs_snap,
+                                last_tools_snap,
+                                task_txt=task_txt,
+                                turn_seq=slow_turn_seq,
+                                active_code=cls_slow.code,
+                                cancel_and_clear=False,
+                            )
+                            _slow_st_done = True
+                        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                            if (not _slow_prep_done) and self._contingency_preparer is not None:
+                                self._preparer_context_unsynced = True
+                            if (not _slow_st_done) and self._streamer is not None:
+                                self._streamer_context_unsynced = True
+                            self._abort_post_commit_cancelled_locked(owned_cag=slow_owned_cag)
+                            raise
+                        else:
+                            with self._conv_lock:
+                                self._committed_context_delivered = True
+                        finally:
+                            with self._conv_lock:
+                                self._post_commit_owner_active = False
+                    return reply
+                except BaseException:
+                    if slow_claim_tok is not None:
+                        self._rollback_turn_claim(slow_claim_tok)
+                    raise
+
+            if (
+                self._cag_engine is not None
+                and getattr(self._cag_engine, "enabled", False)
+                and tools
+                and tool_choice != "none"
+                and not stop()
+            ):
+                cag_acct_cbs: List[Callable[[], None]] = []
+                cag_log_evs: List[Dict[str, Any]] = []
+                cag_sel_tseq: List[int] = []
+                cag_sel_he: List[int] = []
+                cag_sel_cseq: List[int] = []
+                (
+                    cag_reply,
+                    cag_code,
+                    cag_source,
+                    cag_head_start,
+                    chosen_cag_cand,
+                    chosen_cag_ws,
+                ) = self._try_consume_cag_with_meta(
+                    messages,
+                    deadline,
+                    stop=stop,
+                    _accounting_out=cag_acct_cbs,
+                    _log_out=cag_log_evs,
+                    _d2_dropped_ok_out=cag_d2_dropped_ok,
+                    _sel_turn_seq_out=cag_sel_tseq,
+                    _sel_hard_epoch_out=cag_sel_he,
+                    _sel_committed_seq_out=cag_sel_cseq,
+                    _expected_base_turn_seq=ask_entry_turn_seq,
+                    _expected_base_turn_epoch=ask_entry_turn_epoch,
                 )
-                self._cag_engine.scheduler.update_conversation_context(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_description=task_txt,
-                    turn_seq=self._turn_seq,
-                    active_code=cag_code,
-                    active_summary=_extract_code_summary(cag_code) if cag_code else "",
-                    active_actions=extract_structured_actions(cag_code) if cag_code else (),
-                    committed=True,
+                if cag_reply is not None:
+                    from robodive_v3.contingency import _extract_code_summary, extract_structured_actions
+
+                    # CAG safety guard: Serialize CAG commit under `_acquire_cag_commit_lock`,
+                    # verify `(turn_seq, turn_epoch)` & selection snapshot's exact `(hard_epoch, turn_seq, committed_seq)`!
+                    cag_stale_turn = False
+                    with self._acquire_cag_commit_lock():
+                        with self._conv_lock:
+                            cur_cag_ts = self._turn_seq
+                            cur_cag_ep = self._turn_epoch
+                        expected_sel_ts = cag_sel_tseq[0] if cag_sel_tseq else (ask_entry_turn_seq + 1)
+                        cag_hit_eng = self._cag_engine
+                        cag_hit_sched = self._get_cag_scheduler(cag_hit_eng)
+                        cag_sched_detached_c = bool(
+                            cag_hit_eng is None
+                            or not getattr(cag_hit_eng, "enabled", False)
+                            or cag_hit_sched is None
+                        )
+                        cur_sched_snap_c = None if cag_sched_detached_c else cag_hit_sched.latest_snapshot()
+                        # CAG safety guard: Require BOTH `_state_lock` AND `_live_snap` (fail closed whenever
+                        # CAG opt-in is active OR either attribute is missing on a real/partial scheduler — zero
+                        # non-atomic fallback; preserve legacy default-OFF `bf007c3` mock path ONLY when all CAG
+                        # features are OFF and scheduler is a plain mock without `_state_lock`/`_live_snap`!).
+                        _cag_cfg_c = getattr(cag_hit_eng, "config", None) if cag_hit_eng is not None else None
+                        cag_w86_optin_c = bool(
+                            getattr(_cag_cfg_c, "depth2_chain_enabled", False)
+                            or getattr(_cag_cfg_c, "allow_planned_release_handoff", False)
+                        )
+                        has_sched_lock_c = bool(cag_hit_sched is not None and hasattr(cag_hit_sched, "_state_lock"))
+                        has_live_snap_c = bool(cag_hit_sched is not None and hasattr(cag_hit_sched, "_live_snap"))
+                        is_real_sched_c = bool(has_sched_lock_c and has_live_snap_c)
+                        missing_atomic_cag_cap = (cag_w86_optin_c or has_sched_lock_c or has_live_snap_c) and (not is_real_sched_c)
+                        _attr_missing = object()
+                        cand_he_raw = (
+                            getattr(chosen_cag_cand, "hard_epoch", _attr_missing)
+                            if chosen_cag_cand is not None
+                            else _attr_missing
+                        )
+                        if cand_he_raw is _attr_missing:
+                            eff_cand_he = (cag_sel_he[0] if cag_sel_he else None) if (not is_real_sched_c) else None
+                        else:
+                            eff_cand_he = cand_he_raw if self._valid_ownership_int(cand_he_raw) else None
+                        sched_ts_raw = (
+                            getattr(cur_sched_snap_c, "turn_seq", _attr_missing)
+                            if cur_sched_snap_c is not None
+                            else _attr_missing
+                        )
+                        if sched_ts_raw is _attr_missing:
+                            sched_ts_ok = not is_real_sched_c
+                        else:
+                            sched_ts_ok = self._valid_ownership_int(sched_ts_raw) and (sched_ts_raw == cur_cag_ts)
+                        cand_ts_raw = (
+                            getattr(chosen_cag_cand, "turn_seq", _attr_missing)
+                            if chosen_cag_cand is not None
+                            else _attr_missing
+                        )
+                        next_cand_ts = cur_cag_ts + 1
+                        if cand_ts_raw is _attr_missing:
+                            cand_ts_ok = not is_real_sched_c
+                        elif type(cand_ts_raw) is not int or cand_ts_raw <= 0:
+                            cand_ts_ok = False
+                        elif cag_hit_eng is not None and hasattr(cag_hit_eng, "_cand_turn_provenance_ok"):
+                            cand_ts_ok = bool(cag_hit_eng._cand_turn_provenance_ok(chosen_cag_cand, next_cand_ts))
+                        else:
+                            cand_ts_ok = cand_ts_raw in (cur_cag_ts, next_cand_ts)
+                        # CAG safety guard: On real schedulers, require exact nonnegative `int` selection
+                        # `committed_seq` parity so no intervening context replacement can be silently overwritten!
+                        eff_sel_cseq: Optional[int] = cag_sel_cseq[0] if cag_sel_cseq else None
+                        cur_cseq_c = getattr(cur_sched_snap_c, "committed_seq", None) if cur_sched_snap_c is not None else None
+                        sel_cseq_ok = (not is_real_sched_c) or (
+                            self._valid_ownership_int(eff_sel_cseq)
+                            and cur_sched_snap_c is not None
+                            and self._valid_ownership_int(cur_cseq_c)
+                            and cur_cseq_c == eff_sel_cseq
+                        )
+                        snap_he_raw_c = (
+                            getattr(cur_sched_snap_c, "hard_epoch", _attr_missing)
+                            if cur_sched_snap_c is not None
+                            else _attr_missing
+                        )
+                        legacy_no_he_c = (
+                            (not is_real_sched_c)
+                            and (not cag_w86_optin_c)
+                            and (cand_he_raw is _attr_missing)
+                            and (snap_he_raw_c is _attr_missing)
+                        )
+                        he_mismatch_c = (not legacy_no_he_c) and (
+                            (not self._valid_ownership_int(eff_cand_he))
+                            or (not self._valid_ownership_int(snap_he_raw_c))
+                            or snap_he_raw_c != eff_cand_he
+                        )
+                        sel_he_ok = (not is_real_sched_c) or (
+                            bool(cag_sel_he)
+                            and self._valid_ownership_int(eff_cand_he)
+                            and self._valid_ownership_int(cag_sel_he[0])
+                            and eff_cand_he == cag_sel_he[0]
+                        )
+                        sched_invalid_or_he = (
+                            cag_sched_detached_c
+                            or missing_atomic_cag_cap
+                            or cur_sched_snap_c is None
+                            or bool(getattr(cag_hit_sched, "_context_invalidated", False))
+                            or he_mismatch_c
+                            or (not sel_he_ok)
+                            or (not sched_ts_ok)
+                            or (not cand_ts_ok)
+                            or (not sel_cseq_ok)
+                        )
+                        if stop():
+                            cag_d2_handled = True
+                            raise GatewayError("stopped while waiting for the model", "stopped")
+                        if expected_sel_ts != cur_cag_ts + 1 or cur_cag_ep != ask_entry_turn_epoch:
+                            cag_stale_turn = True
+                            cag_d2_handled = True
+                        elif sched_invalid_or_he:
+                            cag_stale_turn = True
+                            cag_d2_handled = False
+                        else:
+                            next_turn_seq = cur_cag_ts + 1
+                            snap_committed_cag: Any = None
+                            verified_cag_owned: Optional[Tuple[int, int, int]] = None
+                            cag_committed_ok = False
+                            try:
+                                ucc_kw: Dict[str, Any] = {
+                                    "task_description": task_txt,
+                                    "turn_seq": next_turn_seq,
+                                    "active_code": cag_code,
+                                    "active_summary": _extract_code_summary(cag_code) if cag_code else "",
+                                    "active_actions": extract_structured_actions(cag_code) if cag_code else (),
+                                    "committed": True,
+                                }
+                                # CAG safety guard: For real schedulers (`_state_lock` present), NEVER degrade silently
+                                # to an unconditional write — require atomic `(expected_hard_epoch, expected_turn_seq, expected_committed_seq)`
+                                # anchored to the SELECTION snapshot's `committed_seq`!
+                                if is_real_sched_c:
+                                    if (
+                                        eff_sel_cseq is None
+                                        or _callable_accepts_kwarg(
+                                            cag_hit_sched.update_conversation_context, "expected_hard_epoch"
+                                        )
+                                        is not True
+                                        or _callable_accepts_kwarg(
+                                            cag_hit_sched.update_conversation_context, "expected_turn_seq"
+                                        )
+                                        is not True
+                                        or _callable_accepts_kwarg(
+                                            cag_hit_sched.update_conversation_context, "expected_committed_seq"
+                                        )
+                                        is not True
+                                    ):
+                                        cag_stale_turn = True
+                                        cag_d2_handled = False
+                                        snap_committed_cag = None
+                                    else:
+                                        ucc_kw["expected_hard_epoch"] = int(eff_cand_he)
+                                        ucc_kw["expected_turn_seq"] = int(cur_cag_ts)
+                                        ucc_kw["expected_committed_seq"] = int(eff_sel_cseq)
+                                        snap_committed_cag = cag_hit_sched.update_conversation_context(
+                                            last_msgs_snap,
+                                            last_tools_snap,
+                                            **ucc_kw,
+                                        )
+                                else:
+                                    snap_committed_cag = cag_hit_sched.update_conversation_context(
+                                        last_msgs_snap,
+                                        last_tools_snap,
+                                        **ucc_kw,
+                                    )
+                                if is_real_sched_c and snap_committed_cag is None:
+                                    cag_stale_turn = True
+                                    cag_d2_handled = False
+                                else:
+                                    # CAG safety guard: Validate exact `type(v) is int` (no bool/str/float/None coercion) on `snap_committed_cag`!
+                                    sc_he = (
+                                        getattr(snap_committed_cag, "hard_epoch", None)
+                                        if snap_committed_cag is not None
+                                        else None
+                                    )
+                                    sc_ts = (
+                                        getattr(snap_committed_cag, "turn_seq", None)
+                                        if snap_committed_cag is not None
+                                        else None
+                                    )
+                                    sc_cseq = (
+                                        getattr(snap_committed_cag, "committed_seq", None)
+                                        if snap_committed_cag is not None
+                                        else None
+                                    )
+                                    if is_real_sched_c and (
+                                        (not self._valid_ownership_int(sc_he))
+                                        or (not self._valid_ownership_int(sc_ts))
+                                        or (not self._valid_ownership_int(sc_cseq))
+                                        or sc_he != eff_cand_he
+                                        or sc_ts != next_turn_seq
+                                    ):
+                                        cag_d2_drop_reason = "parent_epoch_or_turn"
+                                        raise GatewayError("CAG commit returned malformed scheduler metadata", "superseded")
+                                    # CAG safety guard: Record verified ownership tuple ONLY after all returned metadata
+                                    # & expected ownership checks pass so abort invalidation NEVER touches a rejected turn!
+                                    if (
+                                        self._valid_ownership_int(sc_he)
+                                        and self._valid_ownership_int(sc_ts)
+                                        and self._valid_ownership_int(sc_cseq)
+                                        and (eff_cand_he is None or sc_he == eff_cand_he)
+                                        and sc_ts == next_turn_seq
+                                    ):
+                                        verified_cag_owned = (sc_he, sc_ts, sc_cseq)
+                                    self.cancel_early_live_s2("cag_hit")
+                                    cag_nc_kw: Dict[str, Any] = {"turn_seq": next_turn_seq, "source": cag_source}
+                                    if (
+                                        type(eff_cand_he) is int
+                                        and _callable_accepts_kwarg(
+                                            cag_hit_eng.note_cell_committed, "expected_hard_epoch"
+                                        )
+                                        is True
+                                    ):
+                                        cag_nc_kw["expected_hard_epoch"] = eff_cand_he
+                                    if (
+                                        type(sc_cseq) is int
+                                        and sc_cseq >= 0
+                                        and _callable_accepts_kwarg(
+                                            cag_hit_eng.note_cell_committed, "expected_committed_seq"
+                                        )
+                                        is True
+                                    ):
+                                        cag_nc_kw["expected_committed_seq"] = sc_cseq
+                                    cell_idx = cag_hit_eng.note_cell_committed(**cag_nc_kw)
+                                    # CAG safety guard: Stage CAG-hit timeline emission and revalidate scheduler
+                                    # attachment after callbacks so mid-call detachment fails closed without AttributeError!
+                                    cag_tl_t_now = time.monotonic()
+                                    _cag_hit_attached = (
+                                        self._cag_engine is cag_hit_eng
+                                        and getattr(cag_hit_eng, "enabled", False)
+                                        and self._get_cag_scheduler(cag_hit_eng) is cag_hit_sched
+                                    )
+                                    cag_tl_snap_m = (
+                                        snap_committed_cag
+                                        if snap_committed_cag is not None
+                                        else (cag_hit_sched.latest_snapshot() if _cag_hit_attached else None)
+                                    )
+                                    _raw_tl_mseq = getattr(cag_tl_snap_m, "motion_seq", 0)
+                                    cag_tl_mseq = _raw_tl_mseq if type(_raw_tl_mseq) is int else 0
+                                    cag_tl_cell_idx = cell_idx
+                                    # CAG safety guard: Re-verify scheduler attachment & epoch/turn/committed_seq
+                                    # with exact `type(v) is int` checks AFTER post-commit callbacks!
+                                    if is_real_sched_c:
+                                        if not _cag_hit_attached:
+                                            cag_d2_drop_reason = "parent_epoch_or_turn"
+                                            raise GatewayError("CAG commit invalidated concurrently before return", "superseded")
+                                        mid_snap_c = cag_hit_sched.latest_snapshot()
+                                        mid_he_c = getattr(mid_snap_c, "hard_epoch", None) if mid_snap_c is not None else None
+                                        mid_ts_c = getattr(mid_snap_c, "turn_seq", None) if mid_snap_c is not None else None
+                                        mid_cseq_c = getattr(mid_snap_c, "committed_seq", None) if mid_snap_c is not None else None
+                                        if (
+                                            mid_snap_c is None
+                                            or bool(getattr(cag_hit_sched, "_closed", False))
+                                            or bool(getattr(cag_hit_sched, "_context_invalidated", False))
+                                            or type(mid_he_c) is not int
+                                            or type(mid_ts_c) is not int
+                                            or type(mid_cseq_c) is not int
+                                            or mid_he_c != eff_cand_he
+                                            or mid_ts_c != next_turn_seq
+                                            or mid_cseq_c != sc_cseq
+                                        ):
+                                            cag_d2_drop_reason = "parent_epoch_or_turn"
+                                            raise GatewayError("CAG commit invalidated concurrently before return", "superseded")
+                                    cag_d2_commit_ok = False
+                                    if hasattr(self._cag_engine, "on_cag_turn_committed"):
+                                        try:
+                                            oc_kw: Dict[str, Any] = {
+                                                "turn_seq": next_turn_seq,
+                                                "wall_saved_s": chosen_cag_ws,
+                                            }
+                                            if (
+                                                type(eff_cand_he) is int
+                                                and _callable_accepts_kwarg(
+                                                    self._cag_engine.on_cag_turn_committed, "expected_hard_epoch"
+                                                )
+                                                is True
+                                            ):
+                                                oc_kw["expected_hard_epoch"] = eff_cand_he
+                                            if (
+                                                type(sc_cseq) is int
+                                                and sc_cseq >= 0
+                                                and _callable_accepts_kwarg(
+                                                    self._cag_engine.on_cag_turn_committed, "expected_committed_seq"
+                                                )
+                                                is True
+                                            ):
+                                                oc_kw["expected_committed_seq"] = sc_cseq
+                                            self._cag_engine.on_cag_turn_committed(chosen_cag_cand, **oc_kw)
+                                            cag_d2_handled = True
+                                            cag_d2_commit_ok = True
+                                        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                            cag_d2_drop_reason = "parent_exception"
+                                            raise
+                                        except Exception as exc:
+                                            self._warn_safe("on_cag_turn_committed failed (%s)", type(exc).__name__)
+                                            cag_d2_drop_reason = "parent_exception"
+                                            if hasattr(self._cag_engine, "drop_depth2"):
+                                                try:
+                                                    self._cag_engine.drop_depth2("parent_exception")
+                                                    cag_d2_dropped_ok.append(True)
+                                                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                                    raise
+                                                except Exception as exc_d2:
+                                                    self._warn_safe("drop_depth2(commit_err) failed (%s)", type(exc_d2).__name__)
+                                                    raise GatewayError(
+                                                        "Depth-2 cleanup failed after CAG commit error", "superseded"
+                                                    ) from exc_d2
+                                            else:
+                                                raise GatewayError(
+                                                    "Depth-2 commit failed with no drop_depth2 fallback", "superseded"
+                                                ) from exc
+                                    elif hasattr(self._cag_engine, "drop_depth2"):
+                                        # CAG safety guard: Engines implementing `drop_depth2` without
+                                        # `on_cag_turn_committed` MUST confirm Depth-2 drop BEFORE `_turn_seq` advances!
+                                        try:
+                                            self._cag_engine.drop_depth2("parent_not_committed")
+                                            cag_d2_handled = True
+                                            cag_d2_dropped_ok.append(True)
+                                        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                            cag_d2_drop_reason = "parent_exception"
+                                            raise
+                                        except Exception as exc_d2:
+                                            self._warn_safe("drop_depth2(no_commit_hook) failed (%s)", type(exc_d2).__name__)
+                                            cag_d2_drop_reason = "parent_exception"
+                                            raise GatewayError(
+                                                "Depth-2 cleanup failed on CAG commit", "superseded"
+                                            ) from exc_d2
+                                    # CAG safety guard: Pre-convert metadata BEFORE atomic commit, then verify final
+                                    # scheduler state AND commit gateway turn ATOMICALLY inside `_state_lock -> _conv_lock`
+                                    # so `invalidate_hard` can NEVER race the final commit!
+                                    exec_rid_c = (
+                                        str(chosen_cag_cand.req_id)
+                                        if (cag_d2_commit_ok and chosen_cag_cand is not None)
+                                        else None
+                                    )
+                                    exec_he_c = (
+                                        sc_he
+                                        if (cag_d2_commit_ok and type(sc_he) is int and sc_he >= 0)
+                                        else None
+                                    )
+                                    if is_real_sched_c:
+                                        if (
+                                            self._cag_engine is not cag_hit_eng
+                                            or not getattr(cag_hit_eng, "enabled", False)
+                                            or self._get_cag_scheduler(cag_hit_eng) is not cag_hit_sched
+                                        ):
+                                            cag_d2_drop_reason = "parent_epoch_or_turn"
+                                            cag_d2_handled = False
+                                            raise GatewayError("CAG commit invalidated concurrently before return", "superseded")
+                                        with cag_hit_sched._state_lock:
+                                            fin_snap_c = cag_hit_sched._live_snap
+                                            fin_he_c = getattr(fin_snap_c, "hard_epoch", None) if fin_snap_c is not None else None
+                                            fin_ts_c = getattr(fin_snap_c, "turn_seq", None) if fin_snap_c is not None else None
+                                            fin_cseq_c = getattr(fin_snap_c, "committed_seq", None) if fin_snap_c is not None else None
+                                            if (
+                                                fin_snap_c is None
+                                                or bool(getattr(cag_hit_sched, "_closed", False))
+                                                or bool(getattr(cag_hit_sched, "_context_invalidated", False))
+                                                or type(fin_he_c) is not int
+                                                or type(fin_ts_c) is not int
+                                                or type(fin_cseq_c) is not int
+                                                or fin_he_c != eff_cand_he
+                                                or fin_ts_c != next_turn_seq
+                                                or fin_cseq_c != sc_cseq
+                                            ):
+                                                cag_d2_drop_reason = "parent_epoch_or_turn"
+                                                cag_d2_handled = False
+                                                raise GatewayError("CAG commit invalidated concurrently before return", "superseded")
+                                            with self._conv_lock:
+                                                self._turn_seq = next_turn_seq
+                                                self._last_messages = last_msgs_snap
+                                                self._last_tools = last_tools_snap
+                                                self._last_executed_cag_req_id = exec_rid_c
+                                                self._last_executed_cag_turn_seq = next_turn_seq
+                                                self._last_executed_cag_hard_epoch = exec_he_c
+                                                self._mark_turn_committed_locked(
+                                                    next_turn_seq,
+                                                    last_msgs_snap,
+                                                    last_tools_snap,
+                                                    task_txt=task_txt,
+                                                    active_code=cag_code,
+                                                )
+                                    else:
+                                        # Pure legacy default-OFF mock scheduler path (neither `_state_lock` nor `_live_snap`
+                                        # nor CAG opt-in active): preserve exact `bf007c3` mock behavior.
+                                        with self._conv_lock:
+                                            self._turn_seq = next_turn_seq
+                                            self._last_messages = last_msgs_snap
+                                            self._last_tools = last_tools_snap
+                                            self._last_executed_cag_req_id = exec_rid_c
+                                            self._last_executed_cag_turn_seq = next_turn_seq
+                                            self._last_executed_cag_hard_epoch = exec_he_c
+                                            self._mark_turn_committed_locked(
+                                                next_turn_seq,
+                                                last_msgs_snap,
+                                                last_tools_snap,
+                                                task_txt=task_txt,
+                                                active_code=cag_code,
+                                            )
+                                    cag_committed_ok = True
+                            except BaseException:
+                                if verified_cag_owned is not None:
+                                    self._invalidate_scheduler_if_owned(
+                                        cag_hit_sched,
+                                        "cag_commit_aborted",
+                                        expected_hard_epoch=verified_cag_owned[0],
+                                        expected_turn_seq=verified_cag_owned[1],
+                                        expected_committed_seq=verified_cag_owned[2],
+                                    )
+                                raise
+                            if cag_committed_ok:
+                                # CAG safety guard: Apply pure committed counters FIRST, then telemetry/logs and
+                                # coexisting producer syncs (marking any unfinished producer unsynced on CancelledError)!
+                                for acct_cb in cag_acct_cbs:
+                                    acct_cb()
+                                _cag_prep_done = False
+                                _cag_st_done = False
+                                try:
+                                    try:
+                                        self._cag_engine.timeline.log_s0(
+                                            event="cell",
+                                            cell_idx=cag_tl_cell_idx,
+                                            turn_seq=next_turn_seq,
+                                            motion_seq=cag_tl_mseq,
+                                            op="cell",
+                                            t_start=cag_tl_t_now,
+                                            t_end=cag_tl_t_now,
+                                            steps=0,
+                                            source=cag_source,
+                                        )
+                                    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                        raise
+                                    except Exception as exc_tl:
+                                        self._warn_safe("cag post-commit timeline failed (%s)", type(exc_tl).__name__)
+                                    for lev in cag_log_evs:
+                                        try:
+                                            self.log(lev)
+                                        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                            raise
+                                        except Exception as exc_log:
+                                            self._warn_safe("cag post-commit log failed (%s)", type(exc_log).__name__)
+                                    self._sync_preparer_context_isolated(
+                                        last_msgs_snap,
+                                        last_tools_snap,
+                                        task_txt=task_txt,
+                                        turn_seq=next_turn_seq,
+                                        active_code=cag_code,
+                                        invalidate_first=True,
+                                    )
+                                    _cag_prep_done = True
+                                    self._sync_streamer_context_isolated(
+                                        last_msgs_snap,
+                                        last_tools_snap,
+                                        task_txt=task_txt,
+                                        turn_seq=next_turn_seq,
+                                        active_code=cag_code,
+                                        cancel_and_clear=True,
+                                    )
+                                    _cag_st_done = True
+                                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                    if (not _cag_prep_done) and self._contingency_preparer is not None:
+                                        self._preparer_context_unsynced = True
+                                    if (not _cag_st_done) and self._streamer is not None:
+                                        self._streamer_context_unsynced = True
+                                    # CAG safety guard: Reply was not delivered — independently clear
+                                    # committed parent identity, drop Depth-2, AND invalidate scheduler & producers in
+                                    # `finally:` so even `drop_depth2` raising `CancelledError` never skips cleanup!
+                                    cag_owned_tuple: Optional[Tuple[Optional[int], Optional[int], Optional[int]]] = (
+                                        verified_cag_owned
+                                    )
+                                    try:
+                                        try:
+                                            with self._conv_lock:
+                                                if (
+                                                    self._turn_seq == next_turn_seq
+                                                    and self._last_executed_cag_turn_seq == next_turn_seq
+                                                    and self._last_executed_cag_req_id == exec_rid_c
+                                                ):
+                                                    self._last_executed_cag_req_id = None
+                                                    self._last_executed_cag_hard_epoch = None
+                                                    self._committed_last_cag_req_id = None
+                                                    self._committed_last_cag_hard_epoch = None
+                                        except Exception:
+                                            pass
+                                        if hasattr(self._cag_engine, "drop_depth2"):
+                                            try:
+                                                self._cag_engine.drop_depth2("parent_exception")
+                                            except Exception:
+                                                pass
+                                    finally:
+                                        self._abort_post_commit_cancelled_locked(
+                                            owned_cag=cag_owned_tuple,
+                                            reason="cag_commit_aborted",
+                                        )
+                                    raise
+                                else:
+                                    with self._conv_lock:
+                                        self._committed_context_delivered = True
+                                finally:
+                                    with self._conv_lock:
+                                        self._post_commit_owner_active = False
+                                return cag_reply
+                    if cag_stale_turn:
+                        # CAG safety guard: A newer concurrent turn already committed; NEVER fall through with stale
+                        # messages to increment `_turn_seq` and drop the newer turn's Depth-2 chain!
+                        raise GatewayError("stale concurrent CAG turn superseded by newer commit", "superseded")
+                # CAG safety guard: Relinquish outer cleanup ownership ONLY if inner `drop_depth2` explicitly succeeded!
+                if cag_d2_dropped_ok:
+                    cag_d2_handled = True
+        except BaseException:
+            cag_d2_drop_reason = "parent_exception"
+            raise
+        finally:
+            if (
+                (not cag_d2_handled)
+                and (not cag_d2_dropped_ok)
+                and self._cag_engine is not None
+                and hasattr(self._cag_engine, "drop_depth2")
+            ):
+                self._drop_depth2_if_turn_current(
+                    cag_d2_drop_reason,
+                    expected_turn_seq=ask_entry_turn_seq,
+                    expected_turn_epoch=ask_entry_turn_epoch,
                 )
-                return cag_reply
 
         mc_head_start: List[_ClassifiedReply] = list(cag_head_start)
         if (
@@ -5678,62 +8121,296 @@ class AgenticRtcGateway(Gateway):
             and tool_choice != "none"
             and not stop()
         ):
-            mc_reply, mc_code, mc_head_start = self._try_consume_contingency(messages, deadline, stop=stop)
-            if mc_reply is not None:
-                self.cancel_early_live_s2("mc_hit")
-                self._turn_seq += 1
-                self._contingency_preparer.update_context(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_description=task_txt,
-                    turn_seq=self._turn_seq,
-                    active_reply_code=mc_code,
-                )
-                self._maybe_early_launch_mc(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_txt,
-                    classify_reply(mc_reply, history_env=_extract_history_bindings(messages)),
+            # CAG safety guard: Pin enabled real CAG scheduler ownership CAS tuple (matching `ask_entry_turn_seq`)
+            # BEFORE MC selection and propagate onto reusable MC head-start candidates!
+            mc_need_cag_cas, mc_cag_cas = self._pin_enabled_cag_cas(expected_turn_seq=ask_entry_turn_seq)
+            if not (mc_need_cag_cas and mc_cag_cas is None):
+                mc_acct_cbs: List[Callable[[], None]] = []
+                mc_log_evs: List[Dict[str, Any]] = []
+                mc_reply, mc_code, cont_head_start = self._try_consume_contingency(
+                    messages,
+                    deadline,
                     stop=stop,
+                    _accounting_out=mc_acct_cbs,
+                    _log_out=mc_log_evs,
+                    _expected_turn_seq=ask_entry_turn_seq,
+                    _expected_turn_epoch=ask_entry_turn_epoch,
                 )
-                if self._streamer is not None:
-                    self._streamer.cancel_draining()
-                    self._streamer.clear_pool()
-                    self._streamer.update_context(
-                        last_msgs_snap,
-                        last_tools_snap,
-                        task_description=task_txt,
-                        turn_seq=self._turn_seq,
-                        active_reply_code=mc_code,
-                    )
-                return mc_reply
+                if cont_head_start:
+                    if mc_cag_cas is not None:
+                        for _hc_m in cont_head_start:
+                            _hc_m.event["cag_hard_epoch"] = mc_cag_cas[0]
+                            _hc_m.event["cag_turn_seq"] = mc_cag_cas[1]
+                            _hc_m.event["cag_committed_seq"] = mc_cag_cas[2]
+                    mc_head_start.extend(cont_head_start)
+                if mc_reply is not None:
+                    req_mc_he = mc_cag_cas[0] if mc_cag_cas is not None else None
+                    req_mc_ts = mc_cag_cas[1] if mc_cag_cas is not None else None
+                    req_mc_cseq = mc_cag_cas[2] if mc_cag_cas is not None else None
+                    cls_mc = classify_reply(mc_reply, history_env=_extract_history_bindings(messages))
+                    mc_claim_tok: Optional[Tuple[int, int]] = None
+                    try:
+                        with self._acquire_cag_commit_lock():
+                            if stop():
+                                raise GatewayError("stopped while waiting for the model", "stopped")
+                            mc_turn_seq, mc_claim_ep = self._claim_next_turn_seq(
+                                ask_entry_turn_seq,
+                                expected_base_turn_epoch=ask_entry_turn_epoch,
+                                drop_d2_reason="parent_not_committed",
+                                last_msgs_snap=last_msgs_snap,
+                                last_tools_snap=last_tools_snap,
+                                provisional=True,
+                                _commit_locked=True,
+                            )
+                            mc_claim_tok = (mc_turn_seq, mc_claim_ep)
+                            self.cancel_early_live_s2("mc_hit")
+                            # CAG safety guard: Enforce pinned CAG CAS ownership on MC-hit & commit atomically!
+                            mc_owned_cag: Optional[Tuple[Optional[int], Optional[int], Optional[int]]] = None
+                            mc_cag_tel_cbs: List[Callable[[], None]] = []
+                            if self._cag_engine is not None:
+                                mc_owned_cag = self._sync_cag_after_live_turn(
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    task_txt=task_txt,
+                                    cls_reply=cls_mc,
+                                    el_s=0.0,
+                                    turn_seq=mc_turn_seq,
+                                    expected_turn_epoch=mc_claim_ep,
+                                    expected_hard_epoch=req_mc_he,
+                                    expected_turn_seq=req_mc_ts,
+                                    expected_committed_seq=req_mc_cseq,
+                                    source="mc_hit",
+                                    record_latency=False,
+                                    _commit_locked=True,
+                                    _post_commit_out=mc_cag_tel_cbs,
+                                )
+                            try:
+                                self._finalize_live_turn_atomic(
+                                    mc_turn_seq,
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    claim_epoch=mc_claim_ep,
+                                    owned_cag=mc_owned_cag,
+                                    req_cag_he=req_mc_he,
+                                    task_txt=task_txt,
+                                    active_code=mc_code,
+                                )
+                            except BaseException:
+                                if self._cag_engine is not None and mc_owned_cag is not None:
+                                    self._invalidate_scheduler_if_owned(
+                                        self._get_cag_scheduler(),
+                                        "live_commit_aborted",
+                                        expected_hard_epoch=mc_owned_cag[0],
+                                        expected_turn_seq=mc_owned_cag[1],
+                                        expected_committed_seq=mc_owned_cag[2],
+                                    )
+                                raise
+                            mc_claim_tok = None
+                            # CAG safety guard: Apply pure committed counters BEFORE fallible telemetry/producer callbacks!
+                            for acct_cb in mc_acct_cbs:
+                                acct_cb()
+                            _mc_prep_done = False
+                            _mc_st_done = False
+                            try:
+                                for tel_cb in mc_cag_tel_cbs:
+                                    tel_cb()
+                                for lev_m in mc_log_evs:
+                                    try:
+                                        self.log(lev_m)
+                                    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                        raise
+                                    except Exception as exc_lm:
+                                        self._warn_safe("mc post-commit log failed (%s)", type(exc_lm).__name__)
+                                # CAG safety guard: Isolate each post-commit producer callback independently so no ordinary
+                                # exception can drop delivery of an already-committed reply!
+                                self._sync_preparer_context_isolated(
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    task_txt=task_txt,
+                                    turn_seq=mc_turn_seq,
+                                    active_code=mc_code,
+                                )
+                                _mc_prep_done = True
+                                if not self._preparer_context_unsynced:
+                                    try:
+                                        self._maybe_early_launch_mc(
+                                            last_msgs_snap,
+                                            last_tools_snap,
+                                            task_txt,
+                                            cls_mc,
+                                            stop=stop,
+                                        )
+                                    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                        raise
+                                    except Exception as exc_elmc:
+                                        self._warn_safe("post-commit early launch mc failed (%s)", type(exc_elmc).__name__)
+                                self._sync_streamer_context_isolated(
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    task_txt=task_txt,
+                                    turn_seq=mc_turn_seq,
+                                    active_code=mc_code,
+                                    cancel_and_clear=True,
+                                )
+                                _mc_st_done = True
+                            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                if (not _mc_prep_done) and self._contingency_preparer is not None:
+                                    self._preparer_context_unsynced = True
+                                if (not _mc_st_done) and self._streamer is not None:
+                                    self._streamer_context_unsynced = True
+                                self._abort_post_commit_cancelled_locked(owned_cag=mc_owned_cag)
+                                raise
+                            else:
+                                with self._conv_lock:
+                                    self._committed_context_delivered = True
+                            finally:
+                                with self._conv_lock:
+                                    self._post_commit_owner_active = False
+                        return mc_reply
+                    except BaseException:
+                        if mc_claim_tok is not None:
+                            self._rollback_turn_claim(mc_claim_tok)
+                        raise
 
         head_start_actions: List[_ClassifiedReply] = list(mc_head_start)
         if (self._streamer is not None or self._prefetch_selector_fn is not None) and tools and tool_choice != "none" and not stop():
-            prefetched, pf_head_start = self._try_consume_prefetch(messages, deadline, stop=stop)
-            if prefetched is not None:
-                self.cancel_early_live_s2("prefetch_hit")
-                self._turn_seq += 1
-                pf_code = classify_reply(prefetched).code
-                if self._streamer is not None:
-                    self._streamer.update_context(
-                        last_msgs_snap,
-                        last_tools_snap,
-                        task_description=task_txt,
-                        turn_seq=self._turn_seq,
-                        active_reply_code=pf_code,
-                    )
-                if self._contingency_preparer is not None:
-                    self._contingency_preparer.update_context(
-                        last_msgs_snap,
-                        last_tools_snap,
-                        task_description=task_txt,
-                        turn_seq=self._turn_seq,
-                        active_reply_code=pf_code,
-                    )
-                return prefetched
-            if pf_head_start:
-                head_start_actions.extend(pf_head_start)
+            # CAG safety guard: Pin enabled real CAG scheduler ownership CAS tuple (matching `ask_entry_turn_seq`)
+            # BEFORE prefetch selection and propagate onto reusable prefetch head-start candidates!
+            pf_need_cag_cas, pf_cag_cas = self._pin_enabled_cag_cas(expected_turn_seq=ask_entry_turn_seq)
+            if not (pf_need_cag_cas and pf_cag_cas is None):
+                pf_acct_cbs: List[Callable[[], None]] = []
+                pf_log_evs: List[Dict[str, Any]] = []
+                prefetched, pf_head_start = self._try_consume_prefetch(
+                    messages,
+                    deadline,
+                    stop=stop,
+                    _accounting_out=pf_acct_cbs,
+                    _log_out=pf_log_evs,
+                    _expected_turn_seq=ask_entry_turn_seq,
+                    _expected_turn_epoch=ask_entry_turn_epoch,
+                )
+                if prefetched is not None:
+                    req_pf_he = pf_cag_cas[0] if pf_cag_cas is not None else None
+                    req_pf_ts = pf_cag_cas[1] if pf_cag_cas is not None else None
+                    req_pf_cseq = pf_cag_cas[2] if pf_cag_cas is not None else None
+                    cls_pf = classify_reply(prefetched, history_env=_extract_history_bindings(messages))
+                    pf_code = cls_pf.code
+                    pf_claim_tok: Optional[Tuple[int, int]] = None
+                    try:
+                        with self._acquire_cag_commit_lock():
+                            if stop():
+                                raise GatewayError("stopped while waiting for the model", "stopped")
+                            pf_turn_seq, pf_claim_ep = self._claim_next_turn_seq(
+                                ask_entry_turn_seq,
+                                expected_base_turn_epoch=ask_entry_turn_epoch,
+                                drop_d2_reason="parent_not_committed",
+                                last_msgs_snap=last_msgs_snap,
+                                last_tools_snap=last_tools_snap,
+                                provisional=True,
+                                _commit_locked=True,
+                            )
+                            pf_claim_tok = (pf_turn_seq, pf_claim_ep)
+                            self.cancel_early_live_s2("prefetch_hit")
+                            # CAG safety guard: Enforce pinned CAG CAS ownership on prefetch-hit & commit atomically!
+                            pf_owned_cag: Optional[Tuple[Optional[int], Optional[int], Optional[int]]] = None
+                            pf_cag_tel_cbs: List[Callable[[], None]] = []
+                            if self._cag_engine is not None:
+                                pf_owned_cag = self._sync_cag_after_live_turn(
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    task_txt=task_txt,
+                                    cls_reply=cls_pf,
+                                    el_s=0.0,
+                                    turn_seq=pf_turn_seq,
+                                    expected_turn_epoch=pf_claim_ep,
+                                    expected_hard_epoch=req_pf_he,
+                                    expected_turn_seq=req_pf_ts,
+                                    expected_committed_seq=req_pf_cseq,
+                                    source="prefetch_hit",
+                                    record_latency=False,
+                                    _commit_locked=True,
+                                    _post_commit_out=pf_cag_tel_cbs,
+                                )
+                            try:
+                                self._finalize_live_turn_atomic(
+                                    pf_turn_seq,
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    claim_epoch=pf_claim_ep,
+                                    owned_cag=pf_owned_cag,
+                                    req_cag_he=req_pf_he,
+                                    task_txt=task_txt,
+                                    active_code=pf_code,
+                                )
+                            except BaseException:
+                                if self._cag_engine is not None and pf_owned_cag is not None:
+                                    self._invalidate_scheduler_if_owned(
+                                        self._get_cag_scheduler(),
+                                        "live_commit_aborted",
+                                        expected_hard_epoch=pf_owned_cag[0],
+                                        expected_turn_seq=pf_owned_cag[1],
+                                        expected_committed_seq=pf_owned_cag[2],
+                                    )
+                                raise
+                            pf_claim_tok = None
+                            # CAG safety guard: Apply pure committed counters BEFORE fallible telemetry/producer callbacks!
+                            for acct_cb in pf_acct_cbs:
+                                acct_cb()
+                            _pf_st_done = False
+                            _pf_prep_done = False
+                            try:
+                                for tel_cb in pf_cag_tel_cbs:
+                                    tel_cb()
+                                for lev_pf in pf_log_evs:
+                                    try:
+                                        self.log(lev_pf)
+                                    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                        raise
+                                    except Exception as exc_lpf:
+                                        self._warn_safe("prefetch post-commit log failed (%s)", type(exc_lpf).__name__)
+                                # CAG safety guard: Isolate each post-commit producer callback independently!
+                                self._sync_streamer_context_isolated(
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    task_txt=task_txt,
+                                    turn_seq=pf_turn_seq,
+                                    active_code=pf_code,
+                                    cancel_and_clear=False,
+                                )
+                                _pf_st_done = True
+                                self._sync_preparer_context_isolated(
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    task_txt=task_txt,
+                                    turn_seq=pf_turn_seq,
+                                    active_code=pf_code,
+                                )
+                                _pf_prep_done = True
+                            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                if (not _pf_st_done) and self._streamer is not None:
+                                    self._streamer_context_unsynced = True
+                                if (not _pf_prep_done) and self._contingency_preparer is not None:
+                                    self._preparer_context_unsynced = True
+                                self._abort_post_commit_cancelled_locked(owned_cag=pf_owned_cag)
+                                raise
+                            else:
+                                with self._conv_lock:
+                                    self._committed_context_delivered = True
+                            finally:
+                                with self._conv_lock:
+                                    self._post_commit_owner_active = False
+                        return prefetched
+                    except BaseException:
+                        if pf_claim_tok is not None:
+                            self._rollback_turn_claim(pf_claim_tok)
+                        raise
+                if pf_head_start:
+                    if pf_cag_cas is not None:
+                        for _hc_p in pf_head_start:
+                            _hc_p.event["cag_hard_epoch"] = pf_cag_cas[0]
+                            _hc_p.event["cag_turn_seq"] = pf_cag_cas[1]
+                            _hc_p.event["cag_committed_seq"] = pf_cag_cas[2]
+                    head_start_actions.extend(pf_head_start)
 
         early_hs_ctx: Optional[_EarlyHeadStartContext] = None
         try:
@@ -5745,200 +8422,641 @@ class AgenticRtcGateway(Gateway):
                     except Exception:
                         eff_hs_k = self._k
                 can_early_hs = len(head_start_actions) < max(0, eff_hs_k - 2)
+                early_acct_cbs: List[Callable[[], None]] = []
+                early_log_evs: List[Dict[str, Any]] = []
+                early_cag_cas: List[Tuple[int, int, int]] = []
                 early_reply, early_head_start, early_hs_ctx = self._try_consume_early_live_s2(
-                    messages, deadline, stop=stop, allow_headstart=can_early_hs
+                    messages,
+                    deadline,
+                    stop=stop,
+                    allow_headstart=can_early_hs,
+                    _accounting_out=early_acct_cbs,
+                    _log_out=early_log_evs,
+                    _cag_cas_out=early_cag_cas,
+                    _expected_turn_seq=ask_entry_turn_seq,
+                    _expected_turn_epoch=ask_entry_turn_epoch,
                 )
                 if early_reply is not None:
-                    self._turn_seq += 1
                     cls_early = classify_reply(early_reply, history_env=_extract_history_bindings(messages))
-                    if self._cag_engine is not None:
-                        self._sync_cag_after_live_turn(
-                            last_msgs_snap,
-                            last_tools_snap,
-                            task_txt=task_txt,
-                            cls_reply=cls_early,
-                            el_s=0.0,
-                        )
-                    if self._contingency_preparer is not None:
-                        self._contingency_preparer.update_context(
-                            last_msgs_snap,
-                            last_tools_snap,
-                            task_description=task_txt,
-                            turn_seq=self._turn_seq,
-                            active_reply_code=cls_early.code,
-                        )
-                    if self._streamer is not None:
-                        self._streamer.update_context(
-                            last_msgs_snap,
-                            last_tools_snap,
-                            task_description=task_txt,
-                            turn_seq=self._turn_seq,
-                            active_reply_code=cls_early.code,
-                        )
-                    return early_reply
+                    # CAG safety guard: Carry verified scheduler CAS ownership tuple
+                    # through Early Live-S2 commit so concurrent `invalidate_hard` can NEVER commit stale actions!
+                    _ehs_e, early_hs_ctx = early_hs_ctx, None
+                    self._release_early_headstart_ctx(_ehs_e)
+                    req_early_he = early_cag_cas[0][0] if early_cag_cas else None
+                    req_early_ts = early_cag_cas[0][1] if early_cag_cas else None
+                    req_early_cseq = early_cag_cas[0][2] if early_cag_cas else None
+                    early_claim_tok: Optional[Tuple[int, int]] = None
+                    try:
+                        with self._acquire_cag_commit_lock():
+                            if stop():
+                                raise GatewayError("stopped while waiting for the model", "stopped")
+                            early_turn_seq, early_claim_ep = self._claim_next_turn_seq(
+                                ask_entry_turn_seq,
+                                expected_base_turn_epoch=ask_entry_turn_epoch,
+                                drop_d2_reason="live_s2_preempt",
+                                last_msgs_snap=last_msgs_snap,
+                                last_tools_snap=last_tools_snap,
+                                provisional=True,
+                                _commit_locked=True,
+                            )
+                            early_claim_tok = (early_turn_seq, early_claim_ep)
+                            early_owned_cag: Optional[Tuple[Optional[int], Optional[int], Optional[int]]] = None
+                            early_cag_tel_cbs: List[Callable[[], None]] = []
+                            if self._cag_engine is not None:
+                                _early_sched_chk = getattr(self._cag_engine, "scheduler", None)
+                                _early_cag_cfg = getattr(self._cag_engine, "config", None)
+                                _early_w86_enabled = bool(
+                                    getattr(self._cag_engine, "enabled", False)
+                                    and (
+                                        getattr(_early_cag_cfg, "depth2_chain_enabled", False)
+                                        or getattr(_early_cag_cfg, "allow_planned_release_handoff", False)
+                                    )
+                                )
+                                if getattr(self._cag_engine, "enabled", False) and req_early_he is None:
+                                    if (
+                                        _early_sched_chk is None
+                                        or hasattr(_early_sched_chk, "_state_lock")
+                                        or hasattr(_early_sched_chk, "_live_snap")
+                                        or _early_w86_enabled
+                                    ):
+                                        raise GatewayError("early live S2 missing verified scheduler CAS tuple", "superseded")
+                                early_owned_cag = self._sync_cag_after_live_turn(
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    task_txt=task_txt,
+                                    cls_reply=cls_early,
+                                    el_s=0.0,
+                                    turn_seq=early_turn_seq,
+                                    expected_turn_epoch=early_claim_ep,
+                                    expected_hard_epoch=req_early_he,
+                                    expected_turn_seq=req_early_ts,
+                                    expected_committed_seq=req_early_cseq,
+                                    source="early_live_s2",
+                                    record_latency=(not _early_w86_enabled),
+                                    _commit_locked=True,
+                                    _post_commit_out=early_cag_tel_cbs,
+                                )
+                            try:
+                                self._finalize_live_turn_atomic(
+                                    early_turn_seq,
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    claim_epoch=early_claim_ep,
+                                    owned_cag=early_owned_cag,
+                                    req_cag_he=req_early_he,
+                                    task_txt=task_txt,
+                                    active_code=cls_early.code,
+                                )
+                            except BaseException:
+                                if self._cag_engine is not None and early_owned_cag is not None:
+                                    self._invalidate_scheduler_if_owned(
+                                        self._get_cag_scheduler(),
+                                        "live_commit_aborted",
+                                        expected_hard_epoch=early_owned_cag[0],
+                                        expected_turn_seq=early_owned_cag[1],
+                                        expected_committed_seq=early_owned_cag[2],
+                                    )
+                                raise
+                            early_claim_tok = None
+                            # CAG safety guard: Apply pure committed counters BEFORE fallible telemetry/producer callbacks!
+                            for acct_cb in early_acct_cbs:
+                                acct_cb()
+                            _early_prep_done = False
+                            _early_st_done = False
+                            try:
+                                for tel_cb in early_cag_tel_cbs:
+                                    tel_cb()
+                                for lev_e in early_log_evs:
+                                    try:
+                                        self.log(lev_e)
+                                    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                        raise
+                                    except Exception as exc_le:
+                                        self._warn_safe("early post-commit log failed (%s)", type(exc_le).__name__)
+                                # CAG safety guard: Isolate each post-commit producer callback independently!
+                                self._sync_preparer_context_isolated(
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    task_txt=task_txt,
+                                    turn_seq=early_turn_seq,
+                                    active_code=cls_early.code,
+                                )
+                                _early_prep_done = True
+                                self._sync_streamer_context_isolated(
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    task_txt=task_txt,
+                                    turn_seq=early_turn_seq,
+                                    active_code=cls_early.code,
+                                    cancel_and_clear=False,
+                                )
+                                _early_st_done = True
+                            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                if (not _early_prep_done) and self._contingency_preparer is not None:
+                                    self._preparer_context_unsynced = True
+                                if (not _early_st_done) and self._streamer is not None:
+                                    self._streamer_context_unsynced = True
+                                self._abort_post_commit_cancelled_locked(owned_cag=early_owned_cag)
+                                raise
+                            else:
+                                with self._conv_lock:
+                                    self._committed_context_delivered = True
+                            finally:
+                                with self._conv_lock:
+                                    self._post_commit_owner_active = False
+                        return early_reply
+                    except BaseException:
+                        if early_claim_tok is not None:
+                            self._rollback_turn_claim(early_claim_tok)
+                        raise
                 if early_head_start:
                     head_start_actions.extend(early_head_start)
             else:
-                self.cancel_early_live_s2("non_action_turn")
-
-            self._turn_seq += 1
-            if self._contingency_preparer is not None:
-                self._contingency_preparer.update_context(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_description=task_txt,
-                    turn_seq=self._turn_seq,
-                    active_reply_code="",
-                )
-            if self._streamer is not None:
-                # BUG-V3.2-1: Immediately push conv_wire/tools + new turn_seq into streamer so bg thread fires!
-                self._streamer.cancel_draining()
-                self._streamer.clear_pool()
-                self._streamer.update_context(
-                    last_msgs_snap,
-                    last_tools_snap,
-                    task_description=task_txt,
-                    turn_seq=self._turn_seq,
-                    active_reply_code="",
+                self.cancel_early_live_s2(
+                    "non_action_turn",
+                    expected_turn_seq=ask_entry_turn_seq,
+                    expected_turn_epoch=ask_entry_turn_epoch,
                 )
 
-            if self._k <= 1 or not tools or tool_choice == "none":
-                is_compaction = (not tools) or (tool_choice == "none")
-                t0 = time.monotonic()
-                prev_override = getattr(self._thread_local, "compaction_override", None)
-                prev_ctx_ov = getattr(self._thread_local, "ctx_max_tokens_override", None)
-                _cag_paused_single = self._cag_engine is not None and getattr(self._cag_engine, "enabled", False)
-                if _cag_paused_single:
-                    self._cag_engine.scheduler.pause_for_live_s2()
-                try:
-                    if is_compaction:
-                        # #71/#72/#74/#79/#119/#120 Compaction Guard: disable thinking tokens + cap <=2048 so compaction
-                        # completes in ~2s with real summary text (never 2048/2048 empty reasoning truncation)!
-                        self._compaction_guard_applied += 1
-                        self._thread_local.compaction_override = {
-                            "reasoning_effort": self._compaction_effort,
-                            "max_tokens": self._compaction_max_tokens,
-                            "enable_thinking": False,
-                        }
-                    try:
-                        reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
-                    except GatewayError as exc:
-                        try:
-                            eff_base = int(self.max_tokens) if (self.max_tokens is not None and int(self.max_tokens) > 0) else 0
-                        except (TypeError, ValueError):
-                            eff_base = 0
-                        if is_compaction:
-                            cur_mt_val = min(eff_base, self._compaction_max_tokens) if eff_base > 0 else self._compaction_max_tokens
-                        elif self._max_tokens_cap > 0 and self._k > 1 and eff_base > 0:
-                            cur_mt_val = min(eff_base, self._max_tokens_cap)
-                        else:
-                            cur_mt_val = eff_base or 8192
-                        shrunk = _parse_ctx_overflow_max_tokens(str(exc), cur_mt_val)
-                        if shrunk is not None and not stop() and (deadline - time.monotonic()) > 1.5:
-                            self._ctx_overflow_retries += 1
-                            self._thread_local.ctx_max_tokens_override = shrunk
-                            reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
-                        else:
-                            raise
-                finally:
-                    self._thread_local.compaction_override = prev_override
-                    self._thread_local.ctx_max_tokens_override = prev_ctx_ov
-                    if _cag_paused_single and self._cag_engine is not None:
-                        self._cag_engine.scheduler.resume_after_live_s2()
-                el_s = max(0.0, time.monotonic() - t0)
-                self._native_rtc_turns += 1
-                self._llm_race_wall_s += el_s
-                self._total_prompt_tokens += int((reply.usage or {}).get("prompt", 0) or 0)
-                self._total_completion_tokens += int((reply.usage or {}).get("completion", 0) or 0)
-                cls_single = classify_reply(reply, history_env=_extract_history_bindings(messages))
-                reply_code = cls_single.code
-                if self._contingency_preparer is not None:
-                    if not is_compaction and hasattr(self._contingency_preparer, "reset_consec_hits"):
-                        self._contingency_preparer.reset_consec_hits()
-                    self._contingency_preparer.update_context(
-                        last_msgs_snap,
-                        last_tools_snap,
-                        task_description=task_txt,
-                        turn_seq=self._turn_seq,
-                        active_reply_code=reply_code,
-                        s2_latency_s=el_s,
-                    )
-                    if not is_compaction:
-                        self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_single, stop=stop)
-                if self._cag_engine is not None and not is_compaction:
-                    self._sync_cag_after_live_turn(
-                        last_msgs_snap,
-                        last_tools_snap,
-                        task_txt=task_txt,
-                        cls_reply=cls_single,
-                        el_s=el_s,
-                    )
-                if self._streamer is not None and not is_compaction:
-                    self._streamer.update_context(
-                        last_msgs_snap,
-                        last_tools_snap,
-                        task_description=task_txt,
-                        turn_seq=self._turn_seq,
-                        active_reply_code=reply_code,
-                    )
-                return reply
-
-            t0 = time.monotonic()
-            base_body = dict(self.body(messages, tools, tool_choice))
+            live_claim_tok: Optional[Tuple[int, int]] = None
             try:
-                _cag_paused_par = self._cag_engine is not None and getattr(self._cag_engine, "enabled", False)
-                if _cag_paused_par:
-                    self._cag_engine.scheduler.pause_for_live_s2()
-                try:
-                    reply = self._run_on_persistent_loop(
-                        self._ask_parallel_async(
-                            messages,
-                            tools,
-                            base_body,
-                            deadline,
-                            stop,
-                            tool_choice,
-                            head_start_actions=head_start_actions,
-                            early_hs_ctx=early_hs_ctx,
+                with self._acquire_cag_commit_lock():
+                    live_turn_seq, live_claim_ep = self._claim_next_turn_seq(
+                        ask_entry_turn_seq,
+                        expected_base_turn_epoch=ask_entry_turn_epoch,
+                        last_msgs_snap=last_msgs_snap,
+                        last_tools_snap=last_tools_snap,
+                        provisional=True,
+                        _commit_locked=True,
+                    )
+                    live_claim_tok = (live_turn_seq, live_claim_ep)
+                    _live_init_prep_done = False
+                    _live_init_st_done = False
+                    try:
+                        self._sync_preparer_context_isolated(
+                            last_msgs_snap,
+                            last_tools_snap,
+                            task_txt=task_txt,
+                            turn_seq=live_turn_seq,
+                            active_code="",
                         )
-                    )
-                finally:
-                    if _cag_paused_par and self._cag_engine is not None:
-                        self._cag_engine.scheduler.resume_after_live_s2()
-                el_s = max(0.0, time.monotonic() - t0)
-                cls_live = classify_reply(reply, history_env=_extract_history_bindings(messages))
-                reply_code = cls_live.code
-                if self._contingency_preparer is not None:
-                    if hasattr(self._contingency_preparer, "reset_consec_hits"):
-                        self._contingency_preparer.reset_consec_hits()
-                    self._contingency_preparer.update_context(
-                        last_msgs_snap,
-                        last_tools_snap,
-                        task_description=task_txt,
-                        turn_seq=self._turn_seq,
-                        active_reply_code=reply_code,
-                        s2_latency_s=el_s,
-                    )
-                    self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_live, stop=stop)
-                if self._cag_engine is not None:
-                    self._sync_cag_after_live_turn(
-                        last_msgs_snap,
-                        last_tools_snap,
-                        task_txt=task_txt,
-                        cls_reply=cls_live,
-                        el_s=el_s,
-                    )
-                if self._streamer is not None:
-                    self._streamer.update_context(
-                        last_msgs_snap,
-                        last_tools_snap,
-                        task_description=task_txt,
-                        turn_seq=self._turn_seq,
-                        active_reply_code=reply_code,
-                    )
-                return reply
-            finally:
-                self._llm_race_wall_s += max(0.0, time.monotonic() - t0)
+                        _live_init_prep_done = True
+                        # BUG-V3.2-1: Immediately push conv_wire/tools + new turn_seq into streamer so bg thread fires!
+                        self._sync_streamer_context_isolated(
+                            last_msgs_snap,
+                            last_tools_snap,
+                            task_txt=task_txt,
+                            turn_seq=live_turn_seq,
+                            active_code="",
+                            cancel_and_clear=True,
+                        )
+                        _live_init_st_done = True
+                    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                        if (not _live_init_prep_done) and self._contingency_preparer is not None:
+                            self._preparer_context_unsynced = True
+                        if (not _live_init_st_done) and self._streamer is not None:
+                            self._streamer_context_unsynced = True
+                        raise
+
+                if self._k <= 1 or not tools or tool_choice == "none":
+                    is_compaction = (not tools) or (tool_choice == "none")
+                    t0 = time.monotonic()
+                    prev_override = getattr(self._thread_local, "compaction_override", None)
+                    prev_ctx_ov = getattr(self._thread_local, "ctx_max_tokens_override", None)
+                    _cag_paused_single = False
+                    if self._cag_engine is not None and getattr(self._cag_engine, "enabled", False):
+                        # CAG safety guard: Verify turn ownership, fail closed on `drop_depth2`,
+                        # refcount `_cag_live_pause_depth`, and resume immediately if `pause_for_live_s2` raises!
+                        with self._acquire_cag_commit_lock():
+                            with self._conv_lock:
+                                if self._turn_seq != live_turn_seq or self._turn_epoch != live_claim_ep:
+                                    raise GatewayError("stale single-live turn superseded by newer commit", "superseded")
+                            if hasattr(self._cag_engine, "drop_depth2"):
+                                try:
+                                    self._cag_engine.drop_depth2("live_s2_preempt")
+                                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                    raise
+                                except Exception as exc_ds:
+                                    self._warn_safe("drop_depth2(live_s2_preempt) failed (%s)", type(exc_ds).__name__)
+                                    raise GatewayError("Depth-2 cleanup failed before single-live fallback", "superseded") from exc_ds
+                            _sched_single_p = self._get_cag_scheduler()
+                            if self._cag_live_pause_depth == 0 and _sched_single_p is not None and hasattr(_sched_single_p, "pause_for_live_s2"):
+                                try:
+                                    _sched_single_p.pause_for_live_s2()
+                                    self._cag_resume_pending = False
+                                except BaseException:
+                                    self._cag_resume_pending = True
+                                    try:
+                                        if hasattr(_sched_single_p, "resume_after_live_s2"):
+                                            _sched_single_p.resume_after_live_s2()
+                                        self._cag_resume_pending = False
+                                    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                        raise
+                                    except Exception:
+                                        pass
+                                    raise
+                            if _sched_single_p is not None and hasattr(_sched_single_p, "pause_for_live_s2"):
+                                self._cag_live_pause_tokens.add((live_turn_seq, live_claim_ep))
+                                self._cag_live_pause_depth = len(self._cag_live_pause_tokens)
+                                _cag_paused_single = True
+                    try:
+                        if is_compaction:
+                            # spec Compaction Guard: disable thinking tokens + cap <=2048 so compaction
+                            # completes in ~2s with real summary text (never 2048/2048 empty reasoning truncation)!
+                            self._compaction_guard_applied += 1
+                            self._thread_local.compaction_override = {
+                                "reasoning_effort": self._compaction_effort,
+                                "max_tokens": self._compaction_max_tokens,
+                                "enable_thinking": False,
+                            }
+                        try:
+                            reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+                        except GatewayError as exc:
+                            try:
+                                eff_base = int(self.max_tokens) if (self.max_tokens is not None and int(self.max_tokens) > 0) else 0
+                            except (TypeError, ValueError):
+                                eff_base = 0
+                            if is_compaction:
+                                cur_mt_val = min(eff_base, self._compaction_max_tokens) if eff_base > 0 else self._compaction_max_tokens
+                            elif self._max_tokens_cap > 0 and self._k > 1 and eff_base > 0:
+                                cur_mt_val = min(eff_base, self._max_tokens_cap)
+                            else:
+                                cur_mt_val = eff_base or 8192
+                            shrunk = _parse_ctx_overflow_max_tokens(str(exc), cur_mt_val)
+                            if shrunk is not None and not stop() and (deadline - time.monotonic()) > 1.5:
+                                self._ctx_overflow_retries += 1
+                                self._thread_local.ctx_max_tokens_override = shrunk
+                                reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+                            else:
+                                raise
+                    finally:
+                        self._thread_local.compaction_override = prev_override
+                        self._thread_local.ctx_max_tokens_override = prev_ctx_ov
+                        if _cag_paused_single and self._cag_engine is not None:
+                            with self._acquire_cag_commit_lock():
+                                self._release_cag_live_pause_locked((live_turn_seq, live_claim_ep))
+                    el_s = max(0.0, time.monotonic() - t0)
+                    cls_single = classify_reply(reply, history_env=_extract_history_bindings(messages))
+                    reply_code = cls_single.code
+                    # CAG safety guard: Pre-parse tokens, commit scheduler context,
+                    # invalidate scheduler if preparer/streamer fails, then mark committed & record counters!
+                    try:
+                        single_ptok = int((reply.usage or {}).get("prompt", 0) or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        single_ptok = 0
+                    try:
+                        single_ctok = int((reply.usage or {}).get("completion", 0) or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        single_ctok = 0
+                    _ehs_s, early_hs_ctx = early_hs_ctx, None
+                    self._release_early_headstart_ctx(_ehs_s)
+                    with self._acquire_cag_commit_lock():
+                        if stop():
+                            raise GatewayError("stopped while waiting for the model", "stopped")
+                        with self._conv_lock:
+                            if self._turn_seq != live_turn_seq or self._turn_epoch != live_claim_ep:
+                                raise GatewayError("stale single-live turn superseded by newer commit", "superseded")
+                        single_owned_cag: Optional[Tuple[Optional[int], Optional[int], Optional[int]]] = None
+                        single_cag_tel_cbs: List[Callable[[], None]] = []
+                        if self._cag_engine is not None and not is_compaction:
+                            single_owned_cag = self._sync_cag_after_live_turn(
+                                last_msgs_snap,
+                                last_tools_snap,
+                                task_txt=task_txt,
+                                cls_reply=cls_single,
+                                el_s=el_s,
+                                turn_seq=live_turn_seq,
+                                expected_turn_epoch=live_claim_ep,
+                                _commit_locked=True,
+                                _post_commit_out=single_cag_tel_cbs,
+                            )
+                        elif is_compaction and self._cag_engine is not None and getattr(self._cag_engine, "enabled", False):
+                            # CAG safety guard: Explicitly invalidate obsolete pre-compaction CAG scheduler context!
+                            _sched_comp = self._get_cag_scheduler()
+                            if _sched_comp is not None:
+                                try:
+                                    _sched_comp.invalidate_hard("compaction")
+                                    if getattr(self._cag_engine, "consumer", None) is not None:
+                                        self._cag_engine.consumer.reset_consec()
+                                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                    raise
+                                except Exception as exc_ci:
+                                    self._warn_safe("compaction CAG invalidate_hard failed (%s)", type(exc_ci).__name__)
+                        try:
+                            self._finalize_live_turn_atomic(
+                                live_turn_seq,
+                                last_msgs_snap,
+                                last_tools_snap,
+                                claim_epoch=live_claim_ep,
+                                owned_cag=single_owned_cag,
+                                cag_synced=(not is_compaction),
+                                task_txt=task_txt,
+                                active_code=reply_code,
+                            )
+                        except BaseException:
+                            if self._cag_engine is not None and (not is_compaction) and single_owned_cag is not None:
+                                self._invalidate_scheduler_if_owned(
+                                    self._get_cag_scheduler(),
+                                    "live_commit_aborted",
+                                    expected_hard_epoch=single_owned_cag[0],
+                                    expected_turn_seq=single_owned_cag[1],
+                                    expected_committed_seq=single_owned_cag[2],
+                                )
+                            raise
+                        live_claim_tok = None
+                        # CAG safety guard: Apply pure committed counters BEFORE telemetry (do NOT credit
+                        # `pending_hs_acct_cbs` on single-live since `super.ask` never arbitrates head-start cands!).
+                        self._llm_race_wall_s += el_s
+                        self._native_rtc_turns += 1
+                        self._total_prompt_tokens += single_ptok
+                        self._total_completion_tokens += single_ctok
+                        if not is_compaction:
+                            # CAG safety guard: Gate single-live action/perception streak accounting on the exact same
+                            # CAG activation predicate as `_apply_fb_counters` so default-OFF keeps `bf007c3` parity!
+                            _single_cag_cfg = getattr(self._cag_engine, "config", None) if self._cag_engine is not None else None
+                            _single_w86_active = bool(
+                                self._bok_fast_if_high_s > 0.0
+                                or self._turn1_require_high
+                                or self._turn1_wait_s > 0.0
+                                or self._fast_perc_escalate_wait
+                                or (
+                                    self._cag_engine is not None
+                                    and getattr(self._cag_engine, "enabled", False)
+                                    and (
+                                        getattr(_single_cag_cfg, "depth2_chain_enabled", False)
+                                        or getattr(_single_cag_cfg, "allow_planned_release_handoff", False)
+                                    )
+                                )
+                            )
+                            if _single_w86_active:
+                                if cls_single.kind == "action":
+                                    self._action_turns += 1
+                                    self._consec_perception_turns = 0
+                                elif cls_single.kind == "perception":
+                                    self._perception_turns += 1
+                                    self._consec_perception_turns += 1
+                                    self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
+                        _single_prep_done = False
+                        _single_st_done = bool(is_compaction)
+                        try:
+                            for tel_cb in single_cag_tel_cbs:
+                                tel_cb()
+                            # CAG safety guard: Isolate post-commit producer callbacks & MC early launch strictly after finalization!
+                            self._sync_preparer_context_isolated(
+                                last_msgs_snap,
+                                last_tools_snap,
+                                task_txt=task_txt,
+                                turn_seq=live_turn_seq,
+                                active_code=reply_code,
+                                reset_consec=(not is_compaction),
+                                s2_latency_s=el_s,
+                            )
+                            _single_prep_done = True
+                            if (not is_compaction) and (not self._preparer_context_unsynced):
+                                try:
+                                    self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_single, stop=stop)
+                                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                    raise
+                                except Exception as exc_elm1:
+                                    self._warn_safe("post-commit single early launch mc failed (%s)", type(exc_elm1).__name__)
+                            if not is_compaction:
+                                self._sync_streamer_context_isolated(
+                                    last_msgs_snap,
+                                    last_tools_snap,
+                                    task_txt=task_txt,
+                                    turn_seq=live_turn_seq,
+                                    active_code=reply_code,
+                                    cancel_and_clear=False,
+                                )
+                                _single_st_done = True
+                        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                            if (not _single_prep_done) and self._contingency_preparer is not None:
+                                self._preparer_context_unsynced = True
+                            if (not _single_st_done) and self._streamer is not None:
+                                self._streamer_context_unsynced = True
+                            self._abort_post_commit_cancelled_locked(
+                                owned_cag=(None if is_compaction else single_owned_cag)
+                            )
+                            raise
+                        else:
+                            with self._conv_lock:
+                                self._committed_context_delivered = True
+                        finally:
+                            with self._conv_lock:
+                                self._post_commit_owner_active = False
+                    return reply
+
+                t0 = time.monotonic()
+                base_body = dict(self.body(messages, tools, tool_choice))
+                try:
+                    par_sel_cag_he: List[int] = []
+                    par_sel_cag_cas: List[Tuple[int, int, int]] = []
+                    par_sel_early_hs: List[bool] = []
+                    # CAG safety guard: ALWAYS defer `_commit_counters_out` and `_commit_log_events_out` in
+                    # parallel-live until AFTER `_mark_turn_committed_locked` so an exception in `resume_after_live_s2`
+                    # or concurrent supersession can NEVER leave mutated counters on a rolled-back turn!
+                    par_acct_cbs: List[Callable[[], None]] = []
+                    par_log_evs: List[Dict[str, Any]] = []
+                    _cag_paused_par = False
+                    if self._cag_engine is not None and getattr(self._cag_engine, "enabled", False):
+                        # CAG safety guard: Verify turn ownership, fail closed on `drop_depth2`,
+                        # refcount `_cag_live_pause_depth`, ALWAYS call `pause_for_live_s2` defensively when depth==0,
+                        # and resume immediately if `pause_for_live_s2` raises!
+                        with self._acquire_cag_commit_lock():
+                            with self._conv_lock:
+                                if self._turn_seq != live_turn_seq or self._turn_epoch != live_claim_ep:
+                                    raise GatewayError("stale parallel-live turn superseded by newer commit", "superseded")
+                            if hasattr(self._cag_engine, "drop_depth2"):
+                                try:
+                                    self._cag_engine.drop_depth2("live_s2_preempt")
+                                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                    raise
+                                except Exception as exc_dp:
+                                    self._warn_safe("drop_depth2(live_s2_preempt) failed (%s)", type(exc_dp).__name__)
+                                    raise GatewayError("Depth-2 cleanup failed before parallel-live fallback", "superseded") from exc_dp
+                            _sched_par_p = self._get_cag_scheduler()
+                            if self._cag_live_pause_depth == 0 and _sched_par_p is not None and hasattr(_sched_par_p, "pause_for_live_s2"):
+                                try:
+                                    _sched_par_p.pause_for_live_s2()
+                                    self._cag_resume_pending = False
+                                except BaseException:
+                                    self._cag_resume_pending = True
+                                    try:
+                                        if hasattr(_sched_par_p, "resume_after_live_s2"):
+                                            _sched_par_p.resume_after_live_s2()
+                                        self._cag_resume_pending = False
+                                    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                        raise
+                                    except Exception:
+                                        pass
+                                    raise
+                            if _sched_par_p is not None and hasattr(_sched_par_p, "pause_for_live_s2"):
+                                self._cag_live_pause_tokens.add((live_turn_seq, live_claim_ep))
+                                self._cag_live_pause_depth = len(self._cag_live_pause_tokens)
+                                _cag_paused_par = True
+                    try:
+                        reply = self._run_on_persistent_loop(
+                            self._ask_parallel_async(
+                                messages,
+                                tools,
+                                base_body,
+                                deadline,
+                                stop,
+                                tool_choice,
+                                head_start_actions=head_start_actions,
+                                early_hs_ctx=early_hs_ctx,
+                                _selected_cag_he_out=par_sel_cag_he,
+                                _selected_cag_cas_out=par_sel_cag_cas,
+                                _selected_early_hs_out=par_sel_early_hs,
+                                _commit_counters_out=par_acct_cbs,
+                                _commit_log_events_out=par_log_evs,
+                            )
+                        )
+                    finally:
+                        if _cag_paused_par and self._cag_engine is not None:
+                            with self._acquire_cag_commit_lock():
+                                self._release_cag_live_pause_locked((live_turn_seq, live_claim_ep))
+                    el_s = max(0.0, time.monotonic() - t0)
+                    cls_live = classify_reply(reply, history_env=_extract_history_bindings(messages))
+                    reply_code = cls_live.code
+                    _ehs_p, early_hs_ctx = early_hs_ctx, None
+                    self._release_early_headstart_ctx(_ehs_p)
+                    if par_sel_cag_he and not par_sel_cag_cas:
+                        raise GatewayError("reused CAG candidate missing full CAS metadata", "superseded")
+                    req_cag_he = par_sel_cag_cas[0][0] if par_sel_cag_cas else None
+                    req_cag_ts = par_sel_cag_cas[0][1] if par_sel_cag_cas else None
+                    req_cag_cseq = par_sel_cag_cas[0][2] if par_sel_cag_cas else None
+                    par_owned_cag: Optional[Tuple[Optional[int], Optional[int], Optional[int]]] = None
+                    with self._acquire_cag_commit_lock():
+                        if stop():
+                            raise GatewayError("stopped while waiting for the model", "stopped")
+                        with self._conv_lock:
+                            if self._turn_seq != live_turn_seq or self._turn_epoch != live_claim_ep:
+                                raise GatewayError("stale parallel-live turn superseded by newer commit", "superseded")
+                        par_cag_tel_cbs: List[Callable[[], None]] = []
+                        if self._cag_engine is not None:
+                            # CAG safety guard: Parity with direct Early Live-S2 hit — whenever a parallel Early Live-S2
+                            # head-start winner has no CAS tuple, recheck current enabled scheduler capabilities under
+                            # commit lock and fail closed if the scheduler now requires atomicity!
+                            if par_sel_early_hs and getattr(self._cag_engine, "enabled", False) and req_cag_he is None:
+                                _par_sched_chk = self._get_cag_scheduler()
+                                _par_cag_cfg = getattr(self._cag_engine, "config", None)
+                                _par_w86_enabled = bool(
+                                    getattr(_par_cag_cfg, "depth2_chain_enabled", False)
+                                    or getattr(_par_cag_cfg, "allow_planned_release_handoff", False)
+                                )
+                                if (
+                                    _par_sched_chk is None
+                                    or hasattr(_par_sched_chk, "_state_lock")
+                                    or hasattr(_par_sched_chk, "_live_snap")
+                                    or _par_w86_enabled
+                                ):
+                                    raise GatewayError(
+                                        "early live S2 head-start missing verified scheduler CAS tuple",
+                                        "superseded",
+                                    )
+                            par_owned_cag = self._sync_cag_after_live_turn(
+                                last_msgs_snap,
+                                last_tools_snap,
+                                task_txt=task_txt,
+                                cls_reply=cls_live,
+                                el_s=el_s,
+                                turn_seq=live_turn_seq,
+                                expected_turn_epoch=live_claim_ep,
+                                expected_hard_epoch=req_cag_he,
+                                expected_turn_seq=req_cag_ts,
+                                expected_committed_seq=req_cag_cseq,
+                                _commit_locked=True,
+                                _post_commit_out=par_cag_tel_cbs,
+                            )
+                        elif req_cag_he is not None:
+                            raise GatewayError("stale reused CAG candidate with missing engine", "superseded")
+                        try:
+                            self._finalize_live_turn_atomic(
+                                live_turn_seq,
+                                last_msgs_snap,
+                                last_tools_snap,
+                                claim_epoch=live_claim_ep,
+                                owned_cag=par_owned_cag,
+                                req_cag_he=req_cag_he,
+                                task_txt=task_txt,
+                                active_code=reply_code,
+                            )
+                        except BaseException:
+                            if self._cag_engine is not None and par_owned_cag is not None:
+                                self._invalidate_scheduler_if_owned(
+                                    self._get_cag_scheduler(),
+                                    "live_commit_aborted",
+                                    expected_hard_epoch=par_owned_cag[0],
+                                    expected_turn_seq=par_owned_cag[1],
+                                    expected_committed_seq=par_owned_cag[2],
+                                )
+                            raise
+                        # Turn is now committed; disarm rollback token and apply pure winner counters FIRST,
+                        # then telemetry, isolated producer syncs, and `self.log(win_ev)`!
+                        live_claim_tok = None
+                        self._llm_race_wall_s += el_s
+                        for cb_acct in par_acct_cbs:
+                            cb_acct()
+                        _par_prep_done = False
+                        _par_st_done = False
+                        try:
+                            for tel_cb in par_cag_tel_cbs:
+                                tel_cb()
+                            # CAG safety guard: Isolate post-commit producer callbacks & MC early launch strictly after finalization!
+                            self._sync_preparer_context_isolated(
+                                last_msgs_snap,
+                                last_tools_snap,
+                                task_txt=task_txt,
+                                turn_seq=live_turn_seq,
+                                active_code=reply_code,
+                                reset_consec=True,
+                                s2_latency_s=el_s,
+                            )
+                            _par_prep_done = True
+                            if not self._preparer_context_unsynced:
+                                try:
+                                    self._maybe_early_launch_mc(last_msgs_snap, last_tools_snap, task_txt, cls_live, stop=stop)
+                                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                    raise
+                                except Exception as exc_elmp:
+                                    self._warn_safe("post-commit parallel early launch mc failed (%s)", type(exc_elmp).__name__)
+                            self._sync_streamer_context_isolated(
+                                last_msgs_snap,
+                                last_tools_snap,
+                                task_txt=task_txt,
+                                turn_seq=live_turn_seq,
+                                active_code=reply_code,
+                                cancel_and_clear=False,
+                            )
+                            _par_st_done = True
+                            for lev_p in par_log_evs:
+                                try:
+                                    self.log(lev_p)
+                                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                                    raise
+                                except Exception as exc_log_p:
+                                    self._warn_safe("parallel commit log failed (%s)", type(exc_log_p).__name__)
+                        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                            if (not _par_prep_done) and self._contingency_preparer is not None:
+                                self._preparer_context_unsynced = True
+                            if (not _par_st_done) and self._streamer is not None:
+                                self._streamer_context_unsynced = True
+                            self._abort_post_commit_cancelled_locked(owned_cag=par_owned_cag)
+                            raise
+                        else:
+                            with self._conv_lock:
+                                self._committed_context_delivered = True
+                        finally:
+                            with self._conv_lock:
+                                self._post_commit_owner_active = False
+                    return reply
+                except BaseException:
+                    raise
+            except BaseException:
+                if live_claim_tok is not None:
+                    self._rollback_turn_claim(live_claim_tok)
+                raise
         finally:
             self._release_early_headstart_ctx(early_hs_ctx)
 
@@ -6111,7 +9229,7 @@ class AgenticRtcGateway(Gateway):
             return 0, None, f"{type(exc).__name__}: {exc}"
 
         took = max(0.0, time.monotonic() - t0)
-        # #117/#119/#120: Auto-shrink max_tokens ONCE on vLLM HTTP 400 context-length overflow!
+        # spec: Auto-shrink max_tokens ONCE on vLLM HTTP 400 context-length overflow!
         if status == 400 and _allow_ctx_shrink_retry and not stop() and (timeout_s - took) > 1.0:
             err_blob = f"{problem or ''} {json.dumps(data, ensure_ascii=False)[:400] if isinstance(data, dict) else str(data or '')[:400]}"
             try:
@@ -6171,22 +9289,118 @@ class AgenticRtcGateway(Gateway):
             return 200, classify_reply(reply, racer_idx=racer_idx, endpoint_url=endpoint_url, history_env=history_env, arrived_at=time.monotonic(), event=ev), None
         return status, None, (problem or f"http_{status}")
 
-    def _run_ik_prescreen(self, action_cands: List[_ClassifiedReply]) -> List[_ClassifiedReply]:
+    def _invoke_ik_check(
+        self,
+        target_xyz: Tuple[float, float, float],
+        angles_deg: Optional[Tuple[float, float, float]],
+        arm: Optional[str],
+    ) -> Any:
+        """CAG safety: Invoke inspectable `_ik_check_fn` strictly ONCE; for opaque callables where
+        `inspect.signature` is unavailable (`None`), preserve CAG 2-arg compatibility ONLY on call-boundary
+        keyword-rejection `TypeError` (`tb_next is None`), NEVER retrying internal `TypeError` or mutating cache."""
+        fn = self._ik_check_fn
+        if fn is None:
+            return None
+        if fn is not self._ik_check_sig_fn:
+            self._ik_check_accepts_arm = _callable_accepts_kwarg(fn, "arm")
+            self._ik_check_sig_fn = fn
+        if self._ik_check_accepts_arm is False:
+            return fn(target_xyz, angles_deg)
+        if self._ik_check_accepts_arm is True:
+            return fn(target_xyz, angles_deg, arm=arm)
+        try:
+            return fn(target_xyz, angles_deg, arm=arm)
+        except TypeError as exc:
+            tb = exc.__traceback__
+            msg = str(exc).lower()
+            if (
+                tb is not None
+                and tb.tb_next is None
+                and (
+                    "unexpected keyword argument" in msg
+                    or "takes no keyword arguments" in msg
+                    or "is an invalid keyword argument for" in msg
+                )
+            ):
+                return fn(target_xyz, angles_deg)
+            raise
+
+    def _run_ik_prescreen(
+        self,
+        action_cands: List[_ClassifiedReply],
+        *,
+        strict_w86_ik: Optional[bool] = None,
+    ) -> List[_ClassifiedReply]:
         if not action_cands or not self._ik_prescreen_enabled or self._ik_check_fn is None:
             return action_cands
-        for c in action_cands:
-            if not c.targets_xyz or c.ik_result is not None:
-                continue
-            self._ik_check_calls += 1
-            try:
+        # CAG safety guard: Scope fast-high-specific `w86_ik_strict` strictly to eligible
+        # multi-effort races (non-anchor for fast-high, or anchor for Turn-1 high wait), preserving legacy prescreen elsewhere!
+        w86_ik_strict = (
+            bool(strict_w86_ik)
+            if strict_w86_ik is not None
+            else bool(
+                self._multi_effort_enabled
+                and (self._bok_fast_if_high_s > 0.0 or self._turn1_require_high or self._turn1_wait_s > 0.0)
+            )
+        )
+        if not w86_ik_strict:
+            for c in action_cands:
+                if not c.targets_xyz or c.ik_result is not None:
+                    continue
+                self._ik_check_calls += 1
                 try:
-                    res = self._ik_check_fn(c.targets_xyz[0], c.angles_deg, arm=c.arm)
-                except TypeError:
-                    res = self._ik_check_fn(c.targets_xyz[0], c.angles_deg)
-                if isinstance(res, Mapping):
-                    c.ik_result = dict(res)
-            except Exception as exc:
-                self._ik_check_error = type(exc).__name__
+                    try:
+                        res = self._ik_check_fn(c.targets_xyz[0], c.angles_deg, arm=c.arm)
+                    except TypeError:
+                        res = self._ik_check_fn(c.targets_xyz[0], c.angles_deg)
+                    if isinstance(res, Mapping):
+                        c.ik_result = dict(res)
+                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                    raise
+                except Exception as exc:
+                    self._ik_check_error = type(exc).__name__
+        else:
+            for c in action_cands:
+                if not c.targets_xyz or c.ik_result is not None or c.ik_attempted:
+                    continue
+                c.ik_attempted = True
+                self._ik_check_calls += 1
+                try:
+                    res = self._invoke_ik_check(c.targets_xyz[0], c.angles_deg, c.arm)
+                    if isinstance(res, Mapping):
+                        c.ik_result = dict(res)
+                    else:
+                        c.ik_result = {"ok": False, "reason": "ik_invalid_result"}
+                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                    raise
+                except Exception as exc:
+                    self._ik_check_error = type(exc).__name__
+                    c.ik_result = {"ok": False, "reason": "ik_error", "error": type(exc).__name__}
+
+        if w86_ik_strict:
+            def _strict_ik_failed(c_s: _ClassifiedReply) -> bool:
+                if isinstance(c_s.ik_result, Mapping):
+                    if c_s.ik_result.get("ok") is False:
+                        return True
+                    if c_s.targets_xyz and c_s.ik_result.get("ok") is not True:
+                        return True
+                    return False
+                return bool(c_s.targets_xyz or c_s.ik_attempted)
+
+            unreachable = [c for c in action_cands if _strict_ik_failed(c)]
+            if unreachable:
+                reachable = [c for c in action_cands if isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is True]
+                unchecked = [
+                    c for c in action_cands
+                    if (not _strict_ik_failed(c))
+                    and not (isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is True)
+                ]
+                survivors = reachable + unchecked
+                self._ik_rejected_unreachable += len(unreachable)
+                if survivors and _strict_ik_failed(action_cands[0]) and reachable:
+                    self._ik_promoted_reachable += 1
+                return survivors
+            return action_cands
 
         unreachable = [c for c in action_cands if isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False]
         if unreachable:
@@ -6209,8 +9423,13 @@ class AgenticRtcGateway(Gateway):
         deadline: Optional[float] = None,
         allow_reject_none: bool = False,
         min_conf_for_accept: Optional[float] = None,
+        _strict_w86_ik: Optional[bool] = None,
     ) -> Optional[_ClassifiedReply]:
-        action_cands = self._run_ik_prescreen(action_cands)
+        action_cands = self._run_ik_prescreen(action_cands, strict_w86_ik=_strict_w86_ik)
+        if not action_cands:
+            if self._action_m >= 2:
+                self._bok_skipped_insufficient_cands += 1
+            return None
         if len(action_cands) <= 1:
             if self._action_m >= 2:
                 self._bok_skipped_insufficient_cands += 1
@@ -6272,7 +9491,7 @@ class AgenticRtcGateway(Gateway):
                     if om.get("raw_only"):
                         self._overlay_raw_only_count += 1
 
-            # CAG (#1038/#1041): Build verified proprioceptive state_telemetry + AST last_action_summary (zero sim GT, zero raw prose!)
+            # CAG : Build verified proprioceptive state_telemetry + AST last_action_summary (zero sim GT, zero raw prose!)
             post_info = self._collect_post_state_info(messages)
             post_state_summary = str(post_info.get("summary") or "")[:200]
             state_telemetry: Dict[str, Any] = {}
@@ -6420,7 +9639,7 @@ class AgenticRtcGateway(Gateway):
                     raise
 
             min_attempt_rem = min(0.5, self._bok_timeout_s * 0.5)
-            # CAG guard (guard): Carve dedicated Local S1 fallback budget right before dispatch,
+            # CAG Track 7A guard (guard): Carve dedicated Local S1 fallback budget right before dispatch,
             # requiring distinct clients, usable reserve (>= max(min_attempt_rem, 0.5) + 0.05), and remaining >= reserve + 0.5s.
             now_pre = time.monotonic()
             remaining = max(0.0, budget_end - now_pre)
@@ -6518,12 +9737,42 @@ class AgenticRtcGateway(Gateway):
 
                 d2_ms = round(max(0.0, (time.monotonic() - t_d2) * 1000.0), 1)
                 timed_out = (verdict is None) or bool(getattr(verdict, "timed_out", False))
+                macro_tb_used = False
                 if verdict is not None:
                     sel_opt, overruled = _select_action_unbiased(
                         verdict, len(action_cands), idle_margin=self._idle_margin, idle_min_prob=self._idle_min_prob
                     )
+                    if sel_opt is None and not allow_reject_none:
+                        _cag_cfg_s = getattr(self._cag_engine, "config", None) if self._cag_engine is not None else None
+                        if _cag_cfg_s is not None:
+                            _v2_on_s = bool(getattr(_cag_cfg_s, "safe_macro_chunk_v2", False))
+                            try:
+                                _tb_m_s = float(getattr(_cag_cfg_s, "safe_macro_chunk_tiebreak_margin", 0.0) or 0.0)
+                            except (TypeError, ValueError, OverflowError):
+                                _tb_m_s = 0.0
+                        else:
+                            _v2_on_s = _env_bool("RTC_SAFE_MACRO_CHUNK_V2", False)
+                            _tb_m_s = min(
+                                0.25,
+                                _env_float("RTC_SAFE_MACRO_CHUNK_TIEBREAK_MARGIN", 0.08 if _v2_on_s else 0.0, minimum=0.0),
+                            )
+                        if _v2_on_s and _tb_m_s > 0.0:
+                            tb_res = _select_action_safe_macro_tiebreak(
+                                verdict,
+                                action_cands,
+                                sel_opt,
+                                idle_min_prob=self._idle_min_prob,
+                                tiebreak_margin=_tb_m_s,
+                            )
+                            if tb_res is not None:
+                                sel_opt, overruled = tb_res
+                                macro_tb_used = True
                     probs = getattr(verdict, "probs", None)
-                    choice_str = str(getattr(verdict, "choice", "cand_0") or "cand_0").strip().lower()
+                    choice_str = (
+                        f"cand_{sel_opt}"
+                        if (macro_tb_used and sel_opt is not None)
+                        else str(getattr(verdict, "choice", "cand_0") or "cand_0").strip().lower()
+                    )
                     p_c0 = _as_finite_float(probs.get("cand_0")) if isinstance(probs, Mapping) else None
                     p_ch = _as_finite_float(probs.get(choice_str)) if isinstance(probs, Mapping) else None
                     p_none = _as_finite_float(probs.get("none_replan")) if isinstance(probs, Mapping) else None
@@ -6561,6 +9810,8 @@ class AgenticRtcGateway(Gateway):
                 elif sel_opt is not None:
                     bok_outcome = "ok"
                     sel_idx, chosen = sel_opt, action_cands[sel_opt]
+                    if macro_tb_used:
+                        self._bok_safe_macro_tiebreak_wins += 1
                     if overruled:
                         self._action_bok_overruled_fastest += 1
                     else:
@@ -6643,6 +9894,11 @@ class AgenticRtcGateway(Gateway):
         *,
         head_start_actions: Optional[List[_ClassifiedReply]] = None,
         early_hs_ctx: Optional[_EarlyHeadStartContext] = None,
+        _selected_cag_he_out: Optional[List[int]] = None,
+        _selected_cag_cas_out: Optional[List[Tuple[int, int, int]]] = None,
+        _selected_early_hs_out: Optional[List[bool]] = None,
+        _commit_counters_out: Optional[List[Callable[[], None]]] = None,
+        _commit_log_events_out: Optional[List[Dict[str, Any]]] = None,
     ) -> Reply:
         if stop():
             raise GatewayError("stopped while waiting for the model", "stopped")
@@ -6662,7 +9918,7 @@ class AgenticRtcGateway(Gateway):
             self._action_priority_after_perc > 0
             and self._consec_perception_turns >= self._action_priority_after_perc
         )
-        # #257/#259/#262/#433 Smart Unbiased K=1 + Turn-1 Deep-CoT Anchor:
+        # spec Smart Unbiased K=1 + Turn-1 Deep-CoT Anchor:
         # When `RTC_V373_TURN1_DEEP_ANCHOR=1` (default), exempt genuine Turn 1 (`start` with `_native_rtc_turns == 0`)
         # from SMART_K1=1, cap Turn-1 racers to `min(max(eff_k, 1), 3)`, wait for all Turn-1 racers up to `perc_wait_s`,
         # and anchor the episode with the deepest-reasoned Turn-1 reply (keeping SMART_K1=1 on turn >= 2 `find_only`/`other_perc`).
@@ -6672,7 +9928,7 @@ class AgenticRtcGateway(Gateway):
             eff_k = min(max(eff_k, 1), 3)
             smart_k1_eligible = False
         elif self._fast_perc_enabled:
-            # #472 guard: NEVER drop `to_world`/`look_only` to K=1 (those precede actions -> must keep full K=5 BoK!);
+            # spec guard: NEVER drop `to_world`/`look_only` to K=1 (those precede actions -> must keep full K=5 BoK!);
             # gate SMART_K1 uniformly by `consec_perception_turns < 2` and accelerate perception AFTER classification.
             smart_k1_eligible = (
                 self._consec_perception_turns < 2
@@ -6695,7 +9951,7 @@ class AgenticRtcGateway(Gateway):
             eff_k = 1
             self._smart_k1_turns += 1
 
-        # #79 guard: Cap combined head-start actions to max(0, eff_k - 2) so >= 2 fresh live racers ALWAYS run!
+        # spec guard: Cap combined head-start actions to max(0, eff_k - 2) so >= 2 fresh live racers ALWAYS run!
         hs_actions = list(head_start_actions or [])[: max(0, eff_k - 2)]
         live_k = max(1, eff_k - len(hs_actions))
         race_eps = self._pick_race_endpoints(live_k)
@@ -6799,8 +10055,48 @@ class AgenticRtcGateway(Gateway):
                     if self._early_live_s2_consuming is early_hs_ctx.handle:
                         self._early_live_s2_consuming = None
 
+            def _live_cag_state() -> Optional[Tuple[int, int, int]]:
+                cag_rv = self._cag_engine
+                if cag_rv is None:
+                    return None
+                sched_rv = getattr(cag_rv, "scheduler", None)
+                if sched_rv is None or bool(getattr(sched_rv, "_closed", False)) or bool(getattr(sched_rv, "_context_invalidated", False)):
+                    return None
+                snap_rv = sched_rv.latest_snapshot()
+                if snap_rv is None:
+                    return None
+                he_rv = getattr(snap_rv, "hard_epoch", None)
+                ts_rv = getattr(snap_rv, "turn_seq", None)
+                cs_rv = getattr(snap_rv, "committed_seq", None)
+                if (
+                    self._valid_ownership_int(he_rv)
+                    and self._valid_ownership_int(ts_rv)
+                    and self._valid_ownership_int(cs_rv)
+                ):
+                    return (he_rv, ts_rv, cs_rv)
+                return None
+
+            def _cand_cag_state_matches(c_chk: _ClassifiedReply, live_st: Optional[Tuple[int, int, int]]) -> bool:
+                c_he = c_chk.event.get("cag_hard_epoch")
+                if c_he is None:
+                    return True
+                if live_st is None or (not self._valid_ownership_int(c_he)) or c_he != live_st[0]:
+                    return False
+                c_ts = c_chk.event.get("cag_turn_seq")
+                if (not self._valid_ownership_int(c_ts)) or c_ts != live_st[1]:
+                    return False
+                c_cs = c_chk.event.get("cag_committed_seq")
+                if (not self._valid_ownership_int(c_cs)) or c_cs != live_st[2]:
+                    return False
+                return True
+
             def _revalidate_hs_actions_in_place(*, full: bool = False) -> List[_ClassifiedReply]:
                 nonlocal hs_actions
+                # CAG safety guard: Evict CAG-miss reusable head-start actions immediately if scheduler
+                # `(hard_epoch, turn_seq, committed_seq)` advanced or context invalidated during the live race!
+                if hs_actions and any(c.event.get("cag_hard_epoch") is not None for c in hs_actions):
+                    live_st_rv = _live_cag_state()
+                    hs_actions = [c for c in hs_actions if _cand_cag_state_matches(c, live_st_rv)]
                 if early_hs_ctx is None or not any(c is early_hs_ctx.cand for c in hs_actions):
                     return hs_actions
                 if self._early_s2_closed or early_hs_ctx.handle.stop_event.is_set():
@@ -6814,12 +10110,51 @@ class AgenticRtcGateway(Gateway):
                         _record_early_hs_stale(hs_err)
                 return hs_actions
 
+            ik_active_race = bool(self._ik_prescreen_enabled and self._ik_check_fn is not None)
+
+            def _ensure_ik_checked(c_ik: _ClassifiedReply) -> bool:
+                # CAG: Share `c_ik.ik_attempted` across fast-exit, shallow-cancel guard, deep-grace guard,
+                # `_run_ik_prescreen`, and `_select_action` so callbacks run AT MOST ONCE per candidate, record
+                # `{"ok": False, "reason": ...}` on IK exception/invalid result, and allow target-less actions
+                # (e.g. gripper-only turns with `targets_xyz=[]`) symmetrically with `_strict_ik_failed`!
+                if ik_active_race and c_ik.targets_xyz and c_ik.ik_result is None and not c_ik.ik_attempted:
+                    c_ik.ik_attempted = True
+                    self._ik_check_calls += 1
+                    try:
+                        ik_res = self._invoke_ik_check(c_ik.targets_xyz[0], c_ik.angles_deg, c_ik.arm)
+                        if isinstance(ik_res, Mapping):
+                            c_ik.ik_result = dict(ik_res)
+                        else:
+                            c_ik.ik_result = {"ok": False, "reason": "ik_invalid_result"}
+                    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                        raise
+                    except Exception as exc:
+                        self._ik_check_error = type(exc).__name__
+                        c_ik.ik_result = {"ok": False, "reason": "ik_error", "error": type(exc).__name__}
+                if ik_active_race and c_ik.targets_xyz:
+                    return isinstance(c_ik.ik_result, Mapping) and c_ik.ik_result.get("ok") is True
+                return not (isinstance(c_ik.ik_result, Mapping) and c_ik.ik_result.get("ok") is False)
+
             def _should_wait_for_deep_grace(now_ts: float) -> Tuple[bool, float]:
                 nonlocal deep_grace_start_ts, deep_grace_counted, consensus_exit_recorded
                 if (not self._multi_effort_enabled) or self._bok_deep_grace_s <= 0.0 or not live_action_cands:
                     return False, 0.0
                 combined_acts = _revalidate_hs_actions_in_place() + live_action_cands
-                if any(c.event.get("effort_tier") == "high" for c in combined_acts):
+                w86_dg_ik = bool(
+                    is_turn1_anchor and (self._turn1_require_high or self._turn1_wait_s > 0.0)
+                )
+                if w86_dg_ik:
+                    has_high_dg = any(c.event.get("effort_tier") == "high" and _ensure_ik_checked(c) for c in combined_acts)
+                    if hs_actions:
+                        hs_fresh_dg = _revalidate_hs_actions_in_place(full=True)
+                        combined_acts = list(hs_fresh_dg) + live_action_cands
+                        has_high_dg = any(
+                            c.event.get("effort_tier") == "high" and _ensure_ik_checked(c) for c in combined_acts
+                        )
+                    now_ts = time.monotonic()
+                else:
+                    has_high_dg = any(c.event.get("effort_tier") == "high" for c in combined_acts)
+                if has_high_dg:
                     return False, 0.0
                 if not any(task_tiers.get(t) == "high" for t in tasks):
                     return False, 0.0
@@ -6829,11 +10164,11 @@ class AgenticRtcGateway(Gateway):
                         or post_failure_turn
                         or any(_candidate_has_contact_transition(c) for c in combined_acts)
                     )
-                    if (not is_critical) and _has_tight_spatial_consensus(combined_acts, self._bok_consensus_m):
-                        if not consensus_exit_recorded:
-                            consensus_exit_recorded = True
-                            with self._tier_stats_lock:
-                                self._bok_consensus_early_exit += 1
+                    if (
+                        (not is_critical)
+                        and _has_tight_spatial_consensus(combined_acts, self._bok_consensus_m)
+                    ):
+                        consensus_exit_recorded = True
                         return False, 0.0
                     if (deadline - now_ts) <= 0.5:
                         return False, 0.0
@@ -6849,12 +10184,123 @@ class AgenticRtcGateway(Gateway):
             # Fast-perc speeds up read-only turns (find/measure), auto-disabling after 2 consec perc turns unless
             # opt-in `RTC_FAST_PERC_ALLOW_DEEP_STREAK=1` is set (keeping Turn-1 Deep-CoT Anchor & action_priority intact).
             fast_perc_streak_ok = self._fast_perc_allow_deep_streak or (self._consec_perception_turns < 2)
+            fast_if_high_exit_recorded = False
+
+            def _has_high_action_for_fast_exit() -> bool:
+                if (
+                    is_turn1_anchor
+                    or (not self._multi_effort_enabled)
+                    or self._bok_fast_if_high_s <= 0.0
+                    or not live_action_cands
+                ):
+                    return False
+
+                hs_cur_f = _revalidate_hs_actions_in_place()
+                # CAG safety guard: Cheaply require >=1 high-tier candidate BEFORE invoking synchronous IK callbacks!
+                if not any(c.event.get("effort_tier") == "high" for c in (hs_cur_f + live_action_cands)):
+                    return False
+
+                # CAG safety guard: Always revalidate head-start freshness AFTER synchronous IK callbacks
+                # AND BEFORE computing the return Boolean (never in `finally:` after return evaluation!) so an
+                # expired head-start `high` can NEVER return True or linger in `hs_actions`!
+                live_reachable_f = [c for c in live_action_cands if _ensure_ik_checked(c)]
+                if not live_reachable_f:
+                    if hs_actions:
+                        _revalidate_hs_actions_in_place(full=True)
+                    return False
+                hs_reachable_f = [c for c in hs_cur_f if _ensure_ik_checked(c)]
+                if hs_actions:
+                    hs_fresh_post = _revalidate_hs_actions_in_place(full=True)
+                    hs_fresh_ids = {id(c) for c in hs_fresh_post}
+                    hs_reachable_f = [c for c in hs_reachable_f if id(c) in hs_fresh_ids]
+                else:
+                    hs_reachable_f = []
+                reachable_f = hs_reachable_f + live_reachable_f
+                return any(c.event.get("effort_tier") == "high" for c in reachable_f)
+
+            def _ordinary_action_exit_ready(now_ts: float, total_acts: int, *, is_ap: bool) -> bool:
+                """CAG safety guard: True iff ordinary (non-fast-high) arbitration already mandates exiting now
+                (including applicable solo-grace deadline so fast-high exits that cut solo grace short are accurately counted)."""
+                solo_applies_ord = bool(
+                    self._action_m >= 2
+                    and self._action_harvest_s > 0.0
+                    and self._bok_solo_grace_s > 0.0
+                    and total_acts == 1
+                    and bool(tasks)
+                )
+                ord_harv_dl = self._action_harvest_s + (self._bok_solo_grace_s if solo_applies_ord else 0.0)
+                if is_ap:
+                    if total_acts >= self._action_m:
+                        return True
+                    if self._action_harvest_s <= 0.0 and (len(perception_cands) + total_acts) >= self._action_m:
+                        return True
+                    if first_valid_ts is not None and (now_ts - first_valid_ts) >= ord_harv_dl:
+                        return True
+                    return False
+                if self._action_harvest_s <= 0.0 or self._action_m <= 1 or total_acts >= self._action_m:
+                    return True
+                if (
+                    (not self._no_shallow_cancel)
+                    and total_acts >= 3
+                    and self._action_m > 3
+                    and act_first_ts is not None
+                    and (now_ts - act_first_ts) >= 2.0
+                ):
+                    return True
+                if act_first_ts is not None and (now_ts - act_first_ts) >= ord_harv_dl:
+                    return True
+                return False
+
+            def _turn1_still_needs_high_perc() -> bool:
+                if not (is_turn1_anchor and self._turn1_require_high and self._multi_effort_enabled):
+                    return False
+                if any(c.event.get("effort_tier") == "high" for c in perception_cands):
+                    return False
+                return any(task_tiers.get(t) == "high" for t in tasks)
+
+            def _has_turn1_eligible_high(acts_list: Sequence[_ClassifiedReply]) -> bool:
+                """CAG safety guard: When Turn-1 extended wait / require_high is enabled, require fresh
+                IK-eligible `high` (revalidating head-start candidates both before and after synchronous IK!)."""
+                if is_turn1_anchor and self._multi_effort_enabled and (self._turn1_require_high or self._turn1_wait_s > 0.0):
+                    if hs_actions:
+                        hs_t1 = _revalidate_hs_actions_in_place(full=True)
+                        eff_t1 = list(hs_t1) + live_action_cands
+                    else:
+                        eff_t1 = list(acts_list)
+                    has_t1 = any(c.event.get("effort_tier") == "high" and _ensure_ik_checked(c) for c in eff_t1)
+                    if has_t1 and hs_actions:
+                        hs_t1_post = _revalidate_hs_actions_in_place(full=True)
+                        eff_t1 = list(hs_t1_post) + live_action_cands
+                        has_t1 = any(c.event.get("effort_tier") == "high" and _ensure_ik_checked(c) for c in eff_t1)
+                    return has_t1
+                return any(c.event.get("effort_tier") == "high" for c in acts_list)
+
+            def _turn1_still_needs_high_action(acts_list: Sequence[_ClassifiedReply], ref_ts: Optional[float], now_ts: float) -> bool:
+                """CAG safety guard: Honor extended Turn-1 action wait (`RTC_TURN1_WAIT_S` / `RTC_TURN1_REQUIRE_HIGH`)
+                consistently across batch, header, and timeout exits while a `high` racer is still in flight."""
+                if not (
+                    is_turn1_anchor
+                    and self._multi_effort_enabled
+                    and (self._turn1_require_high or self._turn1_wait_s > 0.0)
+                ):
+                    return False
+                if _has_turn1_eligible_high(acts_list):
+                    return False
+                if not any(task_tiers.get(t) == "high" for t in tasks):
+                    return False
+                if (deadline - now_ts) <= 0.5:
+                    return False
+                t1_lim = max(self._action_harvest_s, self._turn1_wait_s)
+                if ref_ts is None or (now_ts - ref_ts) < t1_lim:
+                    return True
+                return False
+
             if is_turn1_anchor:
                 use_fast_perc = False
                 eff_perc_order = live_k
-                eff_perc_wait_s = self._perception_wait_s
+                eff_perc_wait_s = self._turn1_wait_s if self._turn1_wait_s > 0.0 else self._perception_wait_s
             elif self._fast_perc_enabled and not action_priority_active and fast_perc_streak_ok:
-                # #472 guard / guard: Accelerate perception replies AFTER classification using `_fast_perc_wait_s_v38` consistently!
+                # spec guard: Accelerate perception replies AFTER classification using `_fast_perc_wait_s_v38` consistently!
                 use_fast_perc = True
                 eff_perc_order = min(live_k, self._fast_perc_order_v38)
                 eff_perc_wait_s = min(self._perception_wait_s, self._fast_perc_wait_s_v38)
@@ -6866,6 +10312,16 @@ class AgenticRtcGateway(Gateway):
                 )
                 eff_perc_order = min(live_k, self._perc_fast_order) if use_fast_perc else min(live_k, self._perception_order)
                 eff_perc_wait_s = self._perc_fast_wait_s if (use_fast_perc and eff_perc_order <= 1) else self._perception_wait_s
+            # CAG safety guard: Gate `PERC_ORDER=1` escalated wait-floor strictly behind opt-in
+            # `RTC_FAST_PERC_ESCALATE_WAIT=1` so all CAG default-OFF configs preserve 100% `bf007c3` parity!
+            escalated_fast_perc = bool(
+                self._fast_perc_escalate_wait
+                and self._fast_perc_enabled
+                and (not use_fast_perc)
+                and (not is_turn1_anchor)
+                and (not action_priority_active)
+                and (not fast_perc_streak_ok)
+            )
 
             try:
                 while tasks and winner is None:
@@ -6882,8 +10338,28 @@ class AgenticRtcGateway(Gateway):
                             break
                         wait_to = min(wait_to, rem_d_armed)
                     elif action_priority_active and first_valid_ts is not None:
-                        cur_total_act = len(_revalidate_hs_actions_in_place()) + len(live_action_cands)
-                        eff_harv = self._action_harvest_s
+                        cur_acts_ap = _revalidate_hs_actions_in_place() + live_action_cands
+                        cur_total_act = len(cur_acts_ap)
+                        eff_harv = (
+                            max(self._action_harvest_s, self._turn1_wait_s)
+                            if (
+                                is_turn1_anchor
+                                and self._multi_effort_enabled
+                                and self._turn1_wait_s > 0.0
+                                and not _has_turn1_eligible_high(cur_acts_ap)
+                                and any(task_tiers.get(t) == "high" for t in tasks)
+                            )
+                            else self._action_harvest_s
+                        )
+                        fast_high_ap = _has_high_action_for_fast_exit()
+                        cur_total_act = len(hs_actions) + len(live_action_cands)
+                        # CAG safety guard: Refresh monotonic clock & deadline budget after synchronous IK checks!
+                        now = time.monotonic()
+                        if deadline - now <= 0.5:
+                            break
+                        wait_to = max(0.0, deadline - now - 0.5)
+                        if fast_high_ap:
+                            eff_harv = min(eff_harv, self._bok_fast_if_high_s)
                         if (
                             self._action_m >= 2
                             and self._action_harvest_s > 0.0
@@ -6892,12 +10368,20 @@ class AgenticRtcGateway(Gateway):
                             and bool(tasks)
                             and (now - first_valid_ts) >= self._action_harvest_s
                         ):
-                            eff_harv = self._action_harvest_s + self._bok_solo_grace_s
-                            if not solo_grace_counted:
-                                solo_grace_counted = True
-                                self._bok_solo_grace_waits += 1
+                            solo_cap_ap = self._action_harvest_s + self._bok_solo_grace_s
+                            if fast_high_ap:
+                                solo_cap_ap = min(solo_cap_ap, self._bok_fast_if_high_s)
+                            if solo_cap_ap > eff_harv and (now - first_valid_ts) < solo_cap_ap:
+                                eff_harv = solo_cap_ap
+                                if not solo_grace_counted:
+                                    solo_grace_counted = True
+                                    self._bok_solo_grace_waits += 1
                         rem = eff_harv - (now - first_valid_ts)
                         if rem <= 0.0:
+                            if fast_high_ap and (now - first_valid_ts) >= self._bok_fast_if_high_s:
+                                if (not fast_if_high_exit_recorded) and (not _ordinary_action_exit_ready(now, cur_total_act, is_ap=True)):
+                                    fast_if_high_exit_recorded = True
+                                break
                             wait_d, rem_d = _should_wait_for_deep_grace(now)
                             if wait_d:
                                 wait_to = min(wait_to, rem_d)
@@ -6906,8 +10390,31 @@ class AgenticRtcGateway(Gateway):
                         else:
                             wait_to = min(wait_to, max(0.01, rem))
                     elif act_first_ts is not None:
-                        cur_total_act = len(_revalidate_hs_actions_in_place()) + len(live_action_cands)
-                        eff_harv = self._action_harvest_s
+                        cur_acts_at = _revalidate_hs_actions_in_place() + live_action_cands
+                        cur_total_act = len(cur_acts_at)
+                        eff_harv = (
+                            max(self._action_harvest_s, self._turn1_wait_s)
+                            if (
+                                is_turn1_anchor
+                                and self._multi_effort_enabled
+                                and self._turn1_wait_s > 0.0
+                                and not _has_turn1_eligible_high(cur_acts_at)
+                                and any(task_tiers.get(t) == "high" for t in tasks)
+                            )
+                            else self._action_harvest_s
+                        )
+                        fast_high_at = _has_high_action_for_fast_exit()
+                        # CAG safety guard: Refresh BOTH `cur_acts_at` and `cur_total_act` AFTER post-IK head-start
+                        # revalidation so stale expired head-start `high` can NEVER re-enable 2s shallow-cancel!
+                        cur_acts_at = list(hs_actions) + live_action_cands
+                        cur_total_act = len(cur_acts_at)
+                        # CAG safety guard: Refresh monotonic clock & deadline budget after synchronous IK checks!
+                        now = time.monotonic()
+                        if deadline - now <= 0.5:
+                            break
+                        wait_to = max(0.0, deadline - now - 0.5)
+                        if fast_high_at:
+                            eff_harv = min(eff_harv, self._bok_fast_if_high_s)
                         if (
                             self._action_m >= 2
                             and self._action_harvest_s > 0.0
@@ -6916,14 +10423,27 @@ class AgenticRtcGateway(Gateway):
                             and bool(tasks)
                             and (now - act_first_ts) >= self._action_harvest_s
                         ):
-                            eff_harv = self._action_harvest_s + self._bok_solo_grace_s
-                            if not solo_grace_counted:
-                                solo_grace_counted = True
-                                self._bok_solo_grace_waits += 1
+                            solo_cap_at = self._action_harvest_s + self._bok_solo_grace_s
+                            if fast_high_at:
+                                solo_cap_at = min(solo_cap_at, self._bok_fast_if_high_s)
+                            if solo_cap_at > eff_harv and (now - act_first_ts) < solo_cap_at:
+                                eff_harv = solo_cap_at
+                                if not solo_grace_counted:
+                                    solo_grace_counted = True
+                                    self._bok_solo_grace_waits += 1
                         rem = eff_harv - (now - act_first_ts)
-                        if (not self._no_shallow_cancel) and cur_total_act >= 3 and self._action_m > 3:
+                        if (
+                            (not self._no_shallow_cancel)
+                            and cur_total_act >= 3
+                            and self._action_m > 3
+                            and not _turn1_still_needs_high_action(cur_acts_at, act_first_ts, now)
+                        ):
                             rem = min(rem, 2.0 - (now - act_first_ts))
                         if rem <= 0.0:
+                            if fast_high_at and (now - act_first_ts) >= self._bok_fast_if_high_s:
+                                if (not fast_if_high_exit_recorded) and (not _ordinary_action_exit_ready(now, cur_total_act, is_ap=False)):
+                                    fast_if_high_exit_recorded = True
+                                break
                             wait_d, rem_d = _should_wait_for_deep_grace(now)
                             if wait_d:
                                 wait_to = min(wait_to, rem_d)
@@ -6932,7 +10452,12 @@ class AgenticRtcGateway(Gateway):
                         else:
                             wait_to = min(wait_to, max(0.01, rem))
                     elif perc_first_ts is not None and not live_action_cands:
-                        rem = eff_perc_wait_s - (now - perc_first_ts)
+                        # guard: When `RTC_TURN1_REQUIRE_HIGH=1` and Turn-1 has 0 high perception yet while a high
+                        # racer is still in-flight, extend perc wait by up to `_bok_deep_grace_s` (bounded by deadline)!
+                        t1_perc_limit = eff_perc_wait_s + (
+                            self._bok_deep_grace_s if _turn1_still_needs_high_perc() else 0.0
+                        )
+                        rem = t1_perc_limit - (now - perc_first_ts)
                         if rem <= 0.0:
                             break
                         wait_to = min(wait_to, max(0.01, rem))
@@ -6944,27 +10469,117 @@ class AgenticRtcGateway(Gateway):
 
                     done_set, tasks = await asyncio.wait(tasks, timeout=wait_to, return_when=asyncio.FIRST_COMPLETED)
                     if not done_set:
+                        now_to = time.monotonic()
                         if deep_grace_start_ts is not None:
-                            wait_d_to, _rem_d_to = _should_wait_for_deep_grace(time.monotonic())
+                            wait_d_to, _rem_d_to = _should_wait_for_deep_grace(now_to)
                             if wait_d_to:
                                 continue
                             break
-                        cur_total_act_to = len(_revalidate_hs_actions_in_place(full=True)) + len(live_action_cands)
-                        if (
-                            (not solo_grace_counted)
-                            and self._action_m >= 2
-                            and self._action_harvest_s > 0.0
-                            and self._bok_solo_grace_s > 0.0
-                            and cur_total_act_to == 1
-                            and bool(tasks)
-                            and (deadline - time.monotonic()) > 0.5
-                            and ((action_priority_active and first_valid_ts is not None) or (act_first_ts is not None))
+                        cur_acts_to = _revalidate_hs_actions_in_place(full=True) + live_action_cands
+                        cur_total_act_to = len(cur_acts_to)
+                        ref_ts_to = first_valid_ts if action_priority_active else act_first_ts
+                        if ref_ts_to is not None:
+                            full_harv_to = (
+                                max(self._action_harvest_s, self._turn1_wait_s)
+                                if (
+                                    is_turn1_anchor
+                                    and self._multi_effort_enabled
+                                    and self._turn1_wait_s > 0.0
+                                    and not _has_turn1_eligible_high(cur_acts_to)
+                                    and any(task_tiers.get(t) == "high" for t in tasks)
+                                )
+                                else self._action_harvest_s
+                            )
+                            shallow_expired_to = (
+                                (not action_priority_active)
+                                and (not self._no_shallow_cancel)
+                                and cur_total_act_to >= 3
+                                and self._action_m > 3
+                                and act_first_ts is not None
+                                and (now_to - act_first_ts) >= 2.0
+                                and not _turn1_still_needs_high_action(cur_acts_to, act_first_ts, now_to)
+                            )
+                            fast_high_to = _has_high_action_for_fast_exit()
+                            # CAG safety guard: `_has_high_action_for_fast_exit` already ran full post-IK head-start
+                            # revalidation right before returning; read `list(hs_actions)` directly so `fast_high_to`
+                            # and `cur_acts_to` are 100% consistent!
+                            cur_acts_to = list(hs_actions) + live_action_cands
+                            cur_total_act_to = len(cur_acts_to)
+                            # CAG safety guard: Refresh monotonic clock after synchronous IK checks!
+                            now_to = time.monotonic()
+                            if deadline - now_to <= 0.5:
+                                break
+                            shallow_expired_to = (
+                                (not action_priority_active)
+                                and (not self._no_shallow_cancel)
+                                and cur_total_act_to >= 3
+                                and self._action_m > 3
+                                and act_first_ts is not None
+                                and (now_to - act_first_ts) >= 2.0
+                                and not _turn1_still_needs_high_action(cur_acts_to, act_first_ts, now_to)
+                            )
+                            # CAG safety guard: Scope post-revalidation harvest continuation strictly to CAG opt-in
+                            # levers (`bok_fast_if_high_s > 0` or Turn-1 high wait) so default-OFF timeout handling
+                            # preserves 100% `bf007c3` parity!
+                            w86_to_cont_active = bool(
+                                ((not is_turn1_anchor) and self._multi_effort_enabled and self._bok_fast_if_high_s > 0.0)
+                                or (
+                                    is_turn1_anchor
+                                    and self._multi_effort_enabled
+                                    and (self._turn1_wait_s > 0.0 or self._turn1_require_high)
+                                )
+                            )
+                            if (
+                                w86_to_cont_active
+                                and (not fast_high_to)
+                                and (not shallow_expired_to)
+                                and (now_to - ref_ts_to) < full_harv_to
+                            ):
+                                if tasks and (deadline - now_to) > 0.5:
+                                    continue
+                                break
+                            if fast_high_to:
+                                if (now_to - ref_ts_to) >= self._bok_fast_if_high_s:
+                                    if (not fast_if_high_exit_recorded) and (
+                                        not _ordinary_action_exit_ready(now_to, cur_total_act_to, is_ap=action_priority_active)
+                                    ):
+                                        fast_if_high_exit_recorded = True
+                                    break
+                                if (
+                                    (not shallow_expired_to)
+                                    and (now_to - ref_ts_to) < full_harv_to
+                                    and tasks
+                                    and (deadline - now_to) > 0.5
+                                ):
+                                    continue
+                            solo_cap_to = self._action_harvest_s + self._bok_solo_grace_s
+                            if fast_high_to:
+                                solo_cap_to = min(solo_cap_to, self._bok_fast_if_high_s)
+                            if (
+                                self._action_m >= 2
+                                and self._action_harvest_s > 0.0
+                                and self._bok_solo_grace_s > 0.0
+                                and cur_total_act_to == 1
+                                and bool(tasks)
+                                and (deadline - now_to) > 0.5
+                                and ((not w86_to_cont_active) or (now_to - ref_ts_to) >= self._action_harvest_s)
+                                and (now_to - ref_ts_to) < solo_cap_to
+                            ):
+                                if not solo_grace_counted:
+                                    solo_grace_counted = True
+                                    self._bok_solo_grace_waits += 1
+                                continue
+                            wait_d_to, _rem_d_to = _should_wait_for_deep_grace(now_to)
+                            if wait_d_to:
+                                continue
+                        elif (
+                            perc_first_ts is not None
+                            and not live_action_cands
+                            and _turn1_still_needs_high_perc()
+                            and (now_to - perc_first_ts) < (eff_perc_wait_s + self._bok_deep_grace_s)
+                            and tasks
+                            and (deadline - now_to) > 0.5
                         ):
-                            solo_grace_counted = True
-                            self._bok_solo_grace_waits += 1
-                            continue
-                        wait_d_to, _rem_d_to = _should_wait_for_deep_grace(time.monotonic())
-                        if wait_d_to:
                             continue
                         break
 
@@ -7044,15 +10659,36 @@ class AgenticRtcGateway(Gateway):
                             if not wait_d_ap_dg:
                                 break
                             continue
+                        now_ap_b = time.monotonic()
+                        total_actions = len(hs_actions) + len(live_action_cands)
                         if total_actions >= self._action_m:
-                            wait_d_ap, _rem_d_ap = _should_wait_for_deep_grace(time.monotonic())
+                            if _turn1_still_needs_high_action(hs_actions + live_action_cands, first_valid_ts, now_ap_b):
+                                continue
+                            wait_d_ap, _rem_d_ap = _should_wait_for_deep_grace(now_ap_b)
                             if wait_d_ap:
                                 continue
                             break
                         if self._action_harvest_s <= 0.0 and (len(perception_cands) + total_actions) >= self._action_m:
-                            wait_d_ap0, _rem_d_ap0 = _should_wait_for_deep_grace(time.monotonic())
+                            if _turn1_still_needs_high_action(hs_actions + live_action_cands, first_valid_ts, now_ap_b):
+                                continue
+                            wait_d_ap0, _rem_d_ap0 = _should_wait_for_deep_grace(now_ap_b)
                             if wait_d_ap0:
                                 continue
+                            break
+                        # CAG safety guard: Evaluate fast-high eligibility THEN refresh clock, deadline budget, and
+                        # candidate count after synchronous IK before deciding fast-exit!
+                        fast_high_ap_b = _has_high_action_for_fast_exit()
+                        now_ap_b = time.monotonic()
+                        total_actions = len(hs_actions) + len(live_action_cands)
+                        if deadline - now_ap_b <= 0.5:
+                            break
+                        if (
+                            fast_high_ap_b
+                            and first_valid_ts is not None
+                            and (now_ap_b - first_valid_ts) >= self._bok_fast_if_high_s
+                        ):
+                            if (not fast_if_high_exit_recorded) and (not _ordinary_action_exit_ready(now_ap_b, total_actions, is_ap=True)):
+                                fast_if_high_exit_recorded = True
                             break
                         continue
 
@@ -7065,20 +10701,63 @@ class AgenticRtcGateway(Gateway):
                             if not wait_d_dg:
                                 break
                             continue
+                        now_act_b = time.monotonic()
+                        total_actions = len(hs_actions) + len(live_action_cands)
                         if (
-                            self._action_m <= 1
-                            or self._action_harvest_s <= 0.0
-                            or total_actions >= self._action_m
-                            or ((not self._no_shallow_cancel) and total_actions >= 3 and act_first_ts is not None and (time.monotonic() - act_first_ts) >= 2.0)
+                            (self._action_harvest_s <= 0.0 or self._action_m <= 1 or total_actions >= self._action_m)
+                            or (
+                                (not self._no_shallow_cancel)
+                                and total_actions >= 3
+                                and self._action_m > 3
+                                and act_first_ts is not None
+                                and (now_act_b - act_first_ts) >= 2.0
+                            )
                         ):
-                            wait_d_act, _rem_d_act = _should_wait_for_deep_grace(time.monotonic())
+                            if _turn1_still_needs_high_action(hs_actions + live_action_cands, act_first_ts, now_act_b):
+                                continue
+                            wait_d_act, _rem_d_act = _should_wait_for_deep_grace(now_act_b)
                             if wait_d_act:
                                 continue
                             break
+                        # CAG safety guard: Evaluate fast-high eligibility THEN refresh clock, deadline budget, and
+                        # candidate count after synchronous IK before deciding fast-exit!
+                        fast_high_act_b = _has_high_action_for_fast_exit()
+                        now_act_b = time.monotonic()
+                        total_actions = len(hs_actions) + len(live_action_cands)
+                        if deadline - now_act_b <= 0.5:
+                            break
+                        if (
+                            fast_high_act_b
+                            and act_first_ts is not None
+                            and (now_act_b - act_first_ts) >= self._bok_fast_if_high_s
+                        ):
+                            if (not fast_if_high_exit_recorded) and (not _ordinary_action_exit_ready(now_act_b, total_actions, is_ap=False)):
+                                fast_if_high_exit_recorded = True
+                            break
                         continue
 
+                    # CAG safety guard: Turn-1 `RTC_TURN1_REQUIRE_HIGH` immediate exit once a `high` perception anchor
+                    # arrives, independent of `wait_cands` (while preserving `live_action_cands` precedence above)!
+                    if (
+                        is_turn1_anchor
+                        and self._turn1_require_high
+                        and self._multi_effort_enabled
+                        and perception_cands
+                        and (not live_action_cands)
+                        and any(c.event.get("effort_tier") == "high" for c in perception_cands)
+                    ):
+                        break
+
                     if perception_cands and not live_action_cands and not wait_cands:
+                        if _turn1_still_needs_high_perc() and (eff_perc_wait_s + self._bok_deep_grace_s) > 0.0:
+                            if not tasks:
+                                break
+                            continue
                         if use_fast_perc and eff_perc_order <= 1 and eff_perc_wait_s > 0.0:
+                            if not tasks:
+                                break
+                            continue
+                        if escalated_fast_perc and eff_perc_order <= 1 and eff_perc_wait_s > 0.0:
                             if not tasks:
                                 break
                             continue
@@ -7107,13 +10786,24 @@ class AgenticRtcGateway(Gateway):
                 with self._tier_stats_lock:
                     self._bok_deep_grace_rescued += 1
 
-            # Unified Mixed-Pool Arbitration (v3.3/v3.5/v3.6/#79 guard/#238):
+            # Unified Mixed-Pool Arbitration (v3.3/v3.5/v3.6/spec guard/spec):
             # 1) Pre-screen IK on `live_action_cands`: ONLY merge `hs_actions` if >=1 fresh live action survives IK
             #    (so if all live actions fail IK, speculative `hs_actions` can NEVER execute alone with 0 BoK!).
-            # 2) #238/#239 v3.6 Deepest-Reasoning Anchor: when fallback_strategy=='deepest_reas', sort `live_surv` by
+            # 2) spec v3.6 Deepest-Reasoning Anchor: when fallback_strategy=='deepest_reas', sort `live_surv` by
             #    (IK-ok, reasoning_tokens, reasoning_chars, completion_tokens) descending BEFORE BoK so `cand_0` is ALWAYS
             #    the deepest-reasoned anchor (>= Baseline depth), and Decision2 only overrules it on high visual conviction!
-            live_surv = self._run_ik_prescreen(list(live_action_cands)) if live_action_cands else []
+            race_w86_ik_strict = bool(
+                self._multi_effort_enabled
+                and (
+                    ((not is_turn1_anchor) and self._bok_fast_if_high_s > 0.0)
+                    or (is_turn1_anchor and (self._turn1_require_high or self._turn1_wait_s > 0.0))
+                )
+            )
+            live_surv = (
+                self._run_ik_prescreen(list(live_action_cands), strict_w86_ik=race_w86_ik_strict)
+                if live_action_cands
+                else []
+            )
             fastest_live_tier = ""
             if live_surv:
                 fastest_cand = min(live_surv, key=lambda c: (c.arrived_at, c.racer_idx))
@@ -7126,18 +10816,61 @@ class AgenticRtcGateway(Gateway):
                     ),
                     reverse=True,
                 )
-            live_has_reachable = any(
-                not (isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False)
-                for c in live_surv
-            )
+            if race_w86_ik_strict and ik_active_race:
+                live_has_reachable = any(
+                    (isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is True)
+                    or (
+                        (not c.targets_xyz)
+                        and (not c.ik_attempted)
+                        and not (isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False)
+                    )
+                    for c in live_surv
+                )
+            else:
+                live_has_reachable = any(
+                    not (isinstance(c.ik_result, Mapping) and c.ik_result.get("ok") is False)
+                    for c in live_surv
+                )
             # CAG guard: Full pre-merge freshness & cancellation revalidation BEFORE building merged pool!
             _revalidate_hs_actions_in_place(full=True)
-            merged_actions = (list(live_surv) + list(hs_actions)) if (live_surv and live_has_reachable) else list(live_surv)
+            if race_w86_ik_strict and hs_actions and live_surv and live_has_reachable:
+                hs_surv = self._run_ik_prescreen(list(hs_actions), strict_w86_ik=True)
+                if hs_actions:
+                    hs_fresh_ids = {id(c) for c in _revalidate_hs_actions_in_place(full=True)}
+                    hs_surv = [c for c in hs_surv if id(c) in hs_fresh_ids]
+                else:
+                    hs_surv = []
+            else:
+                hs_surv = list(hs_actions)
+            merged_actions = (list(live_surv) + hs_surv) if (live_surv and live_has_reachable) else list(live_surv)
 
             async def _select_action_verified(cands_for_s1: List[_ClassifiedReply]) -> Optional[_ClassifiedReply]:
                 if any(bool(c.event.get("mc_bok_reused")) for c in cands_for_s1):
-                    self._mc_bok_reuse_merges += 1
-                sel = await self._select_action(messages, cands_for_s1, deadline=deadline)
+                    if _commit_counters_out is not None:
+                        def _inc_mc_bok_reuse() -> None:
+                            self._mc_bok_reuse_merges += 1
+                        _commit_counters_out.append(_inc_mc_bok_reuse)
+                    else:
+                        self._mc_bok_reuse_merges += 1
+                if any(bool(c.event.get("prefetch_headstart")) for c in cands_for_s1):
+                    if _commit_counters_out is not None:
+                        def _inc_pf_hs_merge() -> None:
+                            self._prefetch_headstart_merges += 1
+                        _commit_counters_out.append(_inc_pf_hs_merge)
+                    else:
+                        self._prefetch_headstart_merges += 1
+                sel = await self._select_action(
+                    messages, cands_for_s1, deadline=deadline, _strict_w86_ik=race_w86_ik_strict
+                )
+                # CAG safety guard: Re-verify full CAG-miss reused head-start `(hard_epoch, turn_seq, committed_seq)` after Visual S1 await!
+                if sel is not None and sel.event.get("cag_hard_epoch") is not None:
+                    live_st_post = _live_cag_state()
+                    if not _cand_cag_state_matches(sel, live_st_post):
+                        if len(live_surv) >= 2:
+                            return await self._select_action(
+                                messages, list(live_surv), deadline=deadline, _strict_w86_ik=race_w86_ik_strict
+                            )
+                        return live_surv[0] if live_surv else None
                 has_early_hs = early_hs_ctx is not None and any(c is early_hs_ctx.cand for c in cands_for_s1)
                 if has_early_hs and early_hs_ctx is not None and len(cands_for_s1) >= 2:
                     if sel is early_hs_ctx.cand:
@@ -7161,13 +10894,25 @@ class AgenticRtcGateway(Gateway):
                                 else:
                                     self._early_live_s2_consuming = None
                                     early_hs_ctx.released = True
-                                    self._early_live_s2_headstart_merges += 1
-                                    self._early_live_s2_wall_saved_s += early_hs_ctx.saved_s
+                                    _hs_sv_sel = early_hs_ctx.saved_s
+
+                                    def _apply_hs_merge_sel(_sv: float = _hs_sv_sel) -> None:
+                                        with self._early_s2_lock:
+                                            self._early_live_s2_headstart_merges += 1
+                                            self._early_live_s2_wall_saved_s += _sv
+
+                                    if _commit_counters_out is not None:
+                                        _commit_counters_out.append(_apply_hs_merge_sel)
+                                    else:
+                                        self._early_live_s2_headstart_merges += 1
+                                        self._early_live_s2_wall_saved_s += _hs_sv_sel
                         if hs_commit_err is not None:
                             _record_early_hs_stale(hs_commit_err)
                             # Atomic discard -> fall back cleanly to fresh-only live candidates!
                             if len(live_surv) >= 2:
-                                return await self._select_action(messages, list(live_surv), deadline=deadline)
+                                return await self._select_action(
+                                    messages, list(live_surv), deadline=deadline, _strict_w86_ik=race_w86_ik_strict
+                                )
                             return live_surv[0] if live_surv else None
                     else:
                         # Fresh live candidate won Visual S1 BoK; credit head-start merge only if still valid
@@ -7185,20 +10930,32 @@ class AgenticRtcGateway(Gateway):
                                 ):
                                     self._early_live_s2_consuming = None
                                     early_hs_ctx.released = True
-                                    self._early_live_s2_headstart_merges += 1
-                                    self._early_live_s2_wall_saved_s += early_hs_ctx.saved_s
+                                    _hs_sv_alt = early_hs_ctx.saved_s
+
+                                    def _apply_hs_merge_alt(_sv: float = _hs_sv_alt) -> None:
+                                        with self._early_s2_lock:
+                                            self._early_live_s2_headstart_merges += 1
+                                            self._early_live_s2_wall_saved_s += _sv
+
+                                    if _commit_counters_out is not None:
+                                        _commit_counters_out.append(_apply_hs_merge_alt)
+                                    else:
+                                        self._early_live_s2_headstart_merges += 1
+                                        self._early_live_s2_wall_saved_s += _hs_sv_alt
                 return sel
 
+            perc_fast_ret_recorded = False
+            perc_fast_order_ret_recorded = False
             if winner is None:
-                if live_action_cands and (len(merged_actions) >= 2 or action_priority_active or not perception_cands):
+                if merged_actions and (len(merged_actions) >= 2 or action_priority_active or not perception_cands):
                     winner = await _select_action_verified(merged_actions)
                 elif perception_cands:
-                    self._perception_fast_returns += 1
+                    perc_fast_ret_recorded = True
                     if use_fast_perc:
-                        self._perc_fast_returns += 1
+                        perc_fast_order_ret_recorded = True
                     perc_fb_strat = "deepest_reas" if is_turn1_anchor else self._fallback_strategy
                     winner = _select_fallback(perception_cands, perc_fb_strat)[1]
-                elif live_action_cands:
+                elif merged_actions:
                     winner = await _select_action_verified(merged_actions)
                 elif wait_cands:
                     winner = wait_cands[0]
@@ -7209,41 +10966,168 @@ class AgenticRtcGateway(Gateway):
                 elif fallback_syntax:
                     winner = fallback_syntax[0]
 
+            win_tier_sel = ""
+            win_high_overruled = False
             if winner is not None and winner.kind == "action":
-                w_tier = str(winner.event.get("effort_tier") or "")
-                with self._tier_stats_lock:
-                    if w_tier in self._bok_effort_tier_selected:
-                        self._bok_effort_tier_selected[w_tier] += 1
-                    if self._multi_effort_enabled and w_tier == "high" and fastest_live_tier == "low" and len(merged_actions) >= 2:
-                        self._bok_high_overruled_low += 1
+                win_tier_sel = str(winner.event.get("effort_tier") or "")
+                win_high_overruled = bool(
+                    self._multi_effort_enabled
+                    and win_tier_sel == "high"
+                    and fastest_live_tier == "low"
+                    and len(merged_actions) >= 2
+                )
 
         if winner is None:
             reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
-            self._native_rtc_turns += 1
-            self._total_prompt_tokens += int((reply.usage or {}).get("prompt", 0) or 0)
-            self._total_completion_tokens += int((reply.usage or {}).get("completion", 0) or 0)
+            fb_cls = classify_reply(reply, history_env=history_env)
+            fb_kind = fb_cls.kind
+            _fb_strict_ik = bool(
+                self._multi_effort_enabled
+                and self._ik_prescreen_enabled
+                and self._ik_check_fn is not None
+                and (
+                    ((not is_turn1_anchor) and self._bok_fast_if_high_s > 0.0)
+                    or (is_turn1_anchor and (self._turn1_require_high or self._turn1_wait_s > 0.0))
+                )
+            )
+            if _fb_strict_ik and fb_kind == "action" and fb_cls.targets_xyz:
+                if not self._run_ik_prescreen([fb_cls], strict_w86_ik=True):
+                    reply = Reply(
+                        text="[strict_ik_rejected] Fallback action failed IK check.",
+                        calls=[],
+                        finish_reason="stop",
+                        usage=reply.usage,
+                        reasoning=reply.reasoning,
+                        seconds=float(getattr(reply, "seconds", 0.0) or 0.0),
+                    )
+                    fb_kind = "no_tool"
+            # CAG safety guard: Pre-parse all integer token counts BEFORE deferred post-commit accounting!
+            try:
+                fb_ptok = int((reply.usage or {}).get("prompt", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                fb_ptok = 0
+            try:
+                fb_ctok = int((reply.usage or {}).get("completion", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                fb_ctok = 0
+            fb_t1_tok = 0
             if is_turn1_anchor:
                 _ru = reply.usage or {}
                 try:
                     _rt = int(_ru.get("reasoning", 0) or 0)
                 except (TypeError, ValueError, OverflowError):
                     _rt = 0
-                self._turn1_deep_anchor_reas_tok = _rt if _rt > 0 else (len(str(reply.reasoning or "").strip()) // 4)
+                fb_t1_tok = _rt if _rt > 0 else (len(str(reply.reasoning or "").strip()) // 4)
+
+            _fb_cag_cfg = getattr(self._cag_engine, "config", None) if self._cag_engine is not None else None
+            _fb_w86_active = bool(
+                self._bok_fast_if_high_s > 0.0
+                or self._turn1_require_high
+                or self._turn1_wait_s > 0.0
+                or self._fast_perc_escalate_wait
+                or (
+                    self._cag_engine is not None
+                    and getattr(self._cag_engine, "enabled", False)
+                    and (
+                        getattr(_fb_cag_cfg, "depth2_chain_enabled", False)
+                        or getattr(_fb_cag_cfg, "allow_planned_release_handoff", False)
+                    )
+                )
+            )
+
+            def _apply_fb_counters() -> None:
+                if consensus_exit_recorded:
+                    with self._tier_stats_lock:
+                        self._bok_consensus_early_exit += 1
+                if fast_if_high_exit_recorded:
+                    self._bok_fast_if_high_exits += 1
+                self._native_rtc_turns += 1
+                self._total_prompt_tokens += fb_ptok
+                self._total_completion_tokens += fb_ctok
+                if _fb_w86_active:
+                    if fb_kind == "action":
+                        self._action_turns += 1
+                        self._consec_perception_turns = 0
+                    elif fb_kind == "perception":
+                        self._perception_turns += 1
+                        self._consec_perception_turns += 1
+                        self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
+                if is_turn1_anchor:
+                    self._turn1_deep_anchor_reas_tok = fb_t1_tok
+
+            if _commit_counters_out is not None:
+                _commit_counters_out.append(_apply_fb_counters)
+            else:
+                _apply_fb_counters()
             return reply
 
+        # CAG safety guard: Preserve Early Live-S2 head-start winner provenance independently of whether a CAS tuple exists!
+        if early_hs_ctx is not None and winner is early_hs_ctx.cand:
+            if _selected_early_hs_out is not None:
+                _selected_early_hs_out.append(True)
+        if winner.event.get("cag_hard_epoch") is not None:
+            _w_che = winner.event.get("cag_hard_epoch")
+            _w_cts = winner.event.get("cag_turn_seq")
+            _w_ccs = winner.event.get("cag_committed_seq")
+            if _selected_cag_he_out is not None and type(_w_che) is int:
+                _selected_cag_he_out.append(_w_che)
+            if (
+                _selected_cag_cas_out is not None
+                and type(_w_che) is int
+                and type(_w_cts) is int
+                and type(_w_ccs) is int
+            ):
+                _selected_cag_cas_out.append((_w_che, _w_cts, _w_ccs))
+        elif early_hs_ctx is not None and winner is early_hs_ctx.cand and early_hs_ctx.cag_cas is not None:
+            _e_che, _e_cts, _e_ccs = early_hs_ctx.cag_cas
+            if _selected_cag_he_out is not None:
+                _selected_cag_he_out.append(_e_che)
+            if _selected_cag_cas_out is not None:
+                _selected_cag_cas_out.append((_e_che, _e_cts, _e_ccs))
+
+        win_t1_tok = 0
         if is_turn1_anchor:
             _rt, _rc, _ct, _ = _reasoning_depth_key(winner)
-            self._turn1_deep_anchor_reas_tok = _rt if _rt > 0 else (_rc // 4)
-        self._native_rtc_turns += 1
-        if winner.kind == "action":
-            self._action_turns += 1
-            self._consec_perception_turns = 0
-        elif winner.kind == "perception":
-            self._perception_turns += 1
-            self._consec_perception_turns += 1
-            if self._consec_perception_turns > self._consec_perc_max:
-                self._consec_perc_max = self._consec_perception_turns
-        if winner.event:
+            win_t1_tok = _rt if _rt > 0 else (_rc // 4)
+        win_kind = winner.kind
+        win_ev = dict(winner.event) if winner.event else None
+
+        def _apply_win_counters() -> None:
+            if perc_fast_ret_recorded:
+                self._perception_fast_returns += 1
+            if perc_fast_order_ret_recorded:
+                self._perc_fast_returns += 1
+            if consensus_exit_recorded:
+                with self._tier_stats_lock:
+                    self._bok_consensus_early_exit += 1
+            if fast_if_high_exit_recorded:
+                self._bok_fast_if_high_exits += 1
+            if is_turn1_anchor:
+                self._turn1_deep_anchor_reas_tok = win_t1_tok
+            self._native_rtc_turns += 1
+            if win_kind == "action":
+                self._action_turns += 1
+                self._consec_perception_turns = 0
+                with self._tier_stats_lock:
+                    if win_tier_sel in self._bok_effort_tier_selected:
+                        self._bok_effort_tier_selected[win_tier_sel] += 1
+                    if win_high_overruled:
+                        self._bok_high_overruled_low += 1
+            elif win_kind == "perception":
+                self._perception_turns += 1
+                self._consec_perception_turns += 1
+                if self._consec_perception_turns > self._consec_perc_max:
+                    self._consec_perc_max = self._consec_perception_turns
+
+        if _commit_counters_out is not None:
+            _commit_counters_out.append(_apply_win_counters)
+        else:
+            _apply_win_counters()
+
+        if _commit_log_events_out is not None:
+            if win_ev:
+                _commit_log_events_out.append(win_ev)
+        elif winner.event:
             self.log(winner.event)
         return winner.reply
 

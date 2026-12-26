@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/HexaShell_Upstream-0_Lines_Diff-brightgreen.svg" alt="HexaShell 0 Diff">
   <img src="https://img.shields.io/badge/Observation-Pure_RGB_(No_Depth)-orange.svg" alt="Pure RGB">
-  <img src="https://img.shields.io/badge/Tests-415_Passing-success.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-437_Passing-success.svg" alt="Tests">
 </p>
 
 <p align="center">
@@ -31,6 +31,7 @@ Standard turn-based robot coding agents freeze the robot for `6–16s` on every 
   - Cleanly separates **rolling candidate storage, safety admission & telemetry (`cag_pool.py`)** from **3-clock staggered scheduling & execution wiring (`cag_engine.py`)** (streamlined `-54%` with obsolete speculative branches removed).
   - Runs `4–5` staggered concurrent `S2` slots (`Δt_stagger = 0.35s`) spanning `contingency_nominal`, rolling fresh-RGB `live_fresh_fast`, and `contingency_misalign` branches, with optional **Multi-Effort Background Slots (`CAG_BG_EFFORT_MIX`)**, **Mid-Motion Fresh-RGB Dispatch (`CAG_MID_MOTION_DISPATCH_S`)**, and **Preemptible Macro-Action Chunking (`CAG_MACRO_CHUNK`, `CAG_MACRO_CHUNK_LIBERO`)** to close the `T_gen > T_motion` gap while keeping full dual-arm/single-arm state tracking (`active_arms_target_tcp`).
   - Supports **Phase-Diverse Multi-Stage Slots (`CAG_PHASE_DIVERSE_SLOTS`)**, **Unified In-Motion Switching Bridge (`CAG_UNIFIED_INMOTION_BRIDGE`)** with bounded monotonic S1 deadlines & fail-closed IK/holding verification, and **Honest Cross-Turn Continuity Telemetry** separating true cross-turn handoff latency (`cross_turn_gap_p50/p95/<2s`, `candidate_ready_rate`, `multi_candidate_rate`, `cag_handoff_rate`) from intra-turn multi-primitive gaps.
+  - Supports **Depth-2 Queue-Chained Speculation & Bounded Promotion Join (`CAG_DEPTH2_CHAIN`, `CAG_DEPTH2_SLOTS`, `CAG_DEPTH2_PROMOTE_JOIN_S`, `CAG_DEPTH2_MAX_TOKENS`, `CAG_SINGLE_ARM_TOPOLOGY`)**: Spawns next-next-turn (`t+2`) continuations strictly in quarantine on parent commit, promotes them atomically only after full clean-arrival verification (epoch, turn, tool completion, motion outcome, TCP drift, and single-/dual-arm holding parity), and optionally uses a bounded lock-free promotion join (`1.5–2.5s`) when no Depth-1 candidate is ready—paired with **4-Way Release-Auth Parity** (`admit_batch` / `select_eligible` / `count_healthy_ready` / `consume`) and **Watchdog-Guarded Safe Macro-Chunking (`RTC_SAFE_MACRO_CHUNK_V2`)**.
   - Supports **Unstarved Live-BoK Coordination** (`CAG_CANCEL_INFLIGHT_ON_LIVE_S2` + `CAG_BOK_SOLO_GRACE_S`) so background generation never starves live multi-candidate planning, achieving effective supply intervals **`Δt_supply = 0.42–0.71s < T_action_cover (1.16s)`** with atomic commit-time holding-drop, TCP-drift, and kinematic-IK guards (`0` anomalies across `>15,000` live slots).
 - **System 2 — Parallel DeepBoK Planner & Lossless N-Gram Serving (`robodive_v3/gateway.py`)**
   - **Turn-1 Deep-CoT Anchor**: Prevents shallow reasoning (`<50` tokens) in-context lock-in on the initial planning turn (`92.7–95.8%` deep Turn-1 rate vs. `65.6%` baseline).
@@ -60,6 +61,10 @@ Standard turn-based robot coding agents freeze the robot for `6–16s` on every 
 
 <p align="center">
   <img src="assets/robodive_v3_inmotion_s1_timeline.svg" alt="Real-Trace In-Motion Pre-Arrival Visual S1 Discrimination & 54.5 ms Cross-Turn Motion Continuity (Dual-Arm RoboDojo)" width="100%">
+</p>
+
+<p align="center">
+  <img src="docs/assets/robodive_v3_depth2_queue_timeline.svg" alt="Real-Trace Depth-2 Queue-Chained Speculation &amp; Bounded Promotion Join (Dual-Arm RoboDojo &amp; Single-Arm LIBERO-Pro 2.0)" width="100%">
 </p>
 
 > **Interactive 7-Swimlane Real-Trace Inspector**: Open [`assets/robodive_v3_visual_switch_timeline.html`](assets/robodive_v3_visual_switch_timeline.html) locally in any browser to inspect zoomed real-run `S0` motion blocks, 5 concurrent `S2` async slots (`nominal` / `fresh RGB` / `misalign`), `S1` visual switching diamonds, and `Best-of-K` visual overrule events directly from raw run logs.
@@ -187,6 +192,9 @@ All headline results compare **RoboDive v3** directly against **`SenseNova-RoboR
 │   ├── robodive_v3_multieffort_cag_timeline.svg # Multi-effort BoK + streaming-join CAG real-trace timelines (LIBERO-10 & RoboDojo)
 │   ├── robodive_v3_inmotion_s1_timeline.svg     # Real-trace in-motion pre-arrival S1 switching & 54.5 ms gap (RoboDojo)
 │   └── robodive_v3_visual_switch_timeline.html # Interactive 7-swimlane visual-switching & BoK overrule inspector
+├── docs/
+│   └── assets/
+│       └── robodive_v3_depth2_queue_timeline.svg # Real-trace Depth-2 Queue-Chained & Bounded Promotion Join timeline
 ├── robodive_v3/                                # RoboDive v3 Agentic RTC harness (zero edits to upstream)
 │   ├── cag_pool.py                             # Rolling CandidatePool, safety admission, IK/AST checks & telemetry
 │   ├── cag_engine.py                           # Streamlined 3-clock staggered CAG scheduler & unstarved BoK handoff

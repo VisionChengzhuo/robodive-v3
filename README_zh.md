@@ -55,6 +55,10 @@
   <img src="assets/robodive_v3_multieffort_cag_timeline.svg" alt="多推理强度 Thinking BoK + 流式拼接 CAG 真实多泳道执行时间轴（LIBERO-10 与双臂 RoboDojo）" width="100%">
 </p>
 
+<p align="center">
+  <img src="docs/assets/robodive_v3_depth2_queue_timeline.svg" alt="真实日志 Depth-2 队列链式预判与有界晋升拼接多泳道时间轴（双臂 RoboDojo 与单臂 LIBERO-Pro 2.0）" width="100%">
+</p>
+
 > **交互式 7 泳道真实日志时间轴浏览器**：在本地浏览器打开 [`assets/robodive_v3_visual_switch_timeline.html`](assets/robodive_v3_visual_switch_timeline.html)，可自由缩放查看真实运行日志重建的 `S0` 物理动作块、5 路并发 `S2` 异步流（`nominal` / `fresh RGB` / `misalign`）、`S1` 视觉切换菱形与 `Best-of-K` 视觉推翻节点，并点击查看对应结构化日志字段。
 
 - **真实配对轨迹对比（LIBERO-10 长程任务）**：在 `LIBERO-10 Task 5 BASE`（*"pick up the book and place it in the back compartment of the caddy"*）上，原生 HexaShell 超时失败（`618.5s`），而 **Hyper-Fluid CAG** 借助 **`7` 次 CAG 异步命中** 与 `182 ms` 本地 `27B` Delta-S1，仅用 **`106.3s` 获胜（提速 `5.82×`）**。
@@ -160,6 +164,9 @@
 │   ├── robodive_v3_timeline.svg                # 原生 HexaShell 与 RoboDive v3 CAG 真实执行时间轴对比图
 │   ├── robodive_v3_multieffort_cag_timeline.svg # 多推理强度 BoK + 流式拼接 CAG 真实多泳道时间轴（LIBERO-10 与 RoboDojo）
 │   └── robodive_v3_visual_switch_timeline.html # 交互式 7 泳道实时视觉切换与 BoK 推翻日志浏览器
+├── docs/
+│   └── assets/
+│       └── robodive_v3_depth2_queue_timeline.svg # Depth-2 队列链式预判与有界晋升拼接真实多泳道时间轴
 ├── robodive_v3/                                # RoboDive v3 Agentic RTC 主体（上游零改动）
 │   ├── cag_pool.py                             # 滚动 CandidatePool、安全准入、IK/AST 检验与遥测
 │   ├── cag_engine.py                           # 精简三时钟错峰 CAG 调度与无饥饿 BoK 协同
@@ -170,7 +177,7 @@
 │   ├── async_rtc.py                            # 异步 RTC 运行时与候选生命周期管理
 │   ├── vision_ik.py                            # 多视角纯 RGB 3D 轨迹投影叠加与 IK 预检
 │   └── admission.py                            # 请求准入与预算控制
-├── tests/                                      # 单元与回归测试集（388 项 RoboDive v3 测试全通过）
+├── tests/                                      # 单元与回归测试集（437 项 RoboDive v3 离线测试全通过）
 ├── hexashell/                                  # 未修改的上游 HexaShell（Apache-2.0，0 diff）
 ├── robodive_v2/                                # 保留的 RoboDive v2 基线模块
 ├── README.md                                   # 英文 README

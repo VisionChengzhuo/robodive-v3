@@ -1,6 +1,6 @@
 """regression tests:
 1. Fail-closed AST planned-release handoff (`CAG_ALLOW_PLANNED_RELEASE_HANDOFF=1`, default 0)
-2. Preserve CAG across pure trailing `look()` on motion cells (`CAG_PRESERVE_TRAILING_LOOK=1`, default 0)
+2. Preserve CAG across pure trailing `look` on motion cells (`CAG_PRESERVE_TRAILING_LOOK=1`, default 0)
 3. Deep-streak fast perception (`RTC_FAST_PERC_ALLOW_DEEP_STREAK=1`, default 0)
 """
 from __future__ import annotations
@@ -156,12 +156,12 @@ def test_w85_ast_planned_release_fail_closed_cases() -> None:
         "if cond:\n    robot.gripper('left', 'open')",
         "for a in ('left',):\n    robot.gripper('left', 'open')",
         "cond and robot.gripper('left', 'open')",
-        # opaque both() wrapper or meta-eval
+        # opaque both wrapper or meta-eval
         "robot.gripper('left', 'open')\nrobot.both(left=('gripper', 'close'))",
         "getattr(robot, 'gripper')('left', 'open')",
         # mixed release + grasp on opposite arm
         "robot.gripper('left', 'open')\nrobot.gripper('right', 'close')",
-        # R2 guard strict positive-grammar hazards:
+        # safety guard strict positive-grammar hazards:
         "g = gripper\nrobot.gripper('left', 'open')\ng('left', 'close')",
         "r = robot\nrobot.gripper('left', 'open')\nr.gripper('left', 'close')",
         "robot.gripper('left', 'open')\n[gripper][0]('left', 'close')",
@@ -174,7 +174,7 @@ def test_w85_ast_planned_release_fail_closed_cases() -> None:
         "robot.goto('left', (-0.1, -0.1, 0.8), grip='open', open=False)",
         "(" * 40 + "'left'" + ")" * 40,
         "robot.gripper('left', 'open')\n" + ("# pad\n" * 6000),
-        # R3 guard strict case/compile/goto/byte-limit hazards:
+        # safety guard strict case/compile/goto/byte-limit hazards:
         "robot.Gripper('left', 'open')",
         "ROBOT.gripper('left', 'open')",
         "Gripper('left', 'open')",
@@ -185,13 +185,13 @@ def test_w85_ast_planned_release_fail_closed_cases() -> None:
         "robot.gripper('left', 'open')\nrobot.goto('left', (-0.1, -0.1, 0.9), bogus_kw=1)",
         "robot.gripper('left', 'open')\nrobot.goto(arm_var, (-0.1, -0.1, 0.9), arm='left')",
         "robot.gripper('left', 'open')\n" + ("# 你好" * 5000),
-        # R4 guard hazards (unhashable sets/dicts, print kwargs, 1-arg goto + xyz):
+        # safety guard hazards (unhashable sets/dicts, print kwargs, 1-arg goto + xyz):
         "s = {[]}\nrobot.gripper('left', 'open')",
         "d = {[]: 1}\nrobot.gripper('left', 'open')",
         "print('hi', end=1)\nrobot.gripper('left', 'open')",
         "robot.gripper('left', 'open')\nrobot.goto([0.1, 0.2, 0.9], arm='left', xyz=[0.3, 0.4, 0.9])",
         "robot.gripper('left', 'open')\nrobot.goto('invalid_arm', xyz=[0.1, 0.2, 0.9])",
-        # R5 guard hazards (unbound names raising NameError before release):
+        # safety guard hazards (unbound names raising NameError before release):
         "x = undefined_var\nrobot.gripper('left', 'open')",
         "x = x\nrobot.gripper('left', 'open')",
         "print(undefined_var)\nrobot.gripper('left', 'open')",
@@ -247,7 +247,12 @@ def test_w85_planned_release_handoff_default_off_and_opt_in_guards(monkeypatch: 
         popped = pool.consume(
             f"r_{bt}",
             expected_hard_epoch=1,
+            expected_obs_epoch=12,
             current_turn_seq=4,
+            current_motion_seq=5,
+            live_in_motion=False,
+            live_tcp=(-0.20, -0.10, 0.90),
+            live_arms_tcp={"left": (-0.20, -0.10, 0.90), "right": (0.20, -0.10, 0.90)},
             check_holding=True,
             live_holding=False,
             live_arms_holding={"left": False, "right": False},
@@ -301,7 +306,7 @@ def test_w85_planned_release_handoff_default_off_and_opt_in_guards(monkeypatch: 
     assert pool_xt.admit(_make_release_cand("r_stale_turn", branch_type="live_fresh_fast", turn_seq=3))[0] is True
     assert pool_xt.select_eligible(snap_after_rel, ik_check_fn=ik_ok, active_code=rel_code)[0] == []
 
-    # 8) R2 guard: consume() MUST reject missing expected_hard_epoch or current_turn_seq on planned release!
+    # 8) safety guard: consume MUST reject missing expected_hard_epoch or current_turn_seq on planned release!
     pool_p03 = CandidatePool(cfg_on, CAGTimelineLogger())
     assert pool_p03.admit(_make_release_cand("r_p03_a", branch_type="live_fresh_fast"))[0] is True
     assert pool_p03.consume(
@@ -324,7 +329,7 @@ def test_w85_planned_release_handoff_default_off_and_opt_in_guards(monkeypatch: 
         active_code=rel_code,
     ) is None
 
-    # 9) R2 guard: Incomplete dual-arm telemetry MUST strictly fail closed in _holding_flipped!
+    # 9) safety guard: Incomplete dual-arm telemetry MUST strictly fail closed in _holding_flipped!
     bad_cand_missing_right = _make_release_cand(
         "r_p04",
         branch_type="live_fresh_fast",
@@ -339,12 +344,12 @@ def test_w85_planned_release_handoff_default_off_and_opt_in_guards(monkeypatch: 
         planned_release_arms=frozenset({"left"}),
     ) is True
 
-    # 10) R2 guard: _derive_expected_holding MUST reject missing active_code when opt-in planned release is ON!
+    # 10) safety guard: _derive_expected_holding MUST reject missing active_code when opt-in planned release is ON!
     assert _derive_expected_holding(
         rel_acts, spawn_arms, holding_at_spawn=True, branch_type="live_fresh_fast", active_code=None
     ) == (None, None)
 
-    # 11) R2 guard: Non-str subclass / invalid active_code MUST fail closed without falling back to snapshot!
+    # 11) safety guard: Non-str subclass / invalid active_code MUST fail closed without falling back to snapshot!
     class _StrSub(str):
         pass
 
@@ -444,7 +449,7 @@ def test_w85_preserve_trailing_look_flag_and_fail_closed_guards() -> None:
         motion_plus_custom_crop, allow_partial_move=True, preserve_trailing_look=True
     ) == "perception"
 
-    # R2 guard: Motion + custom numeric stdout + trailing [picture attached: head (crop)] -> MUST reject ("perception")!
+    # safety guard: Motion + custom numeric stdout + trailing [picture attached: head (crop)] -> MUST reject ("perception")!
     motion_plus_numeric_stdout = [
         {"role": "assistant", "content": ""},
         {
@@ -460,7 +465,7 @@ def test_w85_preserve_trailing_look_flag_and_fail_closed_guards() -> None:
         motion_plus_numeric_stdout, allow_partial_move=True, preserve_trailing_look=True
     ) == "perception"
 
-    # R2 guard: Blocked move + trailing [picture attached: wrist (grid)] with allow_partial_move=True -> MUST reject!
+    # safety guard: Blocked move + trailing [picture attached: wrist (grid)] with allow_partial_move=True -> MUST reject!
     blocked_plus_grid = [
         {"role": "assistant", "content": ""},
         {
@@ -475,7 +480,7 @@ def test_w85_preserve_trailing_look_flag_and_fail_closed_guards() -> None:
         blocked_plus_grid, allow_partial_move=True, preserve_trailing_look=True
     ) == "perception"
 
-    # R2 guard: Plain [picture attached: agentview, wrist, side by side] WITHOUT preceding motion -> MUST reject!
+    # safety guard: Plain [picture attached: agentview, wrist, side by side] WITHOUT preceding motion -> MUST reject!
     plain_pic_no_motion = [
         {"role": "assistant", "content": ""},
         {"role": "tool", "content": "[picture attached: agentview, wrist, side by side]\n"},
@@ -484,7 +489,7 @@ def test_w85_preserve_trailing_look_flag_and_fail_closed_guards() -> None:
         plain_pic_no_motion, allow_partial_move=True, preserve_trailing_look=True
     ) == "perception"
 
-    # R2 guard: Motion BEFORE plain [picture attached: agentview, wrist, side by side] -> PASSES ("")!
+    # safety guard: Motion BEFORE plain [picture attached: agentview, wrist, side by side] -> PASSES ("")!
     motion_then_plain_pic = [
         {"role": "assistant", "content": ""},
         {
@@ -499,7 +504,7 @@ def test_w85_preserve_trailing_look_flag_and_fail_closed_guards() -> None:
         motion_then_plain_pic, allow_partial_move=True, preserve_trailing_look=True
     ) == ""
 
-    # R3 guard: Malformed motion headers, JSON failure, embedded pic tag & motion-after-pic MUST reject!
+    # safety guard: Malformed motion headers, JSON failure, embedded pic tag & motion-after-pic MUST reject!
     r3_rejects = [
         "Move: 42\n[picture attached: head (crop)]\n",
         "Move:\n[picture attached: head]\n",
@@ -517,7 +522,7 @@ def test_w85_preserve_trailing_look_flag_and_fail_closed_guards() -> None:
             msgs_bad, allow_partial_move=True, preserve_trailing_look=True
         ) == "perception", f"Should reject malformed trailing look output: {bad_out!r}"
 
-    # R4 guard: Valid `Move: at (1, 2, 3), blocked=False` + trailing picture MUST pass!
+    # safety guard: Valid `Move: at (1, 2, 3), blocked=False` + trailing picture MUST pass!
     msgs_blocked_false = [
         {"role": "assistant", "content": ""},
         {"role": "tool", "content": "Move left: at (-0.2, -0.1, 0.9), blocked=False\n[picture attached: head (crop)]\n"},

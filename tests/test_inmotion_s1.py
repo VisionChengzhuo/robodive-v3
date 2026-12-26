@@ -37,7 +37,7 @@ def _make_tools() -> List[Dict[str, Any]]:
 
 
 class _MockDriver:
-    """Minimal RoboDojo driver stub supporting `transmit()` hooking & `_lock_driver_pose()`."""
+    """Minimal RoboDojo driver stub supporting `transmit` hooking & `_lock_driver_pose`."""
 
     def __init__(self, tcp_steps: List[Tuple[float, float, float]], step_sleep_s: float = 0.0) -> None:
         self.pair = None
@@ -58,7 +58,7 @@ class _MockDriver:
 
 
 class _MockRoboDojoSession:
-    """Minimal RoboDojo-like session whose `goto` steps through `host.driver.transmit()`."""
+    """Minimal RoboDojo-like session whose `goto` steps through `host.driver.transmit`."""
 
     over = False
 
@@ -502,11 +502,11 @@ def test_w8b_visual_watchdog_throttle_anti_false_preempt_and_clean_stop() -> Non
 
 
 def test_w8b_r2_p0_1_p0_2_p1_1_races_and_authoritative_mseq() -> None:
-    """CAG module R2 regressions :
-    - [guard] Concurrent cancel occurring DURING `latest_snapshot()` (before reservation) aborts launch cleanly!
+    """CAG module safety regressions :
+    - [guard] Concurrent cancel occurring DURING `latest_snapshot` (before reservation) aborts launch cleanly!
     - [guard] Authoritative `_cag_active_motion_seq` rejects lagged `snap.motion_seq != active_mseq` in BOTH A1 & A2!
     - [guard] Serialized launch/cleanup (`_pre_s1_launch_lock`) guarantees a stale cancelled launch CANNOT destroy a newer launch!"""
-    # [guard]: Cancel during latest_snapshot() -> must NOT call launch_pre_arrival_s1 at all!
+    # [guard]: Cancel during latest_snapshot -> must NOT call launch_pre_arrival_s1 at all!
     cag_p01 = _Wave8FakeCag(pre_s1_enabled=True, active_code="robot.goto('right', (0.14, 0.20, 0.30))")
     sess_p01 = _MockRoboDojoSession([(0.10, 0.20, 0.30), (0.14, 0.20, 0.30)])
     proxy_p01 = PreemptibleSessionProxy(sess_p01, streamer_getter=lambda: None, cag_getter=lambda: cag_p01, chunk_m=0.0, max_chunks=1)
@@ -596,7 +596,7 @@ def test_w8b_r2_p0_1_p0_2_p1_1_races_and_authoritative_mseq() -> None:
     tc = threading.Thread(target=lambda: proxy_p11._cancel_pre_arrival_s1(cag_p11, reason="cancel_a"))
     tc.start()
     assert cancel_entered.wait(timeout=2.0)
-    # While Cancel A has already bumped `_pre_s1_gen` & cleared key and is mid-`cancel_fn()`, launch B concurrently!
+    # While Cancel A has already bumped `_pre_s1_gen` & cleared key and is mid-`cancel_fn`, launch B concurrently!
     res_b: List[bool] = []
     tb = threading.Thread(
         target=lambda: res_b.append(
@@ -614,7 +614,7 @@ def test_w8b_r2_p0_1_p0_2_p1_1_races_and_authoritative_mseq() -> None:
     assert order_a == ["cancel_start:cancel_a", "cancel_done:cancel_a", "launch:11"], f"Bad cancel->launch ordering: {order_a}"
     assert proxy_p11._pre_s1_triggered_key == (1, 1, 11), "Launch B dedup key must stay intact!"
 
-    # (b) Concurrent Cancel arriving while Launch A is inside `launch_fn()` waits for Launch A, then cleanly cancels it!
+    # (b) Concurrent Cancel arriving while Launch A is inside `launch_fn` waits for Launch A, then cleanly cancels it!
     cag_p11b = _Wave8FakeCag(pre_s1_enabled=True, active_code="robot.goto('right', (0.14, 0.20, 0.30))")
     proxy_p11b = PreemptibleSessionProxy(sess_p11, streamer_getter=lambda: None, cag_getter=lambda: cag_p11b, chunk_m=0.0, max_chunks=1)
     proxy_p11b._cag_active_motion_seq = 12
@@ -661,7 +661,7 @@ def test_w8b_r2_p0_1_p0_2_p1_1_races_and_authoritative_mseq() -> None:
 
 
 def test_w8b_r2_p1_2_to_p1_5_floor_chunk_throttle_partial_and_containment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """CAG module R2 regressions :
+    """CAG module safety regressions :
     - [guard] `RTC_CAG_INMOTION_VISUAL_PERIOD_S` strictly enforces finite `>= 0.45s` floor!
     - [guard] Visual throttle persists across macro-chunks of the SAME logical motion (`motion_seq`)!
     - [guard] Recoverable `partial_move` cancels BOTH Early-S2 and Pre-Arrival S1!
@@ -785,7 +785,7 @@ def test_w8b_r2_p1_2_to_p1_5_floor_chunk_throttle_partial_and_containment(monkey
     import sys as _sys
 
     def _boom_on_final_chunk_tcp(arm: Optional[str] = None) -> Optional[Tuple[float, float, float]]:
-        # Throw specifically on the direct `dispatch()` call inside the macro-chunk pre-final-chunk
+        # Throw specifically on the direct `dispatch` call inside the macro-chunk pre-final-chunk
         # speculative block (after chunk 1 completes & `_publish_live_obs` finishes, before chunk 2 runs)!
         caller = _sys._getframe(1).f_code.co_name
         if goto_chunks_done[0] == 1 and caller == "dispatch" and tcp_boom_n[0] == 0:
@@ -815,14 +815,14 @@ def test_w8b_r2_p1_2_to_p1_5_floor_chunk_throttle_partial_and_containment(monkey
 
 def test_w81b_ast_gate_guarded_if_state_test_and_prior_perception() -> None:
     """CAG.1B : Verify guarded `if` AST extensions & strict fail-closed bounds:
-    - Real RoboDojo `if robot.state().right.holding:` test allowed (zero-arg allowlisted state attrs only).
+    - Real RoboDojo `if robot.state.right.holding:` test allowed (zero-arg allowlisted state attrs only).
     - Depth-4/5 linear `if m.ok:` / `if g.holding:` chains allowed under capped Pre-S1 budget (`max_if_depth=5, max_paths=16`)
       while preserving default CAG `max_if_depth=3, max_paths=8` parity.
     - Leading top-level prior perception (`look`/`find`/`measure`) BEFORE first motion allowed ONLY when
       `allow_prior_perception=True` (Pre-Arrival S1), NEVER for Early Live-S2 (`False`), and NEVER after any motion."""
     fn = PreemptibleSessionProxy._is_final_early_s2_motion_in_cell
 
-    # 1. Real 5kpro play_stacking_toy t=76: `if robot.state().right.holding:`
+    # 1. Real dual-arm play_stacking_toy t=76: `if robot.state.right.holding:`
     state_if = (
         "if robot.state().right.holding:\n"
         "    robot.goto('right', (0.033, -0.217, 0.90), pitch=90, yaw=90, gentle=True)\n"
@@ -841,7 +841,7 @@ def test_w81b_ast_gate_guarded_if_state_test_and_prior_perception() -> None:
     assert fn("state = evil\nif state().holding:\n    robot.goto((0.1, 0.2, 0.3))\n", 0) is False
     assert fn("if robot.things:\n    robot.goto((0.1, 0.2, 0.3))\n", 0) is False
 
-    # 2. Real 5kpro3 put_bottles t=27: depth-4 linear `if m.ok:` / `if g.holding:` chain
+    # 2. Real dual-arm put_bottles t=27: depth-4 linear `if m.ok:` / `if g.holding:` chain
     depth4_chain = (
         "m=robot.goto('left',(-0.066,-0.299,0.95),pitch=90,yaw=16,grip='open'); print(m)\n"
         "if m.ok:\n"
@@ -862,7 +862,7 @@ def test_w81b_ast_gate_guarded_if_state_test_and_prior_perception() -> None:
     assert fn(depth4_chain, 4, max_if_depth=True, max_paths=16) is False  # type: ignore[arg-type]
     assert fn(depth4_chain, 4, allow_prior_perception=1) is False  # type: ignore[arg-type]
 
-    # 3. Real 5kpro classify_objects t=40 & play_stacking_toy t=45: leading prior perception BEFORE motions
+    # 3. Real dual-arm classify_objects t=40 & play_stacking_toy t=45: leading prior perception BEFORE motions
     leading_look = (
         "robot.look('head')\n"
         "robot.goto('right',(0.148,-0.184,0.89),pitch=90,yaw=6,grip='open')\n"
@@ -975,7 +975,7 @@ def test_w81b_relative_by_goto_pre_s1_and_fail_closed_parsing() -> None:
     assert proxy._parse_goto_relative_by(("right", None), {"by": (False, 0.0, 0.1)}) is None
     assert proxy._parse_goto_relative_by(("right", None), {"by": (float("nan"), 0.0, 0.1)}) is None
 
-    # Single-arm LIBERO session format: `(None,)` or `()`
+    # Single-arm LIBERO session format: `(None,)` or ``
     class _SingleArmSess:
         over = False
         def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
