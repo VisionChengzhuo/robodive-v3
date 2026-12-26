@@ -523,6 +523,47 @@ class _ClassifiedReply:
     event: Dict[str, Any] = field(default_factory=dict)
 
 
+_PERC_FAST_TRACK_FORBIDDEN_CALLS: frozenset[str] = frozenset({
+    "goto", "move", "move_to", "gripper", "open_gripper", "close_gripper",
+    "set_gripper", "grasp", "release", "finish", "done", "wait", "sleep",
+    "exec", "eval", "__import__",
+})
+
+
+def _is_pure_perception_fast_track_candidate(cand: Optional[_ClassifiedReply]) -> bool:
+    """CAG: Fail-closed AST + tool-call validator confirming `cand` is a pure
+    read-only perception cell (ZERO motion/gripper/finish/wait/exec calls)."""
+    if cand is None or cand.kind != "perception":
+        return False
+    code = str(cand.code or "").strip()
+    if not code:
+        return False
+    calls = list(cand.reply.calls or [])
+    if not calls:
+        return False
+    for tc in calls:
+        if not isinstance(tc, Mapping):
+            return False
+        fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+        if str(fn.get("name") or "").strip().lower() != "python":
+            return False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn_node = node.func
+            cname = ""
+            if isinstance(fn_node, ast.Name):
+                cname = fn_node.id.strip().lower()
+            elif isinstance(fn_node, ast.Attribute):
+                cname = fn_node.attr.strip().lower()
+            if cname in _PERC_FAST_TRACK_FORBIDDEN_CALLS:
+                return False
+    return True
+
+
 def classify_reply(
     reply: Reply,
     *,
@@ -1918,6 +1959,10 @@ class AgenticRtcGateway(Gateway):
         keep_mc_on_partial_move: Optional[bool] = None,
         cag_enabled: Optional[bool] = None,
         cag_engine: Any = None,
+        cag_single_arm_topology_default: Optional[bool] = None,
+        bok_perc_fast_track: Optional[bool] = None,
+        bok_perc_fast_track_min_streak: Optional[int] = None,
+        cag_pause_on_perc_streak: Optional[bool] = None,
     ) -> None:
         super().__init__(
             base_url,
@@ -2269,6 +2314,25 @@ class AgenticRtcGateway(Gateway):
         self._prefetch_headstart_merges = 0
         self._prefetch_discarded_stale = 0
         self._perc_fast_returns = 0
+        # CAG: Follow-up perception fast-track & CAG perception-streak pause (default OFF!)
+        self._bok_perc_fast_track = (
+            bool(bok_perc_fast_track)
+            if bok_perc_fast_track is not None
+            else _env_bool("BOK_PERC_FAST_TRACK", False)
+        )
+        raw_pft_min = (
+            bok_perc_fast_track_min_streak
+            if bok_perc_fast_track_min_streak is not None
+            else _env_int("BOK_PERC_FAST_TRACK_MIN_STREAK", 1)
+        )
+        self._bok_perc_fast_track_min_streak = max(1, min(10, int(raw_pft_min)))
+        self._cag_pause_on_perc_streak = (
+            bool(cag_pause_on_perc_streak)
+            if cag_pause_on_perc_streak is not None
+            else _env_bool("CAG_PAUSE_ON_PERC_STREAK", False)
+        )
+        self._bok_perc_fast_track_hits = 0
+        self._bok_perc_fast_track_fallbacks = 0
         self._overlap_saved_s = 0.0
         self._async_rtc_enabled = bool(async_rtc_enabled) if async_rtc_enabled is not None else _env_bool("RTC_V32_ASYNC", False)
         self._prefetch_max_age_s = max(0.1, float(prefetch_max_age_s)) if prefetch_max_age_s is not None else _env_float("RTC_V32_PREFETCH_MAX_AGE_S", 5.0, minimum=0.1)
@@ -2328,6 +2392,14 @@ class AgenticRtcGateway(Gateway):
             cag_cfg = CAGConfig.from_env()
             if cag_enabled is not None:
                 cag_cfg = _dc_replace(cag_cfg, enabled=bool(cag_enabled))
+            # CAG: Auto-default `single_arm_topology = not two_hands` ONLY when env var is unset/blank!
+            if (
+                cag_single_arm_topology_default is not None
+                and str(os.environ.get("CAG_SINGLE_ARM_TOPOLOGY", "")).strip() == ""
+            ):
+                cag_cfg = _dc_replace(cag_cfg, single_arm_topology=bool(cag_single_arm_topology_default))
+            if cag_pause_on_perc_streak is not None:
+                cag_cfg = _dc_replace(cag_cfg, pause_on_perc_streak=bool(cag_pause_on_perc_streak))
             if cag_cfg.enabled:
                 self._cag_engine = CAGEngine(
                     cag_cfg,
@@ -2561,6 +2633,8 @@ class AgenticRtcGateway(Gateway):
             "turn1_require_high": bool(self._turn1_require_high),
             "turn1_deep_anchor_reas_tok": self._turn1_deep_anchor_reas_tok,
             "fast_perc_enabled": self._fast_perc_enabled,
+            "bok_perc_fast_track_hits": int(self._bok_perc_fast_track_hits),
+            "bok_perc_fast_track_fallbacks": int(self._bok_perc_fast_track_fallbacks),
             "early_launch_mc": self._early_launch_mc,
             "mc_early_launches": self._mc_early_launches,
             "keep_mc_on_partial_move": self._keep_mc_on_partial_move,
@@ -2616,6 +2690,11 @@ class AgenticRtcGateway(Gateway):
                     "cag_low_conf": 0,
                     "cag_empty_misses": 0,
                     "cag_wall_saved_s": 0.0,
+                    "d2_stale_cap_exempted": 0,
+                    "visual_release_verify_admitted": 0,
+                    "visual_release_verify_accepted": 0,
+                    "visual_release_verify_rejected": 0,
+                    "cag_perc_streak_paused": 0,
                 }
             ),
         }
@@ -2631,6 +2710,28 @@ class AgenticRtcGateway(Gateway):
     @property
     def cag_engine(self) -> Any:
         return self._cag_engine
+
+    def _sync_cag_perc_streak_pause(self) -> None:
+        """CAG: Pause/resume background action-CAG spawns based on consecutive perception streak."""
+        cag = self._cag_engine
+        if cag is None:
+            return
+        sched = getattr(cag, "scheduler", None)
+        if sched is None or not hasattr(sched, "set_perc_streak_paused"):
+            return
+        cfg_c = getattr(cag, "config", None)
+        pause_en = bool(getattr(cfg_c, "pause_on_perc_streak", False)) or bool(self._cag_pause_on_perc_streak)
+        if not pause_en:
+            return
+        min_st = max(
+            1,
+            int(getattr(cfg_c, "pause_on_perc_streak_min", self._bok_perc_fast_track_min_streak) or 1),
+        )
+        should_pause = self._consec_perception_turns >= min_st
+        try:
+            sched.set_perc_streak_paused(should_pause)
+        except Exception:
+            pass
 
     def set_progress_ledger(self, ledger: Optional[Mapping[str, Any]]) -> None:
         """CAG (guard): Strictly sanitize & freeze episode progress ledger via `_sanitize_progress_ledger` before storing or forwarding."""
@@ -3238,6 +3339,7 @@ class AgenticRtcGateway(Gateway):
                             else:
                                 self._action_turns += 1
                                 self._consec_perception_turns = 0
+                            self._sync_cag_perc_streak_pause()
 
                         if _accounting_out is not None:
                             _accounting_out.append(_apply_hook_pf_counters)
@@ -3445,6 +3547,7 @@ class AgenticRtcGateway(Gateway):
             self._native_rtc_turns += 1
             self._action_turns += 1
             self._consec_perception_turns = 0
+            self._sync_cag_perc_streak_pause()
 
         if _accounting_out is not None:
             _accounting_out.append(_apply_pf_hit_counters)
@@ -3988,6 +4091,7 @@ class AgenticRtcGateway(Gateway):
                 self._consec_perception_turns += 1
                 if self._consec_perception_turns > self._consec_perc_max:
                     self._consec_perc_max = self._consec_perception_turns
+            self._sync_cag_perc_streak_pause()
 
         if _accounting_out is not None:
             _accounting_out.append(_apply_mc_hit_counters)
@@ -4973,6 +5077,7 @@ class AgenticRtcGateway(Gateway):
                     else:
                         self._action_turns += 1
                         self._consec_perception_turns = 0
+                    self._sync_cag_perc_streak_pause()
                     self._overlap_saved_s += ch_ws
                     self._total_prompt_tokens += p_tok_i
                     self._total_completion_tokens += c_tok_i
@@ -5042,6 +5147,10 @@ class AgenticRtcGateway(Gateway):
             )
             if miss_he_ok:
                 for idx, cand in enumerate(res.reusable_candidates or []):
+                    # CAG: Defense-in-depth — NEVER promote an unverified/rejected VRV release
+                    # candidate into Live Action BoK `head_start_actions`!
+                    if bool(getattr(cand, "requires_visual_release_verify", False)):
+                        continue
                     cand_he_m = getattr(cand, "hard_epoch", None)
                     if type(cand_he_m) is not int or cand_he_m != sel_snap_he:
                         continue
@@ -7167,6 +7276,7 @@ class AgenticRtcGateway(Gateway):
                 self._native_rtc_turns += 1
                 self._action_turns += 1
                 self._consec_perception_turns = 0
+                self._sync_cag_perc_streak_pause()
                 self._total_prompt_tokens += e_ptok_i
                 self._total_completion_tokens += e_ctok_i
 
@@ -7503,6 +7613,7 @@ class AgenticRtcGateway(Gateway):
                             self._perception_turns += 1
                             self._consec_perception_turns += 1
                             self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
+                        self._sync_cag_perc_streak_pause()
                         _slow_prep_done = False
                         _slow_st_done = False
                         try:
@@ -8796,6 +8907,7 @@ class AgenticRtcGateway(Gateway):
                                     self._perception_turns += 1
                                     self._consec_perception_turns += 1
                                     self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
+                            self._sync_cag_perc_streak_pause()
                         _single_prep_done = False
                         _single_st_done = bool(is_compaction)
                         try:
@@ -9079,6 +9191,7 @@ class AgenticRtcGateway(Gateway):
         live_k: int,
         *,
         low_enable_thinking_override: Optional[bool] = None,
+        force_multi_effort: bool = False,
     ) -> Tuple[bytes, str, str, str]:
         """Build per-racer JSON payload with `(payload_bytes, wire_effort, effort_tier, strategy_label)`.
 
@@ -9089,7 +9202,7 @@ class AgenticRtcGateway(Gateway):
         """
         body_i = dict(base_body)
         base_eff = str(body_i.get("reasoning_effort") or getattr(self, "reasoning_effort", None) or "").strip().lower()
-        if self._multi_effort_enabled and live_k >= 2:
+        if (self._multi_effort_enabled or force_multi_effort) and live_k >= 2:
             eff_low_think = (
                 bool(low_enable_thinking_override)
                 if low_enable_thinking_override is not None
@@ -9970,7 +10083,103 @@ class AgenticRtcGateway(Gateway):
                 ssl.create_default_context(cafile=str(Path(self._ca_file).expanduser())) if self._ca_file else True
             )
 
+        perc_fast_track_eligible = bool(
+            self._bok_perc_fast_track
+            and not is_turn1_anchor
+            and not hs_actions
+            and not action_priority_active
+            and prev_kind != "to_world"
+            and self._consec_perception_turns >= self._bok_perc_fast_track_min_streak
+            and eff_k >= 2
+        )
+
         async with httpx.AsyncClient(**client_kwargs) as client:
+            # CAG: Follow-Up Perception Fast-Track (`BOK_PERC_FAST_TRACK=1`, default OFF).
+            # Turn-1 Anchor and ALL Action BoK turns remain 100% untouched. Dispatches lightweight K_perc=2
+            # (1xLow + 1xMed); fast-returns on first AST-verified pure perception cell, or cancels & falls back
+            # cleanly to standard full Action BoK (K=5) with ZERO counter double-counting if ANY action/syntax fail occurs!
+            if perc_fast_track_eligible and not stop():
+                ft_eps = self._pick_race_endpoints(2)
+                ft_tasks: set[asyncio.Task[Tuple[int, Optional[_ClassifiedReply], Optional[str]]]] = set()
+                ft_winner: Optional[_ClassifiedReply] = None
+                ft_saw_action = False
+                for ft_i, ft_ep in enumerate(ft_eps):
+                    # live_k=3 maps racer_idx 0 -> low_spec, racer_idx 1 -> med_direct (strictly 1xLow + 1xMed!)
+                    ft_payload, ft_eff, ft_tier, ft_strat = self._build_racer_payload_with_meta(
+                        base_body, ft_i, 3, force_multi_effort=True
+                    )
+                    ft_t = asyncio.create_task(
+                        self._stream_one(
+                            client,
+                            ft_i,
+                            ft_ep,
+                            ft_payload,
+                            timeout_s,
+                            stop,
+                            history_env,
+                            racer_effort=ft_eff,
+                            effort_tier=ft_tier,
+                            strategy_label=ft_strat,
+                        )
+                    )
+                    ft_tasks.add(ft_t)
+                try:
+                    while ft_tasks and not stop():
+                        ft_done, ft_pending = await asyncio.wait(ft_tasks, return_when=asyncio.FIRST_COMPLETED)
+                        ft_tasks = set(ft_pending)
+                        for dt in ft_done:
+                            try:
+                                _ft_st, ft_cand, _ft_err = dt.result()
+                            except Exception:
+                                ft_cand = None
+                            if ft_cand is None:
+                                continue
+                            if _is_pure_perception_fast_track_candidate(ft_cand):
+                                ft_winner = ft_cand
+                                break
+                            if ft_cand.kind in ("action", "finish", "wait"):
+                                ft_saw_action = True
+                                break
+                        if ft_winner is not None or ft_saw_action:
+                            break
+                finally:
+                    if ft_tasks:
+                        for pt in ft_tasks:
+                            pt.cancel()
+                        self._cancels_sent += len(ft_tasks)
+                        await asyncio.gather(*ft_tasks, return_exceptions=True)
+
+                if ft_winner is not None and not stop():
+                    ft_ev = dict(ft_winner.event or {})
+                    ft_ev["bok_perc_fast_track"] = True
+                    ft_ev["rtc_mode"] = "bok_perc_fast_track"
+
+                    def _apply_pft_counters() -> None:
+                        self._bok_perc_fast_track_hits += 1
+                        self._native_rtc_turns += 1
+                        self._perception_turns += 1
+                        self._consec_perception_turns += 1
+                        if self._consec_perception_turns > self._consec_perc_max:
+                            self._consec_perc_max = self._consec_perception_turns
+                        self._sync_cag_perc_streak_pause()
+
+                    if _commit_counters_out is not None:
+                        _commit_counters_out.append(_apply_pft_counters)
+                    else:
+                        _apply_pft_counters()
+                    if _commit_log_events_out is not None:
+                        _commit_log_events_out.append(ft_ev)
+                    else:
+                        self.log(ft_ev)
+                    return ft_winner.reply
+
+                if not stop():
+                    self._bok_perc_fast_track_fallbacks += 1
+                    rem_after_ft = deadline - time.monotonic()
+                    if rem_after_ft <= 1.0:
+                        raise GatewayError("out of time after perception fast-track fallback", "time")
+                    timeout_s = min(self.request_timeout_s, max(1.0, rem_after_ft - 0.5))
+
             tasks: set[asyncio.Task[Tuple[int, Optional[_ClassifiedReply], Optional[str]]]] = set()
             task_eps: Dict[asyncio.Task[Any], str] = {}
             task_tiers: Dict[asyncio.Task[Any], str] = {}
@@ -11052,6 +11261,7 @@ class AgenticRtcGateway(Gateway):
                         self._perception_turns += 1
                         self._consec_perception_turns += 1
                         self._consec_perc_max = max(self._consec_perc_max, self._consec_perception_turns)
+                self._sync_cag_perc_streak_pause()
                 if is_turn1_anchor:
                     self._turn1_deep_anchor_reas_tok = fb_t1_tok
 
@@ -11118,6 +11328,7 @@ class AgenticRtcGateway(Gateway):
                 self._consec_perception_turns += 1
                 if self._consec_perception_turns > self._consec_perc_max:
                     self._consec_perc_max = self._consec_perception_turns
+            self._sync_cag_perc_streak_pause()
 
         if _commit_counters_out is not None:
             _commit_counters_out.append(_apply_win_counters)

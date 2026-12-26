@@ -1061,6 +1061,11 @@ class ContinuousS2Scheduler:
         self._spawn_paused_for_non_action = False  # CAG: Pauses NEW spawns during zero-motion perception without aborting streaming deep_subgoal_next!
         self._soft_epoch: int = 0  # ENG-guard: Monotonic soft-invalidation epoch blocking racing pre-perception non-deep admissions!
         self._live_s2_active = False  # Suppresses background spawns while live S2 K=5 is thinking!
+        # CAG: Post-carry clean-motion state & perception-streak spawn pause
+        self._prev_carry_clean_scalar: bool = False
+        self._prev_carry_clean_arms: FrozenSet[str] = frozenset()
+        self._perc_streak_paused: bool = False
+        self._perc_streak_pause_count: int = 0
         self._cancel_inflight_on_live_s2: bool = _env_bool(
             "CAG_CANCEL_INFLIGHT_ON_LIVE_S2", not bool(cfg.dual_speed_enabled)
         )
@@ -1260,6 +1265,17 @@ class ContinuousS2Scheduler:
         with self._state_lock:
             return self._live_snap
 
+    def set_perc_streak_paused(self, paused: bool) -> None:
+        """CAG: Pause NEW background action-CAG spawns on consecutive perception streaks
+        without flushing already-valid pool entries; immediately resumes on action commit or reset."""
+        want = bool(paused and self._cfg.pause_on_perc_streak)
+        with self._state_lock:
+            if want and not self._perc_streak_paused:
+                self._perc_streak_pause_count += 1
+            self._perc_streak_paused = want
+        if not want:
+            self._notify_loop()
+
     def atomic_consume_candidate(
         self,
         req_id: str,
@@ -1273,6 +1289,9 @@ class ContinuousS2Scheduler:
         commit_lock: Optional[threading.Lock] = None,
         pre_pop_guard: Optional[Callable[[], bool]] = None,
         on_pop_commit: Optional[Callable[[], None]] = None,
+        allow_stale_contingency: bool = True,
+        allow_depth2_stale_exempt: bool = False,
+        visual_release_verified_by_s1: bool = False,
     ) -> Tuple[Optional[CAGCandidate], LiveObsSnapshot]:
         """guard & E-guard & CAG guard: Normalize caller inputs & config floats and check external `stop` strictly
         BEFORE locks; enforce `expected_hard_epoch`, `expected_obs_epoch`, and optional `commit_lock`/`pre_pop_guard`
@@ -1339,6 +1358,10 @@ class ContinuousS2Scheduler:
                                 max_obs_age_s=eff_obs_override,
                                 max_tcp_drift_m=max_tcp_drift_m,
                                 defer_evict_log=deferred_evicts,
+                                allow_stale_contingency=bool(allow_stale_contingency),
+                                allow_depth2_stale_exempt=bool(allow_depth2_stale_exempt),
+                                visual_release_verified_by_s1=bool(visual_release_verified_by_s1),
+                                live_snap_for_vrv=snap,
                             )
                             if cand_out is not None and on_pop_commit is not None:
                                 on_pop_commit()
@@ -1364,6 +1387,11 @@ class ContinuousS2Scheduler:
         reached: Optional[bool] = None,
         blocked: Optional[bool] = None,
         origin_hard_epoch: Optional[int] = None,
+        post_tcp: Optional[Tuple[float, float, float]] = None,
+        post_arms_tcp: Optional[Mapping[str, Tuple[float, float, float]]] = None,
+        post_holding: Optional[bool] = None,
+        post_arms_holding: Optional[Mapping[str, Optional[bool]]] = None,
+        arm: Optional[str] = None,
     ) -> None:
         # guard: Strict exact-`int` `origin_hard_epoch` (unconditionally rejects `"1"`, `1.9`, `True`, `None`!)
         if type(origin_hard_epoch) is not int:
@@ -1411,6 +1439,77 @@ class ContinuousS2Scheduler:
                     self._mirror_outcome_ver += 1
                     self._mirror_outcome = (new_blocked, new_reached, cur_he, m_seq_i)
                 cur_snap = self._live_snap
+                # CAG: Compute general-physics post-carry clean-motion authorization
+                # (>= 5cm displacement while continuously holding, clean exec_status=="ok", reached=True, blocked=False).
+                new_carry_scalar = False
+                new_carry_arms_set: Set[str] = set()
+                clean_carry_base = (safe_st == "ok" and new_reached is True and new_blocked is False)
+                if clean_carry_base:
+                    eff_post_tcp = post_tcp if _is_finite_xyz(post_tcp) else cur_snap.tcp_xyz
+                    norm_post_h = _plain_bool(post_holding) if post_holding is not None else None
+                    eff_post_ah: Dict[str, Optional[bool]] = {}
+                    if isinstance(cur_snap.arms_holding, Mapping):
+                        for _ak, _av in cur_snap.arms_holding.items():
+                            if isinstance(_ak, str):
+                                _aks = _ak.strip().lower()
+                                if _aks in ("left", "right"):
+                                    eff_post_ah[_aks] = _plain_bool(_av) if _av is not None else None
+                    if isinstance(post_arms_holding, Mapping):
+                        for _ak, _av in post_arms_holding.items():
+                            if isinstance(_ak, str):
+                                _aks = _ak.strip().lower()
+                                if _aks in ("left", "right") and _av is not None:
+                                    eff_post_ah[_aks] = _plain_bool(_av)
+                    eff_post_atcp: Dict[str, Tuple[float, float, float]] = {}
+                    if isinstance(cur_snap.arms_tcp, Mapping):
+                        for _ak, _av in cur_snap.arms_tcp.items():
+                            if isinstance(_ak, str) and _is_finite_xyz(_av):
+                                eff_post_atcp[_ak.strip().lower()] = (float(_av[0]), float(_av[1]), float(_av[2]))
+                    if isinstance(post_arms_tcp, Mapping):
+                        for _ak, _av in post_arms_tcp.items():
+                            if isinstance(_ak, str) and _is_finite_xyz(_av):
+                                eff_post_atcp[_ak.strip().lower()] = (float(_av[0]), float(_av[1]), float(_av[2]))
+                    pm_ah = pm.arms_holding if isinstance(pm.arms_holding, Mapping) else None
+                    pm_atcp = pm.arms_tcp if isinstance(pm.arms_tcp, Mapping) else None
+                    if pm_ah and pm_atcp:
+                        for _an in ("left", "right"):
+                            _pre_h_a = _plain_bool(pm_ah.get(_an))
+                            _post_h_arg = _plain_bool(post_arms_holding.get(_an)) if isinstance(post_arms_holding, Mapping) else None
+                            _post_h_a = eff_post_ah.get(_an)
+                            _still_held_a = (
+                                _pre_h_a is True
+                                and _post_h_arg is not False
+                                and _post_h_a is not False
+                                and (_post_h_a is True or _post_h_arg is True or _pre_h_a is True)
+                            )
+                            _pre_xyz_a = pm_atcp.get(_an)
+                            _post_xyz_a = eff_post_atcp.get(_an)
+                            if (
+                                _still_held_a
+                                and _is_finite_xyz(_pre_xyz_a)
+                                and _is_finite_xyz(_post_xyz_a)
+                                and math.dist(_pre_xyz_a, _post_xyz_a) >= 0.05
+                            ):
+                                new_carry_arms_set.add(_an)
+                    is_dual_snap = bool(pm_ah) and (not bool(self._cfg.single_arm_topology))
+                    if not is_dual_snap:
+                        _pre_h_s = _plain_bool(pm.holding)
+                        _snap_h_s = _plain_bool(cur_snap.holding)
+                        _still_held_s = (
+                            _pre_h_s is True
+                            and norm_post_h is not False
+                            and _snap_h_s is not False
+                            and (norm_post_h is True or _snap_h_s is True or _pre_h_s is True)
+                        )
+                        if (
+                            _still_held_s
+                            and _is_finite_xyz(pm.tcp_xyz)
+                            and _is_finite_xyz(eff_post_tcp)
+                            and math.dist(pm.tcp_xyz, eff_post_tcp) >= 0.05
+                        ):
+                            new_carry_scalar = True
+                self._prev_carry_clean_scalar = new_carry_scalar
+                self._prev_carry_clean_arms = frozenset(new_carry_arms_set)
                 if cur_snap.hard_epoch == cur_he:
                     self._live_snap = LiveObsSnapshot(
                         obs_epoch=cur_snap.obs_epoch,
@@ -1442,6 +1541,8 @@ class ContinuousS2Scheduler:
                         last_motion_reached=new_reached,
                         last_motion_blocked=new_blocked,
                         last_motion_outcome_seq=m_seq_i,
+                        prev_carry_clean_scalar=self._prev_carry_clean_scalar,
+                        prev_carry_clean_arms=self._prev_carry_clean_arms,
                     )
                 if math.isfinite(dur) and 0.0 < dur <= 120.0:
                     self._motion_durations_s.append(dur)
@@ -1573,6 +1674,8 @@ class ContinuousS2Scheduler:
                 last_motion_reached=prev.last_motion_reached,
                 last_motion_blocked=prev.last_motion_blocked,
                 last_motion_outcome_seq=prev.last_motion_outcome_seq,
+                prev_carry_clean_scalar=prev.prev_carry_clean_scalar,
+                prev_carry_clean_arms=prev.prev_carry_clean_arms,
             )
             self._live_snap = snap
             return snap
@@ -1665,7 +1768,12 @@ class ContinuousS2Scheduler:
                 last_motion_reached=(None if clear_outcome_ucc else prev.last_motion_reached),
                 last_motion_blocked=(None if clear_outcome_ucc else prev.last_motion_blocked),
                 last_motion_outcome_seq=(0 if clear_outcome_ucc else prev.last_motion_outcome_seq),
+                prev_carry_clean_scalar=(False if clear_outcome_ucc else prev.prev_carry_clean_scalar),
+                prev_carry_clean_arms=(frozenset() if clear_outcome_ucc else prev.prev_carry_clean_arms),
             )
+            if clear_outcome_ucc:
+                self._prev_carry_clean_scalar = False
+                self._prev_carry_clean_arms = frozenset()
             self._live_snap = snap
             if committed and self._cfg.depth2_chain_enabled:
                 ckey_m = (int(snap.hard_epoch), int(snap.turn_seq), int(snap.committed_seq))
@@ -1833,6 +1941,18 @@ class ContinuousS2Scheduler:
                 and eff_mseq > 0
                 and (eff_mseq != self._prev_motion.motion_seq or prev.hard_epoch != self._prev_motion.hard_epoch)
             )
+            eff_hold_plo = holding if holding is not None else prev.holding
+            eff_ah_plo = c_arms_hold if c_arms_hold is not None else prev.arms_holding
+            if eff_in_motion or starting_new_motion or eff_mseq != prev.motion_seq:
+                self._prev_carry_clean_scalar = False
+                self._prev_carry_clean_arms = frozenset()
+            else:
+                if eff_hold_plo is False:
+                    self._prev_carry_clean_scalar = False
+                if isinstance(eff_ah_plo, Mapping) and self._prev_carry_clean_arms:
+                    self._prev_carry_clean_arms = frozenset(
+                        a for a in self._prev_carry_clean_arms if eff_ah_plo.get(a) is not False
+                    )
             snap = LiveObsSnapshot(
                 obs_epoch=prev.obs_epoch + 1,
                 hard_epoch=prev.hard_epoch,
@@ -1850,8 +1970,8 @@ class ContinuousS2Scheduler:
                 projectors=c_proj if c_proj is not None else prev.projectors,
                 tcp_xyz=tcp_xyz if tcp_xyz is not None else prev.tcp_xyz,
                 arms_tcp=c_arms_tcp if c_arms_tcp is not None else prev.arms_tcp,
-                holding=holding if holding is not None else prev.holding,
-                arms_holding=c_arms_hold if c_arms_hold is not None else prev.arms_holding,
+                holding=eff_hold_plo,
+                arms_holding=eff_ah_plo,
                 active_summary=str(active_summary) if active_summary is not None else prev.active_summary,
                 active_code=prev.active_code,
                 active_actions=prev.active_actions,
@@ -1863,6 +1983,8 @@ class ContinuousS2Scheduler:
                 last_motion_reached=(None if starting_new_motion else prev.last_motion_reached),
                 last_motion_blocked=(None if starting_new_motion else prev.last_motion_blocked),
                 last_motion_outcome_seq=(0 if starting_new_motion else prev.last_motion_outcome_seq),
+                prev_carry_clean_scalar=self._prev_carry_clean_scalar,
+                prev_carry_clean_arms=self._prev_carry_clean_arms,
             )
             self._live_snap = snap
             # CAG: Key macro-cell mid-motion window by `(hard_epoch, turn_seq)` (initialized on Primitive #1 of the turn
@@ -1983,6 +2105,9 @@ class ContinuousS2Scheduler:
                 self._mirror_outcome_ver += 1
                 self._mirror_outcome = None
             self._spawn_paused_for_non_action = False
+            self._perc_streak_paused = False
+            self._prev_carry_clean_scalar = False
+            self._prev_carry_clean_arms = frozenset()
             self._soft_epoch += 1
             self._prev_motion = _PrevMotionContext()
             self._prev_motion_outcome_tuple = None
@@ -2019,6 +2144,8 @@ class ContinuousS2Scheduler:
         with self._state_lock:
             prev = self._live_snap
             cur_hard = prev.hard_epoch
+            self._prev_carry_clean_scalar = False
+            self._prev_carry_clean_arms = frozenset()
             self._live_snap = LiveObsSnapshot(
                 obs_epoch=prev.obs_epoch + 1,
                 hard_epoch=cur_hard,
@@ -2602,6 +2729,7 @@ class ContinuousS2Scheduler:
                 or not self._armed
                 or self._context_invalidated
                 or self._spawn_paused_for_non_action
+                or self._perc_streak_paused
                 or self._live_s2_active
             ):
                 return
@@ -2632,6 +2760,7 @@ class ContinuousS2Scheduler:
                 or not self._armed
                 or self._context_invalidated
                 or self._spawn_paused_for_non_action
+                or self._perc_streak_paused
                 or self._live_s2_active
                 or len(self._inflight) >= self._effective_concurrency
             ):
@@ -3497,12 +3626,19 @@ class ContinuousS2Scheduler:
                 "cag_prompt_tokens": self._prompt_tokens_total,
                 "cag_completion_tokens": self._completion_tokens_total,
                 "cag_init_error": self._init_error,
+                "cag_perc_streak_paused": int(self._perc_streak_pause_count),
                 "macro_primitives_per_turn": macro_prims,
                 "motion_dur_p50": motion_dur_p50,
                 "bg_cancel_waste_rate": bg_cancel_waste,
                 "mid_motion_fresh_spawned": self._mid_motion_fresh_spawned,
                 "mid_motion_fresh_admitted": self._mid_motion_fresh_admitted,
             }
+
+
+def _filter_reusable_non_vrv(cands: Sequence[CAGCandidate]) -> List[CAGCandidate]:
+    """CAG: Never expose `requires_visual_release_verify=True` candidates in `reusable_candidates`
+    so unverified/S1-rejected pure-release candidates can NEVER bypass VRV via Live BoK head-start."""
+    return [c for c in (cands or ()) if not bool(getattr(c, "requires_visual_release_verify", False))]
 
 
 class ContinuousS1Consumer:
@@ -3532,6 +3668,8 @@ class ContinuousS1Consumer:
         self._lock = threading.RLock()
         self._fresh_consec = 0
         self._stale_consec = 0
+        self._d2_consec = 0
+        self._last_commit_hard_epoch = -1
         self._zero_progress_consec = 0
         self._last_commit_tcp: Optional[Tuple[float, float, float]] = None
         self._last_holding: Optional[bool] = None
@@ -3560,6 +3698,9 @@ class ContinuousS1Consumer:
         self._s1_calls = 0
         self._s1_errors = 0
         self._safe_macro_tiebreak_wins = 0
+        self._d2_stale_cap_exempted = 0
+        self._visual_release_verify_accepted = 0
+        self._visual_release_verify_rejected = 0
         self._s1_latencies_ms: List[float] = []
         self._wall_saved_s = 0.0
         self._pre_arrival_s1_hook: Optional[Callable[..., Optional[CAGSelectionResult]]] = None
@@ -3568,6 +3709,8 @@ class ContinuousS1Consumer:
         with self._lock:
             self._fresh_consec = 0
             self._stale_consec = 0
+            self._d2_consec = 0
+            self._last_commit_hard_epoch = -1
             self._zero_progress_consec = 0
             self._last_commit_tcp = None
             self._last_holding = None
@@ -3578,6 +3721,15 @@ class ContinuousS1Consumer:
             allow_fresh = self._fresh_consec < int(self._cfg.max_fresh_consec)
             allow_stale = self._stale_consec < int(self._cfg.max_stale_consec)
             return allow_fresh, allow_stale
+
+    def allowed_depth2_stale_exempt(self) -> bool:
+        """CAG: True iff promoted Depth-2 is allowed past `allow_stale=False` (`_d2_consec < depth2_max_consec`)."""
+        with self._lock:
+            return bool(
+                self._cfg.depth2_chain_enabled
+                and self._cfg.depth2_exempt_stale_cap
+                and self._d2_consec < int(self._cfg.depth2_max_consec)
+            )
 
 
     def _build_s1_options_and_overlay(
@@ -3746,29 +3898,30 @@ class ContinuousS1Consumer:
 
     def _required_thresholds(self, chosen: CAGCandidate, *, outcome_matched: bool = False) -> Tuple[float, float]:
         if chosen.branch_type in _FAST_NOMINAL_BRANCH_TYPES:
-            return self._cfg.min_prob, self._cfg.min_margin
-        if chosen.branch_type in _DEPTH2_BRANCH_TYPES and self._cfg.depth2_chain_enabled:
-            return self._cfg.min_prob, self._cfg.min_margin
-        if chosen.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES:
-            return (
+            base_p, base_m = self._cfg.min_prob, self._cfg.min_margin
+        elif chosen.branch_type in _DEPTH2_BRANCH_TYPES and self._cfg.depth2_chain_enabled:
+            base_p, base_m = self._cfg.min_prob, self._cfg.min_margin
+        elif chosen.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES:
+            base_p, base_m = (
                 max(_DEEP_SUBGOAL_MIN_PROB_FLOOR, float(self._cfg.deep_subgoal_min_prob)),
                 max(_DEEP_SUBGOAL_MIN_MARGIN_FLOOR, float(self._cfg.deep_subgoal_min_margin)),
             )
-        if chosen.is_fresh:
-            return self._cfg.live_fresh_min_prob, self._cfg.live_fresh_min_margin
-        # CAG: Deterministically outcome-matched physical recovery slots (`deep_grasp_fail`/`contingency_grasp_fail`
-        # on `holding==False`, `deep_blocked_retract`/`contingency_blocked_retract` on `blocked or not reached`)
-        # use calibrated recovery floors (`>=0.70 / >=0.30`, default `0.75 / 0.35`).
-        if outcome_matched and chosen.branch_type in _OUTCOME_GATED_RECOVERY_BRANCHES:
-            return (
+        elif chosen.is_fresh:
+            base_p, base_m = self._cfg.live_fresh_min_prob, self._cfg.live_fresh_min_margin
+        elif outcome_matched and chosen.branch_type in _OUTCOME_GATED_RECOVERY_BRANCHES:
+            base_p, base_m = (
                 max(_RECOVERY_S1_MIN_PROB_FLOOR, float(self._cfg.recovery_s1_min_prob)),
                 max(_RECOVERY_S1_MIN_MARGIN_FLOOR, float(self._cfg.recovery_s1_min_margin)),
             )
-        # guard: Immutable NomGate floor (>= 0.92 / >= 0.75) for ALL other non-nominal contingencies!
-        return (
-            max(_NOMGATE_MIN_PROB_FLOOR, float(self._cfg.non_nominal_min_prob)),
-            max(_NOMGATE_MIN_MARGIN_FLOOR, float(self._cfg.non_nominal_min_margin)),
-        )
+        else:
+            # guard: Immutable NomGate floor (>= 0.92 / >= 0.75) for ALL other non-nominal contingencies!
+            base_p, base_m = (
+                max(_NOMGATE_MIN_PROB_FLOOR, float(self._cfg.non_nominal_min_prob)),
+                max(_NOMGATE_MIN_MARGIN_FLOOR, float(self._cfg.non_nominal_min_margin)),
+            )
+        if bool(getattr(chosen, "requires_visual_release_verify", False)):
+            return max(0.88, float(base_p)), max(0.55, float(base_m))
+        return base_p, base_m
 
     def select_or_join(
         self,
@@ -3843,6 +3996,7 @@ class ContinuousS1Consumer:
             ):
                 self._fresh_consec = 0
                 self._stale_consec = 0
+                self._d2_consec = 0
                 self._zero_progress_consec = 0
             if cur_tcp_tuple is not None and self._last_commit_tcp is not None:
                 try:
@@ -3850,25 +4004,33 @@ class ContinuousS1Consumer:
                     zero_progress_now = d_m < 0.015
                 except Exception:
                     zero_progress_now = False
+            if self._last_commit_hard_epoch >= 0 and selection_hard_epoch != self._last_commit_hard_epoch:
+                self._d2_consec = 0
             if zero_progress_now and (self._zero_progress_consec + 1) >= 2:
                 self._zero_progress_consec = 0
                 self._fresh_consec = 0
                 self._stale_consec = 0
+                self._d2_consec = 0
                 self._last_commit_tcp = None
                 self._consec_cap_resets += 1
                 return CAGSelectionResult(hit=False, decision="consec_cap")
 
             allow_fresh = self._fresh_consec < self._cfg.max_fresh_consec
             allow_stale = self._stale_consec < self._cfg.max_stale_consec
+            allow_d2 = bool(
+                self._cfg.depth2_chain_enabled
+                and self._cfg.depth2_exempt_stale_cap
+                and self._d2_consec < int(self._cfg.depth2_max_consec)
+            )
 
-        if not allow_fresh and not allow_stale:
+        if not allow_fresh and not allow_stale and not allow_d2:
             with self._lock:
                 self._consec_cap_resets += 1
             return CAGSelectionResult(hit=False, decision="consec_cap")
 
         # CAG A1: Attempt <1ms post-arrival consumption of in-motion Pre-Arrival S1 verdict (when enabled & valid)!
         if self._pre_arrival_s1_hook is not None:
-            pre_res = self._pre_arrival_s1_hook(
+            _pre_kw: Dict[str, Any] = dict(
                 turn_seq=turn_seq,
                 selection_hard_epoch=selection_hard_epoch,
                 allow_fresh=allow_fresh,
@@ -3886,6 +4048,15 @@ class ContinuousS1Consumer:
                 cur_holding=cur_holding,
                 zero_progress_now=zero_progress_now,
             )
+            try:
+                _psig = inspect.signature(self._pre_arrival_s1_hook)
+                if "allow_depth2_stale_exempt" in _psig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in _psig.parameters.values()
+                ):
+                    _pre_kw["allow_depth2_stale_exempt"] = allow_d2
+            except Exception:
+                pass
+            pre_res = self._pre_arrival_s1_hook(**_pre_kw)
             if pre_res is not None and pre_res.hit and pre_res.chosen is not None:
                 return pre_res
 
@@ -3897,6 +4068,7 @@ class ContinuousS1Consumer:
             ik_check_fn=self._ik_check_fn,
             allow_fresh=allow_fresh,
             allow_stale_contingency=allow_stale,
+            allow_depth2_stale_exempt=allow_d2,
             active_code=active_code,
             active_actions=active_actions,
             post_state_info=post_state_info,
@@ -3920,6 +4092,8 @@ class ContinuousS1Consumer:
             allowed_pref_list.append("live_fresh")
         if allow_stale:
             allowed_pref_list.extend(("contingency_", "fast_", "deep_"))
+        elif allow_d2:
+            allowed_pref_list.append("depth2_")
         allowed_pref = tuple(allowed_pref_list)
         eff_join_wait_s = float(self._cfg.join_wait_s)
         if not cands and allowed_pref and not stop():
@@ -3940,6 +4114,7 @@ class ContinuousS1Consumer:
                                 ik_check_fn=self._ik_check_fn,
                                 allow_fresh=allow_fresh,
                                 allow_stale_contingency=allow_stale,
+                                allow_depth2_stale_exempt=allow_d2,
                                 active_code=active_code,
                                 active_actions=active_actions,
                                 post_state_info=post_state_info,
@@ -4017,6 +4192,7 @@ class ContinuousS1Consumer:
                         ik_check_fn=self._ik_check_fn,
                         allow_fresh=allow_fresh,
                         allow_stale_contingency=allow_stale,
+                        allow_depth2_stale_exempt=allow_d2,
                         active_code=active_code,
                         active_actions=active_actions,
                         post_state_info=post_state_info,
@@ -4054,6 +4230,7 @@ class ContinuousS1Consumer:
                     ik_check_fn=self._ik_check_fn,
                     allow_fresh=allow_fresh,
                     allow_stale_contingency=allow_stale,
+                    allow_depth2_stale_exempt=allow_d2,
                     active_code=active_code,
                     active_actions=active_actions,
                     post_state_info=post_state_info,
@@ -4107,6 +4284,7 @@ class ContinuousS1Consumer:
                             ik_check_fn=self._ik_check_fn,
                             allow_fresh=allow_fresh,
                             allow_stale_contingency=allow_stale,
+                            allow_depth2_stale_exempt=allow_d2,
                             active_code=active_code,
                             active_actions=active_actions,
                             post_state_info=post_state_info,
@@ -4145,6 +4323,7 @@ class ContinuousS1Consumer:
                         ik_check_fn=self._ik_check_fn,
                         allow_fresh=allow_fresh,
                         allow_stale_contingency=allow_stale,
+                        allow_depth2_stale_exempt=allow_d2,
                         active_code=active_code,
                         active_actions=active_actions,
                         post_state_info=post_state_info,
@@ -4190,7 +4369,7 @@ class ContinuousS1Consumer:
                 hit=False,
                 decision="no_s1_client",
                 wait_join_s=wait_join_s,
-                reusable_candidates=cands,
+                reusable_candidates=_filter_reusable_non_vrv(cands),
             )
 
         if stop():
@@ -4221,7 +4400,7 @@ class ContinuousS1Consumer:
                 hit=False,
                 decision="no_rgb_images",
                 wait_join_s=wait_join_s,
-                reusable_candidates=shown,
+                reusable_candidates=_filter_reusable_non_vrv(shown),
             )
 
         # NEW-01 & E-guard: Compute remaining S1 timeout AFTER overlay render using validated finite `eff_deadline`!
@@ -4233,7 +4412,7 @@ class ContinuousS1Consumer:
                     hit=False,
                     decision="deadline_expired",
                     wait_join_s=wait_join_s,
-                    reusable_candidates=shown,
+                    reusable_candidates=_filter_reusable_non_vrv(shown),
                 )
             eff_s1_timeout = min(eff_s1_timeout, rem_budget)
 
@@ -4297,7 +4476,7 @@ class ContinuousS1Consumer:
                 decision="s1_error",
                 s1_latency_ms=(t_s1_end - t_s1_start) * 1000.0,
                 wait_join_s=wait_join_s,
-                reusable_candidates=shown,
+                reusable_candidates=_filter_reusable_non_vrv(shown),
             )
 
         t_s1_end = time.monotonic()
@@ -4338,7 +4517,12 @@ class ContinuousS1Consumer:
             req_prob, req_margin = self._required_thresholds(chosen, outcome_matched=outcome_matched)
             tiebreak_passed = False
             tb_margin = float(self._cfg.safe_macro_chunk_tiebreak_margin)
-            if self._cfg.safe_macro_chunk_v2 and tb_margin > 0.0 and len(opt_by_key) >= 2:
+            if (
+                self._cfg.safe_macro_chunk_v2
+                and (not bool(getattr(chosen, "requires_visual_release_verify", False)))
+                and tb_margin > 0.0
+                and len(opt_by_key) >= 2
+            ):
                 top_safe, top_n = classify_safe_macro_chunk(chosen.code)
                 want_promote_macro = (not top_safe) and top_n == 1
                 want_rescue_macro = top_safe and not (conf >= req_prob and margin >= req_margin)
@@ -4434,6 +4618,7 @@ class ContinuousS1Consumer:
             if tiebreak_passed or (conf >= req_prob and margin >= req_margin):
                 # guard & E-guard & E-guard: Atomically re-verify pinned `selection_hard_epoch`, `snap.obs_epoch`,
                 # obs_epoch-ordered holding, TTL, and pop candidate under a single `_state_lock -> _pool._lock` critical section!
+                _chosen_vrv = bool(getattr(chosen, "requires_visual_release_verify", False))
                 consumed, live_after = self._scheduler.atomic_consume_candidate(
                     chosen.req_id,
                     expected_hard_epoch=selection_hard_epoch,
@@ -4441,8 +4626,14 @@ class ContinuousS1Consumer:
                     post_state_info=post_state_info,
                     deadline=eff_deadline,
                     stop=stop,
+                    allow_stale_contingency=allow_stale,
+                    allow_depth2_stale_exempt=allow_d2,
+                    visual_release_verified_by_s1=_chosen_vrv,
                 )
                 if consumed is None:
+                    if _chosen_vrv:
+                        with self._lock:
+                            self._visual_release_verify_rejected += 1
                     self._replans += 1
                     self._timeline.log_s1(
                         turn_seq=turn_seq,
@@ -4498,6 +4689,15 @@ class ContinuousS1Consumer:
                     else:
                         self._stale_consec += 1
                         self._fresh_consec = 0
+                    if consumed.branch_type in _DEPTH2_BRANCH_TYPES:
+                        if (not allow_stale) and allow_d2:
+                            self._d2_stale_cap_exempted += 1
+                        self._d2_consec += 1
+                    else:
+                        self._d2_consec = 0
+                    self._last_commit_hard_epoch = selection_hard_epoch
+                    if _chosen_vrv or bool(getattr(consumed, "requires_visual_release_verify", False)):
+                        self._visual_release_verify_accepted += 1
                     if zero_progress_now:
                         self._zero_progress_consec += 1
                     else:
@@ -4534,6 +4734,9 @@ class ContinuousS1Consumer:
                     source=source,
                 )
 
+            if bool(getattr(chosen, "requires_visual_release_verify", False)):
+                with self._lock:
+                    self._visual_release_verify_rejected += 1
             self._low_conf += 1
             self._timeline.log_s1(
                 turn_seq=turn_seq,
@@ -4555,10 +4758,13 @@ class ContinuousS1Consumer:
                 margin=margin,
                 s1_latency_ms=s1_ms,
                 wait_join_s=wait_join_s,
-                reusable_candidates=shown,
+                reusable_candidates=_filter_reusable_non_vrv(shown),
             )
 
         # 5. S1 chose `none_replan`: join any NEWER live_fresh_* in-flight slot (respecting allow_fresh, selection_hard_epoch & eff_deadline!)
+        if any(bool(getattr(c, "requires_visual_release_verify", False)) for c in shown):
+            with self._lock:
+                self._visual_release_verify_rejected += 1
         self._replans += 1
         max_shown_obs = max((c.obs_epoch for c in shown), default=0)
         replan_reusable: List[CAGCandidate] = []
@@ -4663,7 +4869,7 @@ class ContinuousS1Consumer:
             margin=margin,
             s1_latency_ms=s1_ms,
             wait_join_s=wait_join_s,
-            reusable_candidates=replan_reusable,
+            reusable_candidates=_filter_reusable_non_vrv(replan_reusable),
         )
 
     def stats(self) -> Dict[str, Any]:
@@ -4676,6 +4882,9 @@ class ContinuousS1Consumer:
             join_ext_snap = int(self._join_wait_extended)
             stream_join_ext_snap = int(self._streaming_join_extended)
             safe_macro_tb_snap = int(self._safe_macro_tiebreak_wins)
+            d2_exempt_snap = int(self._d2_stale_cap_exempted)
+            vrv_acc_snap = int(self._visual_release_verify_accepted)
+            vrv_rej_snap = int(self._visual_release_verify_rejected)
         tot_hits = self._hits_fresh + self._hits_contingency + self._hits_joined
         p50_ms = (
             round(sorted(self._s1_latencies_ms)[len(self._s1_latencies_ms) // 2], 1)
@@ -4710,6 +4919,9 @@ class ContinuousS1Consumer:
             "cag_s1_calls": self._s1_calls,
             "cag_s1_errors": self._s1_errors,
             "cag_safe_macro_tiebreak_wins": safe_macro_tb_snap,
+            "d2_stale_cap_exempted": d2_exempt_snap,
+            "visual_release_verify_accepted": vrv_acc_snap,
+            "visual_release_verify_rejected": vrv_rej_snap,
             "cag_s1_latency_ms": p50_ms,
             "cag_wall_saved_s": round(self._wall_saved_s, 3),
         }
@@ -5608,10 +5820,16 @@ class CAGEngine:
                 "inflight_arriving_soon": 0,
             }
         allow_fresh, allow_stale = self.consumer.allowed_candidate_modes()
+        allow_d2 = self.consumer.allowed_depth2_stale_exempt()
         motion_outcome = self.scheduler.latest_motion_outcome(snap.hard_epoch, snap.motion_seq)
         ready = self.pool.count_healthy_ready(snap, motion_outcome=motion_outcome)
-        ready_stale = max(0, int(ready["ready_total"]) - int(ready["ready_fresh"]))
-        eff_ready = (int(ready["ready_fresh"]) if allow_fresh else 0) + (ready_stale if allow_stale else 0)
+        ready_d2 = int(ready.get("ready_depth2", 0))
+        ready_stale_non_d2 = max(0, int(ready["ready_total"]) - int(ready["ready_fresh"]) - ready_d2)
+        eff_ready = (
+            (int(ready["ready_fresh"]) if allow_fresh else 0)
+            + (ready_stale_non_d2 if allow_stale else 0)
+            + (ready_d2 if (allow_stale or allow_d2) else 0)
+        )
         inf_total, inf_soon = self.scheduler.inflight_arrival_counts(
             snap.hard_epoch,
             turn_seq=snap.turn_seq,
@@ -5619,7 +5837,7 @@ class CAGEngine:
             allow_fresh=allow_fresh,
             allow_stale=allow_stale,
         )
-        if not (allow_fresh or allow_stale):
+        if not (allow_fresh or allow_stale or allow_d2):
             likely_miss = True
             reason = "consec_cap_exhausted"
         elif eff_ready >= 1:
@@ -6165,7 +6383,8 @@ class CAGEngine:
         if self.pool.size() <= 0:
             return False
         allow_fresh, allow_stale = self.consumer.allowed_candidate_modes()
-        if not (allow_fresh or allow_stale):
+        allow_d2 = self.consumer.allowed_depth2_stale_exempt()
+        if not (allow_fresh or allow_stale or allow_d2):
             return False
 
         # Strict target, ETA & arm validation (zero non-finite / bool inputs)
@@ -6372,6 +6591,8 @@ class CAGEngine:
                         ik_check_fn=self._ik_check_fn,
                         allow_fresh=allow_fresh,
                         allow_stale_contingency=allow_stale,
+                        allow_depth2_stale_exempt=allow_d2,
+                        for_pre_arrival_s1=True,
                         active_code=eff_active_code,
                         max_candidates=4,
                         motion_outcome=None,
@@ -6631,6 +6852,7 @@ class CAGEngine:
         cur_tcp_tuple: Optional[Tuple[float, float, float]] = None,
         cur_holding: Optional[bool] = None,
         zero_progress_now: bool = False,
+        allow_depth2_stale_exempt: bool = False,
     ) -> Optional[CAGSelectionResult]:
         """CAG A1: Strict <1ms post-arrival parity validation & zero-wait commit of Pre-Arrival In-Motion S1."""
         if not self.inmotion_pre_s1_enabled:
@@ -6722,10 +6944,14 @@ class CAGEngine:
             ):
                 return _fail("pre_s1_epoch_or_seq")
 
-            # Consec-cap mode match
+            # CAG: ZERO Pre-Arrival S1 shortcut for visual-release-verify candidates!
+            if bool(getattr(chosen, "requires_visual_release_verify", False)):
+                return _fail("pre_s1_holding")
+            # Consec-cap mode match (CAG: exempt promoted depth2_chained when allowed)
             if chosen.is_fresh and not allow_fresh:
                 return _fail("pre_s1_replan_or_low_conf")
-            if (not chosen.is_fresh) and not allow_stale:
+            _is_d2_pre = chosen.branch_type in _DEPTH2_BRANCH_TYPES
+            if (not chosen.is_fresh) and not (allow_stale or (_is_d2_pre and allow_depth2_stale_exempt)):
                 return _fail("pre_s1_replan_or_low_conf")
 
             # guard: Authenticated motion outcome + monotonic version capture!
@@ -6921,6 +7147,9 @@ class CAGEngine:
                 commit_lock=self._inmotion_lock,
                 pre_pop_guard=_atomic_pre_pop_guard,
                 on_pop_commit=_atomic_on_pop_commit,
+                allow_stale_contingency=allow_stale,
+                allow_depth2_stale_exempt=allow_depth2_stale_exempt,
+                visual_release_verified_by_s1=False,
             )
             if consumed is None:
                 return _fail(guard_fail_reason[0] or "pre_s1_atomic_consume")
@@ -6937,6 +7166,13 @@ class CAGEngine:
                     self.consumer._hits_contingency += 1
                     self.consumer._stale_consec += 1
                     self.consumer._fresh_consec = 0
+                if consumed.branch_type in _DEPTH2_BRANCH_TYPES:
+                    if (not allow_stale) and allow_depth2_stale_exempt:
+                        self.consumer._d2_stale_cap_exempted += 1
+                    self.consumer._d2_consec += 1
+                else:
+                    self.consumer._d2_consec = 0
+                self.consumer._last_commit_hard_epoch = handle.hard_epoch
                 if consumed.branch_type in _DEEP_SUBGOAL_BRANCH_TYPES:
                     self.consumer._hits_deep_subgoal += 1
                 tier_tok = _sanitize_effort_tier(getattr(consumed, "effort_tier", ""))

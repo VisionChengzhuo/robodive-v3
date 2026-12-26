@@ -695,6 +695,15 @@ class _InFlightPreempt(Exception):
         self.mid_preempt_reason = str(mid_preempt_reason or "")
 
 
+def resolve_single_arm_topology(two_hands: bool, env_val: Optional[str] = None) -> bool:
+    """CAG: Auto-default `single_arm_topology = not two_hands` ONLY when
+    `CAG_SINGLE_ARM_TOPOLOGY` env var is unset or blank; explicit '0'/'1' always overrides."""
+    raw = os.environ.get("CAG_SINGLE_ARM_TOPOLOGY") if env_val is None else env_val
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+    return not bool(two_hands)
+
+
 class PreemptibleSessionProxy:
     """Zero-intrusion main-thread proxy wrapping upstream HexaShell `session` for Wave-v3.3 in-flight visual preemption.
 
@@ -1993,7 +2002,7 @@ class PreemptibleSessionProxy:
                         cag.record_mid_preempt(reason=abort_reason, turn_seq=eff_abort_tseq)
 
             if hasattr(cag.scheduler, "record_motion_outcome"):
-                cag.scheduler.record_motion_outcome(
+                _rmo_kw: Dict[str, Any] = dict(
                     motion_seq=m_seq,
                     duration_s=max(0.0, t_end - t_start),
                     exec_status=exec_status,
@@ -2001,6 +2010,24 @@ class PreemptibleSessionProxy:
                     blocked=(blocked if isinstance(blocked, bool) else None),
                     origin_hard_epoch=origin_hard_epoch,
                 )
+                try:
+                    import inspect as _insp_rmo
+
+                    _rmo_sig = _insp_rmo.signature(cag.scheduler.record_motion_outcome)
+                    _rmo_has_vk = any(
+                        p.kind == _insp_rmo.Parameter.VAR_KEYWORD for p in _rmo_sig.parameters.values()
+                    )
+                    if _rmo_has_vk or "post_holding" in _rmo_sig.parameters:
+                        _rmo_kw["post_holding"] = holding_after if isinstance(holding_after, bool) else None
+                    if _rmo_has_vk or "post_arms_holding" in _rmo_sig.parameters:
+                        _rmo_kw["post_arms_holding"] = post_arms_holding
+                    if _rmo_has_vk or "post_arms_tcp" in _rmo_sig.parameters:
+                        _rmo_kw["post_arms_tcp"] = _rat if (not exc_raised and not _is_session_over(self._session)) else None
+                    if _rmo_has_vk or "arm" in _rmo_sig.parameters:
+                        _rmo_kw["arm"] = arm
+                except Exception:
+                    pass
+                cag.scheduler.record_motion_outcome(**_rmo_kw)
             steps_left_val = getattr(res, "steps_left", None) if res is not None else None
             snap_ledger = self._progress_ledger.record_motion(
                 turn=int(m_turn_seq or getattr(cag, "_current_turn_seq", 0) or 0),
@@ -4753,6 +4780,7 @@ def run_episode(
                 decision2_init_error=d2_init_error,
                 render_overlay_fn=overlay_fn,
                 render_contingency_overlay_fn=contingency_overlay_fn,
+                cag_single_arm_topology_default=(not _is_dual_arm_session(session)),
                 state_reader_fn=state_reader_fn,
                 ik_check_fn=ik_check_fn,
                 async_rtc_enabled=use_async_rtc,

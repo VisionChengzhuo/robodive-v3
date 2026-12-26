@@ -1487,6 +1487,7 @@ _SAFE_STATUS_TOKENS: Set[str] = {
     "trailing_perception_stdout",
     "motion_exception",
     "early_stop",
+    "parent_not_committed",
     "look_exception",
     "passive_op_exc",
     "episode_end",
@@ -2658,6 +2659,181 @@ def _is_valid_active_code_ast(code: str) -> bool:
     except Exception:
         return False
 
+
+
+def _extract_pure_release_arms_for_visual_verify(
+    code: str,
+    *,
+    single_arm_topology: bool = False,
+) -> Tuple[bool, FrozenSet[str]]:
+    """CAG: Strict fail-closed AST detector for pure post-carry release candidates
+    (`gripper(..., 'open')` / `open_gripper(...)`, optional read-only `look`/`state`/`print`,
+    optional post-open upward retract `goto` WITHOUT `grip='close'`, and ZERO pre-open `goto` or close calls).
+    Returns `(True, frozenset(release_arms))` ONLY when strictly valid; else `(False, frozenset())`."""
+    if type(code) is not str or not code.strip():
+        return False, frozenset()
+    if len(code) > _AST_MAX_CODE_BYTES or len(code.encode("utf-8", "replace")) > _AST_MAX_CODE_BYTES:
+        return False, frozenset()
+    try:
+        tree = ast.parse(code)
+        compile(tree, "<cag_vrv>", "exec")
+    except Exception:
+        return False, frozenset()
+    if not tree.body or len(tree.body) > 12:
+        return False, frozenset()
+
+    _READONLY_FNS = frozenset({"look", "state", "print"})
+    _OPEN_WORDS = frozenset({"open", "opened", "release"})
+    rel_arms: Set[str] = set()
+    saw_release = False
+    bound_names: Set[str] = set()
+
+    def _str_lit(nd: Optional[ast.AST]) -> Optional[str]:
+        if isinstance(nd, ast.Constant) and type(nd.value) is str:
+            return nd.value.strip().lower()
+        return None
+
+    def _is_safe_expr(nd: ast.AST, depth: int = 0) -> bool:
+        if depth > 8:
+            return False
+        if isinstance(nd, ast.Constant):
+            return type(nd.value) in (int, float, str, bool, type(None))
+        if isinstance(nd, ast.UnaryOp) and isinstance(nd.op, (ast.UAdd, ast.USub)):
+            return _is_safe_expr(nd.operand, depth + 1)
+        if isinstance(nd, (ast.Tuple, ast.List)):
+            return len(nd.elts) <= 8 and all(_is_safe_expr(e, depth + 1) for e in nd.elts)
+        if isinstance(nd, ast.Name):
+            return nd.id in bound_names
+        return False
+
+    for stmt in tree.body:
+        val: Optional[ast.AST] = None
+        assign_name: Optional[str] = None
+        if isinstance(stmt, ast.Expr):
+            val = stmt.value
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            tgt = stmt.targets[0].id
+            if tgt in ("robot", "gripper", "goto", "open_gripper") or tgt.startswith("__"):
+                return False, frozenset()
+            assign_name = tgt
+            val = stmt.value
+        else:
+            return False, frozenset()
+
+        if not isinstance(val, ast.Call):
+            return False, frozenset()
+        fn_node = val.func
+        if isinstance(fn_node, ast.Attribute):
+            if not (isinstance(fn_node.value, ast.Name) and fn_node.value.id == "robot"):
+                return False, frozenset()
+            fn_name = fn_node.attr
+        elif isinstance(fn_node, ast.Name):
+            fn_name = fn_node.id
+        else:
+            return False, frozenset()
+        if fn_name.startswith("__"):
+            return False, frozenset()
+
+        if any(isinstance(a, ast.Starred) for a in val.args) or any(kw.arg is None for kw in val.keywords):
+            return False, frozenset()
+        kw_map = {kw.arg: kw.value for kw in val.keywords if kw.arg is not None}
+
+        if fn_name in _READONLY_FNS:
+            if fn_name == "print" and len(val.args) == 1 and isinstance(val.args[0], ast.Call):
+                inner = val.args[0]
+                if any(isinstance(a, ast.Starred) for a in inner.args) or any(kw.arg is None for kw in inner.keywords):
+                    return False, frozenset()
+                val = inner
+                fn_node = val.func
+                if isinstance(fn_node, ast.Attribute) and isinstance(fn_node.value, ast.Name) and fn_node.value.id == "robot":
+                    fn_name = fn_node.attr
+                elif isinstance(fn_node, ast.Name):
+                    fn_name = fn_node.id
+                else:
+                    return False, frozenset()
+                kw_map = {kw.arg: kw.value for kw in val.keywords if kw.arg is not None}
+                if fn_name in _READONLY_FNS:
+                    if assign_name:
+                        bound_names.add(assign_name)
+                    continue
+            else:
+                if not all(_is_safe_expr(a) for a in val.args) or not all(_is_safe_expr(v) for v in kw_map.values()):
+                    return False, frozenset()
+                if assign_name:
+                    bound_names.add(assign_name)
+                continue
+
+        if fn_name in ("gripper", "open_gripper"):
+            if not all(_is_safe_expr(a) for a in val.args) or not all(_is_safe_expr(v) for v in kw_map.values()):
+                return False, frozenset()
+            arm_lit: Optional[str] = None
+            cmd_lit: Optional[str] = "open" if fn_name == "open_gripper" else None
+            if "arm" in kw_map:
+                arm_lit = _str_lit(kw_map["arm"])
+            if "opening" in kw_map:
+                v_op = kw_map["opening"]
+                if isinstance(v_op, ast.Constant) and type(v_op.value) in (int, float) and float(v_op.value) >= 0.9:
+                    cmd_lit = "open"
+                else:
+                    cmd_lit = _str_lit(v_op)
+            if "action" in kw_map:
+                cmd_lit = _str_lit(kw_map["action"])
+            pos_lits = [_str_lit(a) for a in val.args]
+            if fn_name == "open_gripper":
+                if len(val.args) == 1 and pos_lits[0] in ("left", "right"):
+                    arm_lit = pos_lits[0]
+                elif len(val.args) > 1:
+                    return False, frozenset()
+            else:
+                if len(val.args) == 1:
+                    a0 = val.args[0]
+                    if isinstance(a0, ast.Constant) and type(a0.value) in (int, float) and float(a0.value) >= 0.9:
+                        cmd_lit = "open"
+                    else:
+                        cmd_lit = pos_lits[0]
+                elif len(val.args) == 2:
+                    arm_lit = pos_lits[0]
+                    a1 = val.args[1]
+                    if isinstance(a1, ast.Constant) and type(a1.value) in (int, float) and float(a1.value) >= 0.9:
+                        cmd_lit = "open"
+                    else:
+                        cmd_lit = pos_lits[1]
+                elif len(val.args) > 2:
+                    return False, frozenset()
+            if cmd_lit not in _OPEN_WORDS:
+                return False, frozenset()
+            if single_arm_topology:
+                if arm_lit is not None and arm_lit not in ("left", "right", "arm", "main", "panda"):
+                    return False, frozenset()
+                rel_arms.add(_SINGLE_ARM_RELEASE_TOKEN)
+            else:
+                if arm_lit not in ("left", "right"):
+                    return False, frozenset()
+                rel_arms.add(arm_lit)
+            saw_release = True
+            if assign_name:
+                bound_names.add(assign_name)
+            continue
+
+        if fn_name == "goto":
+            # ZERO pre-open `goto` allowed; optional post-open retract ONLY without `grip='close'`!
+            if not saw_release:
+                return False, frozenset()
+            if not all(_is_safe_expr(a) for a in val.args) or not all(_is_safe_expr(v) for v in kw_map.values()):
+                return False, frozenset()
+            if "grip" in kw_map:
+                g_lit = _str_lit(kw_map["grip"])
+                if g_lit not in _OPEN_WORDS:
+                    return False, frozenset()
+            if assign_name:
+                bound_names.add(assign_name)
+            continue
+
+        return False, frozenset()
+
+    if not saw_release or not rel_arms:
+        return False, frozenset()
+    return True, frozenset(rel_arms)
 
 def _code_has_release_intent(code: str) -> bool:
     """CAG safety guard: Strict positive-allowlist fail-closed AST detector for release intent.
@@ -4379,6 +4555,12 @@ class CAGConfig:
     # CAG: Opt-in bounded Depth-2 post-validation promotion join wait & dedicated Depth-2 token cap (kw_only for strict positional compat; default OFF)
     depth2_promote_join_s: float = field(default=0.0, kw_only=True)
     depth2_max_tokens: int = field(default=0, kw_only=True)
+    # CAG: Opt-in Depth-2 stale-cap exemption, visual-S1-verified post-carry release, and perc-streak CAG pause (kw_only; default OFF)
+    depth2_exempt_stale_cap: bool = field(default=False, kw_only=True)
+    depth2_max_consec: int = field(default=2, kw_only=True)
+    allow_visual_release_verify: bool = field(default=False, kw_only=True)
+    pause_on_perc_streak: bool = field(default=False, kw_only=True)
+    pause_on_perc_streak_min: int = field(default=1, kw_only=True)
     # CAG / 8.7: Opt-in Watchdog-Guarded Safe Macro-Chunk V2 (appended at end for positional compat; default OFF)
     safe_macro_chunk_v2: bool = False
     safe_macro_chunk_tiebreak_margin: float = 0.0
@@ -4534,6 +4716,15 @@ class CAGConfig:
         d2mt_is_int = isinstance(raw_d2mt, (int, np.integer)) and not isinstance(raw_d2mt, bool)
         d2mt_val = int(raw_d2mt) if d2mt_is_int else 0
         object.__setattr__(self, "depth2_max_tokens", 0 if d2mt_val <= 0 else max(64, min(1024, d2mt_val)))
+        object.__setattr__(self, "depth2_exempt_stale_cap", bool(self.depth2_exempt_stale_cap))
+        raw_d2mc = self.depth2_max_consec
+        d2mc_i = int(raw_d2mc) if isinstance(raw_d2mc, (int, np.integer)) and not isinstance(raw_d2mc, bool) else 2
+        object.__setattr__(self, "depth2_max_consec", max(1, min(8, d2mc_i)))
+        object.__setattr__(self, "allow_visual_release_verify", bool(self.allow_visual_release_verify))
+        object.__setattr__(self, "pause_on_perc_streak", bool(self.pause_on_perc_streak))
+        raw_ppm = self.pause_on_perc_streak_min
+        ppm_i = int(raw_ppm) if isinstance(raw_ppm, (int, np.integer)) and not isinstance(raw_ppm, bool) else 1
+        object.__setattr__(self, "pause_on_perc_streak_min", max(1, min(10, ppm_i)))
 
     @classmethod
     def from_env(cls) -> "CAGConfig":
@@ -4654,6 +4845,16 @@ class CAGConfig:
             depth2_max_drift_m=d2_drift_env,
             depth2_promote_join_s=_env_float("CAG_DEPTH2_PROMOTE_JOIN_S", 0.0, 0.0, 4.0),
             depth2_max_tokens=_env_int("CAG_DEPTH2_MAX_TOKENS", 0, 0, 1024),
+            depth2_exempt_stale_cap=_env_bool("CAG_DEPTH2_EXEMPT_STALE_CAP", False),
+            depth2_max_consec=_env_int("CAG_DEPTH2_MAX_CONSEC", 2, 1, 8),
+            allow_visual_release_verify=_env_bool("CAG_ALLOW_VISUAL_RELEASE_VERIFY", False),
+            pause_on_perc_streak=_env_bool("CAG_PAUSE_ON_PERC_STREAK", False),
+            pause_on_perc_streak_min=_env_int(
+                "CAG_PAUSE_ON_PERC_STREAK_MIN",
+                _env_int("BOK_PERC_FAST_TRACK_MIN_STREAK", 1, 1, 10),
+                1,
+                10,
+            ),
         )
 
 
@@ -4871,6 +5072,9 @@ class LiveObsSnapshot:
     last_motion_reached: Optional[bool] = None
     last_motion_blocked: Optional[bool] = None
     last_motion_outcome_seq: int = 0
+    # CAG: Authoritative immediately-preceding committed clean >=5cm carry state.
+    prev_carry_clean_scalar: bool = False
+    prev_carry_clean_arms: FrozenSet[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         # guard: Always sanitize & freeze `progress_ledger` on direct LiveObsSnapshot construction!
@@ -4880,6 +5084,13 @@ class LiveObsSnapshot:
             "last_motion_reached",
             self.last_motion_reached if type(self.last_motion_reached) is bool else None,
         )
+        object.__setattr__(self, "prev_carry_clean_scalar", bool(self.prev_carry_clean_scalar is True))
+        raw_pca = self.prev_carry_clean_arms
+        if isinstance(raw_pca, (set, frozenset, tuple, list)):
+            clean_pca = frozenset(a for a in raw_pca if type(a) is str and a in ("left", "right"))
+        else:
+            clean_pca = frozenset()
+        object.__setattr__(self, "prev_carry_clean_arms", clean_pca)
         object.__setattr__(
             self,
             "last_motion_blocked",
@@ -4929,6 +5140,7 @@ class CAGCandidate:
     effort_tier: str = ""
     mid_motion_dispatched: bool = False
     parent_req_id: str = ""
+    requires_visual_release_verify: bool = False
     has_relative_goto: bool = field(default=False, init=False)
     relative_goto_arms: Tuple[str, ...] = field(default=(), init=False)
     _rel_meta_locked: bool = field(default=False, init=False, repr=False, compare=False)
@@ -5449,6 +5661,7 @@ class CandidatePool:
         self._spatial_dedup_dropped = 0
         self._replay_rejected = 0
         self._holding_vetoed = 0
+        self._visual_release_verify_admitted = 0
         self._deep_survived_cross_turn = 0
         self._deep_survived_perception_op = 0
 
@@ -6671,6 +6884,58 @@ class CandidatePool:
             has_explicit_trigger=bool(cand.trigger),
         )
 
+    def _visual_release_verify_eligible(
+        self,
+        code: str,
+        live_snap: Optional[LiveObsSnapshot],
+        *,
+        live_holding: Optional[bool],
+        live_arms_holding: Optional[Mapping[str, Optional[bool]]],
+        single_arm_topology: bool,
+    ) -> bool:
+        """CAG: Fail-closed eligibility for visual-S1-verified post-carry release.
+        Requires:
+        - `allow_visual_release_verify=True`
+        - Pure-release AST (`gripper(..., 'open')` / `open_gripper(...)`, ZERO pre-open `goto` or close)
+        - Authoritative immediately-preceding committed clean >=5cm carry on the EXACT target arm(s)
+        - Live holding STILL `True` on those exact arm(s) (dual-arm isolated; single-arm requires scalar carry + holding)."""
+        if not self._cfg.allow_visual_release_verify:
+            return False
+        is_pure, rel_arms = _extract_pure_release_arms_for_visual_verify(
+            code, single_arm_topology=bool(single_arm_topology)
+        )
+        if not is_pure or not rel_arms:
+            return False
+        owner = self._authoritative_outcome_owner
+        auth_snap = getattr(owner, "_live_snap", None) if owner is not None else live_snap
+        if auth_snap is None:
+            return False
+        carry_scalar = bool(getattr(auth_snap, "prev_carry_clean_scalar", False) is True)
+        raw_carry_arms = getattr(auth_snap, "prev_carry_clean_arms", frozenset())
+        carry_arms = (
+            frozenset(a for a in raw_carry_arms if type(a) is str and a in ("left", "right"))
+            if isinstance(raw_carry_arms, (set, frozenset, tuple, list))
+            else frozenset()
+        )
+        if single_arm_topology:
+            if rel_arms != frozenset({_SINGLE_ARM_RELEASE_TOKEN}):
+                return False
+            if not carry_scalar:
+                return False
+            if live_arms_holding:
+                if len(live_arms_holding) != 1:
+                    return False
+                (k_sa, v_sa), = live_arms_holding.items()
+                return (v_sa is True) and (live_holding is None or live_holding is True)
+            return live_holding is True
+        if not rel_arms.issubset({"left", "right"}):
+            return False
+        if not rel_arms.issubset(carry_arms):
+            return False
+        if not isinstance(live_arms_holding, Mapping) or not live_arms_holding:
+            return False
+        return all(live_arms_holding.get(a) is True for a in rel_arms)
+
     def select_eligible(
         self,
         live_snap: LiveObsSnapshot,
@@ -6678,6 +6943,8 @@ class CandidatePool:
         ik_check_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
         allow_fresh: bool = True,
         allow_stale_contingency: bool = True,
+        allow_depth2_stale_exempt: bool = False,
+        for_pre_arrival_s1: bool = False,
         active_code: str = "",
         active_actions: Sequence[Mapping[str, Any]] = (),
         post_state_info: Optional[Mapping[str, Any]] = None,
@@ -7876,6 +8143,7 @@ class CandidatePool:
                 evicted_pairs.append((ent, "stale_replay"))
                 continue
 
+            vrv_tagged_sel = False
             if _violates_holding_safety(
                 opt_c,
                 holding=live_holding,
@@ -7883,10 +8151,23 @@ class CandidatePool:
                 arms_holding=arms_holding_bool,
                 arms_tcp=live_arms_tcp,
             ):
-                with self._lock:
-                    self._holding_vetoed += 1
-                evicted_pairs.append((ent, "holding_safety_veto"))
-                continue
+                if self._visual_release_verify_eligible(
+                    ent.code,
+                    live_snap,
+                    live_holding=live_holding,
+                    live_arms_holding=live_arms_holding,
+                    single_arm_topology=bool(self._cfg.single_arm_topology),
+                ):
+                    if for_pre_arrival_s1:
+                        continue
+                    vrv_tagged_sel = True
+                    with self._lock:
+                        self._visual_release_verify_admitted += 1
+                else:
+                    with self._lock:
+                        self._holding_vetoed += 1
+                    evicted_pairs.append((ent, "holding_safety_veto"))
+                    continue
 
             if (not ent.is_fresh) and _is_holding_retry_suppressed(
                 opt_c,
@@ -7902,11 +8183,18 @@ class CandidatePool:
                 continue
             if ent.is_fresh and not allow_fresh:
                 continue
-            if (not ent.is_fresh) and not allow_stale_contingency:
+            d2_stale_exempt_sel = bool(
+                is_d2_ent
+                and allow_depth2_stale_exempt
+                and self._cfg.depth2_chain_enabled
+                and self._cfg.depth2_exempt_stale_cap
+            )
+            if (not ent.is_fresh) and (not allow_stale_contingency) and (not d2_stale_exempt_sel):
                 continue
 
             # 5. Main-thread-only fail-closed dry_run IK verification using authoritative `ent.canonical_actions` (guard)!
             c.ik_verified = False
+            c.requires_visual_release_verify = vrv_tagged_sel
             total_gotos = _count_goto_calls(ent.code)
             goto_acts = [act for act in ent.canonical_actions if act.get("fn") == "goto"]
             if total_gotos < 0 or len(goto_acts) != total_gotos:
@@ -8172,7 +8460,8 @@ class CandidatePool:
             "ready_fresh": 0,
             "ready_nominal": 0,
             "ready_recovery": 0,
-            "branches": 0,
+            "ready_depth2": 0,
+            "distinct_branches": 0,
         }
         owner_chr = self._authoritative_outcome_owner if rel_optin_chr else None
         osnap_chr: Any = None
@@ -8347,6 +8636,7 @@ class CandidatePool:
         ready_fresh = 0
         ready_nominal = 0
         ready_recovery = 0
+        ready_depth2 = 0
         branches: Set[str] = set()
         eff_sa_chr = bool(self._cfg.single_arm_topology and rel_optin_chr)
         planned_rel_arms_chr: Optional[FrozenSet[str]] = None
@@ -8752,8 +9042,40 @@ class CandidatePool:
                     and _blocked_retract_outcome_matched(m_blk, m_rch)
                 ):
                     continue
+            opt_chr = ContingencyOption(
+                option_id=ent.req_id,
+                scenario_label=ent.scenario_label,
+                scenario_title=ent.branch_type,
+                color_name="GREEN",
+                code=ent.code,
+                reply=Reply(text="", calls=[], finish_reason="tool_calls", usage={}),
+                kind=ent.kind,
+                extracted_actions=tuple(dict(a) for a in ent.canonical_actions),
+            )
+            arms_hold_chr_bool = (
+                {str(k): bool(v) for k, v in eff_chr_ahold.items() if isinstance(v, bool)}
+                if eff_chr_ahold
+                else None
+            )
+            if _violates_holding_safety(
+                opt_chr,
+                holding=eff_chr_hold,
+                post_tcp_xyz=live_tcp,
+                arms_holding=arms_hold_chr_bool,
+                arms_tcp=live_arms_tcp,
+            ):
+                if not self._visual_release_verify_eligible(
+                    ent.code,
+                    live_snap,
+                    live_holding=eff_chr_hold,
+                    live_arms_holding=eff_chr_ahold,
+                    single_arm_topology=bool(self._cfg.single_arm_topology),
+                ):
+                    continue
             ready_total += 1
             branches.add(ent.branch_type)
+            if is_d2_chr and self._cfg.depth2_chain_enabled:
+                ready_depth2 += 1
             if ent.is_fresh:
                 ready_fresh += 1
             if ent.branch_type in ("contingency_nominal", "fast_nominal"):
@@ -8765,6 +9087,7 @@ class CandidatePool:
             "ready_fresh": ready_fresh,
             "ready_nominal": ready_nominal,
             "ready_recovery": ready_recovery,
+            "ready_depth2": ready_depth2,
             "distinct_branches": len(branches),
         }
 
@@ -8835,6 +9158,10 @@ class CandidatePool:
         max_tcp_drift_m: Optional[float] = None,
         defer_evict_log: Optional[List[Tuple[_PoolEntry, str]]] = None,
         active_code: Optional[str] = None,
+            allow_stale_contingency: Optional[bool] = None,
+        allow_depth2_stale_exempt: bool = False,
+        visual_release_verified_by_s1: bool = False,
+        live_snap_for_vrv: Optional[LiveObsSnapshot] = None,
     ) -> Optional[CAGCandidate]:
         """guard, guard, guard, guard, guard, guard, guard, guard, guard:
         Detach & validate ALL caller flags & telemetry strictly BEFORE acquiring `_lock`, and atomically validate
@@ -10546,6 +10873,70 @@ class CandidatePool:
                     )
                 ):
                     evicted_reason = "tcp_drift"
+                elif allow_stale_contingency is False and (not entry.is_fresh):
+                    d2_exempt_ok_c = bool(
+                        is_d2_entry
+                        and allow_depth2_stale_exempt
+                        and self._cfg.depth2_chain_enabled
+                        and self._cfg.depth2_exempt_stale_cap
+                    )
+                    if not d2_exempt_ok_c:
+                        # Re-insert entry non-destructively so caller stale-cap rejection never destroys a valid pool entry
+                        self._entries[req_id] = entry
+                        self._sync_fast_ready_meta_locked()
+                        return None
+                if evicted_reason is None and (self._cfg.allow_visual_release_verify or visual_release_verified_by_s1):
+                    eff_h_vrv_c = det_hold if det_hold is not None else (
+                        owner_det_hold_pf if owner_present_now else None
+                    )
+                    eff_ah_vrv_c = det_arms_hold if det_arms_hold is not None else (
+                        owner_det_arms_hold_pf if owner_present_now else None
+                    )
+                    eff_tcp_vrv_c = det_tcp if det_tcp is not None else (
+                        owner_det_tcp_pf if owner_present_now else None
+                    )
+                    eff_atcp_vrv_c = det_arms_tcp if det_arms_tcp is not None else (
+                        owner_det_arms_tcp_pf if owner_present_now else None
+                    )
+                    arms_h_vrv_bool = (
+                        {str(k): bool(v) for k, v in eff_ah_vrv_c.items() if isinstance(v, bool)}
+                        if isinstance(eff_ah_vrv_c, Mapping) and eff_ah_vrv_c
+                        else None
+                    )
+                    opt_vrv_c = ContingencyOption(
+                        option_id=entry.req_id,
+                        scenario_label=entry.scenario_label,
+                        scenario_title=entry.branch_type,
+                        color_name="GREEN",
+                        code=entry.code,
+                        reply=Reply(text="", calls=[], finish_reason="tool_calls", usage={}),
+                        kind=entry.kind,
+                        extracted_actions=tuple(dict(a) for a in entry.canonical_actions),
+                    )
+                    if _violates_holding_safety(
+                        opt_vrv_c,
+                        holding=eff_h_vrv_c,
+                        post_tcp_xyz=eff_tcp_vrv_c,
+                        arms_holding=arms_h_vrv_bool,
+                        arms_tcp=eff_atcp_vrv_c,
+                    ):
+                        snap_for_vrv_c = (
+                            getattr(self._authoritative_outcome_owner, "_live_snap", None)
+                            if self._authoritative_outcome_owner is not None
+                            else live_snap_for_vrv
+                        )
+                        if not (
+                            self._cfg.allow_visual_release_verify
+                            and visual_release_verified_by_s1
+                            and self._visual_release_verify_eligible(
+                                entry.code,
+                                snap_for_vrv_c,
+                                live_holding=eff_h_vrv_c,
+                                live_arms_holding=eff_ah_vrv_c,
+                                single_arm_topology=bool(self._cfg.single_arm_topology),
+                            )
+                        ):
+                            evicted_reason = "holding_safety_veto"
         if evicted_reason is not None:
             if defer_evict_log is not None:
                 defer_evict_log.append((entry, evicted_reason))
@@ -10579,6 +10970,7 @@ class CandidatePool:
                 "cag_spatial_dedup_dropped": self._spatial_dedup_dropped,
                 "cag_replay_rejected": self._replay_rejected,
                 "cag_holding_vetoed": self._holding_vetoed,
+                "visual_release_verify_admitted": self._visual_release_verify_admitted,
                 "cag_deep_survived_cross_turn": self._deep_survived_cross_turn,
                 "cag_deep_survived_perception_op": self._deep_survived_perception_op,
                 "cag_pool_eviction_hist": dict(self._eviction_hist),
